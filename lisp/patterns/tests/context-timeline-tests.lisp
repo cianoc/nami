@@ -48,11 +48,11 @@
         (is eql 8 (length es))
         (is eql 1 (- (event-whole-end (first es)) (event-whole-start (first es))))
         (is eql 7/8 (- (event-whole-end (fifth es)) (event-whole-start (fifth es)))))
-      ;; steps, euclid, rev, iter, saw
+      ;; steps, euclid, rev, rotate-each, saw
       (is equal '(4 3 2 1 4 3 2 1)
           (mapcar #'event-value (query (rev (seq 1 2 3 4)) 0 15/2 ctx)))
       (is equal '(1 2 3 4 2 3 4 1)
-          (mapcar #'event-value (query (iter 4 (seq 1 2 3 4)) 0 15/2 ctx)))
+          (mapcar #'event-value (query (rotate-each 4 (seq 1 2 3 4)) 0 15/2 ctx)))
       (is eql 3 (length (query (euclid 3 8) 0 4 ctx)))
       (is eql 3 (length (query (euclid 3 8) 4 15/2 ctx)))
       (let ((s1 (query (steps "x-x-") 0 4 ctx))
@@ -173,7 +173,7 @@
 (define-test context-with-preserves-cycle-explicit
   :parent nami-patterns/tests
   (let ((tl (make-timeline :name :cw))
-        (p (pure :x)))
+        (p (per-cycle :x)))
     (timeline-set tl :meter (bar 2) (meter '(7 8)))
     ;; With explicit outer (with-cycle 4 ...), both pass 0 and pass 1 must use 4-beat cycles
     (let ((pat (with-cycle 4 (degrade-by 0 (with-timeline tl p) :repeat-each-pass t))))

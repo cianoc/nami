@@ -1,9 +1,9 @@
 ;;;; Joins and patterned arguments.
 ;;;;
-;;;; bind maps each event value of a pattern to a pattern and joins the
+;;;; pflatmap maps each event value of a pattern to a pattern and joins the
 ;;;; results, with Tidal's four joins: innerJoin, outerJoin, squeezeJoin and
 ;;;; unwrap. fast, slow and shift take a pattern of rationals through an inner
-;;;; bind (Tidal's tParam). Every join emits out of order, so its patterns are
+;;;; pflatmap (Tidal's tParam). Every join emits out of order, so its patterns are
 ;;;; unordered and do-events sorts them.
 
 (in-package #:nami-patterns)
@@ -15,7 +15,7 @@ either is continuous. The caller checks start < end."
       (values (max a-start b-start) (min a-end b-end))
       (values nil nil)))
 
-(defun bind-inner (outer fn)
+(defun pflatmap-inner (outer fn)
   "Wholes from the inner patterns: each inner pattern is queried over its
 outer event's part, and its events are kept as they are."
   (%make-pattern
@@ -26,7 +26,7 @@ outer event's part, and its events are kept as they are."
                (%query (to-pattern (funcall fn ov)) ops ope ctx emit))))
    nil nil))
 
-(defun bind-outer (outer fn)
+(defun pflatmap-outer (outer fn)
   "Wholes from the outer events: each inner pattern is sampled where its
 outer whole starts (where its part starts, for a continuous outer event). Each
 discrete inner event active there gives an event with the outer whole and
@@ -50,7 +50,7 @@ so a signal gives its value at the start, not over the whole."
                              (funcall emit ows owe ops ope iv))))))))
    nil nil))
 
-(defun bind-mix (outer fn)
+(defun pflatmap-mix (outer fn)
   "Tidal's unwrap: the whole is the intersection of the outer and inner
 wholes (continuous when either is), the part the intersection of the parts."
   (%make-pattern
@@ -64,7 +64,7 @@ wholes (continuous when either is), the part the intersection of the parts."
                              (funcall emit ws we ips ipe iv))))))))
    nil nil))
 
-(defun bind-squeeze (outer fn)
+(defun pflatmap-squeeze (outer fn)
   "Each inner pattern's cycle (the cycle containing the outer whole's start) is
 compressed into the outer whole. An inner whole that leaves its cycle is cut
 to the outer whole."
@@ -91,9 +91,9 @@ to the outer whole."
                                  (funcall emit ws we (out ips) (out ipe) iv))))))))))
    nil nil))
 
-(defun bind (p fn &key (mode :inner))
+(defun pflatmap (p fn &key (mode :inner))
   "The events of P with each value v replaced by the events of the pattern
-(FN v) (a plain value is (pure v); a function signals fields-error), joined as
+(FN v) (a plain value is (per-cycle v); a function signals fields-error), joined as
 in Tidal. MODE says whose wholes the result has:
   :inner   the inner patterns' (innerJoin);
   :outer   the outer events' (outerJoin); the inner pattern is sampled at the
@@ -105,36 +105,36 @@ Return a pattern. FN is called with each value of P; it returns a pattern or a
 plain value. An unknown MODE signals an error.
 
 Examples:
-(mapcar #'event-value (query (bind (seq 1 2) (lambda (v) (seq v 10))) 0 4))
+(mapcar #'event-value (query (pflatmap (seq 1 2) (lambda (v) (seq v 10))) 0 4))
 => (1 10)
 (mapcar #'event-value
-        (query (bind (seq 1 2) (lambda (v) (seq v 10)) :mode :squeeze) 0 4))
+        (query (pflatmap (seq 1 2) (lambda (v) (seq v 10)) :mode :squeeze) 0 4))
 => (1 10 2 10)
 (mapcar #'event-part-end
-        (query (bind (seq 1 2) (lambda (v) (seq v 10)) :mode :squeeze) 0 4))
+        (query (pflatmap (seq 1 2) (lambda (v) (seq v 10)) :mode :squeeze) 0 4))
 => (1 2 3 4)"
   (let ((p (to-pattern p))
         (fn (coerce fn 'function)))
     (ecase mode
-      (:inner (bind-inner p fn))
-      (:outer (bind-outer p fn))
-      (:squeeze (bind-squeeze p fn))
-      (:mix (bind-mix p fn)))))
+      (:inner (pflatmap-inner p fn))
+      (:outer (pflatmap-outer p fn))
+      (:squeeze (pflatmap-squeeze p fn))
+      (:mix (pflatmap-mix p fn)))))
 
 (defun join (pp &key (mode :inner))
-  "Return the pattern of patterns PP flattened: BIND with the identity
-function, so MODE is as for BIND (:inner, :outer, :squeeze or :mix).
+  "Return the pattern of patterns PP flattened: PFLATMAP with the identity
+function, so MODE is as for PFLATMAP (:inner, :outer, :squeeze or :mix).
 
 Examples:
-(query (join (pure (seq :a :b))) 0 4)
+(query (join (per-cycle (seq :a :b))) 0 4)
 => (#<EVENT :A whole [0, 2) part [0, 2)> #<EVENT :B whole [2, 4) part [2, 4)>)"
-  (bind pp #'identity :mode mode))
+  (pflatmap pp #'identity :mode mode))
 
 ;;; Patterned arguments
 
 (defun fast (factor p)
   "Return P sped up by FACTOR about 0 beats. FACTOR is a rational >= 0 (0 gives
-silence) or a pattern of them, applied with an inner BIND. A negative FACTOR
+silence) or a pattern of them, applied with an inner PFLATMAP. A negative FACTOR
 signals BAD-SPAN, a float TIME-NOT-RATIONAL. By a number, a phrase's length is
 divided by FACTOR; by a pattern, the result is endless.
 
@@ -147,12 +147,12 @@ Examples:
 => 2"
   (if (pattern-p factor)
       (let ((p (to-pattern p)))
-        (bind factor (lambda (f) (%fast f p)) :mode :inner))
+        (pflatmap factor (lambda (f) (%fast f p)) :mode :inner))
       (%fast factor p)))
 
 (defun slow (factor p)
   "Return P slowed down by FACTOR about 0 beats. FACTOR is a rational >= 0 (0
-gives silence) or a pattern of them, applied with an inner BIND. A negative
+gives silence) or a pattern of them, applied with an inner PFLATMAP. A negative
 FACTOR signals BAD-SPAN, a float TIME-NOT-RATIONAL. By a number, a phrase's
 length is multiplied by FACTOR; by a pattern, the result is endless.
 
@@ -163,18 +163,18 @@ Examples:
 => 8"
   (if (pattern-p factor)
       (let ((p (to-pattern p)))
-        (bind factor (lambda (f) (%slow f p)) :mode :inner))
+        (pflatmap factor (lambda (f) (%slow f p)) :mode :inner))
       (%slow factor p)))
 
 (defun shift (amount p)
   "Return P moved later by AMOUNT beats (earlier when negative). AMOUNT is a
-rational or a pattern of them, applied with an inner BIND. A float AMOUNT
+rational or a pattern of them, applied with an inner PFLATMAP. A float AMOUNT
 signals TIME-NOT-RATIONAL. By a number, a phrase's length changes by AMOUNT:
 a negative AMOUNT cuts the phrase's start, and when no length remains the
 result is silence. By a pattern, the result is endless.
 
 Examples:
-(query (shift 1 (pure :a)) 0 4)
+(query (shift 1 (per-cycle :a)) 0 4)
 => (#<EVENT :A whole [-3, 1) part [0, 1)> #<EVENT :A whole [1, 5) part [1, 4)>)
 (mapcar #'event-part-start (query (shift -1 (seq :a :b)) 0 4))
 => (0 1 3)
@@ -185,5 +185,5 @@ Examples:
 => (2 (#<EVENT :B whole [0, 2) part [0, 2)>))"
   (if (pattern-p amount)
       (let ((p (to-pattern p)))
-        (bind amount (lambda (a) (%shift a p)) :mode :inner))
+        (pflatmap amount (lambda (a) (%shift a p)) :mode :inner))
       (%shift amount p)))

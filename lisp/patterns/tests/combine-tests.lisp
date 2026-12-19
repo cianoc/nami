@@ -105,7 +105,7 @@
   (let ((cont (make-pattern (lambda (start end ctx emit)
                               (declare (ignore ctx))
                               (funcall emit nil nil start end 5)))))
-    (is equal '((0 1 0 1 6)) (evs (!+! (pure 1) cont) 0 1))
+    (is equal '((0 1 0 1 6)) (evs (!+! (per-cycle 1) cont) 0 1))
     (is equal '((nil nil 0 1 6)) (evs (!+ cont 1) 0 1))
     (is equal '((0 1 0 1 6)) (evs (+! cont 1) 0 1))))
 

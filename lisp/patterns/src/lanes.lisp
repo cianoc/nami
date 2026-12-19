@@ -1011,7 +1011,7 @@ phrase keeps its length.
 Examples:
 (let ((tl (make-timeline)))
   (timeline-set tl :meter (bar 2) (meter '(7 8)))
-  (mapcar #'event-whole-end (query (with-timeline tl (pure :x)) 0 15/2)))
+  (mapcar #'event-whole-end (query (with-timeline tl (per-cycle :x)) 0 15/2)))
 => (4 15/2)"
   (let ((p (to-pattern p)))
     (%make-pattern

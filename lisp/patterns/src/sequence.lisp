@@ -68,14 +68,6 @@ Examples:
           (t (slotted children
                       (loop for i below k collect (cons (/ i k) (/ (1+ i) k))))))))
 
-(defun fastcat (&rest ps)
-  "Return the patterns PS in equal slots of each cycle: an alias of SEQ.
-
-Examples:
-(mapcar #'event-value (query (fastcat :a :b :c) 0 4))
-=> (:A :B :C)"
-  (apply #'seq ps))
-
 (defun timecat (&rest weight-pattern-pairs)
   "Return a pattern like SEQ, with slot widths proportional to the positive
 rational weights: (timecat w1 p1 w2 p2 ...). A missing pattern, or a weight
@@ -182,7 +174,7 @@ not a phrase. Transformations keep or change the length; see PHRASE.
 Examples:
 (phrase-length (phrase (seq :a :b) 3))
 => 3
-(handler-case (phrase-length (pure 1)) (pattern-error () :not-a-phrase))
+(handler-case (phrase-length (per-cycle 1)) (pattern-error () :not-a-phrase))
 => :NOT-A-PHRASE"
   (let ((len (and (pattern-p x) (getf (pattern-meta x) :length))))
     (unless len
@@ -210,7 +202,7 @@ is. FAST and SLOW by a number scale it, and SHIFT by a number changes it by
 the amount (a negative amount cuts the start; with no length left, the result
 is silence). REV reverses the whole phrase. The other transformations keep
 the length, cutting at its end any event they move past it. A patterned
-amount (FAST, SLOW, SHIFT, PLY, OFF, SWING-BY, SEGMENT) makes the result
+amount (FAST, SLOW, SHIFT, RATCHET, ROTATE, ROTATE-EACH, LINGER, ZOOM, OFF, SWING-BY, SEGMENT) makes the result
 endless.
 
 Examples:
@@ -232,7 +224,7 @@ required, else PATTERN-ERROR is signalled; an argument that is not a phrase
 signals it too.
 
 Examples:
-(let ((p (then (phrase (pure :a) 4) (phrase (pure :b) 2))))
+(let ((p (then (phrase (per-cycle :a) 4) (phrase (per-cycle :b) 2))))
   (list (phrase-length p)
         (mapcar #'event-value (query p 0 8))
         (mapcar #'event-part-start (query p 0 8))))
@@ -252,7 +244,7 @@ At least one phrase is required, else PATTERN-ERROR is signalled; an argument
 that is not a phrase signals it too.
 
 Examples:
-(let ((p (par (phrase (pure :a) 4) (phrase (pure :b) 2))))
+(let ((p (par (phrase (per-cycle :a) 4) (phrase (per-cycle :b) 2))))
   (list (phrase-length p)
         (mapcar #'event-value (query p 0 8))
         (mapcar #'event-part-end (query p 0 8))))

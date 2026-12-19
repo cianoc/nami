@@ -211,7 +211,7 @@ Examples:
 => (1 2 2 3)"
   (let* ((p (to-pattern p))
          (result (combine (lambda (a b) (declare (ignore a)) b)
-                          (fast n (pure nil)) p :structure :left)))
+                          (fast n (per-cycle nil)) p :structure :left)))
     (if (pattern-p n) result (keep-length result p))))
 
 (defun range (lo hi p)
@@ -355,7 +355,7 @@ its length. With REPEAT-EACH-PASS every pass chooses as pass 0 does.
 
 Examples:
 (mapcar #'event-value
-        (query (some-cycles-by 1/4 (lambda (p) (!+! p 100)) (pure 1)) 0 32))
+        (query (some-cycles-by 1/4 (lambda (p) (!+! p 100)) (per-cycle 1)) 0 32))
 => (101 101 101 1 1 1 1 1)"
   (let* ((p (to-pattern p))
          (q (to-pattern (funcall fn (drop-length p)))))

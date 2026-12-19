@@ -52,11 +52,11 @@
    #:event-part-start #:event-part-end #:event-value #:event-onset-p
    ;; patterns
    #:make-pattern #:pattern-p #:pattern-meta #:query #:do-events
-   #:to-pattern #:pure #:silence #:pmap #:pfilter #:pfilter-onsets
-   #:bind #:join #:fast #:slow #:shift #:with-cycle #:cycle-number #:pass-number
+   #:to-pattern #:per-cycle #:silence #:pmap #:pfilter #:pfilter-onsets
+   #:pflatmap #:join #:fast #:slow #:shift #:with-cycle #:cycle-number #:pass-number
    #:repeat-each-pass
    ;; sequencing and phrases
-   #:seq #:fastcat #:cat #:timecat #:stack
+   #:seq #:cat #:timecat #:stack
    #:phrase #:phrase-length #:then #:par #:fit #:loop-phrase
    ;; combining values
    #:combine #:merge-patterns #:value-op #:pmin #:pmax
@@ -68,8 +68,8 @@
    #:degrade-by #:undegrade-by #:sometimes-by #:sometimes #:often #:rarely
    #:almost-never #:almost-always #:some-cycles-by
    ;; transformations
-   #:rev #:every-n #:when-cycle #:whenmod #:iter #:iter-back #:palindrome
-   #:superimpose #:off #:ply #:linger #:chunk #:within #:swing-warp #:swing-unwarp #:swing-by #:nudge
+   #:rev #:every-n #:when-cycle #:whenmod #:rotate #:rotate-each #:palindrome
+   #:superimpose #:off #:ratchet #:linger #:zoom #:chunk #:within #:swing-warp #:swing-unwarp #:swing-by #:nudge
    ;; rhythm inputs
    #:steps #:rhythm-tree #:rhythm-tree-of #:euclid
    ;; stateful generators

@@ -594,10 +594,10 @@ Other values pass through. P is made a pattern by TO-PATTERN. A phrase keeps
 its length.
 
 Examples:
-(mapcar #'event-value (query (expand-tuples (pure (tuple 60 64 67))) 0 4))
+(mapcar #'event-value (query (expand-tuples (per-cycle (tuple 60 64 67))) 0 4))
 => (60 64 67)
 (mapcar #'event-value
-        (query (expand-tuples (pure (fields :note (tuple 60 64) :amp 1))) 0 4))
+        (query (expand-tuples (per-cycle (fields :note (tuple 60 64) :amp 1))) 0 4))
 => (#<FIELDS :NOTE 60 :AMP 1> #<FIELDS :NOTE 64 :AMP 1>)"
   (let ((p (to-pattern p)))
     (%make-pattern

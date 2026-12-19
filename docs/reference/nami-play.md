@@ -343,7 +343,7 @@ Examples (engine):
   (let ((server (engine:boot :driver :null)))
     (unwind-protect
          (multiple-value-list
-          (play-pattern 'doc-tone (pure (fields :instrument 'play-doc-tone :freq 440))))
+          (play-pattern 'doc-tone (per-cycle (fields :instrument 'play-doc-tone :freq 440))))
       (shutdown-scheduler)
       (engine:quit server))))
 => (:SCHEDULED 0)
@@ -432,7 +432,7 @@ Examples (engine):
     (out 0 (* 1/4 (sin-osc freq))))
   (unwind-protect
        (and (equal (render-pattern
-                    (pure (fields :instrument 'render-doc-tone :freq 440))
+                    (per-cycle (fields :instrument 'render-doc-tone :freq 440))
                     path :beats 1)
                    path)
             (probe-file path)
@@ -445,11 +445,11 @@ Examples (engine):
 Examples:
 
 ```lisp
-(handler-case (render-pattern (pure (fields :instrument 'sine)) "out.wav"
+(handler-case (render-pattern (per-cycle (fields :instrument 'sine)) "out.wav"
                               :beats 4 :bpm 120.0)
   (time-not-rational () :not-rational))
 => :NOT-RATIONAL
-(handler-case (render-pattern (pure (fields :instrument 'sine)) "out.wav"
+(handler-case (render-pattern (per-cycle (fields :instrument 'sine)) "out.wav"
                               :beats 3.5)
   (time-not-rational () :not-rational))
 => :NOT-RATIONAL

@@ -208,7 +208,7 @@ PLAY-ON's values."
                     (handler-case (nami-patterns:query (nami-patterns:!> (tone 1) 5) 0 1)
                       (nami-patterns:fields-error (c) c)))))
     ;; Arithmetic on values that differ in each cycle.
-    (one-key (nami-patterns:!+ (nami-patterns:pure "x")
+    (one-key (nami-patterns:!+ (nami-patterns:per-cycle "x")
                                (nami-patterns:pmap #'1+ (nami-patterns:cycle-number)))
              16
              (list 'p 'nami-patterns:fields-error

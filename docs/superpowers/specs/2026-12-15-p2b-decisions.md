@@ -5,19 +5,19 @@ Decisions approved by Cian on 2026-12-14 for plan P2b (timelines), before the pl
 ## `:over` on cycle-dividing functions
 
 - `(f ... :over n)`, with n a positive rational number of beats, makes the function work on each n-beat span counted from beat 0 instead of on each cycle. The cycle itself is unchanged for everything else.
-- `:over` applies to `iter`, `iter-back`, `palindrome`, `linger` and `chunk`. `rev` has it already.
-- **On phrases.** The span defaults to the phrase's length. `:over` on a phrase splits it in place and keeps its length. The phrase length must be a whole multiple of n; otherwise it is an error.
+- `:over` applies to `rotate`, `rotate-each`, `palindrome`, `linger`, `zoom` and `chunk`. `rev` has it already.
+- **On phrases.** The span defaults to the phrase's length. `:over` on a phrase splits it in place and keeps its length. The phrase length must be a whole multiple of n; otherwise it is an error (except `linger` with `|n| > 1`, where a short final group is clipped to the phrase end).
 - **`rev` on phrases.** `rev` drops its error for `:over` on a phrase and splits the phrase in place, like the others.
-- **How each function uses the spans.** `rev` and `linger` transform each span on its own. `iter`, `iter-back`, `chunk` and `palindrome` step from span to span: span j gets step (mod j n).
-- **Default span on a phrase.** With the default span on a phrase of length L, the phrase plays once per step, so the result is a phrase of n·L (`palindrome`'s existing 2·L). Otherwise `iter` on a phrase would rotate by 0 and change nothing. A rotation wraps within the phrase; on an endless pattern `iter` shows the source further on, as now.
-- **Unchanged:** `ply` and `swing-by` take no `:over`. `every-n`, `whenmod`, `when-cycle` and `some-cycles-by` stay cycle by cycle.
+- **How each function uses the spans.** `rev`, `rotate`, `linger` and `zoom` transform each span on its own. `rotate-each`, `chunk` and `palindrome` step from span to span: span j gets step (mod j |n|).
+- **Default span on a phrase.** With the default span on a phrase of length L, `rev`, `rotate`, `zoom` and `linger` (for `|n| <= 1`) transform `[0, L)` keeping length L, while `rotate-each`, `chunk` and `palindrome` play once per step, so the result is a phrase of |n|·L (`palindrome`'s existing 2·L). Otherwise `rotate-each` on a phrase would rotate by 0 and change nothing. A rotation or zoom read wraps within the phrase; on an endless pattern `rotate`, `rotate-each` and `zoom` show the source further on, as now.
+- **Unchanged:** `ratchet` and `swing-by` take no `:over`. `every-n`, `whenmod`, `when-cycle` and `some-cycles-by` stay cycle by cycle.
 - **Deferred:** `within` gets `:over` when it is first needed.
 
 The P2b spec task replaces the patterns design's `rev` bullet and its "Bar-by-bar functions stay bar by bar on a phrase" bullet with this wording.
 
 ## Cycles count from 0, bars from 1
 
-- Cycle counting stays 0-based, as in Tidal: `cycle-number`, `every-n`, `whenmod`, `when-cycle`, `chunk`, `iter`.
+- Cycle counting stays 0-based, as in Tidal: `cycle-number`, `every-n`, `whenmod`, `when-cycle`, `chunk`, `rotate-each`.
 - Bars are numbered from 1, as in the patterns design and the engine spec.
 - P2b's spec wording and docs say plainly that cycle 0 is bar 1 when the cycle is the bar, and explain how cycles relate to bars once meters change or the cycle is not the bar.
 - Every docstring that counts cycles gets one line saying it counts from 0.

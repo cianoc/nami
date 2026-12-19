@@ -39,8 +39,8 @@ whole when it has one, inside [0, length)."
   (dolist (family *bang-families*)
     (destructuring-bind (left right both v) family
       (let ((a4 (phrase (seq v v) 4))
-            (b2 (phrase (pure v) 2))
-            (endless (pure v)))
+            (b2 (phrase (per-cycle v) 2))
+            (endless (per-cycle v)))
         (flet ((op (name &rest args) (apply (symbol-function name) args)))
           ;; Left structure: the left side's length, or none.
           (is eql 4 (len (op left a4 endless)) "~A left" left)
@@ -69,7 +69,7 @@ whole when it has one, inside [0, length)."
   (let ((p (!> (phrase (seq (fields :n 1) (fields :n 2)) 4) (fields :amp 1))))
     (is eql 4 (len p))
     (is equal '(0 2) (onsets (evs p 0 16 :cycle 4))))
-  (let ((p (!+! (p4) (phrase (pure 10) 2))))
+  (let ((p (!+! (p4) (phrase (per-cycle 10) 2))))
     (is evs= '((0 1 0 1 11) (1 2 1 2 12)) (evs p -4 8 :cycle 4))))
 
 (define-test value-functions-keep-length
@@ -119,7 +119,7 @@ whole when it has one, inside [0, length)."
   (is eql nil (len (fast (seq 1 2) (p4))))
   (is eql nil (len (slow (seq 1 2) (p4))))
   (is eql nil (len (shift (seq 0 1) (p4))))
-  (is eql nil (len (ply (seq 1 2) (p4))))
+  (is eql nil (len (ratchet (seq 1 2) (p4))))
   (is eql nil (len (segment (seq 1 2) (p4))))
   (is eql nil (len (off (seq 0 1) #'identity (p4))))
   (is eql nil (len (swing-by (seq 1/3 1/4) 4 (p4)))))
@@ -135,7 +135,7 @@ whole when it has one, inside [0, length)."
           (list 'whenmod (whenmod 2 1 #'rev p))
           (list 'superimpose (superimpose (lambda (q) (shift 1 q)) p))
           (list 'off (off 1 add10 p))
-          (list 'ply (ply 2 p))
+          (list 'ratchet (ratchet 2 p))
           (list 'linger (linger 1/4 p))
           (list 'within (within 0 1/2 (lambda (q) (shift 1 q)) p))
           (list 'swing-by (swing-by 1/3 4 p))
@@ -152,7 +152,7 @@ whole when it has one, inside [0, length)."
           (list 'segment (segment 3 (phrase saw 4)))
           (list 'range (range 1 2 p))
           (list 'range-patterned (range (seq 1 2) 3 p))
-          (list 'expand-tuples (expand-tuples (phrase (pure (tuple 1 2)) 4)))
+          (list 'expand-tuples (expand-tuples (phrase (per-cycle (tuple 1 2)) 4)))
           (list 'pfilter (pfilter #'evenp p))
           (list 'pfilter-onsets (pfilter-onsets p))
           (list 'with-cycle (with-cycle 2 p))
@@ -216,10 +216,10 @@ whole when it has one, inside [0, length)."
     (check 'when-cycle (when-cycle #'oddp #'rev (two-bars)) '(1 2 4 3))
     (check 'within (within 0 1/2 #'rev (two-bars)) '(2 2 4 4))
     (check 'some-cycles-by (some-cycles-by 1 #'rev (two-bars)) '(2 1 4 3)))
-  ;; iter, iter-back, and chunk on a phrase of length L play once per step -> n * L.
+  ;; rotate-each (positive/negative) and chunk on a phrase of length L play once per step -> |n| * L.
   (let* ((p (phrase (seq 1 2 3 4) 4))
-         (ip (iter 4 p))
-         (ibp (iter-back 4 p))
+         (ip (rotate-each 4 p))
+         (ibp (rotate-each -4 p))
          (cp (chunk 4 (lambda (q) (!+! q 10)) p)))
     (is eql 16 (len ip))
     (is eql 16 (len ibp))

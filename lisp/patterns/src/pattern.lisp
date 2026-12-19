@@ -37,7 +37,7 @@ reorder time pass nil unless they can prove the order."
       "Return true when the argument is a pattern.
 
 Examples:
-(pattern-p (pure 1))
+(pattern-p (per-cycle 1))
 => T
 (pattern-p 1)
 => NIL"
@@ -50,7 +50,7 @@ Examples:
                               (declare (ignore start end ctx emit)))
                             '(:name \"x\")))
 => (:NAME \"x\")
-(pattern-meta (phrase (pure 1) 4))
+(pattern-meta (phrase (per-cycle 1) 4))
 => (:LENGTH 4)")
 
 (defmethod print-object ((p pattern) stream)
@@ -138,13 +138,13 @@ length; RESULT itself when SOURCE is endless."
 
 ;;; Constructors
 
-(defun pure (value)
+(defun per-cycle (value)
   "Return a pattern with one event per cycle, with VALUE as its value and the
 cycle as its whole. A function as VALUE signals FIELDS-ERROR. A non-empty
 list VALUE becomes a tuple, as for CHECK-VALUE.
 
 Examples:
-(query (pure :x) 0 8)
+(query (per-cycle :x) 0 8)
 => (#<EVENT :X whole [0, 4) part [0, 4)> #<EVENT :X whole [4, 8) part [4, 8)>)"
   (setf value (check-value value))
   (%make-pattern
@@ -170,7 +170,7 @@ Examples:
 => (:A :B)")
 
 (defun to-pattern (x)
-  "Return X when it is a pattern, else (pure X). A function signals
+  "Return X when it is a pattern, else (per-cycle X). A function signals
 FIELDS-ERROR. A non-empty list becomes a tuple, so it plays as a chord; nil
 stays nil, the empty fields map; a vector stays one array value. A list with
 a pattern among its elements is instead the STACK of its elements made
@@ -181,7 +181,7 @@ pattern nested in an inner list is not stacked.
 Examples:
 (mapcar #'event-value (query (to-pattern 5) 0 8))
 => (5 5)
-(let ((p (pure 1))) (eq p (to-pattern p)))
+(let ((p (per-cycle 1))) (eq p (to-pattern p)))
 => T
 (event-value (first (query (to-pattern '(60 64 67)) 0 4)))
 => #<TUPLE 60 64 67>
@@ -195,7 +195,7 @@ Examples:
         ((and (consp x) (null (cdr (last x))) (some #'pattern-p x))
          ;; STACK is defined in sequence.lisp, which loads after this file.
          (apply (symbol-function 'stack) (mapcar #'to-pattern x)))
-        (t (pure x))))
+        (t (per-cycle x))))
 
 (defun cycle-number ()
   "Return a pattern with one event per cycle whose value is the cycle's
@@ -429,7 +429,7 @@ PATTERN-FUNCTION-ERROR; a PATTERN-ERROR passes through.
 Examples:
 (query (seq :a :b) 0 4)
 => (#<EVENT :A whole [0, 2) part [0, 2)> #<EVENT :B whole [2, 4) part [2, 4)>)
-(query (pure :a) 1 2)
+(query (per-cycle :a) 1 2)
 => (#<EVENT :A whole [0, 4) part [1, 2)>)"
   (let ((pattern (to-pattern pattern)))
     (check-span start end)

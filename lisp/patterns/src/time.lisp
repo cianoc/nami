@@ -155,18 +155,88 @@ Examples:
                        :detail "this context has a free cycle (:free): there is no cycle to measure"))
     c))
 
+(declaim (notinline timeline-snapshot-meter-segments
+                    timeline-snapshot-bar-cache-1
+                    timeline-snapshot-bar-cache-2
+                    (setf timeline-snapshot-bar-cache-1)
+                    (setf timeline-snapshot-bar-cache-2)))
+
 (defun bar-index->beats (snap bar-num)
   "Convert any integer BAR-NUM (1-based, including <= 0 for negative cycles)
 to its start in beats on SNAP."
-  (let* ((segs (effective-meter-segments snap))
+  (let* ((segs (timeline-snapshot-meter-segments snap))
          (chosen (first segs)))
     (when (> bar-num 1)
       (dolist (seg segs)
         (when (<= (first seg) bar-num)
           (setf chosen seg))))
-    (destructuring-bind (sbar sbeat blen m) chosen
-      (declare (ignore m))
+    (let ((sbar (first chosen))
+          (sbeat (second chosen))
+          (blen (third chosen)))
       (+ sbeat (* (- bar-num sbar) blen)))))
+
+(defun store-bar-cache (snap n cs ce blen)
+  "Publish an immutable #(n cs ce blen) vector into SNAP's 2-slot cache."
+  (let ((entry (vector n cs ce blen))
+        (prev (timeline-snapshot-bar-cache-1 snap)))
+    (sb-thread:barrier (:write))
+    (setf (timeline-snapshot-bar-cache-2 snap) prev
+          (timeline-snapshot-bar-cache-1 snap) entry)
+    entry))
+
+(defun cached-bar-bounds (snap n)
+  "Return (values cs ce blen) for 0-based cycle N (= bar N + 1) on SNAP,
+using SNAP's 2-slot lock-free cache of immutable #(n cs ce blen) vectors."
+  (let ((e1 (timeline-snapshot-bar-cache-1 snap)))
+    (when (and e1 (eql (svref e1 0) n))
+      (return-from cached-bar-bounds
+        (values (svref e1 1) (svref e1 2) (svref e1 3)))))
+  (let ((e2 (timeline-snapshot-bar-cache-2 snap)))
+    (when (and e2 (eql (svref e2 0) n))
+      (return-from cached-bar-bounds
+        (values (svref e2 1) (svref e2 2) (svref e2 3)))))
+  (let* ((bar-num (1+ n))
+         (segs (timeline-snapshot-meter-segments snap))
+         (chosen (first segs)))
+    (when (> bar-num 1)
+      (dolist (seg segs)
+        (when (<= (first seg) bar-num)
+          (setf chosen seg))))
+    (let* ((sbar (first chosen))
+           (sbeat (second chosen))
+           (blen (third chosen))
+           (cs (+ sbeat (* (- bar-num sbar) blen)))
+           (ce (+ cs blen)))
+      (store-bar-cache snap n cs ce blen)
+      (values cs ce blen))))
+
+(defun cached-bar-for-beat (snap beat)
+  "Return (values n cs ce blen) for BEAT on SNAP (0-based cycle N = bar - 1),
+using SNAP's 2-slot lock-free cache of immutable #(n cs ce blen) vectors."
+  (let ((e1 (timeline-snapshot-bar-cache-1 snap)))
+    (when (and e1 (<= (svref e1 1) beat) (< beat (svref e1 2)))
+      (return-from cached-bar-for-beat
+        (values (svref e1 0) (svref e1 1) (svref e1 2) (svref e1 3)))))
+  (let ((e2 (timeline-snapshot-bar-cache-2 snap)))
+    (when (and e2 (<= (svref e2 1) beat) (< beat (svref e2 2)))
+      (return-from cached-bar-for-beat
+        (values (svref e2 0) (svref e2 1) (svref e2 2) (svref e2 3)))))
+  (let* ((segs (timeline-snapshot-meter-segments snap))
+         (seg (if (< beat 0)
+                  (first segs)
+                  (let ((chosen (first segs)))
+                    (dolist (s segs chosen)
+                      (when (<= (second s) beat)
+                        (setf chosen s))))))
+         (sbar (first seg))
+         (sbeat (second seg))
+         (blen (third seg))
+         (q (floor (- beat sbeat) blen))
+         (n (+ sbar q -1))
+         (cs (+ sbeat (* q blen)))
+         (ce (+ cs blen)))
+    (store-bar-cache snap n cs ce blen)
+    (values n cs ce blen)))
 
 (defun cycle-of (ctx time)
   "Return the integer index of the cycle of CTX containing TIME, a rational.
@@ -179,7 +249,7 @@ Examples:
 => -1"
   (let ((c (cycle-length ctx)))
     (if (eq c :bar)
-        (1- (snap-beats->bar-info (context-timeline ctx) (check-time time)))
+        (values (cached-bar-for-beat (context-timeline ctx) (check-time time)))
         (values (floor (check-time time) c)))))
 
 (defun check-cycle-index (n)
@@ -199,7 +269,7 @@ Examples:
   (let ((c (cycle-length ctx))
         (idx (check-cycle-index n)))
     (if (eq c :bar)
-        (bar-index->beats (context-timeline ctx) (1+ idx))
+        (values (cached-bar-bounds (context-timeline ctx) idx))
         (* idx c))))
 
 (defun cycle-end (ctx n)
@@ -211,12 +281,15 @@ Examples:
   (let ((c (cycle-length ctx))
         (idx (check-cycle-index n)))
     (if (eq c :bar)
-        (bar-index->beats (context-timeline ctx) (+ 2 idx))
+        (nth-value 1 (cached-bar-bounds (context-timeline ctx) idx))
         (* (1+ idx) c))))
 
 (defun cycle-length-of (ctx n)
   "The length in beats of cycle N, found through cycle-start and cycle-end."
-  (- (cycle-end ctx n) (cycle-start ctx n)))
+  (let ((c (cycle-length ctx)))
+    (if (eq c :bar)
+        (nth-value 2 (cached-bar-bounds (context-timeline ctx) (check-cycle-index n)))
+        c)))
 
 (defun map-cycles (fn ctx start end)
   "Call (FN n s e) for each cycle piece of [START, END) in CTX, in order. N is
@@ -233,12 +306,13 @@ Examples:
   (let ((len (cycle-length ctx)))
     (if (eq len :bar)
         (let ((tl (context-timeline ctx)))
-          (loop with n = (1- (snap-beats->bar-info tl start))
-                for cs = (bar-index->beats tl (1+ n))
-                for ce = (bar-index->beats tl (+ 2 n))
-                while (< cs end)
-                do (funcall fn n (max start cs) (min end ce))
-                   (incf n)))
+          (multiple-value-bind (n cs ce) (cached-bar-for-beat tl start)
+            (loop while (< cs end)
+                  do (funcall fn n (max start cs) (min end ce))
+                     (incf n)
+                     (if (< ce end)
+                         (multiple-value-setq (cs ce) (cached-bar-bounds tl n))
+                         (setf cs ce)))))
         (loop with n = (floor start len)
               for cs = (* n len)
               while (< cs end)

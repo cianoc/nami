@@ -15,13 +15,19 @@ LENGTH the leaves fill each cycle; with it they fill [0, LENGTH) once, and the
 pattern is a phrase. META is extra meta plist content."
   (let ((vec (coerce leaves 'simple-vector)))
     (flet ((play (base size s e emit)
-             (loop for leaf across vec
-                   for ws = (+ base (* size (first leaf)))
-                   for we = (+ base (* size (second leaf)))
-                   for ps = (max ws s)
-                   for pe = (min we e)
-                   when (< ps pe)
-                     do (funcall emit ws we ps pe (third leaf)))))
+             (let ((rel-s (/ (- s base) size))
+                   (rel-e (/ (- e base) size)))
+               (loop for leaf across vec
+                     for lf0 = (first leaf)
+                     for lf1 = (second leaf)
+                     until (>= lf0 rel-e)
+                     when (> lf1 rel-s)
+                       do (let* ((ws (+ base (* size lf0)))
+                                 (we (+ base (* size lf1)))
+                                 (ps (max ws s))
+                                 (pe (min we e)))
+                            (when (< ps pe)
+                              (funcall emit ws we ps pe (third leaf))))))))
       (declare (inline play))
       (if length
           (%make-pattern
@@ -35,10 +41,10 @@ pattern is a phrase. META is extra meta plist content."
            t)
           (%make-pattern
            (lambda (start end ctx emit)
-             (map-cycles (lambda (n s e)
-                           (let ((cs (cycle-start ctx n)))
-                             (play cs (- (cycle-end ctx n) cs) s e emit)))
-                         ctx start end))
+             (flet ((on-cycle (n s e)
+                      (play (cycle-start ctx n) (cycle-length-of ctx n) s e emit)))
+               (declare (dynamic-extent #'on-cycle))
+               (map-cycles #'on-cycle ctx start end)))
            meta
            t)))))
 

@@ -155,6 +155,7 @@ Examples:
 
 (defun sample-pattern-at (snap pattern beat pass &optional (seed 0) (salt 0))
   (let ((ctx (make-context :timeline snap :cycle :bar :pass pass :seed seed :salt salt))
+        (*query-snapshots* (or *query-snapshots* (list nil)))
         (found nil)
         (hit nil))
     (%query pattern beat beat ctx
@@ -1065,11 +1066,18 @@ Examples:
                 :timeline nil
                 :lane name
                 :detail (format nil "lane ~S queried with no timeline in context" name)))
-       (if default-p
-           (lane-at tl name time :pass (context-pass ctx)
-                                 :seed (context-seed ctx)
-                                 :salt (context-salt ctx)
-                                 :default default)
-           (lane-at tl name time :pass (context-pass ctx)
-                                 :seed (context-seed ctx)
-                                 :salt (context-salt ctx)))))))
+       (multiple-value-bind (val found-p)
+           (snap-lane-at tl name time (context-pass ctx) (context-seed ctx) (context-salt ctx))
+         (cond
+           (found-p val)
+           (default-p default)
+           (t
+            (multiple-value-bind (bar-num beat-in)
+                (snap-beats->bar-info tl time)
+              (error 'timeline-error
+                     :timeline (timeline-snapshot-name tl)
+                     :lane name
+                     :bar bar-num
+                     :beat beat-in
+                     :detail (format nil "no ~S entry on timeline ~S at bar ~A, beat ~A"
+                                     name (timeline-snapshot-name tl) bar-num beat-in))))))))))

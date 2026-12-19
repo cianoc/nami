@@ -86,7 +86,10 @@ Examples:
   (loop-spec nil :read-only t)
   (loop nil :read-only t)
   (meter-segments nil :type list :read-only t)
-  (tempo-segments nil :type list :read-only t))
+  (tempo-segments nil :type list :read-only t)
+  ;; 2-slot lock-free cache of immutable #(cycle-n cs ce blen) vectors.
+  (bar-cache-1 nil)
+  (bar-cache-2 nil))
 
 (defstruct (timeline (:constructor %make-timeline (id lock parent snapshot))
                      (:conc-name %timeline-)

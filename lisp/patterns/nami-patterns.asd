@@ -23,7 +23,8 @@
                (:file "transform")
                (:file "rhythm")
                (:file "generators")
-               (:file "lanes"))
+               (:file "lanes")
+               (:file "align"))
   :in-order-to ((test-op (test-op "nami-patterns/tests"))))
 
 (defsystem "nami-patterns/bench"
@@ -59,6 +60,7 @@
                (:file "rhythm-tests")
                (:file "generator-tests")
                (:file "length-tests")
+               (:file "align-tests")
                (:file "bench-tests")
                (:file "doc-tests"))
   ;; Signals an error when any test fails, so `asdf:test-system` (and

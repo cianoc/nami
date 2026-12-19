@@ -58,6 +58,8 @@
    ;; sequencing and phrases
    #:seq #:cat #:timecat #:stack
    #:phrase #:phrase-length #:then #:par #:fit #:loop-phrase
+   ;; alignment operators
+   #:land-on #:eduppu
    ;; combining values
    #:combine #:merge-patterns #:value-op #:pmin #:pmax
    #:!> #:>! #:!>! #:!< #:<! #:!<! #:!+ #:+! #:!+! #:!- #:-! #:!-! #:!* #:*! #:!*! #:!/ #:/! #:!/! #:!% #:%! #:!%!

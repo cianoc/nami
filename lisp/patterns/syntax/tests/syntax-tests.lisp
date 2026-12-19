@@ -265,3 +265,17 @@
   ;; *read-suppress* skips modifiers cleanly without signalling
   (is eql 7 (rd "#+(or) {:bd*2 :sn@3 :hh? :bd(3 8)} 7"))
   (is eql 7 (rd "#+(or) #{:a@2} 7")))
+
+(define-test modifiers-numeric-literals-and-package-symbols
+  :parent nami-syntax/tests
+  ;; Signed integer, ratio, and float literals are never split at / or .
+  (is equal `(,(np "SEQ") (,(np "FAST") 2 1/2)) (rd "{1/2*2}"))
+  (is equal `(,(np "SEQ") (,(np "FAST") 2 2/3)) (rd "{2/3*2}"))
+  (is equal `(,(np "TIMECAT") 2 3/4 1 :a) (rd "{3/4@2 :a}"))
+  (is equal `(,(np "SEQ") (,(np "DEGRADE-BY") 1/2 1/2)) (rd "{1/2?}"))
+  (is equal `(,(np "SEQ") (,(np "SLOW") 2 1/2)) (rd "{1/2/2}"))
+  (is equal `(,(np "SEQ") (,(np "FAST") 2 1.5)) (rd "{1.5*2}"))
+  (is equal `(,(np "SEQ") (,(np "FAST") 2 -1/2)) (rd "{-1/2*2}"))
+  (is equal `(,(np "SEQ") (,(np "FAST") 2 -3)) (rd "{-3*2}"))
+  ;; Package-qualified symbols read whole before the modifier
+  (is equal `(,(np "SEQ") (,(np "SLOW") 2 cl:pi)) (rd "{cl:pi/2}")))

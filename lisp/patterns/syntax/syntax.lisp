@@ -139,25 +139,64 @@ STRING must consist entirely of modifiers (otherwise signals READER-ERROR)."
       (reader-fail stream "Malformed modifier suffix ~S." string))
     (values (subseq string 0 end) mods)))
 
-(defun parse-base-atom (base-str sym stream)
-  "Turn BASE-STR (from splitting symbol SYM) back into a number, SILENCE, or
-symbol in SYM's package."
-  (let ((pkg (symbol-package sym)))
+(defun scan-digits-forward (string pos)
+  "Return the end index of the run of ASCII digits starting at POS."
+  (let ((len (length string)))
+    (loop while (and (< pos len) (digit-char-p (char string pos)))
+          do (incf pos))
+    pos))
+
+(defun scan-numeric-literal-prefix (string)
+  "If STRING starts with a signed integer, ratio (a/b), or float (a.b), return
+the end index of the longest such literal prefix; otherwise NIL."
+  (let* ((len (length string))
+         (i (if (and (> len 0) (find (char string 0) "+-")) 1 0))
+         (d1-end (scan-digits-forward string i)))
+    (when (> d1-end i)
+      (cond
+        ;; Ratio: digits/digits (only if denominator is non-zero digits)
+        ((and (< d1-end len)
+              (eql (char string d1-end) #\/)
+              (< (1+ d1-end) len)
+              (digit-char-p (char string (1+ d1-end))))
+         (let ((d2-end (scan-digits-forward string (1+ d1-end))))
+           d2-end))
+        ;; Float: digits.digits
+        ((and (< d1-end len)
+              (eql (char string d1-end) #\.)
+              (< (1+ d1-end) len)
+              (digit-char-p (char string (1+ d1-end))))
+         (scan-digits-forward string (1+ d1-end)))
+        ;; Signed or unsigned integer
+        (t d1-end)))))
+
+(defun split-token-modifiers (tok stream)
+  "Split raw brace token TOK into (values BASE-STR MODS). A signed integer,
+ratio, or float literal prefix is never split at / or .."
+  (let ((num-end (scan-numeric-literal-prefix tok)))
     (cond
-      ;; Non-keyword "_" -> silence
-      ((and (not (keywordp sym)) (string= base-str "_"))
-       (nami-symbol "SILENCE" stream))
-      ;; Numeric literal (integer or rational, optionally signed) when not a keyword
-      ((and (not (keywordp sym))
-            (let ((start (if (and (> (length base-str) 1)
-                                  (find (char base-str 0) "+-"))
-                             1 0)))
-              (let ((v (parse-unsigned-rational base-str start (length base-str))))
-                (and v (not (eq v :zero-denominator))
-                     (if (eql (char base-str 0) #\-) (- v) v))))))
-      ;; Otherwise intern in SYM's original package
-      (pkg (intern base-str pkg))
-      (t (make-symbol base-str)))))
+      ((and num-end (= num-end (length tok)))
+       (values tok nil))
+      ((and num-end (find (char tok num-end) "*/@?!"))
+       (multiple-value-bind (empty mods)
+           (split-modifier-suffix (subseq tok num-end) stream :allow-empty-base t)
+         (declare (ignore empty))
+         (values (subseq tok 0 num-end) mods)))
+      (t
+       (split-modifier-suffix tok stream :allow-empty-base nil)))))
+
+(defun read-base-token (base-str stream)
+  "Read BASE-STR as a Lisp atom, turning bare _ into NAMI-PATTERNS:SILENCE."
+  (if (string= base-str "_")
+      (nami-symbol "SILENCE" stream)
+      (handler-case (values (read-from-string base-str))
+        (error (c)
+          (reader-fail stream "Cannot read brace element ~S: ~A" base-str c)))))
+
+(defun plain-token-start-p (ch)
+  "True when CH starts a plain unescaped atom token (symbol, keyword, or number)
+that can be read with READ-CONTIGUOUS-TOKEN before splitting modifiers."
+  (not (find ch "()[]{};\"`',#|\\")))
 
 (defun read-contiguous-token (stream)
   "Read characters from STREAM until whitespace or a delimiter."
@@ -233,24 +272,27 @@ any attached modifiers. Returns a list of (form . weight-or-nil) entries."
            (return (nreverse entries)))
           ((eql ch #\;)
            (read-line stream nil nil))
+          ((plain-token-start-p ch)
+           (let ((tok (read-contiguous-token stream)))
+             (multiple-value-bind (base-str mods)
+                 (split-token-modifiers tok stream)
+               (let ((base (read-base-token base-str stream))
+                     (extra (read-attached-modifiers stream)))
+                 (when extra
+                   (setf mods (append mods extra)))
+                 (multiple-value-bind (form repeat weight)
+                     (apply-element-modifiers base mods operator stream)
+                   (dotimes (i repeat)
+                     (push (cons form weight) entries)))))))
           (t
            (let ((obj (read-preserving-whitespace stream t nil t)))
              (when (eq obj *brace-close-sentinel*)
                (return (nreverse entries)))
-             (let ((base obj)
-                   (mods '()))
-               (when (symbolp obj)
-                 (multiple-value-bind (base-str sym-mods)
-                     (split-modifier-suffix (symbol-name obj) stream :allow-empty-base nil)
-                   (cond
-                     (sym-mods
-                      (setf base (parse-base-atom base-str obj stream)
-                            mods sym-mods))
-                     ((and (not (keywordp obj)) (string= (symbol-name obj) "_"))
-                      (setf base (nami-symbol "SILENCE" stream))))))
-               (let ((extra (read-attached-modifiers stream)))
-                 (when extra
-                   (setf mods (append mods extra))))
+             (let ((base (if (and (symbolp obj) (not (keywordp obj))
+                                  (string= (symbol-name obj) "_"))
+                             (nami-symbol "SILENCE" stream)
+                             obj))
+                   (mods (read-attached-modifiers stream)))
                (multiple-value-bind (form repeat weight)
                    (apply-element-modifiers base mods operator stream)
                  (dotimes (i repeat)

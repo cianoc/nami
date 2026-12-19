@@ -84,10 +84,14 @@ Examples:
 (defun eduppu (offset pattern &key (unit :beats))
   "Offset PATTERN relative to sam by OFFSET, a signed exact rational (positive
 is anagata, after sam; negative is atita, before sam). UNIT is :BEATS (default)
-or :NADAI. With :UNIT :NADAI, OFFSET is measured in nadai subdivisions using
-the nadai in force at the sam being offset from (bar 1 beat 1, or the target
-bar's sam when applied to a LAND-ON pattern; defaults to 4 when no timeline is
-in the query context). Negative offsets are never clipped at beat 0.
+or :NADAI. With :UNIT :NADAI, OFFSET is measured in nadai subdivisions: on an
+endless pattern each sam uses its own nadai, on a fixed LAND-ON target it uses
+the nadai at that target, and on a phrase it uses the nadai at bar 1 beat 1
+(defaulting to 4 when no timeline is in the query context).
+
+Negative offsets are never clipped at beat 0 and drop phrase length; passing
+the result to THEN (or PHRASE-LENGTH) signals PATTERN-ERROR stating that a
+negative eduppu offset has no phrase length.
 
 Examples:
 (mapcar #'event-whole-start (query (eduppu 1/2 (then (phrase :a 1) (phrase :b 1))) 0 4))
@@ -102,8 +106,13 @@ Examples:
   (let* ((p (to-pattern pattern))
          (target (getf (pattern-meta p) :land-on-target))
          (len (pattern-length p))
+         (endless-nadai-p (and (eq unit :nadai) (null target) (null len)))
          (new-meta (cond
-                     ((and (eq unit :beats) len (>= offset 0))
+                     ((minusp offset)
+                      (if target
+                          (list :land-on-target target :negative-eduppu t)
+                          (list :negative-eduppu t)))
+                     ((and (eq unit :beats) len)
                       (length-meta (+ len offset)))
                      (target (list :land-on-target target))
                      (t nil))))
@@ -111,25 +120,59 @@ Examples:
         p
         (%make-pattern
          (lambda (start end ctx emit)
-           (let ((delta
-                   (if (eq unit :beats)
-                       offset
-                       (let* ((snap (context-timeline ctx))
-                              (sam-pos (cond
-                                         ((bar-pos-p target) (bar (bar-pos-bar target) 1))
-                                         ((realp target) target)
-                                         (t 0)))
-                              (nadai (if snap
-                                         (nadai-at snap sam-pos :pass (context-pass ctx))
-                                         4)))
-                         (/ offset nadai)))))
-             (%query p (- start delta) (- end delta) ctx
-                     (lambda (ws we ps pe v)
-                       (funcall emit
-                                (and ws (+ ws delta)) (and we (+ we delta))
-                                (+ ps delta) (+ pe delta) v)))))
+           (cond
+             ((eq unit :beats)
+              (%query p (- start offset) (- end offset) ctx
+                      (lambda (ws we ps pe v)
+                        (funcall emit
+                                 (and ws (+ ws offset)) (and we (+ we offset))
+                                 (+ ps offset) (+ pe offset) v))))
+             ((and endless-nadai-p
+                   (context-timeline ctx)
+                   (not (eq (context-cycle ctx) :free)))
+              (let* ((snap (context-timeline ctx))
+                     (pass (context-pass ctx))
+                     (max-shift (abs offset))
+                     (c-lo (cycle-of ctx (- start max-shift)))
+                     (c-hi (cycle-of ctx (+ end max-shift))))
+                (loop for c from c-lo to c-hi
+                      for cs = (cycle-start ctx c)
+                      for ce = (cycle-end ctx c)
+                      for delta = (/ offset (nadai-at snap cs :pass pass))
+                      for sc-s = (+ cs delta)
+                      for sc-e = (+ ce delta)
+                      do (if (= start end)
+                             (when (and (<= sc-s start) (< start sc-e))
+                               (%query p (- start delta) (- start delta) ctx
+                                       (lambda (ws we ps pe v)
+                                         (funcall emit
+                                                  (and ws (+ ws delta)) (and we (+ we delta))
+                                                  (+ ps delta) (+ pe delta) v))))
+                             (let ((qs (max start sc-s))
+                                   (qe (min end sc-e)))
+                               (when (< qs qe)
+                                 (%query p (- qs delta) (- qe delta) ctx
+                                         (lambda (ws we ps pe v)
+                                           (funcall emit
+                                                    (and ws (+ ws delta)) (and we (+ we delta))
+                                                    (+ ps delta) (+ pe delta) v)))))))))
+             (t
+              (let* ((snap (context-timeline ctx))
+                     (sam-pos (cond
+                                ((bar-pos-p target) (bar (bar-pos-bar target) 1))
+                                ((realp target) target)
+                                (t 0)))
+                     (nadai (if snap
+                                (nadai-at snap sam-pos :pass (context-pass ctx))
+                                4))
+                     (delta (/ offset nadai)))
+                (%query p (- start delta) (- end delta) ctx
+                        (lambda (ws we ps pe v)
+                          (funcall emit
+                                   (and ws (+ ws delta)) (and we (+ we delta))
+                                   (+ ps delta) (+ pe delta) v)))))))
          new-meta
-         (pattern-ordered p)))))
+         (and (not endless-nadai-p) (pattern-ordered p))))))
 
 (defun tihai (pala &key (gap 0 gap-p) (repeats 3) total-length target (align :last-onset))
   "Build a tihai by repeating finite phrase PALA REPEATS times (default 3) with

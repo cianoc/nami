@@ -175,3 +175,31 @@
   ;; Non-phrase argument errors.
   (fail (korvai (seq :a :b) (phrase :c 1)) 'pattern-error)
   (fail (korvai (phrase :a 1) (seq :c :d)) 'pattern-error))
+
+(define-test eduppu-endless-per-sam-nadai-and-negative-then
+  :parent alignment-tests
+  ;; Endless pattern with :unit :nadai uses each sam's own nadai across a nadai change.
+  (let ((tl (make-timeline :meter '(4 4))))
+    (timeline-set tl :nadai (bar 1) :tisra)   ; 3 subdivisions/beat at bar 1
+    (timeline-set tl :nadai (bar 2) :khanda)  ; 5 subdivisions/beat at bar 2
+    (let* ((ctx (make-context :timeline tl))
+           (p (per-cycle :x))
+           (ep (eduppu 1 p :unit :nadai))
+           (en (eduppu -1 p :unit :nadai))
+           (evsp (query ep 1/2 9 ctx))
+           (evsn (query en -1/4 8 ctx)))
+      ;; Bar 1 [0,4) -> [1/3, 13/3); Bar 2 [4,8) -> [21/5, 41/5); Bar 3 [8,12) -> [41/5, 61/5)
+      (is equal '(1/3 21/5 41/5) (mapcar #'event-whole-start evsp))
+      (is equal '(13/3 41/5 61/5) (mapcar #'event-whole-end evsp))
+      ;; Negative: Bar 1 -> [-1/3, 11/3); Bar 2 -> [19/5, 39/5); Bar 3 -> [39/5, 59/5)
+      (is equal '(-1/3 19/5 39/5) (mapcar #'event-whole-start evsn))
+      (is equal '(11/3 39/5 59/5) (mapcar #'event-whole-end evsn))
+      (check-query-properties "eduppu endless nadai +" ep ctx 1/2 9 '(1 2 4 21/5 6 8))
+      (check-query-properties "eduppu endless nadai -" en ctx -1/4 8 '(0 2 11/3 19/5 6))))
+  ;; Negative eduppu drops phrase length; THEN on it signals pattern-error naming negative offset.
+  (let* ((e (eduppu -1/2 (phrase :a 2)))
+         (err (handler-case (progn (then e (phrase :b 2)) nil)
+                (pattern-error (c) c))))
+    (true (typep err 'pattern-error))
+    (true (search "negative" (string-downcase (princ-to-string err))))
+    (true (search "phrase length" (string-downcase (princ-to-string err))))))

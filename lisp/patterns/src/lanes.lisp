@@ -8,9 +8,11 @@ return TL. KIND is :HELD (default), :RAMP (numeric; CURVE is :LINEAR, :EXP,
 :SINE, :SMOOTHSTEP, or a positive real exponent), :COMPUTED (pure function
 (lambda (snap beats pass) ...)), or :PATTERN (a pattern queried at beats).
 Entries are stored as written (bar or beat), so a later :METER change keeps
-(bar n) positions. On a derived timeline, local :METER and :TEMPO entries are
-merged over the parent's map when a snapshot is taken, and as-written entries
-resolve against that merged map.
+(bar n) positions; a :METER change that would leave an existing (bar n beat)
+entry past its bar's end signals TIMELINE-ERROR naming the entry without
+applying the change. On a derived timeline, :METER and :TEMPO inherit the
+parent's scaled entries only up to the child's first own entry for that lane,
+and from that entry onward only the child's entries apply.
 
 Examples:
 (let ((tl (make-timeline)))
@@ -276,9 +278,11 @@ Examples:
 (defun derive-timeline (parent &key name (ratio 1) (meter nil meter-p) (tempo nil tempo-p) (beat-unit nil beat-unit-p))
   "Create a new TIMELINE derived from PARENT with speed RATIO (exact positive
 rational; child-beats = parent-beats * RATIO). Unset lanes (including :METER,
-:TEMPO, and :BEAT-UNIT unless explicitly passed) inherit from PARENT; local
-:METER and :TEMPO entries merge over the parent's map when a snapshot is taken,
-and the child's as-written (bar n) entries resolve against that merged map.
+:TEMPO, and :BEAT-UNIT unless explicitly passed) inherit from PARENT; for :METER
+and :TEMPO, the child inherits the parent's scaled entries only up to its first
+own entry for that lane (whether set at creation or later), and from that entry
+onward only the child's entries apply. As-written (bar n) entries resolve
+against the resulting merged map.
 
 Examples:
 (let* ((p (make-timeline :name :main))

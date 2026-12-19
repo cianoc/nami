@@ -184,8 +184,11 @@ Examples:
 => :NOT-A-PHRASE"
   (let ((len (and (pattern-p x) (getf (pattern-meta x) :length))))
     (unless len
-      (error 'pattern-error :value x
-                            :detail "expected a phrase (a pattern with a length)"))
+      (error 'pattern-error
+             :value x
+             :detail (if (and (pattern-p x) (getf (pattern-meta x) :negative-eduppu))
+                         "a pattern with a negative eduppu offset has no phrase length"
+                         "expected a phrase (a pattern with a length)")))
     len))
 
 (defun check-length (length)

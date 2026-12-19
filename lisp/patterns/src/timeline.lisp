@@ -126,19 +126,30 @@ Examples:
           (+ sbeat (* (- bar-num sbar) blen) (- beat-in 1))))
       pos))
 
+(defun scale-meter-by-ratio (m ratio)
+  "Return M with its BEAT-UNIT divided by RATIO so METER-BAR-LENGTH,
+METER-ANGA-AT, and METER-METRIC-WEIGHT operate in the derived timeline's beats."
+  (if (= ratio 1)
+      m
+      (%make-meter (meter-numerator m) (meter-denominator m)
+                   (meter-grouping m) (meter-angas m) (meter-name m)
+                   (/ (meter-beat-unit m) ratio))))
+
 (defun build-merged-meter-segments (ratio parent-snap local-meter-entries)
-  "Merge LOCAL-METER-ENTRIES over PARENT-SNAP's meter segments (scaled by RATIO)
-and build (start-bar start-beat bar-length meter) segments."
-  (let ((items '()))
+  "Inherit PARENT-SNAP's meter segments (scaled by RATIO) only up to the first
+bar in LOCAL-METER-ENTRIES; from that bar onward only LOCAL-METER-ENTRIES apply."
+  (let ((cutoff (and local-meter-entries
+                     (reduce #'min local-meter-entries :key #'lane-entry-pos)))
+        (items '()))
     (when parent-snap
       (dolist (seg (timeline-snapshot-meter-segments parent-snap))
         (destructuring-bind (sbar sbeat pblen pm) seg
           (declare (ignore sbeat))
-          (push (list sbar (* pblen ratio) pm) items))))
+          (when (or (null cutoff) (< sbar cutoff))
+            (push (list sbar (* pblen ratio) (scale-meter-by-ratio pm ratio)) items)))))
     (dolist (e local-meter-entries)
       (let ((b (lane-entry-pos e))
             (m (lane-entry-value e)))
-        (setf items (remove b items :key #'first :test #'eql))
         (push (list b (meter-bar-length m) m) items)))
     (setf items (sort items #'< :key #'first))
     (let ((segs '())
@@ -157,6 +168,34 @@ and build (start-bar start-beat bar-length meter) segments."
       (push (list cur-bar cur-beat cur-len cur-meter) segs)
       (nreverse segs))))
 
+(defun validate-bar-entries-against-meter (tl-name lanes loop-spec meter-segs)
+  "Verify every as-written (bar n beat) entry in LANES and LOOP-SPEC fits within
+its bar under METER-SEGS; signal TIMELINE-ERROR naming the entry otherwise."
+  (flet ((check-pos (lane pos)
+           (when (bar-pos-p pos)
+             (let ((bar-num (bar-pos-bar pos))
+                   (beat-in (bar-pos-beat pos))
+                   (chosen (first meter-segs)))
+               (dolist (seg meter-segs)
+                 (when (<= (first seg) bar-num)
+                   (setf chosen seg)))
+               (let ((blen (third chosen)))
+                 (when (>= (- beat-in 1) blen)
+                   (error 'timeline-error
+                          :timeline tl-name
+                          :lane lane
+                          :bar bar-num
+                          :beat beat-in
+                          :detail (format nil "meter change leaves ~S entry at (bar ~D ~A) past end of bar ~D (length ~A)"
+                                          lane bar-num beat-in bar-num blen))))))))
+    (dolist (cell lanes)
+      (unless (eq (car cell) :meter)
+        (dolist (e (cdr cell))
+          (check-pos (car cell) (lane-entry-pos e)))))
+    (when (and (consp loop-spec) (not (eq (car loop-spec) :bars)))
+      (check-pos :loop (car loop-spec))
+      (check-pos :loop (cdr loop-spec)))))
+
 (defun resolve-lane-entries (segs entries)
   "Resolve as-written ENTRIES against SEGS and return a list sorted by beat.
 If two as-written entries resolve to the same beat, the later (more recently
@@ -170,17 +209,20 @@ set) entry wins so ramps target the active value."
     (sort resolved #'< :key #'lane-entry-pos)))
 
 (defun build-merged-tempo-segments (ratio parent-snap local-resolved-tempo)
-  "Merge LOCAL-RESOLVED-TEMPO over PARENT-SNAP's tempo segments (scaled by RATIO)."
-  (let ((entries '()))
+  "Inherit PARENT-SNAP's tempo segments (scaled by RATIO) only up to the first
+beat in LOCAL-RESOLVED-TEMPO; from that beat onward only LOCAL-RESOLVED-TEMPO applies."
+  (let ((cutoff (and local-resolved-tempo
+                     (reduce #'min local-resolved-tempo :key #'lane-entry-pos)))
+        (entries '()))
     (when parent-snap
       (dolist (seg (timeline-snapshot-tempo-segments parent-snap))
         (destructuring-bind (b0 b1 s0 s1 bpm0 bpm1 kind curve) seg
           (declare (ignore b1 s0 s1 bpm1))
-          (push (make-lane-entry (* b0 ratio) (* bpm0 ratio) kind curve) entries))))
+          (let ((scaled-b (* b0 ratio)))
+            (when (or (null cutoff) (< scaled-b cutoff))
+              (push (make-lane-entry scaled-b (* bpm0 ratio) kind curve) entries))))))
     (dolist (e local-resolved-tempo)
-      (let ((b (lane-entry-pos e)))
-        (setf entries (remove b entries :key #'lane-entry-pos :test #'eql))
-        (push e entries)))
+      (push e entries))
     (setf entries (stable-sort entries #'< :key #'lane-entry-pos))
     (build-tempo-segments entries)))
 
@@ -770,7 +812,16 @@ Examples:
                 (entries (insert-meter-entry (cdr cell) bar-num m)))
            (if cell
                (setf (cdr cell) entries)
-               (push (cons :meter entries) lanes))))
+               (push (cons :meter entries) lanes))
+           (let ((new-segs (build-merged-meter-segments
+                            (timeline-snapshot-ratio snap)
+                            (timeline-snapshot-parent-snapshot snap)
+                            entries)))
+             (validate-bar-entries-against-meter
+              (timeline-snapshot-name snap)
+              lanes
+              (timeline-snapshot-loop-spec snap)
+              new-segs))))
         ((eq lane :tempo)
          ;; Validate pos (bar-pos or exact rational) against current meter map.
          (snap-bar->beats snap pos)

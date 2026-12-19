@@ -146,9 +146,9 @@
   :parent nami-patterns/tests
   (let* ((p (make-timeline :name :p :tempo 120))
          (c (derive-timeline p :name :c :ratio 3/2)))
-    ;; Inherited meter from parent
+    ;; Inherited meter from parent (scaled by ratio 3/2: 7/2 * 3/2 = 21/4)
     (timeline-set p :meter (bar 1) (meter '(7 8)))
-    (is eql 7/2 (meter-bar-length (meter-at c 0)))
+    (is eql 21/4 (meter-bar-length (meter-at c 0)))
     ;; Inherited tempo scaled by ratio, and beats->seconds agrees with convert-position
     (is eql 180 (tempo-at c 0))
     (is eql (beats->seconds p 2) (beats->seconds c 3))
@@ -157,8 +157,8 @@
     (timeline-set c :tempo 0 90)
     (is eql 90 (tempo-at c 0))
     (is eql 2 (beats->seconds c 3))
-    ;; Parent meter still inherited
-    (is eql 7/2 (meter-bar-length (meter-at c 0)))))
+    ;; Parent meter still inherited (scaled)
+    (is eql 21/4 (meter-bar-length (meter-at c 0)))))
 
 (define-test computed-lane-preserves-lists
   :parent nami-patterns/tests
@@ -194,10 +194,10 @@
          (c (derive-timeline p :name :c :ratio 3/2)))
     (timeline-set p :tempo 8 60)
     (timeline-set c :tempo 3 150)
-    ;; Parent tempo change at 8 beats (= child 12 beats, bpm 90) survives local set
+    ;; Child inherits parent tempo only up to its first own entry (beat 3); from 3 onward child owns tempo.
     (is eql 180 (tempo-at c 0))
     (is eql 150 (tempo-at c 3))
-    (is eql 90 (tempo-at c 12)))
+    (is eql 150 (tempo-at c 12)))
   ;; convert-position agrees with child's own tempo when locally overridden
   (let* ((p (make-timeline :name :p :tempo 120))
          (c (derive-timeline p :name :c :ratio 3/2)))
@@ -306,11 +306,13 @@
     (timeline-set p :tempo 0 120 :kind :ramp :curve :linear)
     (timeline-set c :tempo 8 180)
     (is eql 150 (tempo-at c 4)))
-  ;; 2. timeline-remove after a meter change shrinks a bar past a stored (bar n beat) entry.
+  ;; 2. timeline-set :meter rejects shrinking a bar past a stored (bar n beat) entry;
+  ;; removing the entry first allows the meter change.
   (let ((tl (make-timeline :meter '(4 4))))
     (timeline-set tl :section (bar 2 4) :late)
-    (timeline-set tl :meter (bar 2) (meter '(3 4)))
+    (fail (timeline-set tl :meter (bar 2) (meter '(3 4))) 'timeline-error)
     (timeline-remove tl :section (bar 2 4))
+    (timeline-set tl :meter (bar 2) (meter '(3 4)))
     (is eql :none (lane-at tl :section (bar 2 1) :default :none)))
   ;; 3. timeline-clear on :tempo retains the active beat-0 entry written as (bar 1).
   (let ((tl (make-timeline :tempo 120)))
@@ -328,3 +330,81 @@
     (timeline-set tl :meter (bar 1) (meter '(3 4)))
     (is eql 10 (lane-at tl :x 3/2))
     (is eql 20 (lane-at tl :x 3))))
+
+(define-test derived-meter-scaling-anga-and-metric-weight
+  :parent nami-patterns/tests
+  ;; Adi tala (4+2+2 = 8 beats) derived with ratio 2 (16 child beats/bar):
+  ;; anga-at across child beats 0, 2, 4, 6, 8, 10, 12, 14 -> (1 1 1 1 2 2 3 3)
+  (let* ((p (make-timeline :name :adi-p :meter :adi))
+         (c (derive-timeline p :name :adi-c :ratio 2)))
+    (is eql 16 (meter-bar-length (meter-at c 0)))
+    (is equal '(1 1 1 1 2 2 3 3)
+        (loop for b from 0 below 16 by 2 collect (anga-at c b)))
+    (is equal '(1 1/2 1/2 1/2 3/4 1/2 3/4 1/2)
+        (loop for b from 0 below 16 by 2 collect (metric-weight-at c b)))
+    ;; With a local meter at bar 2 (3/4, unscaled), bar 1 keeps scaled Adi and bar 2 uses 3/4
+    (timeline-set c :meter (bar 2) (meter '(3 4)))
+    (is eql 16 (meter-bar-length (meter-at c (bar 1))))
+    (is eql 3 (meter-bar-length (meter-at c (bar 2))))
+    (is equal '(1 2 3)
+        (loop for b from 16 below 19 collect (anga-at c b)))
+    (is equal '(1 3/4 3/4)
+        (loop for b from 16 below 19 collect (metric-weight-at c b)))))
+
+(define-test derived-child-independence
+  :parent nami-patterns/tests
+  ;; A :meter '(7 8) child stays 7/8 after parent changes to 3/4.
+  (let* ((p (make-timeline :name :p-ind :meter '(4 4)))
+         (c (derive-timeline p :name :c-ind :meter '(7 8))))
+    (timeline-set p :meter (bar 1) (meter '(3 4)))
+    (timeline-set p :meter (bar 2) (meter '(5 4)))
+    (is eql 7/2 (meter-bar-length (meter-at c (bar 1))))
+    (is eql 7/2 (meter-bar-length (meter-at c (bar 2))))
+    (is eql 7/2 (meter-bar-length (meter-at c (bar 3)))))
+  ;; A :tempo 90 child stays 90 after parent changes tempo.
+  (let* ((p (make-timeline :name :pt-ind :tempo 120))
+         (c (derive-timeline p :name :ct-ind :tempo 90)))
+    (timeline-set p :tempo 0 60)
+    (timeline-set p :tempo 4 150)
+    (is eql 90 (tempo-at c 0))
+    (is eql 90 (tempo-at c 4))
+    (is eql 90 (tempo-at c 8)))
+  ;; A child with no own meter still follows parent edits.
+  (let* ((p (make-timeline :name :p-fol :meter '(4 4)))
+         (c (derive-timeline p :name :c-fol :ratio 2)))
+    (timeline-set p :meter (bar 2) (meter '(3 4)))
+    (is eql 8 (meter-bar-length (meter-at c (bar 1))))
+    (is eql 6 (meter-bar-length (meter-at c (bar 2)))))
+  ;; A child setting its first own entry at bar 3 / beat 6 inherits parent ONLY before it.
+  (let* ((p (make-timeline :name :p-cut :meter '(4 4) :tempo 120))
+         (c (derive-timeline p :name :c-cut :ratio 3/2)))
+    (timeline-set c :meter (bar 3) (meter '(5 4)))
+    (timeline-set p :meter (bar 2) (meter '(3 4)))
+    (timeline-set p :meter (bar 4) (meter '(7 8)))
+    ;; Bar 1 = 6, bar 2 = 9/2 (from parent), bar 3 = 5, bar 4 = 5 (parent's bar 4 ignored!)
+    (is eql 6 (meter-bar-length (meter-at c (bar 1))))
+    (is eql 9/2 (meter-bar-length (meter-at c (bar 2))))
+    (is eql 5 (meter-bar-length (meter-at c (bar 3))))
+    (is eql 5 (meter-bar-length (meter-at c (bar 4))))
+    (timeline-set c :tempo 6 100)
+    (timeline-set p :tempo 2 80)  ; child beat 3 (< 6): inherited (80 * 3/2 = 120)
+    (timeline-set p :tempo 8 60)  ; child beat 12 (>= 6): ignored!
+    (is eql 180 (tempo-at c 0))
+    (is eql 120 (tempo-at c 3))
+    (is eql 100 (tempo-at c 6))
+    (is eql 100 (tempo-at c 12))))
+
+(define-test meter-change-rejects-entry-past-bar-end
+  :parent nami-patterns/tests
+  (let ((tl (make-timeline :name :shrink :meter '(4 4))))
+    (timeline-set tl :section (bar 2 4) :late)
+    (let ((err (handler-case
+                   (progn (timeline-set tl :meter (bar 2) (meter '(3 4))) nil)
+                 (timeline-error (c) c))))
+      (true (typep err 'timeline-error))
+      (is eq :section (timeline-error-lane err))
+      (is eql 2 (timeline-error-bar err))
+      (is eql 4 (timeline-error-beat err)))
+    ;; Meter change was NOT applied: bar 2 is still 4/4 and :section is intact.
+    (is eql 4 (meter-bar-length (meter-at tl (bar 2))))
+    (is eql :late (lane-at tl :section (bar 2 4)))))

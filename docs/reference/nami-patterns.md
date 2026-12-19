@@ -1103,9 +1103,11 @@ Examples:
 
 Create a new TIMELINE derived from PARENT with speed RATIO (exact positive
 rational; child-beats = parent-beats * RATIO). Unset lanes (including :METER,
-:TEMPO, and :BEAT-UNIT unless explicitly passed) inherit from PARENT; local
-:METER and :TEMPO entries merge over the parent's map when a snapshot is taken,
-and the child's as-written (bar n) entries resolve against that merged map.
+:TEMPO, and :BEAT-UNIT unless explicitly passed) inherit from PARENT; for :METER
+and :TEMPO, the child inherits the parent's scaled entries only up to its first
+own entry for that lane (whether set at creation or later), and from that entry
+onward only the child's entries apply. As-written (bar n) entries resolve
+against the resulting merged map.
 
 Examples:
 
@@ -1122,10 +1124,14 @@ Examples:
 
 Offset PATTERN relative to sam by OFFSET, a signed exact rational (positive
 is anagata, after sam; negative is atita, before sam). UNIT is :BEATS (default)
-or :NADAI. With :UNIT :NADAI, OFFSET is measured in nadai subdivisions using
-the nadai in force at the sam being offset from (bar 1 beat 1, or the target
-bar's sam when applied to a LAND-ON pattern; defaults to 4 when no timeline is
-in the query context). Negative offsets are never clipped at beat 0.
+or :NADAI. With :UNIT :NADAI, OFFSET is measured in nadai subdivisions: on an
+endless pattern each sam uses its own nadai, on a fixed LAND-ON target it uses
+the nadai at that target, and on a phrase it uses the nadai at bar 1 beat 1
+(defaulting to 4 when no timeline is in the query context).
+
+Negative offsets are never clipped at beat 0 and drop phrase length; passing
+the result to THEN (or PHRASE-LENGTH) signals PATTERN-ERROR stating that a
+negative eduppu offset has no phrase length.
 
 Examples:
 
@@ -3371,9 +3377,11 @@ return TL. KIND is :HELD (default), :RAMP (numeric; CURVE is :LINEAR, :EXP,
 :SINE, :SMOOTHSTEP, or a positive real exponent), :COMPUTED (pure function
 (lambda (snap beats pass) ...)), or :PATTERN (a pattern queried at beats).
 Entries are stored as written (bar or beat), so a later :METER change keeps
-(bar n) positions. On a derived timeline, local :METER and :TEMPO entries are
-merged over the parent's map when a snapshot is taken, and as-written entries
-resolve against that merged map.
+(bar n) positions; a :METER change that would leave an existing (bar n beat)
+entry past its bar's end signals TIMELINE-ERROR naming the entry without
+applying the change. On a derived timeline, :METER and :TEMPO inherit the
+parent's scaled entries only up to the child's first own entry for that lane,
+and from that entry onward only the child's entries apply.
 
 Examples:
 

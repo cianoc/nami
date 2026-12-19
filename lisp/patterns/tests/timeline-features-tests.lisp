@@ -367,7 +367,24 @@
                               ctx 0 4 '(1/3 1/2 2/3 1 5/3 2 3))
       (check-query-properties :with-swing-no-every-pat
                               (with-swing 1/3 (fast 2 (seq :a :b :c :d)))
-                              (make-context :cycle 4) 0 4 '(1/3 1/2 2/3 1 5/3 2 3))))
+                              (make-context :cycle 4) 0 4 '(1/3 1/2 2/3 1 5/3 2 3))
+      ;; Direct zero-width query on no-:every default (sub = 1):
+      ;; continuous saw at warped point 2/3 unwarps with sub=1, amt=1/3 to 1/2 -> saw(1/2) = 1/8 on 4-beat bar.
+      (let ((seen '()))
+        (nami-patterns::%query (with-swing nil saw) 2/3 2/3 ctx
+                               (lambda (ws we ps pe v)
+                                 (push (list ws we ps pe v) seen)))
+        (is = 1 (length seen))
+        (is eql 2/3 (third (first seen)))
+        (is eql 2/3 (fourth (first seen)))
+        (is = 0.125d0 (fifth (first seen))))
+      ;; And with no timeline, pattern-level (with-swing 1/3 saw) on zero-width at 2/3:
+      (let ((seen '()))
+        (nami-patterns::%query (with-swing 1/3 saw) 2/3 2/3 (make-context :cycle 1)
+                               (lambda (ws we ps pe v)
+                                 (push (list ws we ps pe v) seen)))
+        (is = 1 (length seen))
+        (is = 0.5d0 (fifth (first seen))))))
   (let ((tl (make-timeline :meter '(4 4))))
     (timeline-set tl :swing (bar 1) '(:amount 1/3 :every 1/2))
     (timeline-set tl :swing (bar 2) '(:amount 1/4 :every 1))

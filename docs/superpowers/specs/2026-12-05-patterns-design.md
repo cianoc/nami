@@ -88,10 +88,10 @@ Within the core, three pattern models were considered:
   - **Additive groupings,** such as 2+2+3 for a Balkan 7/8.
   - **Named talas** with their angas: Adi (4+2+2), Rupaka, Misra chapu (3+2+2), Khanda chapu, and the 35-tala system's structures. A tala is a meter with grouping; sam is beat 1 of its cycle; position queries report the anga and beat within it.
   - **Nadai (gati)**, the subdivision of the beat (tisra 3, chatusra 4, khanda 5, misra 7, sankeerna 9), is a timeline property like swing, which patterns and step strings can follow, and which can change mid-cycle.
-- **Alignment operators** place phrases relative to the cycle rather than by start time:
-  - `land-on`: end a finite phrase exactly on a target (the next sam, or bar 5 beat 1), working out its start.
-  - **Offsets** from sam (eduppu): start a phrase a given number of beats or subdivisions after or before the cycle start.
-  - **Tihai and korvai helpers:** a phrase repeated three times with a gap, sized so the last note lands on the target. Gaps and phrase lengths are exact rationals, so the landing is exact.
+- **Alignment operators** place phrases relative to the cycle rather than by start time *(Amendment 2026-12-19, P2c)*:
+  - `land-on`: `(land-on target phrase &key (align :end))` places a finite `phrase` so it lands on a fixed `target` — a `(bar n [beat])` or `(beats b)` — resolving `(bar n [beat])` at query time against the context's timeline. `:align :end` (default) lands the phrase's end (`phrase-length`) on `target`; `:align :last-onset` lands the onset of the phrase's last discrete event on `target`. Drops phrase length on the returned pattern (it is now positioned in absolute timeline beats). `:sam` as a target is deferred to P2d (it means the next sam after the phrase starts playing, which depends on the player's swap point).
+  - **Offsets from sam (`eduppu`):** `(eduppu offset pattern &key (unit :beats))` shifts `pattern` by a signed exact rational `offset` (positive = *anagata* / after sam, negative = *atita* / before sam), in beats (`:unit :beats`, default) or in nadai subdivisions (`:unit :nadai`, using the nadai in force at the sam being offset from).
+  - **Tihai and korvai helpers:** `(tihai pala &key gap (repeats 3) total-length target (align :last-onset))` repeats finite phrase `pala` `repeats` times with `gap` beats between repetitions (or solves `gap` from `:total-length`; giving both `:gap` and `:total-length` is an error unless they agree). Without `:target` it returns a finite phrase; with `:target` it lands via `land-on` (defaulting `:align` to `:last-onset`). `(korvai purvanga uttaranga &key target (align :last-onset))` concatenates finite phrases `purvanga` and `uttaranga` with `then`, optionally landing on `:target`. Gaps and phrase lengths are exact rationals, so the landing is exact.
 
 ### From events to synths
 
@@ -219,7 +219,7 @@ The `music-scales` model is ported into `nami-scales` and extended: *(Spec note,
   - `meter-at`, `tempo-at`, `harmony-at`, `scale-at`;
   - beats ↔ bars ↔ seconds conversion.
 
-  Bars are numbered from 1, as in the engine spec (see "Numbering" under *Beats, bars and cycles*). Queries capture a single immutable timeline snapshot so a query is a pure function of `(pattern, span, context)` even if the timeline is edited mid-query. In P2b, lane entries and loops are stored in beats resolved when set, so a later meter change moves `(bar n)` positions; storing entries as written is planned for P2c.
+  Bars are numbered from 1, as in the engine spec (see "Numbering" under *Beats, bars and cycles*). Queries capture a single immutable timeline snapshot so a query is a pure function of `(pattern, span, context)` even if the timeline is edited mid-query. *(Amendment 2026-12-19, P2c: lane entries and loop bounds are stored as written — `(bar n [beat])` or rational beats — so a later `:meter` change keeps `(bar n)` positions. For derived timelines, taking a `timeline-snapshot` merges the child's local `:meter` and `:tempo` entries over the parent's map, and the child's as-written entries resolve against that merged map.)*
 - **Loops:** a region `[bar a, bar b)` that repeats.
   - Creating a loop of n bars with no position means bars 1 to n.
   - Entries inside the region repeat each pass.
@@ -313,7 +313,8 @@ These go into `docs/spec.md` (Time, scheduling and clocks; Transport) when the u
 | **P1. Core** | Rational time, spans, events with whole/part, `!>`, query patterns, structure operators, time combinators, tuples, rhythm inputs (step strings, trees, Euclid), generators with seeding and checkpoints, the garbage benchmark | No |
 | **P2a. Scales and pitch** | Port and extend `music-scales` (exact ratios, Scala, subsets, frequency → note), pitch types, chords | No |
 | **P2b. Timelines** | Timelines as lanes (built-in and user lanes; held, ramped, computed and patterned values; the suggested standard lanes) with meter (including additive groupings and talas with nadai), tempo, swing, harmony, loops and queries, cycle choice | No |
-| **P2c. Alignment, bracket modifiers and playback** | Alignment operators (`land-on`, eduppu offsets, tihai and korvai); modifiers inside `{ }` and `#{ }` (`*`, `/`, `@`, `?`, `(k n)`, `!`; see the syntax design's amendment) in place of mini-notation strings; the player extended to timelines, lanes and swing, live and offline (moved from P3) | Uses the current client only |
+| **P2c. Alignment, bracket modifiers and timeline internals** | Alignment operators (`land-on`, `eduppu`, `tihai`, `korvai`); modifiers inside `{ }` and `#{ }` (`*`, `/`, `@`, `?`, `(k n)`, `!`; see the syntax design's amendment) in place of mini-notation strings; timeline lane/loop entries stored as written, derived `:meter`/`:tempo` snapshot merge, and timeline query optimisation | No |
+| **P2d. Player: timelines, lanes, swing and cues** | The player extended to timelines, lanes, 4-level swing (one warp per event in query context), live loops, `:quant` and live `:cue` actions, live and offline (replacing `:pitch-env`); `:sam` target for `land-on` | Uses the current client only |
 | **P3. Scores and MIDI files** | Neutral score, SMF writer | No |
 | **P4. Notation** | Notation model, quantiser, MusicXML and LilyPond writers with microtonal accidentals | No |
 | **P5. Patterns on engine clocks** | After engine plans 5 and 5b: timelines on engine clocks with loop regions, beat scheduling, live MIDI input | Yes |

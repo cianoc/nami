@@ -37,12 +37,12 @@ Approved by Cian on 2026-12-19. **Full tier**: fresh agent per task, per-task re
   - [x] Per-task review.
   - [x] Live check (wait for Cian): give Cian exact REPL commands and what to listen for (live swing); wait for result before Task 5.
 
-- [~] Task 5: Live `:cue` handler registry and once-per-window firing (`nami-play`)
+- [x] Task 5: Live `:cue` handler registry and once-per-window firing (`nami-play`)
   - [x] Write failing tests: `register-cue-handler` / `unregister-cue-handler` / `cue-handler`, once-per-window firing with multiple players on one timeline, loop passes, stall skipping, error containment & rate-limited logging, unregistered action warning, cue starting a player at the cue's exact beat position (not window time), never firing offline.
   - [x] Implement cue registry, beat-targeted swap scheduling for cue-started players, and window cue dispatch in `play/` (exporting new symbols in `package.lisp`).
   - [x] Verify `lisp/patterns/test.sh` and `lisp/patterns/test.sh engine`.
   - [x] Per-task review.
-  - [~] Live check (wait for Cian): give Cian exact REPL commands and what to listen for (cues); wait for result before Task 6.
+  - [x] Live check (wait for Cian): give Cian exact REPL commands and what to listen for (cues); wait for result before Task 6.
 
 ## Phase 3: Documentation, Verification & Gate
 

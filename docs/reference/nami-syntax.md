@@ -6,15 +6,25 @@ Nami syntax: the NAMI-SYNTAX:SYNTAX readtable, with [ ], { }, #{ }, _ and #f( ) 
 
 ### syntax
 
-The nami-syntax readtable: the standard one plus brackets, braces and a
-silence. Use it with (named-readtables:in-readtable nami-syntax:syntax); load
-nami-patterns first, because the reader finds its symbols at read time.
+The nami-syntax readtable: the standard one plus brackets, braces,
+silence, #f( ), and brace modifiers. Use it with
+(named-readtables:in-readtable nami-syntax:syntax); load nami-patterns first,
+because the reader finds its symbols at read time.
 
 [a b c] reads as (list a b c): a list, which plays as a chord.
 {a b c} reads as (nami-patterns:seq a b c), and #{a b c} as
 (nami-patterns:cat a b c). A _ that is a top-level element of { } or #{ } reads
 as nami-patterns:silence; a _ inside a nested form such as (f _) is left alone,
 and a nested { } is read by the same rule. {} and #{} read as silence.
+
+Inside { } and #{ }, modifiers attach with no whitespace to atoms and compound
+forms: *r is fast, /r is slow (1/2 stays a rational literal; write {1}/2 to
+slow a bare integer), ? or ?p is degrade-by (default 1/2), (k n) or (k n r)
+with no whitespace before ( is Euclid, !n repeats the element n times, and @w
+weights the element in timecat inside { } (unweighted siblings default to 1;
+@w inside #{ } signals a reader-error). Pattern modifiers (*, /, ?, (k n [r]))
+chain left-to-right, followed by !n and @w.
+
 #f(:freq 440 :amp 0.2) reads as (nami-patterns:fields :freq 440 :amp 0.2), and
 the values are evaluated as usual, except that a symbol other than a keyword
 given as the value of :instrument is quoted: #f(:instrument tone) reads as
@@ -37,6 +47,12 @@ Examples:
 => 3
 (length (nami-patterns:query {} 0 4))
 => 0
+(mapcar #'nami-patterns:event-value (nami-patterns:query {:a*2 :b} 0 4))
+=> (:A :A :B)
+(mapcar #'nami-patterns:event-part-end (nami-patterns:query {:a@3 :b} 0 4))
+=> (3 4)
+(mapcar #'nami-patterns:event-whole-start (nami-patterns:query {:bd(3 8)} 0 4))
+=> (0 3/2 3)
 #f(:freq (* 2 220) :amp 1/4)
 => #<FIELDS :FREQ 440 :AMP 1/4>
 (nami-patterns:field #f(:instrument tone) :instrument)

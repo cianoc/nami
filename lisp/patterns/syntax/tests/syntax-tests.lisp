@@ -279,3 +279,17 @@
   (is equal `(,(np "SEQ") (,(np "FAST") 2 -3)) (rd "{-3*2}"))
   ;; Package-qualified symbols read whole before the modifier
   (is equal `(,(np "SEQ") (,(np "SLOW") 2 cl:pi)) (rd "{cl:pi/2}")))
+
+(define-test modifiers-escaped-symbols
+  :parent nami-syntax/tests
+  ;; Single-escape \ and multiple-escape |...| stay part of the token
+  (is equal `(,(np "SEQ") ,(intern "A B" "CL-USER")) (rd "{a\\ b}"))
+  (is equal `(,(np "SEQ") (,(np "FAST") 2 ,(intern "A B" "CL-USER"))) (rd "{a\\ b*2}"))
+  (is equal `(,(np "SEQ") ,(intern "a b" "CL-USER")) (rd "{|a b|}"))
+  (is equal `(,(np "SEQ") (,(np "FAST") 2 ,(intern "a b" "CL-USER"))) (rd "{|a b|*2}"))
+  (is equal `(,(np "SEQ") ,(intern "a*2" "CL-USER")) (rd "{|a*2|}"))
+  (is equal `(,(np "SEQ") ,(intern "A?" "CL-USER")) (rd "{a\\?}"))
+  (is equal `(,(np "SEQ") ,(intern "A*2" "CL-USER")) (rd "{a\\*2}"))
+  (is equal `(,(np "SEQ") ,(intern "_" "CL-USER")) (rd "{\\_}"))
+  (is equal `(,(np "SEQ") ,(intern "Ab c" "CL-USER")) (rd "{a|b c|}"))
+  (fail (rd "{|unterminated}") 'reader-error))

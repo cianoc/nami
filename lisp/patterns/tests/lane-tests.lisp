@@ -408,3 +408,103 @@
     ;; Meter change was NOT applied: bar 2 is still 4/4 and :section is intact.
     (is eql 4 (meter-bar-length (meter-at tl (bar 2))))
     (is eql :late (lane-at tl :section (bar 2 4)))))
+
+(define-test meter-remove-and-clear-reject-entry-past-bar-end
+  :parent nami-patterns/tests
+  ;; timeline-remove on :meter reverting bar 2 from 5/4 to 4/4 rejects (bar 2 5).
+  (let ((tl (make-timeline :name :rem-shrink :meter '(4 4))))
+    (timeline-set tl :meter (bar 2) (meter '(5 4)))
+    (timeline-set tl :section (bar 2 5) :beat5)
+    (let ((err (handler-case
+                   (progn (timeline-remove tl :meter (bar 2)) nil)
+                 (timeline-error (c) c))))
+      (true (typep err 'timeline-error))
+      (is eq :rem-shrink (timeline-error-timeline err))
+      (is eq :section (timeline-error-lane err))
+      (is eql 2 (timeline-error-bar err))
+      (is eql 5 (timeline-error-beat err)))
+    ;; Change was NOT applied.
+    (is eql 5 (meter-bar-length (meter-at tl (bar 2))))
+    (is eql :beat5 (lane-at tl :section (bar 2 5)))
+    ;; timeline-clear on :meter also rejects (bar 2 5) without applying.
+    (let ((err (handler-case
+                   (progn (timeline-clear tl :meter) nil)
+                 (timeline-error (c) c))))
+      (true (typep err 'timeline-error))
+      (is eq :rem-shrink (timeline-error-timeline err))
+      (is eq :section (timeline-error-lane err))
+      (is eql 2 (timeline-error-bar err))
+      (is eql 5 (timeline-error-beat err)))
+    (is eql 5 (meter-bar-length (meter-at tl (bar 2))))
+    (is eql :beat5 (lane-at tl :section (bar 2 5))))
+  ;; Derived child removing or clearing its own local meter when parent bar is shorter.
+  (let* ((p (make-timeline :name :p-short :meter '(3 4)))
+         (c (derive-timeline p :name :c-wide :meter '(5 4))))
+    (timeline-set c :section (bar 1 5) :beat5)
+    (let ((err (handler-case
+                   (progn (timeline-remove c :meter (bar 1)) nil)
+                 (timeline-error (c) c))))
+      (true (typep err 'timeline-error))
+      (is eq :c-wide (timeline-error-timeline err))
+      (is eq :section (timeline-error-lane err))
+      (is eql 1 (timeline-error-bar err))
+      (is eql 5 (timeline-error-beat err)))
+    (is eql 5 (meter-bar-length (meter-at c (bar 1))))
+    (let ((err (handler-case
+                   (progn (timeline-clear c :meter) nil)
+                 (timeline-error (c) c))))
+      (true (typep err 'timeline-error))
+      (is eq :c-wide (timeline-error-timeline err))
+      (is eq :section (timeline-error-lane err))
+      (is eql 1 (timeline-error-bar err))
+      (is eql 5 (timeline-error-beat err)))
+    (is eql 5 (meter-bar-length (meter-at c (bar 1))))))
+
+(define-test derived-snapshot-rejects-child-entry-past-bar-end
+  :parent nami-patterns/tests
+  ;; Parent shortens 4/4 -> 3/4; child (ratio 1) has entry at (bar 1 4).
+  (let* ((p (make-timeline :name :p-der :meter '(4 4)))
+         (c (derive-timeline p :name :c-der :ratio 1)))
+    (timeline-set c :section (bar 1 4) :late)
+    (timeline-set p :meter (bar 1) (meter '(3 4)))
+    (let ((err (handler-case
+                   (progn (timeline-snapshot c) nil)
+                 (timeline-error (e) e))))
+      (true (typep err 'timeline-error))
+      (is eq :c-der (timeline-error-timeline err))
+      (is eq :section (timeline-error-lane err))
+      (is eql 1 (timeline-error-bar err))
+      (is eql 4 (timeline-error-beat err)))
+    ;; Removing the offending entry from the child recovers cleanly.
+    (timeline-remove c :section (bar 1 4))
+    (is eql 3 (meter-bar-length (meter-at c (bar 1)))))
+  ;; Parent 4/4 -> 3/4 with ratio 2 (child bar 8 -> 6) and child entry at (bar 1 7).
+  (let* ((p (make-timeline :name :p-r2 :meter '(4 4)))
+         (c (derive-timeline p :name :c-r2 :ratio 2)))
+    (timeline-set c :section (bar 1 7) :b7)
+    (timeline-set p :meter (bar 1) (meter '(3 4)))
+    (let ((err (handler-case
+                   (progn (lane-at c :section (bar 1 1)) nil)
+                 (timeline-error (e) e))))
+      (true (typep err 'timeline-error))
+      (is eq :c-r2 (timeline-error-timeline err))
+      (is eq :section (timeline-error-lane err))
+      (is eql 1 (timeline-error-bar err))
+      (is eql 7 (timeline-error-beat err)))
+    ;; Setting a local meter on the child also recovers cleanly.
+    (timeline-set c :meter (bar 1) (meter '(8 4)))
+    (is eql :b7 (lane-at c :section (bar 1 7))))
+  ;; Parent 5/4 at bar 2 removed back to 4/4 pushes child's (bar 2 5) past bar end.
+  (let* ((p (make-timeline :name :p-54 :meter '(4 4)))
+         (c (derive-timeline p :name :c-54 :ratio 1)))
+    (timeline-set p :meter (bar 2) (meter '(5 4)))
+    (timeline-set c :section (bar 2 5) :b5)
+    (timeline-remove p :meter (bar 2))
+    (let ((err (handler-case
+                   (progn (timeline-snapshot c) nil)
+                 (timeline-error (e) e))))
+      (true (typep err 'timeline-error))
+      (is eq :c-54 (timeline-error-timeline err))
+      (is eq :section (timeline-error-lane err))
+      (is eql 2 (timeline-error-bar err))
+      (is eql 5 (timeline-error-beat err)))))

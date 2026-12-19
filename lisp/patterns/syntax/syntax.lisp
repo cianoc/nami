@@ -70,6 +70,14 @@ is not loaded."
         do (decf pos))
   pos)
 
+(defun escaped-at-p (string pos)
+  "True when character at POS in STRING is preceded by an odd number of backslashes."
+  (let ((slashes 0)
+        (i (1- pos)))
+    (loop while (and (>= i 0) (eql (char string i) #\\))
+          do (incf slashes) (decf i))
+    (oddp slashes)))
+
 (defun split-modifier-suffix (string stream &key allow-empty-base)
   "Split STRING into (values BASE-STRING MODIFIERS) where MODIFIERS is a list
 of (kind arg) pairs in left-to-right order. When ALLOW-EMPTY-BASE is true,
@@ -79,8 +87,9 @@ STRING must consist entirely of modifiers (otherwise signals READER-ERROR)."
     (loop
       (when (zerop end) (return))
       (cond
-        ;; Bare ? (degrade-by 1/2)
-        ((eql (char string (1- end)) #\?)
+        ;; Bare ? (degrade-by 1/2), unless escaped with \
+        ((and (eql (char string (1- end)) #\?)
+              (not (escaped-at-p string (1- end))))
          (when (and (not allow-empty-base) (= end 1))
            (return))
          (push (list :degrade 1/2) mods)
@@ -90,19 +99,21 @@ STRING must consist entirely of modifiers (otherwise signals READER-ERROR)."
          (let* ((d2-start (scan-digits-back string end))
                 (op-pos nil)
                 (arg-start nil))
-           ;; Check for rational a/b preceded by an operator char (*, /, @, ?)
+           ;; Check for rational a/b preceded by an unescaped operator char (*, /, @, ?, !)
            (when (and (> d2-start 1)
                       (eql (char string (1- d2-start)) #\/)
                       (digit-char-p (char string (- d2-start 2))))
              (let ((d1-start (scan-digits-back string (1- d2-start))))
                (when (and (> d1-start (if allow-empty-base 0 1))
-                          (find (char string (1- d1-start)) "*/@?!"))
+                          (find (char string (1- d1-start)) "*/@?!")
+                          (not (escaped-at-p string (1- d1-start))))
                  (setf op-pos (1- d1-start)
                        arg-start d1-start))))
-           ;; Otherwise check for single integer preceded by an operator char
+           ;; Otherwise check for single integer preceded by an unescaped operator char
            (unless op-pos
              (when (and (> d2-start (if allow-empty-base 0 1))
-                        (find (char string (1- d2-start)) "*/@?!"))
+                        (find (char string (1- d2-start)) "*/@?!")
+                        (not (escaped-at-p string (1- d2-start))))
                (setf op-pos (1- d2-start)
                      arg-start d2-start)))
            (unless op-pos
@@ -194,16 +205,39 @@ ratio, or float literal prefix is never split at / or .."
           (reader-fail stream "Cannot read brace element ~S: ~A" base-str c)))))
 
 (defun plain-token-start-p (ch)
-  "True when CH starts a plain unescaped atom token (symbol, keyword, or number)
+  "True when CH starts an atom token (symbol, keyword, number, or escaped symbol)
 that can be read with READ-CONTIGUOUS-TOKEN before splitting modifiers."
-  (not (find ch "()[]{};\"`',#|\\")))
+  (not (find ch "()[]{};\"`',#")))
 
 (defun read-contiguous-token (stream)
-  "Read characters from STREAM until whitespace or a delimiter."
+  "Read characters from STREAM until whitespace or a delimiter, keeping
+single-escape (\\c) and multiple-escape (|...|) sequences intact."
   (with-output-to-string (out)
     (loop for ch = (peek-char nil stream nil nil t)
           until (modifier-delimiter-p ch)
-          do (write-char (read-char stream t nil t) out))))
+          do (cond
+               ((eql ch #\\)
+                (write-char (read-char stream t nil t) out)
+                (let ((esc (read-char stream nil nil t)))
+                  (unless esc
+                    (reader-fail stream "Unexpected end of file after escape character."))
+                  (write-char esc out)))
+               ((eql ch #\|)
+                (write-char (read-char stream t nil t) out)
+                (loop for c = (read-char stream nil nil t)
+                      do (unless c
+                           (reader-fail stream "Unterminated multiple-escape |...| in braces."))
+                         (write-char c out)
+                         (cond
+                           ((eql c #\\)
+                            (let ((esc (read-char stream nil nil t)))
+                              (unless esc
+                                (reader-fail stream "Unexpected end of file inside |...| escape."))
+                              (write-char esc out)))
+                           ((eql c #\|)
+                            (return)))))
+               (t
+                (write-char (read-char stream t nil t) out))))))
 
 (defun read-attached-modifiers (stream)
   "Read zero or more modifiers immediately attached (no whitespace) to the

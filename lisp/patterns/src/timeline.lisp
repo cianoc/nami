@@ -244,6 +244,7 @@ beat in LOCAL-RESOLVED-TEMPO; from that beat onward only LOCAL-RESOLVED-TEMPO ap
 and pre-resolved lane entries and loop bounds."
   (let* ((meter-segs (build-merged-meter-segments
                       ratio parent-snap (cdr (assoc :meter lanes))))
+         (_ (validate-bar-entries-against-meter name lanes loop-spec meter-segs))
          (resolved-lanes
            (loop for (lane . entries) in lanes
                  unless (eq lane :meter)
@@ -251,6 +252,7 @@ and pre-resolved lane entries and loop bounds."
          (tempo-segs (build-merged-tempo-segments
                       ratio parent-snap (cdr (assoc :tempo resolved-lanes))))
          (loop-beats (resolve-loop-spec meter-segs loop-spec)))
+    (declare (ignore _))
     (%make-timeline-snapshot
      id name beat-unit ratio parent-snap version
      lanes resolved-lanes loop-spec loop-beats
@@ -796,50 +798,53 @@ Examples:
     (error 'pattern-error :value lane :detail (format nil "lane name must be a keyword, got ~S" lane)))
   (unless (member kind '(:held :ramp :computed :pattern) :test #'eq)
     (error 'pattern-error :value kind :detail (format nil "unknown lane entry kind ~S" kind)))
-  (when (%timeline-parent tl)
-    (timeline-snapshot tl))
-  (sb-thread:with-mutex ((%timeline-lock tl))
-    (let* ((snap (%timeline-snapshot tl))
-           (lanes (copy-alist (timeline-snapshot-lanes snap))))
-      (cond
-        ((eq lane :meter)
-         (unless (and (bar-pos-p pos) (= (bar-pos-beat pos) 1))
-           (error 'pattern-error :value pos
-                                 :detail "meter changes must occur on a bar boundary (bar n 1)"))
-         (let* ((bar-num (bar-pos-bar pos))
-                (m (meter value :beat-unit (timeline-snapshot-beat-unit snap)))
-                (cell (assoc :meter lanes))
-                (entries (insert-meter-entry (cdr cell) bar-num m)))
-           (if cell
-               (setf (cdr cell) entries)
-               (push (cons :meter entries) lanes))
-           (let ((new-segs (build-merged-meter-segments
+  (let ((psnap (and (%timeline-parent tl)
+                    (timeline-snapshot (%timeline-parent tl)))))
+    (sb-thread:with-mutex ((%timeline-lock tl))
+      (let* ((snap (%timeline-snapshot tl))
+             (lanes (copy-alist (timeline-snapshot-lanes snap)))
+             (eff-segs (if (and psnap (not (eq psnap (timeline-snapshot-parent-snapshot snap))))
+                           (build-merged-meter-segments
                             (timeline-snapshot-ratio snap)
-                            (timeline-snapshot-parent-snapshot snap)
-                            entries)))
-             (validate-bar-entries-against-meter
-              (timeline-snapshot-name snap)
-              lanes
-              (timeline-snapshot-loop-spec snap)
-              new-segs))))
-        ((eq lane :tempo)
-         ;; Validate pos (bar-pos or exact rational) against current meter map.
-         (snap-bar->beats snap pos)
-         (let* ((bpm (check-bpm-val value))
-                (cell (assoc :tempo lanes))
-                (entries (insert-written-entry (cdr cell) pos bpm kind curve)))
-           (if cell
-               (setf (cdr cell) entries)
-               (push (cons :tempo entries) lanes))))
-        (t
-         (snap-bar->beats snap pos)
-         (when (and (eq kind :ramp) (not (realp value)))
-           (error 'pattern-error :value value :detail "ramped lane entry requires a numeric value"))
-         (let* ((cell (assoc lane lanes))
-                (entries (insert-written-entry (cdr cell) pos value kind curve)))
-           (if cell
-               (setf (cdr cell) entries)
-               (push (cons lane entries) lanes)))))
-      (setf (%timeline-snapshot tl)
-            (snapshot-with-lanes snap lanes))))
+                            psnap
+                            (cdr (assoc :meter lanes)))
+                           (timeline-snapshot-meter-segments snap))))
+        (cond
+          ((eq lane :meter)
+           (unless (and (bar-pos-p pos) (= (bar-pos-beat pos) 1))
+             (error 'pattern-error :value pos
+                                   :detail "meter changes must occur on a bar boundary (bar n 1)"))
+           (let* ((bar-num (bar-pos-bar pos))
+                  (m (meter value :beat-unit (timeline-snapshot-beat-unit snap)))
+                  (cell (assoc :meter lanes))
+                  (entries (insert-meter-entry (cdr cell) bar-num m)))
+             (if cell
+                 (setf (cdr cell) entries)
+                 (push (cons :meter entries) lanes))))
+          ((eq lane :tempo)
+           ;; Validate pos (bar-pos or exact rational) against effective meter map.
+           (if (bar-pos-p pos)
+               (resolve-pos-with-segs eff-segs pos :strict t)
+               (check-time pos))
+           (let* ((bpm (check-bpm-val value))
+                  (cell (assoc :tempo lanes))
+                  (entries (insert-written-entry (cdr cell) pos bpm kind curve)))
+             (if cell
+                 (setf (cdr cell) entries)
+                 (push (cons :tempo entries) lanes))))
+          (t
+           (if (bar-pos-p pos)
+               (resolve-pos-with-segs eff-segs pos :strict t)
+               (check-time pos))
+           (when (and (eq kind :ramp) (not (realp value)))
+             (error 'pattern-error :value value :detail "ramped lane entry requires a numeric value"))
+           (let* ((cell (assoc lane lanes))
+                  (entries (insert-written-entry (cdr cell) pos value kind curve)))
+             (if cell
+                 (setf (cdr cell) entries)
+                 (push (cons lane entries) lanes)))))
+        (setf (%timeline-snapshot tl)
+              (if (%timeline-parent tl)
+                  (snapshot-with-lanes snap lanes :parent-snapshot psnap)
+                  (snapshot-with-lanes snap lanes))))))
   tl)

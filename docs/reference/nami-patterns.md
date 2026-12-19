@@ -3272,7 +3272,9 @@ Examples:
 `(tl lane)`
 
 Remove all entries in LANE on TL (keeping the bar 1 / 0-beats anchor for
-:METER and :TEMPO on an independent timeline) and return TL.
+:METER and :TEMPO on an independent timeline) and return TL. Clearing :METER
+when it would leave an existing (bar n beat) entry past its bar's end signals
+TIMELINE-ERROR naming the entry without applying the change.
 
 Examples:
 
@@ -3355,7 +3357,9 @@ Examples:
 `(tl lane pos)`
 
 Remove the entry at POS in LANE on TL and return TL. Removing the anchor
-entry at bar 1 of :METER or 0 beats of :TEMPO signals PATTERN-ERROR.
+entry at bar 1 of :METER or 0 beats of :TEMPO signals PATTERN-ERROR. Removing a
+:METER entry that would leave an existing (bar n beat) entry past its bar's end
+signals TIMELINE-ERROR naming the entry without applying the change.
 
 Examples:
 

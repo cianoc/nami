@@ -752,6 +752,141 @@ Examples:
                m ctx start end))
             nil nil)))))))
 
+(defun zoom-cycle-point (ctx c frac)
+  "Beat position of cycle fraction FRAC relative to cycle C, measured
+cycle-aware across neighbouring cycles at their own lengths."
+  (multiple-value-bind (k rem) (floor frac)
+    (let ((tc (+ c k)))
+      (+ (cycle-start ctx tc) (* rem (cycle-length-of ctx tc))))))
+
+(defun zoom-span (p out-from out-to src-from src-to qs qe ctx emit)
+  "Query P over the linear mapping of [QS, QE) inside [OUT-FROM, OUT-TO)
+onto [SRC-FROM, SRC-TO), and map events back to [OUT-FROM, OUT-TO)."
+  (let ((scale (/ (- src-to src-from) (- out-to out-from))))
+    (flet ((in (t0) (+ src-from (* (- t0 out-from) scale)))
+           (out (t0) (+ out-from (/ (- t0 src-from) scale))))
+      (declare (inline in out))
+      (%query p (in qs) (in qe) ctx
+              (lambda (ws we ps pe v)
+                (funcall emit
+                         (and ws (out ws)) (and we (out we))
+                         (out ps) (out pe) v))))))
+
+(defun query-wrapped-span (p span-from span-len start end ctx emit)
+  "Query P's [SPAN-FROM, SPAN-FROM + SPAN-LEN) repeated every SPAN-LEN beats
+over [START, END)."
+  (let ((rel-start (- start span-from))
+        (rel-end (- end span-from)))
+    (each-over-piece
+     (lambda (k from to r-s r-e)
+       (declare (ignore k to))
+       (with-source-shift p (- from) (+ r-s span-from) (+ r-e span-from) ctx emit))
+     span-len rel-start rel-end)))
+
+(defun zoom-wrapped-span (p span-from span-len s e qs qe ctx emit)
+  "Query P's [SPAN-FROM, SPAN-FROM + SPAN-LEN) zoomed to [S, E) of that span
+with read positions wrapping within [SPAN-FROM, SPAN-FROM + SPAN-LEN)."
+  (let ((src-from (+ span-from (* s span-len)))
+        (scale (- e s)))
+    (flet ((in (t0) (+ src-from (* (- t0 span-from) scale)))
+           (out (t0) (+ span-from (/ (- t0 src-from) scale))))
+      (declare (inline in out))
+      (query-wrapped-span p span-from span-len (in qs) (in qe) ctx
+                          (lambda (ws we ps pe v)
+                            (funcall emit
+                                     (and ws (out ws)) (and we (out we))
+                                     (out ps) (out pe) v))))))
+
+(defun zoom (s e p &key over)
+  "Return P with the window [S, E) of each cycle stretched to fill the cycle
+(Tidal's zoom). S and E are rationals or patterns of them (applied with an
+inner PFLATMAP) with S < E; S >= E signals BAD-SPAN and a float signals
+TIME-NOT-RATIONAL.
+
+On an endless pattern without OVER, [S, E) may reach into neighbouring cycles,
+measured cycle-aware at their own lengths across meter changes. With OVER, a
+positive rational number of beats, each OVER-beat span from 0 beats zooms its
+[S, E) window in OVER-beat units instead. On a phrase of length L without OVER,
+read positions wrap within [0, L) and length stays L; with OVER (a divisor of
+L), each OVER-beat span zooms in place with reads wrapping within that span,
+keeping length L. When S or E is a pattern, the result is endless.
+
+Examples:
+(mapcar #'event-value (query (zoom 1/4 3/4 (seq 1 2 3 4)) 0 4))
+=> (2 3)
+(mapcar #'event-value (query (zoom (cat 0 1/2) (cat 1/2 1) (seq 1 2 3 4)) 0 8))
+=> (1 2 3 4)
+(let ((p (zoom 0 2 (phrase (seq 1 2) 4))))
+  (list (phrase-length p) (mapcar #'event-value (query p 0 4))))
+=> (4 (1 2 1 2))
+(handler-case (zoom 1/2 1/2 (seq 1 2)) (bad-span () :signalled))
+=> :SIGNALLED"
+  (let* ((p (to-pattern p))
+         (length (pattern-length p))
+         (s-pat (pattern-p s))
+         (e-pat (pattern-p e)))
+    (when over (check-over over length "zoom"))
+    (when (or s-pat e-pat)
+      (unless s-pat (check-time s))
+      (unless e-pat (check-time e))
+      (return-from zoom
+        (cond
+          ((and s-pat e-pat)
+           (pflatmap s (lambda (sv)
+                         (pflatmap e (lambda (ev) (zoom sv ev p :over over))
+                                   :mode :inner))
+                     :mode :inner))
+          (s-pat
+           (pflatmap s (lambda (sv) (zoom sv e p :over over)) :mode :inner))
+          (t
+           (pflatmap e (lambda (ev) (zoom s ev p :over over)) :mode :inner)))))
+    (check-time s)
+    (check-time e)
+    (unless (< s e)
+      (error 'bad-span :value (list s e)
+                       :detail (format nil "zoom needs start < end, got ~S and ~S" s e)))
+    (cond
+      ((and length over)
+       (%make-pattern
+        (lambda (start end ctx emit)
+          (let ((qs (max start 0))
+                (qe (min end length)))
+            (when (or (< qs qe) (and (= start end) (<= 0 start) (< start length)))
+              (each-over-piece
+               (lambda (j from to ps pe)
+                 (declare (ignore j to))
+                 (zoom-wrapped-span p from over s e ps pe ctx emit))
+               over qs qe))))
+        (length-meta length) nil))
+      (length
+       (%make-pattern
+        (lambda (start end ctx emit)
+          (let ((qs (max start 0))
+                (qe (min end length)))
+            (when (or (< qs qe) (and (= start end) (<= 0 start) (< start length)))
+              (zoom-wrapped-span p 0 length s e qs qe ctx emit))))
+        (length-meta length) nil))
+      (over
+       (%make-pattern
+        (lambda (start end ctx emit)
+          (each-over-piece
+           (lambda (j from to ps pe)
+             (declare (ignore j))
+             (zoom-span p from to (+ from (* s over)) (+ from (* e over))
+                        ps pe ctx emit))
+           over start end))
+        nil nil))
+      (t
+       (%make-pattern
+        (lambda (start end ctx emit)
+          (each-cycle-piece
+           (lambda (c ps pe)
+             (zoom-span p (cycle-start ctx c) (cycle-end ctx c)
+                        (zoom-cycle-point ctx c s) (zoom-cycle-point ctx c e)
+                        ps pe ctx emit))
+           ctx start end))
+        nil nil)))))
+
 ;;; Applying a function to part of a cycle
 
 (defun within (start end fn p)

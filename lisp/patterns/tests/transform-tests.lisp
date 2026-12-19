@@ -256,6 +256,91 @@
     (check-query-properties :linger-pat
                             (linger (cat 1/2 -1/2) (seq 1 2 3 4)) ctx4 0 8 '(1 2 4 6))))
 
+(define-test zoom
+  :parent nami-patterns/tests
+  ;; Basic Tidal zoom: [1/4, 3/4) stretched to fill the cycle
+  (is equal '((0 1/2 0 1/2 :b) (1/2 1 1/2 1 :c))
+      (evs (zoom 1/4 3/4 (abcd)) 0 1))
+  ;; Unrestricted s < e: s >= e errors; floats error
+  (fail (zoom 1/2 1/2 (abcd)) 'bad-span)
+  (fail (zoom 3/4 1/4 (abcd)) 'bad-span)
+  (fail (zoom 0.25 3/4 (abcd)) 'time-not-rational)
+  (fail (zoom 1/4 0.75 (abcd)) 'time-not-rational)
+  (fail (zoom 1/4 3/4 (phrase (seq 1 2) 4) :over 3) 'pattern-error)
+  (fail (zoom 1/4 3/4 (abcd) :over 0) 'bad-span)
+  ;; Reaching into neighbouring cycles on endless pattern (s < 0, e > 1, s < e <= 0, 1 <= s < e)
+  (let ((src (cat (seq :a :b) (seq :c :d))))
+    ;; Cycle 0 zooms [0, 3/2) -> :a :b :c stretched into [0, 4)
+    (is equal '(:a :b :c) (tvals (zoom 0 3/2 src) 0 4 :cycle 4))
+    ;; Cycle 1 zooms [-1/2, 1/2) relative to cycle 1 -> :b (last half of cycle 0) and :c (first half of cycle 1)
+    (is equal '(:b :c) (tvals (zoom -1/2 1/2 src) 4 8 :cycle 4))
+    ;; s < e <= 0: cycle 1 zooms [-1, -1/2) -> :a (first half of cycle 0)
+    (is equal '(:a) (tvals (zoom -1 -1/2 src) 4 8 :cycle 4))
+    ;; 1 <= s < e: cycle 0 zooms [1, 3/2) -> :c (first half of cycle 1)
+    (is equal '(:c) (tvals (zoom 1 3/2 src) 0 4 :cycle 4))
+    ;; Negative-time queries
+    (check-query-properties :zoom-neg-time (zoom 1/4 3/4 (abcd)) (make-context :cycle 4) -8 8 '(-6 -4 -1 0 2 4 6)))
+  ;; Endless with :over
+  (is equal '(2 3 6 7)
+      (tvals (zoom 1/4 3/4 (seq 1 2 3 4 5 6 7 8) :over 2) 0 4 :cycle 4))
+  ;; Phrase without :over: wraps within [0, L) keeping length L
+  (let ((zp (zoom 1/4 3/4 (phrase (seq 1 2 3 4) 4))))
+    (is eql 4 (phrase-length zp))
+    (is equal '(2 3) (tvals zp 0 4 :cycle 4)))
+  (let ((zp2 (zoom 0 2 (phrase (seq 1 2) 4))))
+    (is eql 4 (phrase-length zp2))
+    (is equal '(1 2 1 2) (tvals zp2 0 4 :cycle 4)))
+  (let ((zpn (zoom -1/2 1/2 (phrase (seq 1 2 3 4) 4))))
+    (is eql 4 (phrase-length zpn))
+    (is equal '(3 4 1 2) (tvals zpn 0 4 :cycle 4)))
+  ;; Phrase with :over: wraps each span in place keeping length L
+  (let ((zpo (zoom 0 2 (phrase (seq 1 2 3 4) 4) :over 2)))
+    (is eql 4 (phrase-length zpo))
+    (is equal '(1 2 1 2 3 4 3 4) (tvals zpo 0 4 :cycle 4)))
+  ;; Patterned s and e (one or both), drops phrase length
+  (is equal '(1 2 3 4)
+      (tvals (zoom (cat 0 1/2) (cat 1/2 1) (seq 1 2 3 4)) 0 8 :cycle 4))
+  (is equal '(1 2 3 4 3 4)
+      (tvals (zoom (cat 0 1/2) 1 (seq 1 2 3 4)) 0 8 :cycle 4))
+  (is equal '(1 2 1 2 3 4)
+      (tvals (zoom 0 (cat 1/2 1) (seq 1 2 3 4)) 0 8 :cycle 4))
+  (is eql nil (getf (pattern-meta (zoom (cat 0 1/2) 1 (phrase (seq 1 2 3 4) 4))) :length))
+  (fail (query (zoom (cat 0 3/4) 1/2 (abcd)) 0 8 (make-context :cycle 4)) 'bad-span)
+  (fail (query (zoom (cat 0 0.5) 1 (abcd)) 0 8 (make-context :cycle 4)) 'time-not-rational)
+  ;; Cycle-aware meter changes (4/4 -> 3/4):
+  ;; Bar 1 [0, 4) has :a [0,2) :b [2,4); Bar 2 [4, 7) has :c [4,11/2) :d [11/2,7).
+  ;; In bar 1, zoom 0 3/2 reads [0, 11/2) = :a (2 beats) + :b (2 beats) + :c (3/2 beats) = 11/2 beats total,
+  ;; mapped linearly to [0, 4): :a -> [0, 16/11), :b -> [16/11, 32/11), :c -> [32/11, 4).
+  (let ((tl (make-timeline)))
+    (timeline-set tl :meter (bar 2) (meter '(3 4)))
+    (let* ((ctx (make-context :timeline tl))
+           (src (cat (seq :a :b) (seq :c :d)))
+           (z (zoom 0 3/2 src))
+           (es (query z 0 4 ctx)))
+      (is equal '(:a :b :c) (mapcar #'event-value es))
+      (is eql 16/11 (event-whole-end (first es)))
+      (is eql 32/11 (event-whole-end (second es)))
+      (is eql 4 (event-whole-end (third es)))
+      (check-query-properties :zoom-meter z ctx 0 7 '(1 16/11 32/11 4 5 6))
+      (check-query-properties :zoom-meter-neg
+                              (zoom -1/2 1/2 src) ctx 0 7 '(1 2 4 5 6))))
+  ;; Shared property helper: endless, phrase, with/without :over, negative, patterned
+  (let ((ctx4 (make-context :cycle 4)))
+    (check-query-properties :zoom-endless
+                            (zoom 1/4 3/4 (seq 1 2 3 4)) ctx4 0 8 '(1 2 3 4 5 6))
+    (check-query-properties :zoom-endless-wide
+                            (zoom -1/2 3/2 (seq 1 2 3 4)) ctx4 0 8 '(1/2 2 4 11/2 7))
+    (check-query-properties :zoom-over
+                            (zoom 1/4 3/4 (seq 1 2 3 4 5 6 7 8) :over 2) ctx4 0 4 '(1/2 1 2 3))
+    (check-query-properties :zoom-phrase
+                            (zoom 1/4 3/4 (phrase (seq 1 2 3 4) 4)) ctx4 0 4 '(1 2 3))
+    (check-query-properties :zoom-phrase-wrap
+                            (zoom -1/2 3/2 (phrase (seq 1 2 3 4) 4)) ctx4 0 4 '(1/2 1 2 3))
+    (check-query-properties :zoom-phrase-over
+                            (zoom -1/2 3/2 (phrase (seq 1 2 3 4) 4) :over 2) ctx4 0 4 '(1/2 1 2 3))
+    (check-query-properties :zoom-pat
+                            (zoom (cat 0 1/2) (cat 1/2 1) (seq 1 2 3 4)) ctx4 0 8 '(1 2 4 6))))
+
 (define-test chunk
   :parent nami-patterns/tests
   (let ((p (chunk 4 #'to-z (abcd))))
@@ -356,7 +441,9 @@
   (let ((ctx (make-context :cycle 1)))
     (dolist (p (list (rev saw) (rotate 1/4 saw) (rotate -1/4 saw) (rotate 1/4 saw :over 2)
                      (rotate-each 4 saw) (rotate-each -4 saw) (linger 1/4 saw)
-                     (linger -1/4 saw) (linger 3/2 saw) (linger -3/2 saw) (ratchet 2 saw) (every-n 2 #'rev saw)
+                     (linger -1/4 saw) (linger 3/2 saw) (linger -3/2 saw)
+                     (zoom 1/4 3/4 saw) (zoom -1/2 3/2 saw) (zoom 1/4 3/4 saw :over 2)
+                     (ratchet 2 saw) (every-n 2 #'rev saw)
                      (palindrome saw) (within 0 1/2 #'rev saw)
                      (chunk 2 #'rev saw) (superimpose #'rev saw)))
       (let ((vals '()))

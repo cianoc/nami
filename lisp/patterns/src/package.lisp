@@ -69,7 +69,7 @@
    #:almost-never #:almost-always #:some-cycles-by
    ;; transformations
    #:rev #:every-n #:when-cycle #:whenmod #:rotate #:rotate-each #:palindrome
-   #:superimpose #:off #:ratchet #:linger #:chunk #:within #:swing-warp #:swing-unwarp #:swing-by #:nudge
+   #:superimpose #:off #:ratchet #:linger #:zoom #:chunk #:within #:swing-warp #:swing-unwarp #:swing-by #:nudge
    ;; rhythm inputs
    #:steps #:rhythm-tree #:rhythm-tree-of #:euclid
    ;; stateful generators

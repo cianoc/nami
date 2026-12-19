@@ -308,7 +308,34 @@ NaN 0, then clamped to [0, MAX]."
           (is equal '(3d0 3d0 0d0 3d0 1d0 0d0) (mapcar (lambda (v) (aref v 99)) (subseq outs 0 6)))
           (is equal '(6d0 3d0 3d0 3d0 2d0 1d0) (mapcar (lambda (v) (aref v 150)) (subseq outs 0 6)))
           (is equalp want-sum (nth 6 outs))
-          (is equalp want-when (nth 7 outs)))))))
+          (is equalp want-when (nth 7 outs)))))
+    ;; COLLECT of a constant and of an audio-rate value, a sample-rate
+    ;; term, and a term that is also the WHEN test.
+    (nami::define-synthdef 'loop-inv2 '((f 1) (n 3))
+      '((out 0 (let ((k (loop for i below n :max 8 collect 5))
+                     (s (loop for i below n :max 8 collect (sin-osc 440))))
+                 (list (length k) (aref k 0) (aref k 2) (aref k 3)
+                       (length s) (aref s 0) (aref s 2) (aref s 3)
+                       (loop for i below n :max 8 sum (sample-rate))
+                       (loop for i below n :max 8 when f sum f)
+                       (loop for i below n :max 8 when 1 sum 1))))))
+    (let* ((frames 200)
+           (osc (ref-sin-osc))
+           (sines (let ((v (make-array frames)))
+                    (dotimes (s frames v) (setf (aref v s) (funcall osc 440d0))))))
+      (dolist (simd '(t nil))
+        (let ((outs (am:run-synthdef 'loop-inv2 :frames frames :simd simd
+                                                :events '((100 :f 0) (150 :f 2)))))
+          (flet ((at (k s) (aref (nth k outs) s)))
+            ;; AREF clamps its index to the length: element 3 reads element 2.
+            (is equal '(3d0 5d0 5d0 5d0 3d0) (loop for k below 5 collect (at k 99)))
+            (is equalp sines (nth 5 outs))
+            (is equalp sines (nth 6 outs))
+            (is equalp sines (nth 7 outs))
+            (is = (+ (+ 48000d0 48000d0) 48000d0) (at 8 99))
+            ;; f is 1, then 0 (no term: 0), then 2.
+            (is equal '(3d0 0d0 6d0) (list (at 9 99) (at 9 120) (at 9 199)))
+            (is = 3d0 (at 10 99))))))))
 
 ;;; A FROM count beyond the i64 range saturates instead of wrapping to a
 ;;; negative count: it runs the maximum.

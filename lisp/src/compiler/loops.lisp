@@ -538,8 +538,9 @@ runtime loop's body."
         (compile-error form "A runtime LOOP inside another runtime LOOP's body (its count or its ~
                              body depends on the outer loop's iterations) is not supported; give ~
                              the inner loop a constant count."))
-      (sort (union (loop-body-outer-reads members l nodes)
-                   (remove-if (lambda (v) (or (null v) (eql (aref members v) l))) values))
+      (sort (remove-duplicates
+             (append (loop-body-outer-reads members l nodes)
+                     (remove-if (lambda (v) (or (null v) (eql (aref members v) l))) values)))
             #'<))))
 
 (defun compile-runtime-loop (graph form spec clauses count max statement)

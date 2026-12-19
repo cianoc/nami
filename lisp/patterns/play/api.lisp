@@ -237,7 +237,7 @@ Examples (engine):
     (let ((server (engine:boot :driver :null)))
       (unwind-protect
            (multiple-value-list
-            (play-pattern 'doc-tone (pure (fields :instrument 'play-doc-tone :freq 440))))
+            (play-pattern 'doc-tone (per-cycle (fields :instrument 'play-doc-tone :freq 440))))
         (shutdown-scheduler)
         (engine:quit server))))
   => (:SCHEDULED 0)

@@ -28,7 +28,7 @@ Examples:
 (handler-case (error 'pattern-error :detail \"boom\")
   (pattern-error (c) (princ-to-string c)))
 => \"boom\"
-(handler-case (query (pure 1) 2 1) (pattern-error () :signalled))
+(handler-case (query (per-cycle 1) 2 1) (pattern-error () :signalled))
 => :SIGNALLED"))
 
 (define-condition time-not-rational (pattern-error) ()
@@ -46,9 +46,9 @@ reversed query span, a negative fast/slow factor, a bad cycle length or loop.
 PATTERN-ERROR-START and PATTERN-ERROR-END hold the span when there is one.
 
 Examples:
-(handler-case (query (pure 1) 2 1) (bad-span (c) (pattern-error-start c)))
+(handler-case (query (per-cycle 1) 2 1) (bad-span (c) (pattern-error-start c)))
 => 2
-(handler-case (fast -1 (pure 1)) (bad-span (c) (offending-value c)))
+(handler-case (fast -1 (per-cycle 1)) (bad-span (c) (offending-value c)))
 => -1"))
 
 (define-condition no-cycle (pattern-error) ()
@@ -67,7 +67,7 @@ function inside an event, an odd key-value list or a non-keyword key.
 Examples:
 (handler-case (fields :a) (fields-error (c) (offending-value c)))
 => (:A)
-(handler-case (pure #'car) (fields-error () :signalled))
+(handler-case (per-cycle #'car) (fields-error () :signalled))
 => :SIGNALLED"))
 
 (define-condition pattern-function-error (pattern-error)
@@ -77,7 +77,7 @@ user function during a query. PATTERN-ERROR-CAUSE is the original condition;
 the pattern, span and context are those of the query.
 
 Examples:
-(handler-case (query (pmap (lambda (x) (/ x 0)) (pure 1)) 0 1)
+(handler-case (query (pmap (lambda (x) (/ x 0)) (per-cycle 1)) 0 1)
   (pattern-function-error (c) (type-of (pattern-error-cause c))))
 => DIVISION-BY-ZERO"))
 
@@ -134,7 +134,7 @@ Examples:
       "The pattern a pattern-error was signalled for, or nil.
 
 Examples:
-(handler-case (query (pmap (lambda (x) (/ x 0)) (pure 1)) 0 1)
+(handler-case (query (pmap (lambda (x) (/ x 0)) (per-cycle 1)) 0 1)
   (pattern-error (c) (pattern-p (pattern-error-pattern c))))
 => T
 (handler-case (check-time 0.5) (pattern-error (c) (pattern-error-pattern c)))
@@ -143,7 +143,7 @@ Examples:
       "The start of the query span of a pattern-error, or nil.
 
 Examples:
-(handler-case (query (pure 1) 2 1) (pattern-error (c) (pattern-error-start c)))
+(handler-case (query (per-cycle 1) 2 1) (pattern-error (c) (pattern-error-start c)))
 => 2
 (handler-case (check-time 0.5) (pattern-error (c) (pattern-error-start c)))
 => NIL"
@@ -151,7 +151,7 @@ Examples:
       "The end of the query span of a pattern-error, or nil.
 
 Examples:
-(handler-case (query (pure 1) 2 1) (pattern-error (c) (pattern-error-end c)))
+(handler-case (query (per-cycle 1) 2 1) (pattern-error (c) (pattern-error-end c)))
 => 1"
       (documentation 'pattern-error-context 'function)
       "The query context of a pattern-error, or nil.
@@ -170,7 +170,7 @@ Examples:
       "The original condition wrapped by a pattern-function-error.
 
 Examples:
-(handler-case (query (pmap (lambda (x) (/ x 0)) (pure 1)) 0 1)
+(handler-case (query (pmap (lambda (x) (/ x 0)) (per-cycle 1)) 0 1)
   (pattern-function-error (c) (type-of (pattern-error-cause c))))
 => DIVISION-BY-ZERO"
       (documentation 'error-position 'function)

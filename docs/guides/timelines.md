@@ -233,7 +233,7 @@ directly:
 
 ## Phrase-level `:over` and session seed / `:salt`
 
-`rev`, `linger`, `iter`, `iter-back`, `chunk`, and `palindrome` accept `:over`
+`rev`, `linger`, `rotate`, `rotate-each`, `zoom`, `chunk`, and `palindrome` accept `:over`
 (a positive rational number of beats) to span multiple cycles or split a
 `phrase` into equal windows. Random patterns mix the
 context `:seed` and `:salt` (passed via `make-context :salt ...` or

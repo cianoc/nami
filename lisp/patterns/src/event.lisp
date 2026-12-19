@@ -65,9 +65,9 @@ part does. A fragment cut from the middle of a whole, and a continuous event,
 are not onsets.
 
 Examples:
-(mapcar #'event-onset-p (query (pure :a) 0 2))
+(mapcar #'event-onset-p (query (per-cycle :a) 0 2))
 => (T)
-(mapcar #'event-onset-p (query (pure :a) 2 6))
+(mapcar #'event-onset-p (query (per-cycle :a) 2 6))
 => (NIL T)"
   (and (event-whole-start e)
        (= (event-whole-start e) (event-part-start e))))

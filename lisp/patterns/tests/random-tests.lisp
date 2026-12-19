@@ -158,7 +158,7 @@
   (is equal '(10.5d0 11.5d0 12.5d0 13.5d0) (seg-values 4 (range 10 14 saw)))
   (is equal '((nil nil 1 1 10d0)) (sample-at (range 10 14 saw) 1))
   (is equal '(10.5d0 11.5d0 12.5d0 13.5d0)
-      (seg-values 4 (range (pure 10) (pure 14) saw))))
+      (seg-values 4 (range (per-cycle 10) (per-cycle 14) saw))))
 
 (define-test random-split-consistency
   :parent nami-patterns/tests
@@ -202,5 +202,5 @@
                   (mapcar #'event-value (query (degrade-by 1/2 (fast 16 :x) :salt 1) 0 4 c0))))
     (false (equal (mapcar #'event-value (query (sometimes-by 1/2 (lambda (p) (!+! p 100)) (fast 16 1)) 0 4 c1))
                   (mapcar #'event-value (query (sometimes-by 1/2 (lambda (p) (!+! p 100)) (fast 16 1) :salt 1) 0 4 c0))))
-    (false (equal (mapcar #'event-value (query (some-cycles-by 1/2 (lambda (p) (!+! p 100)) (pure 1)) 0 32 c1))
-                  (mapcar #'event-value (query (some-cycles-by 1/2 (lambda (p) (!+! p 100)) (pure 1) :salt 1) 0 32 c0))))))
+    (false (equal (mapcar #'event-value (query (some-cycles-by 1/2 (lambda (p) (!+! p 100)) (per-cycle 1)) 0 32 c1))
+                  (mapcar #'event-value (query (some-cycles-by 1/2 (lambda (p) (!+! p 100)) (per-cycle 1) :salt 1) 0 32 c0))))))

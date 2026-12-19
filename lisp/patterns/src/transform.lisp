@@ -1,4 +1,4 @@
-;;;; Tidal's transformations: rev, every-n, iter, ply, linger, chunk, within,
+;;;; Tidal's transformations: rev, every-n, rotate-each, ratchet, linger, chunk, within,
 ;;;; swing-by, nudge and friends.
 ;;;;
 ;;;; Cycles are found only through the cycle API. A transformation that works
@@ -63,7 +63,7 @@ zero-width span gives one call, for the cycle containing START."
                           :detail (format nil "~A needs an integer, got ~S" what n)))
   n)
 
-(defun per-cycle (p q chooser)
+(defun choose-per-cycle (p q chooser)
   "A pattern that plays Q in the cycles where (CHOOSER n) is true, else P. A
 cycle piece is queried whole, so wholes keep their extent. A phrase P keeps
 its length."
@@ -211,7 +211,7 @@ over [S, E) inside [FROM, FROM + LEN)."
               (when (< split e)
                 (with-source-shift p (- shift-amt len) (max s split) e ctx emit)))))))
 
-(defun iter-by (n p direction what over)
+(defun rotate-each-by (n p direction what over)
   (check-count n what)
   (let* ((p (to-pattern p))
          (length (pattern-length p)))
@@ -275,28 +275,24 @@ over [S, E) inside [FROM, FROM + LEN)."
            ctx start end))
         nil (pattern-ordered p))))))
 
-(defun iter (n p &key over)
-  "Return P with cycle c (numbered from 0) starting (mod c N)/N of a cycle
-later in the pattern. N must be a positive integer, else PATTERN-ERROR is
-signalled. With OVER, a positive rational number of beats, each OVER-beat span
-j from 0 beats shifts by (mod j N)/N of OVER instead. On a phrase of length L
-without OVER, the phrase plays once per step with wrapping rotation, yielding
-a phrase of length N * L; with OVER (a divisor of L), it splits the phrase in
-place and keeps length L.
+(defun rotate-each (n p &key over)
+  "Return P with cycle c (numbered from 0) starting (mod c |N|)/|N| of a cycle
+later in the pattern (earlier when N is negative). N must be a nonzero integer,
+else PATTERN-ERROR is signalled. With OVER, a positive rational number of beats,
+each OVER-beat span j from 0 beats shifts by (mod j |N|)/|N| of OVER instead.
+On a phrase of length L without OVER, the phrase plays once per step with
+wrapping rotation, yielding a phrase of length |N| * L; with OVER (a divisor of
+L), it splits the phrase in place and keeps length L.
 
 Examples:
-(mapcar #'event-value (query (iter 4 (seq 1 2 3 4)) 0 16))
-=> (1 2 3 4 2 3 4 1 3 4 1 2 4 1 2 3)"
-  (iter-by n p 1 "iter" over))
-
-(defun iter-back (n p &key over)
-  "Return P like ITER, but with cycle c (numbered from 0) starting (mod c N)/N
-earlier. N and OVER are as for ITER.
-
-Examples:
-(mapcar #'event-value (query (iter-back 4 (seq 1 2 3 4)) 0 16))
+(mapcar #'event-value (query (rotate-each 4 (seq 1 2 3 4)) 0 16))
+=> (1 2 3 4 2 3 4 1 3 4 1 2 4 1 2 3)
+(mapcar #'event-value (query (rotate-each -4 (seq 1 2 3 4)) 0 16))
 => (1 2 3 4 4 1 2 3 3 4 1 2 2 3 4 1)"
-  (iter-by n p -1 "iter-back" over))
+  (unless (and (integerp n) (not (zerop n)))
+    (error 'pattern-error :value n
+                          :detail (format nil "rotate-each needs a nonzero integer, got ~S" n)))
+  (rotate-each-by (abs n) p (if (minusp n) -1 1) "rotate-each" over))
 
 ;;; Conditions on the cycle
 
@@ -315,8 +311,8 @@ Examples:
   (check-count n "every-n")
   (check-integer offset "every-n offset")
   (let ((p (to-pattern p)))
-    (per-cycle p (to-pattern (funcall fn (drop-length p)))
-               (lambda (c) (zerop (mod (- c offset) n))))))
+    (choose-per-cycle p (to-pattern (funcall fn (drop-length p)))
+                      (lambda (c) (zerop (mod (- c offset) n))))))
 
 (defun when-cycle (pred fn p)
   "Return P with FN applied to it in the cycles c (numbered from 0) where
@@ -328,7 +324,7 @@ Examples:
 (mapcar #'event-value (query (when-cycle #'oddp #'rev (seq 1 2)) 0 12))
 => (1 2 2 1 1 2)"
   (let ((p (to-pattern p)))
-    (per-cycle p (to-pattern (funcall fn (drop-length p))) pred)))
+    (choose-per-cycle p (to-pattern (funcall fn (drop-length p))) pred)))
 
 (defun whenmod (a b fn p)
   "Return P with FN applied to it in the cycles c (numbered from 0) where
@@ -343,8 +339,8 @@ Examples:
   (check-count a "whenmod")
   (check-integer b "whenmod")
   (let ((p (to-pattern p)))
-    (per-cycle p (to-pattern (funcall fn (drop-length p)))
-               (lambda (c) (>= (mod c a) b)))))
+    (choose-per-cycle p (to-pattern (funcall fn (drop-length p)))
+                      (lambda (c) (>= (mod c a) b)))))
 
 (defun palindrome (p &key over)
   "Return the phrase P followed by (rev P), the whole phrase backwards, as a
@@ -391,7 +387,7 @@ Examples:
            over start end))
         nil nil))
       (t
-       (per-cycle p (rev p) #'oddp)))))
+       (choose-per-cycle p (rev p) #'oddp)))))
 
 ;;; Layering
 
@@ -415,7 +411,7 @@ its length, the copy cut at its end, unless AMOUNT is a pattern: then the
 result is endless.
 
 Examples:
-(query (off 1/2 #'identity (pure :a)) 0 4)
+(query (off 1/2 #'identity (per-cycle :a)) 0 4)
 => (#<EVENT :A whole [-7/2, 1/2) part [0, 1/2)> #<EVENT :A whole [0, 4) part [0, 4)> #<EVENT :A whole [1/2, 9/2) part [1/2, 4)>)
 (mapcar #'event-value
         (query (off 1 (lambda (p) (!+! p 10)) (seq 1 2)) 0 4))
@@ -425,27 +421,27 @@ Examples:
 
 ;;; Subdividing
 
-(defun ply (n p)
+(defun ratchet (n p)
   "Return P with each event repeated N times within its whole, as N equal
 events. N is a positive integer or a pattern of them, applied with an inner
-BIND; any other N signals PATTERN-ERROR. A continuous event is left as it
+PFLATMAP; any other N signals PATTERN-ERROR. A continuous event is left as it
 is. P is made a pattern by TO-PATTERN. A phrase keeps its length, unless N is
 a pattern: then the result is endless.
 
 Examples:
-(query (ply 2 (seq 1 2)) 0 4)
+(query (ratchet 2 (seq 1 2)) 0 4)
 => (#<EVENT 1 whole [0, 1) part [0, 1)> #<EVENT 1 whole [1, 2) part [1, 2)> #<EVENT 2 whole [2, 3) part [2, 3)> #<EVENT 2 whole [3, 4) part [3, 4)>)
-(mapcar #'event-value (query (ply (seq 1 2) (seq :a :b)) 0 4))
+(mapcar #'event-value (query (ratchet (seq 1 2) (seq :a :b)) 0 4))
 => (:A :B :B)
-(query (ply 2 saw) 0 4)
+(query (ratchet 2 saw) 0 4)
 => (#<EVENT 0.5d0 continuous part [0, 4)>)"
   (if (pattern-p n)
       (let ((p (to-pattern p)))
-        (bind n (lambda (k) (ply k p)) :mode :inner))
-      (ply-by n p)))
+        (pflatmap n (lambda (k) (ratchet k p)) :mode :inner))
+      (ratchet-by n p)))
 
-(defun ply-by (n p)
-  (check-count n "ply")
+(defun ratchet-by (n p)
+  (check-count n "ratchet")
   (let ((p (to-pattern p)))
     (if (= n 1)
         p

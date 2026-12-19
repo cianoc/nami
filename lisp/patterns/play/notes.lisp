@@ -348,7 +348,7 @@ Examples:
                (make-transport))
   => ((EVENT-NOTES-DOC-TONE (:FREQ 440.0d0) 0 1/2))"
   (let ((pitch-env (or pitch-env *empty-pitch-env*)))
-    (loop for e in (query (expand-tuples (pure (event-value event))) 0 1)
+    (loop for e in (query (expand-tuples (per-cycle (event-value event))) 0 1)
           append (value-notes event (event-value e) transport pitch-env))))
 
 (defmacro define-test-synth (name params)

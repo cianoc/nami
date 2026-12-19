@@ -9,8 +9,7 @@
 (define-test seq-thirds
   :parent nami-patterns/tests
   (is evs= '((0 1/3 0 1/3 :a) (1/3 2/3 1/3 2/3 :b) (2/3 1 2/3 1 :c))
-      (evs (seq :a :b :c) 0 1))
-  (is evs= (evs (seq :a :b :c) 0 1) (evs (fastcat :a :b :c) 0 1)))
+      (evs (seq :a :b :c) 0 1)))
 
 (define-test seq-at-cycle-7/2
   :parent nami-patterns/tests
@@ -58,7 +57,7 @@
   :parent nami-patterns/tests
   (is evs= '((0 1/2 0 1/2 :a) (1/2 1 1/2 1 :b) (1 3/2 1 3/2 :a))
       (evs (phrase (seq :a :b) 3/2) -1 3))
-  (is evs= '((0 1 1/2 1 :a)) (evs (phrase (pure :a) 1) 1/2 5 :cycle 2))
+  (is evs= '((0 1 1/2 1 :a)) (evs (phrase (per-cycle :a) 1) 1/2 5 :cycle 2))
   (is eql 3/2 (phrase-length (phrase (seq :a :b) 3/2)))
   (true (pattern-p (phrase :a 1)))
   (fail (phrase :a 0) 'bad-span)
@@ -83,10 +82,10 @@
 
 (define-test phrase-functions-reject-non-phrases
   :parent nami-patterns/tests
-  (fail (then (phrase :a 1) (pure :b)) 'pattern-error)
+  (fail (then (phrase :a 1) (per-cycle :b)) 'pattern-error)
   (fail (par :a (phrase :b 1)) 'pattern-error)
-  (fail (fit 2 (pure :a)) 'pattern-error)
-  (fail (loop-phrase (pure :a)) 'pattern-error)
+  (fail (fit 2 (per-cycle :a)) 'pattern-error)
+  (fail (loop-phrase (per-cycle :a)) 'pattern-error)
   (fail (phrase-length 3) 'pattern-error)
   (fail (then) 'pattern-error))
 

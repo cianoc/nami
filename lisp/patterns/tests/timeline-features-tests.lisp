@@ -295,7 +295,7 @@
   (let ((tl (make-timeline)))
     (timeline-set tl :swing (bar 1) '(:amount 1/3 :every 2))
     (timeline-set tl :swing (bar 2) 1/3)
-    (let ((p (with-timeline tl (with-swing nil (shift 1 (slow 3 (pure :x)))))))
+    (let ((p (with-timeline tl (with-swing nil (shift 1 (slow 3 (per-cycle :x)))))))
       (dolist (span '((0 12) (3 4) (4 12) (6 7)))
         (let* ((es (query p (first span) (second span)))
                (frags (remove-if-not (lambda (e) (<= 4/3 (event-part-start e))) es)))

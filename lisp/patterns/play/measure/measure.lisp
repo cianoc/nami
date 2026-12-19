@@ -272,7 +272,7 @@ Examples (engine):
                                        :block-size (engine:server-block-size server))
                 (let* ((backend (make-instance 'counting-backend :server server))
                        (pattern (fast (* events-per-second (/ (* 4 60) +bpm+))
-                                      (pure (fields :instrument 'nami-measure-tone
+                                      (per-cycle (fields :instrument 'nami-measure-tone
                                                     :freq 440 :amp 1/10)))))
                   ;; Started here, with our counting backend, so that PLAY-PATTERN
                   ;; finds the scheduler running.
@@ -538,7 +538,7 @@ Examples:
 over eight onsets a cycle."
   (apply #'stack
          (loop for i below *parts*
-               for structure = (fast 8 (pure :x))
+               for structure = (fast 8 (per-cycle :x))
                for gen = (ecase (mod i 3)
                            (0 (walk structure :start 12 :max-step 2 :low 0 :high 24 :salt i))
                            (1 (markov structure '((0 1 2) (1 0 2 3) (2 0 1) (3 1)) :salt i))
@@ -664,7 +664,7 @@ clock (MANUAL-NOW) and a lead of 0: no engine and no audio device."))
   "A stepped generator, WALK, over EVENTS-PER-SECOND onsets a second at
 +BPM+, as GC-PAUSE-RUN builds its density."
   (pmap (lambda (v) (fields :instrument 'nami-measure-tone :freq (+ 200 (* 10 v))))
-        (walk (fast (* events-per-second (/ (* 4 60) +bpm+)) (pure :x))
+        (walk (fast (* events-per-second (/ (* 4 60) +bpm+)) (per-cycle :x))
               :start 12 :max-step 2 :low 0 :high 24)))
 
 (defun one-stall-run (events-per-second gap lookahead quiet)

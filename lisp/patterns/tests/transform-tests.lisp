@@ -39,11 +39,11 @@
   (is equal '(:a :b :a :b :b :a :b :a)
       (tvals (whenmod 4 2 #'rev (seq :a :b)) 0 4)))
 
-(define-test iter
+(define-test rotate-each
   :parent nami-patterns/tests
-  (is equal '(:a :b :c :d) (tvals (iter 4 (abcd)) 0 1))
-  (is equal '(:b :c :d :a) (tvals (iter 4 (abcd)) 1 2))
-  (is equal '(:d :a :b :c) (tvals (iter-back 4 (abcd)) 1 2)))
+  (is equal '(:a :b :c :d) (tvals (rotate-each 4 (abcd)) 0 1))
+  (is equal '(:b :c :d :a) (tvals (rotate-each 4 (abcd)) 1 2))
+  (is equal '(:d :a :b :c) (tvals (rotate-each -4 (abcd)) 1 2)))
 
 (define-test palindrome
   :parent nami-patterns/tests
@@ -58,11 +58,11 @@
   :parent nami-patterns/tests
   (is equal '(:a :z) (tvals (superimpose #'to-z :a) 0 1)))
 
-(define-test ply
+(define-test ratchet
   :parent nami-patterns/tests
   (is equal '((0 1/4 0 1/4 :a) (1/4 1/2 1/4 1/2 :a)
               (1/2 3/4 1/2 3/4 :b) (3/4 1 3/4 1 :b))
-      (evs (ply 2 (seq :a :b)) 0 1)))
+      (evs (ratchet 2 (seq :a :b)) 0 1)))
 
 (define-test linger
   :parent nami-patterns/tests
@@ -142,10 +142,10 @@
   ;; Phrase keeps length for scalar amount
   (is eql 4 (phrase-length (swing-by 1/3 4 (phrase (fast 8 :x) 4))))
   ;; Invalid amount / n
-  (fail (query (swing-by -1/3 4 (pure :x)) 0 4) 'bad-span)
-  (fail (query (swing-by 1 4 (pure :x)) 0 4) 'bad-span)
-  (fail (query (swing-by 0.5 4 (pure :x)) 0 4) 'time-not-rational)
-  (fail (swing-by 1/3 0 (pure :x)) 'pattern-error))
+  (fail (query (swing-by -1/3 4 (per-cycle :x)) 0 4) 'bad-span)
+  (fail (query (swing-by 1 4 (per-cycle :x)) 0 4) 'bad-span)
+  (fail (query (swing-by 0.5 4 (per-cycle :x)) 0 4) 'time-not-rational)
+  (fail (swing-by 1/3 0 (per-cycle :x)) 'pattern-error))
 
 (define-test nudge
   :parent nami-patterns/tests
@@ -156,7 +156,7 @@
 
 (define-test transforms-at-cycle-7/2
   :parent nami-patterns/tests
-  (let ((es (evs (iter 4 (abcd)) 7/2 7 :cycle 7/2)))
+  (let ((es (evs (rotate-each 4 (abcd)) 7/2 7 :cycle 7/2)))
     (is equal '(7/2 35/8 21/4 49/8) (mapcar #'first es))
     (is equal '(:b :c :d :a) (mapcar #'fifth es)))
   (is equal '(0 7/4 0 7/4 :b)
@@ -169,8 +169,8 @@
 (define-test zero-width-span-passes-through
   :parent nami-patterns/tests
   (let ((ctx (make-context :cycle 1)))
-    (dolist (p (list (rev saw) (iter 4 saw) (iter-back 4 saw) (linger 1/4 saw)
-                     (linger -1/4 saw) (ply 2 saw) (every-n 2 #'rev saw)
+    (dolist (p (list (rev saw) (rotate-each 4 saw) (rotate-each -4 saw) (linger 1/4 saw)
+                     (linger -1/4 saw) (ratchet 2 saw) (every-n 2 #'rev saw)
                      (palindrome saw) (within 0 1/2 #'rev saw)
                      (chunk 2 #'rev saw) (superimpose #'rev saw)))
       (let ((vals '()))
@@ -192,9 +192,9 @@
   :parent nami-patterns/tests
   (dolist (cycle '(1 7/2))
     (dolist (p (list (rev (seq :a :b :c))
-                     (iter 4 (abcd))
-                     (ply 3 (seq :a :b))
-                     (ply (seq 2 3) (seq :a :b))
+                     (rotate-each 4 (abcd))
+                     (ratchet 3 (seq :a :b))
+                     (ratchet (seq 2 3) (seq :a :b))
                      (linger 1/4 (abcd))
                      (chunk 4 #'to-z (abcd))
                      (swing-by 1/3 4 (fast 8 :x))))
@@ -202,15 +202,15 @@
         (true (split-consistent-p p a b (+ a (* 2/5 cycle)) :cycle cycle))
         (true (split-consistent-p p a b (+ a (* 1/2 cycle)) :cycle cycle))))))
 
-(define-test ply-takes-a-pattern
+(define-test ratchet-takes-a-pattern
   :parent nami-patterns/tests
-  ;; ply 2 in the first half of the cycle, ply 3 in the second
+  ;; ratchet 2 in the first half of the cycle, ratchet 3 in the second
   (is equal '((0 1/4 0 1/4 :a) (1/4 1/2 1/4 1/2 :a)
               (1/2 2/3 1/2 2/3 :b) (2/3 5/6 2/3 5/6 :b) (5/6 1 5/6 1 :b)
               (1 5/4 1 5/4 :a) (5/4 3/2 5/4 3/2 :a)
               (3/2 5/3 3/2 5/3 :b) (5/3 11/6 5/3 11/6 :b) (11/6 2 11/6 2 :b))
-      (evs (ply (seq 2 3) (seq :a :b)) 0 2 :cycle 1))
-  (fail (query (ply (seq 2 -1) :a) 0 1 (make-context :cycle 1)) 'pattern-error))
+      (evs (ratchet (seq 2 3) (seq :a :b)) 0 2 :cycle 1))
+  (fail (query (ratchet (seq 2 -1) :a) 0 1 (make-context :cycle 1)) 'pattern-error))
 
 (defun swing-note-starts (cycle end)
   "Whole starts of the events of the swung pattern over [0, END)."
@@ -291,19 +291,19 @@
   (fail (linger 1/2 (phrase (seq 1 2) 4) :over 3) 'pattern-error)
   (fail (linger 1/2 (seq 1 2) :over 0) 'bad-span)
   (fail (linger 1/2 (seq 1 2) :over 1.5) 'time-not-rational)
-  ;; iter / iter-back :over on endless and phrase
+  ;; rotate-each (positive/negative) :over on endless and phrase
   (is equal '(1 2 4 1)
-      (tvals (iter 2 (seq 1 2 3 4) :over 2) 0 4 :cycle 4))
+      (tvals (rotate-each 2 (seq 1 2 3 4) :over 2) 0 4 :cycle 4))
   (is equal '(1 2 2 3)
-      (tvals (iter-back 2 (seq 1 2 3 4) :over 2) 0 4 :cycle 4))
-  (let ((ip (iter 2 (phrase (seq 1 2 3 4) 4) :over 2)))
+      (tvals (rotate-each -2 (seq 1 2 3 4) :over 2) 0 4 :cycle 4))
+  (let ((ip (rotate-each 2 (phrase (seq 1 2 3 4) 4) :over 2)))
     (is eql 4 (phrase-length ip))
     (is equal '(1 2 4 3) (tvals ip 0 4 :cycle 4)))
-  (let ((ibp (iter-back 2 (phrase (seq 1 2 3 4) 4) :over 2)))
+  (let ((ibp (rotate-each -2 (phrase (seq 1 2 3 4) 4) :over 2)))
     (is eql 4 (phrase-length ibp))
     (is equal '(1 2 4 3) (tvals ibp 0 4 :cycle 4)))
-  (fail (iter 2 (phrase (seq 1 2) 4) :over 3) 'pattern-error)
-  (fail (iter-back 2 (phrase (seq 1 2) 4) :over 3) 'pattern-error)
+  (fail (rotate-each 2 (phrase (seq 1 2) 4) :over 3) 'pattern-error)
+  (fail (rotate-each -2 (phrase (seq 1 2) 4) :over 3) 'pattern-error)
   ;; chunk :over on endless and phrase
   (is equal '(11 2 3 14)
       (tvals (chunk 2 (lambda (q) (!+! q 10)) (seq 1 2 3 4) :over 2) 0 4 :cycle 4))
@@ -320,13 +320,13 @@
   (fail (palindrome (phrase (seq 1 2) 4) :over 3) 'pattern-error)
   ;; :over with n=3 queried over 0..16 exercises (mod j n) wrap and phrase direction
   (is equal '(1 2 3 2 3 1 3 1 2 1 2 3)
-      (tvals (iter 3 (seq 1 2 3) :over 4) 0 16 :cycle 4))
+      (tvals (rotate-each 3 (seq 1 2 3) :over 4) 0 16 :cycle 4))
   (is equal '(1 2 3 3 1 2 2 3 1 1 2 3)
-      (tvals (iter-back 3 (seq 1 2 3) :over 4) 0 16 :cycle 4))
-  (let ((ip3 (iter 3 (phrase (seq 1 2 3) 12) :over 4)))
+      (tvals (rotate-each -3 (seq 1 2 3) :over 4) 0 16 :cycle 4))
+  (let ((ip3 (rotate-each 3 (phrase (seq 1 2 3) 12) :over 4)))
     (is eql 12 (phrase-length ip3))
     (is equal '(1 2 3 2 3 1 3 1 2) (tvals ip3 0 16 :cycle 4)))
-  (let ((ibp3 (iter-back 3 (phrase (seq 1 2 3) 12) :over 4)))
+  (let ((ibp3 (rotate-each -3 (phrase (seq 1 2 3) 12) :over 4)))
     (is eql 12 (phrase-length ibp3))
     (is equal '(1 2 3 3 1 2 2 3 1) (tvals ibp3 0 16 :cycle 4)))
   (let ((cp3 (chunk 3 (lambda (q) (!+! q 10)) (phrase (seq 1 2 3) 12) :over 4)))
@@ -336,15 +336,15 @@
   (let ((ctx (make-context :cycle 4)))
     (dolist (p (list (rev (seq 1 2 3 4) :over 2)
                      (linger 1/2 (seq 1 2 3 4) :over 2)
-                     (iter 2 (seq 1 2 3 4) :over 2)
-                     (iter-back 2 (seq 1 2 3 4) :over 2)
+                     (rotate-each 2 (seq 1 2 3 4) :over 2)
+                     (rotate-each -2 (seq 1 2 3 4) :over 2)
                      (chunk 2 (lambda (q) (!+! q 10)) (seq 1 2 3 4) :over 2)
                      (palindrome (seq 1 2 3 4) :over 2)))
       (true (split-consistent-p p 0 4 3/2 :cycle 4)))
     (dolist (p (list (rev saw :over 2)
                      (linger 1/2 saw :over 2)
-                     (iter 2 saw :over 2)
-                     (iter-back 2 saw :over 2)
+                     (rotate-each 2 saw :over 2)
+                     (rotate-each -2 saw :over 2)
                      (chunk 2 #'rev saw :over 2)
                      (palindrome saw :over 2)))
       (let ((vals '()))
@@ -428,7 +428,7 @@
 (define-test swing-by-note-held-across-gap
   :parent nami-patterns/tests
   ;; Note starting in swung subdivision 0 [0, 2) and held across gap [2, 4) into [4, 6)
-  (let* ((p (swing-by (seq 1/3 silence) 2 (shift 1 (pure :x))))
+  (let* ((p (swing-by (seq 1/3 silence) 2 (shift 1 (per-cycle :x))))
          (ctx (make-context :cycle 4))
          (es (query p 0 8 ctx)))
     (true (>= (length es) 2))
@@ -442,7 +442,7 @@
         (is eql 16/3 (event-whole-end e))
         (true (<= (event-whole-start e) (event-part-start e) (event-part-end e) (event-whole-end e)))))
     ;; Note whose end falls inside the gap: [1, 3) -> whole [4/3, 3)
-    (let* ((p2 (swing-by (seq 1/3 silence) 2 (shift 1 (fast 2 (pure :x)))))
+    (let* ((p2 (swing-by (seq 1/3 silence) 2 (shift 1 (fast 2 (per-cycle :x)))))
            (es2 (query p2 0 4 ctx))
            (frags (remove-if-not (lambda (e) (and (<= 4/3 (event-part-start e))
                                                   (< (event-part-start e) 3)))
@@ -472,7 +472,7 @@
       (is eql 4/3 (event-whole-start (second es)))
       (is eql 10/3 (event-whole-start (fourth es))))
     ;; Held note across subdivisions has one whole [4/3, 16/3) and no duplicates
-    (let* ((p2 (swing-by (stack 1/3 1/5) 2 (shift 1 (pure :x))))
+    (let* ((p2 (swing-by (stack 1/3 1/5) 2 (shift 1 (per-cycle :x))))
            (es2 (query p2 0 8 ctx))
            (frags (remove-if-not (lambda (e) (and (<= 4/3 (event-part-start e))
                                                   (< (event-part-start e) 16/3)))
@@ -537,9 +537,9 @@
                   (make-context :timeline tl) 0 7 '(1 2 26/9 4 9/2 97/18 6)))
     ;; 4. Gaps in swing amount
     (check-case :swing-gaps
-                (swing-by (seq 1/3 silence) 2 (shift 1 (pure :x)))
+                (swing-by (seq 1/3 silence) 2 (shift 1 (per-cycle :x)))
                 (make-context :cycle 4) 0 8 '(1 4/3 2 3 4 16/3) '(1 2 3))
     ;; 5. Stacked (simultaneous) swing amounts
     (check-case :stacked-amounts
-                (swing-by (stack 1/3 1/5) 2 (shift 1 (pure :x)))
+                (swing-by (stack 1/3 1/5) 2 (shift 1 (per-cycle :x)))
                 (make-context :cycle 4) 0 8 '(1 4/3 2 3 4 16/3) '(1 2 3))))

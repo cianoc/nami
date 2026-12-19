@@ -139,8 +139,37 @@ note's end (half a beat after its onset) to the next onset."
       (is eq :refused (refused :beats -1))
       (is eq :refused (refused :beats 4 :tail -1))
       (is eq :refused (refused :beats 4 :bpm 0))
-      (is eq :refused (refused :beats 4 :bpm -120)))
+      (is eq :refused (refused :beats 4 :bpm -120))
+      (is eq :refused (refused :beats 4 :timeline (nami-patterns:make-timeline) :bpm 120))
+      (is eq :refused (refused :beats 4 :timeline :not-a-timeline)))
     (false (probe-file path))))
+
+(define-test render-pattern-timeline-ramp-and-swing-wav
+  :parent nami-play/engine-tests
+  (nami-play::build-test-sine)
+  (let ((tl (nami-patterns:make-timeline :tempo 60)))
+    (nami-patterns:timeline-set tl :tempo 0 60 :kind :ramp :curve :linear)
+    (nami-patterns:timeline-set tl :tempo 4 120)
+    (with-temp-wav (path)
+      (let* ((rate 48000)
+             (tail 1/2)
+             (expected-dur (+ (nami-patterns:beats->seconds tl 4) tail))
+             (pat (nami-patterns:fast 8 (note :legato 1/4))))
+        (is equal path (nami-play:render-pattern pat path :beats 4 :timeline tl
+                                                          :swing 1/3 :tail tail
+                                                          :sample-rate rate))
+        (let* ((wav (read-wav path))
+               (samples (first (wav-data wav)))
+               (found (onset-frames samples)))
+          (is = rate (wav-sample-rate wav))
+          (is = (frame-of expected-dur rate) (wav-frames wav))
+          ;; 8 swung notes in 4 beats, non-empty audio, onsets match swung + ramped seconds.
+          (is = 8 (length found))
+          (let ((expected-beats '(0 2/3 1 5/3 2 8/3 3 11/3)))
+            (loop for b in expected-beats
+                  for frame in found
+                  do (true (<= (abs (- frame (frame-of (nami-patterns:beats->seconds tl b) rate)))
+                               64)))))))))
 
 (define-test render-pattern-seed-and-salt
   :parent nami-play/engine-tests

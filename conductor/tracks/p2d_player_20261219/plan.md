@@ -16,12 +16,12 @@ Approved by Cian on 2026-12-19. **Full tier**: fresh agent per task, per-task re
 
 ## Phase 2: Offline & Live Player Integration
 
-- [ ] Task 3: Replace `:pitch-env` with timelines in `event-notes` and offline `render-pattern` (`nami-play`)
-  - [ ] Write failing tests: `event-notes` (pitch-env & timeline snapshot), offline `render-pattern` with `:timeline` (meter changes, tempo maps & ramps, loops, pitch resolution at onset/pass), `:swing`, `:part`, `:timeline` + explicit `:bpm` → `play-error`, cues never running offline, `:pitch-env` removal.
-  - [ ] Implement loop-aware timeline transport and update `notes.lisp`, `players.lisp`, `render.lisp`, `api.lisp`, `pitch-tests.lisp`.
-  - [ ] Verify `lisp/patterns/test.sh` and `lisp/patterns/test.sh engine`.
-  - [ ] Per-task review.
-  - [ ] Audio check (wait for Cian): give Cian a `render-pattern` command (swing + tempo ramp) and what to listen for; wait for result before Task 4a.
+- [~] Task 3: Replace `:pitch-env` with timelines in `event-notes` and offline `render-pattern` (`nami-play`)
+  - [x] Write failing tests: `event-notes` (pitch-env & timeline snapshot), offline `render-pattern` with `:timeline` (meter changes, tempo maps & ramps, loops, pitch resolution at onset/pass), `:swing`, `:part`, `:timeline` + explicit `:bpm` → `play-error`, cues never running offline, `:pitch-env` removal.
+  - [x] Implement loop-aware timeline transport and update `notes.lisp`, `players.lisp`, `render.lisp`, `api.lisp`, `pitch-tests.lisp`.
+  - [x] Verify `lisp/patterns/test.sh` and `lisp/patterns/test.sh engine`.
+  - [x] Per-task review.
+  - [~] Audio check (wait for Cian): give Cian a `render-pattern` command (swing + tempo ramp) and what to listen for; wait for result before Task 4a.
 
 - [ ] Task 4a: Live scheduler multi-timeline clock, `:quant`, tempo ramps/live edits, and live loops (`nami-play`)
   - [ ] Write failing recording-backend tests: multiple independent & derived timelines, `:quant` (`:bar` across meter changes, `(beats n)`, `nil`), live tempo ramps, live `:tempo` and `:loop` edits landing inside an already-scheduled window (no jumps, duplicate notes, or dropped bars), live loops (per-pass & `:repeat-each-pass`), stalls across timelines.

@@ -128,3 +128,66 @@ Examples:
   => 8"
   (check-time beats)
   (* +cycle+ (ceiling beats +cycle+)))
+
+;;; Loop-aware timeline transport: maps monotonic elapsed beats to engine
+;;; seconds on an immutable TIMELINE-SNAPSHOT, repeating loop tempo segments
+;;; across passes and offsetting by ORIGIN seconds.
+
+(defstruct (timeline-transport (:constructor %make-timeline-transport
+                                   (snapshot origin loop-start loop-end loop-len
+                                             loop-start-sec loop-dur))
+                               (:copier nil))
+  (snapshot nil :read-only t)
+  (origin 0 :read-only t)
+  (loop-start nil :read-only t)
+  (loop-end nil :read-only t)
+  (loop-len nil :read-only t)
+  (loop-start-sec nil :read-only t)
+  (loop-dur nil :read-only t))
+
+(defun make-timeline-transport (tl &key (origin 0))
+  "Makes a loop-aware transport backed by an immutable snapshot of TL, with 0
+elapsed beats at ORIGIN seconds (a real; exact rational by default)."
+  (unless (realp origin)
+    (check-time origin))
+  (let* ((snap (timeline-snapshot tl))
+         (lp (timeline-loop snap)))
+    (if lp
+        (let* ((ls (car lp))
+               (le (cdr lp))
+               (s-ls (beats->seconds snap ls))
+               (s-le (beats->seconds snap le)))
+          (%make-timeline-transport snap origin ls le (- le ls) s-ls (- s-le s-ls)))
+        (%make-timeline-transport snap origin nil nil nil nil nil))))
+
+(defmethod beats->seconds ((transport timeline-transport) beats)
+  (check-time beats)
+  (let ((snap (timeline-transport-snapshot transport))
+        (origin (timeline-transport-origin transport))
+        (ls (timeline-transport-loop-start transport)))
+    (if (and ls (>= beats ls))
+        (multiple-value-bind (pass rem)
+            (floor (- beats ls) (timeline-transport-loop-len transport))
+          (+ origin
+             (timeline-transport-loop-start-sec transport)
+             (* pass (timeline-transport-loop-dur transport))
+             (- (beats->seconds snap (+ ls rem))
+                (timeline-transport-loop-start-sec transport))))
+        (+ origin (beats->seconds snap beats)))))
+
+(defmethod seconds->beats ((transport timeline-transport) seconds)
+  (unless (realp seconds)
+    (check-time seconds))
+  (let ((snap (timeline-transport-snapshot transport))
+        (s (- seconds (timeline-transport-origin transport)))
+        (ls (timeline-transport-loop-start transport)))
+    (if (and ls (>= s (timeline-transport-loop-start-sec transport)))
+        (let ((s-ls (timeline-transport-loop-start-sec transport))
+              (loop-dur (timeline-transport-loop-dur transport))
+              (loop-len (timeline-transport-loop-len transport)))
+          (multiple-value-bind (pass rem-s)
+              (floor (- s s-ls) loop-dur)
+            (+ ls
+               (* pass loop-len)
+               (- (seconds->beats snap (+ s-ls rem-s)) ls))))
+        (seconds->beats snap s))))

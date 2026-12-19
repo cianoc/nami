@@ -48,10 +48,10 @@ that have already gone by. Never signals."
   "True when PATTERN is a phrase: a pattern whose meta holds a :LENGTH."
   (and (pattern-p pattern) (getf (pattern-meta pattern) :length) t))
 
-(defun check-pitch-env (pitch-env)
-  (unless (or (null pitch-env) (nami-scales:pitch-env-p pitch-env))
-    (error 'play-error :value pitch-env
-                       :detail ":pitch-env must be a pitch environment (NAMI-SCALES:MAKE-PITCH-ENV) or nil")))
+(defun check-timeline (timeline)
+  (unless (or (null timeline) (timeline-p timeline) (timeline-snapshot-p timeline))
+    (error 'play-error :value timeline
+                       :detail ":timeline must be a TIMELINE, TIMELINE-SNAPSHOT, or NIL")))
 
 (defvar *session-seed* 0
   "Fallback session random seed when no engine server is booted or the engine
@@ -106,7 +106,7 @@ Examples:
     (format t "~&session seed: ~D~%" n)
     n))
 
-(defun play-on (scheduler name pattern &key (seed (session-seed)) (salt 0) (from-start :default) launch pitch-env)
+(defun play-on (scheduler name pattern &key (seed (session-seed)) (salt 0) (from-start :default) launch timeline)
   "PLAY-PATTERN's work on SCHEDULER, and the only way a player is added or
 replaced live (the tests drive it on a manual scheduler). The trial runs
 outside the scheduler's lock, so a slow trial never stalls the loop and a
@@ -122,11 +122,11 @@ trial succeeded and no scheduler became active during the trial (a pattern
 function may itself call PLAY-PATTERN, which starts one): then the player goes
 to that scheduler instead, and SCHEDULER, never launched, is dropped with no
 hook installed and no thread. Returns PLAY-PATTERN's values."
-  (check-pitch-env pitch-env)
+  (check-timeline timeline)
   (let* ((from-start (if (eq from-start :default)
                          (phrase-pattern-p pattern)
                          from-start))
-         (context (make-context :seed seed :salt salt))
+         (context (make-context :seed seed :salt salt :timeline timeline))
          (log (scheduler-log scheduler)))
     (flet ((placed (beat)
              ;; SHIFT queries PATTERN at beat - BEAT, so its own cycles,
@@ -152,12 +152,12 @@ hook installed and no thread. Returns PLAY-PATTERN's values."
         (let ((swap (with-scheduler-lock (scheduler)
                       (let ((swap (max start (next-boundary (scheduler-horizon scheduler)))))
                         (publish-player (scheduler-players scheduler) name (placed swap)
-                                        swap context pitch-env)))))
+                                        swap context)))))
           (when launch
             (launch-scheduler scheduler))
           (values :scheduled swap))))))
 
-(defun play-pattern (name pattern &key (seed (session-seed)) (salt 0) (from-start :default) pitch-env)
+(defun play-pattern (name pattern &key (seed (session-seed)) (salt 0) (from-start :default) timeline)
   "Plays PATTERN as player NAME, from the first cycle boundary (a multiple of
 +CYCLE+ beats) not yet sent; a player already named NAME is replaced there,
 so no onset is played by both versions. SEED is the integer seed of the
@@ -194,12 +194,12 @@ the scheduler trying the build again. A later PLAY-PATTERN whose trial uses
 the instrument builds it again, so after fixing a synthdef, play the pattern
 again.
 
-PITCH-ENV (a NAMI-SCALES:PITCH-ENV, or nil for an empty one) is what the
-player's symbolic pitches resolve against: each field whose value is a pitch
-(:A4, (NAMI-SCALES:DEGREE 2), ...) is sent as its frequency in Hz. A pitch
-that cannot resolve (a degree with no mode, say) is an error in that event:
-logged, and that note dropped. Any other value signals PLAY-ERROR. Until
-timelines exist this is how a player gets its scale, mode and harmony.
+TIMELINE (a TIMELINE, TIMELINE-SNAPSHOT, or NIL) provides the player's meter,
+scale, mode, harmony, and transposition lanes: each field whose value is a
+symbolic pitch (:A4, (NAMI-SCALES:DEGREE 2), ...) is resolved to Hz at the
+event's onset via PITCH-ENV-AT. A pitch that cannot resolve (a degree with no
+mode, say) is an error in that event: logged, and that note dropped. Any other
+value signals PLAY-ERROR.
 
 FROM-START T places PATTERN's 0 beats at the swap, so it plays from its
 beginning whenever it is played, and its cycle and pass numbers (and so its
@@ -271,7 +271,7 @@ Examples:
     ;; thread starts, so the first player starts at 0 beats.
     (let ((running (active-scheduler)))
       (cond (running
-             (play-on running name pattern :seed seed :salt salt :from-start from-start :pitch-env pitch-env))
+             (play-on running name pattern :seed seed :salt salt :from-start from-start :timeline timeline))
             (*in-scheduler-thread*
              ;; A pattern function in a scheduler thread that is stopping:
              ;; starting a scheduler here would outlive the shutdown.
@@ -283,7 +283,7 @@ Examples:
                          (list name 'play-error :in-scheduler-thread) c name)
                (values :kept nil c)))
             (t
-             (play-on (engine-scheduler) name pattern :seed seed :salt salt :from-start from-start :pitch-env pitch-env
+             (play-on (engine-scheduler) name pattern :seed seed :salt salt :from-start from-start :timeline timeline
                       :launch t))))))
 
 (defun stop-pattern (name)

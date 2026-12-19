@@ -241,34 +241,55 @@ resolve in 12-EDO at A = 440 Hz; degrees and chord tones cannot resolve.")
   "The reason text of a pitch that cannot resolve, from the kind of
 CONDITION only: what was missing, never the pitch, the spelling or the
 detail text (see LOG-ERROR for the rule)."
-  (case (and (typep condition 'nami-scales:pitch-error)
-             (nami-scales:pitch-error-missing condition))
-    (:mode "the pitch cannot be resolved: it needs a mode")
-    (:harmony "the pitch cannot be resolved: it needs a harmony")
-    (:octave "the pitch cannot be resolved: the chord root needs an octave")
-    (:function "the pitch cannot be resolved: the harmony has no such chord tone")
-    (:spelling "the pitch cannot be resolved: the scale cannot spell it")
+  (cond
+    ((typep condition 'nami-scales:pitch-error)
+     (case (nami-scales:pitch-error-missing condition)
+       (:mode "the pitch cannot be resolved: it needs a mode")
+       (:harmony "the pitch cannot be resolved: it needs a harmony")
+       (:octave "the pitch cannot be resolved: the chord root needs an octave")
+       (:function "the pitch cannot be resolved: the harmony has no such chord tone")
+       (:spelling "the pitch cannot be resolved: the scale cannot spell it")
+       (t "the pitch cannot be resolved")))
+    ((typep condition 'timeline-error)
+     (case (timeline-error-lane condition)
+       (:mode "the pitch cannot be resolved: it needs a mode")
+       (:harmony "the pitch cannot be resolved: it needs a harmony")
+       (:scale "the pitch cannot be resolved: it needs a scale")
+       (:transpose "the pitch cannot be resolved: timeline :transpose error")
+       (t "the pitch cannot be resolved: timeline error")))
     (t "the pitch cannot be resolved")))
 
-(defun resolve-field-pitch (event key pitch pitch-env)
-  "PITCH, the value of field KEY of EVENT, resolved to Hz in PITCH-ENV. A pitch
-that cannot resolve signals BAD-EVENT, with a USE-VALUE restart that supplies
-the field's value instead; the pitch is its offending value."
-  (restart-case
-      (handler-case (nami-scales:resolve-pitch pitch pitch-env)
-        (nami-scales:scale-error (c)
-          (signal-bad-event event (unresolved-reason c) key pitch)))
-    (use-value (value)
-      :report "Use a value for this field."
-      :interactive (lambda () (format *query-io* "Value: ") (list (read *query-io*)))
-      value)))
+(defun resolve-field-pitch (event key pitch pitch-source &optional (pass 0) cached-env)
+  "PITCH, the value of field KEY of EVENT, resolved to Hz in PITCH-SOURCE
+(a NAMI-SCALES:PITCH-ENV, TIMELINE, TIMELINE-SNAPSHOT, or NIL). A pitch that
+cannot resolve signals BAD-EVENT, with a USE-VALUE restart that supplies the
+field's value instead; the pitch is its offending value. Returns
+(values resolved-value resolved-env)."
+  (let ((resolved-env cached-env))
+    (values
+     (restart-case
+         (handler-case
+             (let ((env (or resolved-env
+                            (cond
+                              ((null pitch-source) *empty-pitch-env*)
+                              ((nami-scales:pitch-env-p pitch-source) pitch-source)
+                              (t (pitch-env-at pitch-source (event-whole-start event) :pass pass))))))
+               (setf resolved-env env)
+               (nami-scales:resolve-pitch pitch env))
+           ((or nami-scales:scale-error timeline-error) (c)
+             (signal-bad-event event (unresolved-reason c) key pitch)))
+       (use-value (value)
+         :report "Use a value for this field."
+         :interactive (lambda () (format *query-io* "Value: ") (list (read *query-io*)))
+         value))
+     resolved-env)))
 
-(defun value-notes (event v transport pitch-env)
-  "The note for the fields map V of EVENT, as a list of zero or one notes."
+(defun value-notes (event v transport pitch-source pass beat-offset &optional cached-env)
+  "The note for the fields map V of EVENT, as (values notes-list cached-env)."
   (unless (fields-p v)
     (signal-bad-event event "the value must be a fields map" nil v))
   (when (field v :rest)
-    (return-from value-notes '()))
+    (return-from value-notes (values '() cached-env)))
   (let ((instrument (field v :instrument)))
     (unless instrument
       (signal-bad-event event "the event has no :instrument" :instrument))
@@ -277,14 +298,16 @@ the field's value instead; the pitch is its offending value."
     (let ((known (synthdef-param-names instrument event))
           (legato (time-field event v :legato 1))
           (nudge (time-field event v :nudge 0))
-          (args '()))
+          (args '())
+          (env cached-env))
       (unless (plusp legato)
         (signal-bad-event event ":legato must be positive" :legato legato))
       (dolist (key (fields-keys v))
         (unless (member key *reserved-fields*)
           (let ((x (field v key)))
             (when (nami-scales:pitch-p x)
-              (setf x (resolve-field-pitch event key x pitch-env)))
+              (multiple-value-setq (x env)
+                (resolve-field-pitch event key x pitch-source pass env)))
             (when (and (vectorp x) (not (stringp x)))
               (signal-bad-event
                event
@@ -303,20 +326,45 @@ the field's value instead; the pitch is its offending value."
                                             :known known)))
             (push key args)
             (push x args))))
-      (let* ((start (+ (event-whole-start event) nudge))
+      (let* ((start (+ beat-offset (event-whole-start event) nudge))
              (end (+ start (* (- (event-whole-end event) (event-whole-start event))
                               legato))))
-        (list (list instrument (nreverse args)
-                    (beats->seconds transport start)
-                    (beats->seconds transport end)))))))
+        (values (list (list instrument (nreverse args)
+                            (beats->seconds transport start)
+                            (beats->seconds transport end)))
+                env)))))
 
-(defun event-notes (event transport &optional pitch-env)
-  "Turns the onset EVENT into notes for the engine, a list of
+(defun %event-notes (event transport pitch-source pass beat-offset)
+  "Internal implementation of EVENT-NOTES with BEAT-OFFSET for loop passes."
+  (unless (and (integerp pass) (>= pass 0))
+    (error 'pattern-error :value pass :detail "pass must be an integer >= 0"))
+  (let ((source (cond
+                  ((null pitch-source) *empty-pitch-env*)
+                  ((nami-scales:pitch-env-p pitch-source) pitch-source)
+                  ((timeline-snapshot-p pitch-source) pitch-source)
+                  ((timeline-p pitch-source) (timeline-snapshot pitch-source))
+                  (t (error 'play-error :value pitch-source
+                                        :detail "pitch-env must be a NAMI-SCALES:PITCH-ENV, TIMELINE, TIMELINE-SNAPSHOT, or NIL"))))
+        (cached-env nil)
+        (out '()))
+    (dolist (e (query (expand-tuples (per-cycle (event-value event))) 0 1))
+      (multiple-value-bind (notes env)
+          (value-notes event (event-value e) transport source pass beat-offset cached-env)
+        (setf cached-env env)
+        (dolist (n notes)
+          (push n out))))
+    (nreverse out)))
+
+(locally (declare (sb-ext:muffle-conditions style-warning))
+  (defun event-notes (event transport &optional pitch-env &key (pass 0))
+    "Turns the onset EVENT into notes for the engine, a list of
 (instrument args onset end) with the times in seconds on TRANSPORT. A field
 whose value is a symbolic pitch (NAMI-SCALES:PITCH-P) is resolved to Hz in
-PITCH-ENV (a NAMI-SCALES:PITCH-ENV; nil means an empty one, in which note
-names and MIDI numbers resolve in 12-EDO at A = 440 Hz); one that cannot be
-resolved signals BAD-EVENT, with a USE-VALUE restart for the field's value.
+PITCH-ENV, which may be NIL (an empty pitch environment, where note names and
+MIDI numbers resolve in 12-EDO at A = 440 Hz), a NAMI-SCALES:PITCH-ENV, or a
+TIMELINE / TIMELINE-SNAPSHOT (resolved at EVENT's whole-start and PASS via
+PITCH-ENV-AT). A pitch that cannot be resolved signals BAD-EVENT, with a
+USE-VALUE restart for the field's value.
 The event's value must be a fields map; tuples in it expand, one note per
 element. Its :instrument is the synthdef's symbol. The fields :instrument,
 :part, :voice, :rest, :legato and :nudge are not sent; every other field must
@@ -344,12 +392,20 @@ Examples:
   => NIL
   (event-notes (make-event :whole-start 0 :whole-end 1
                            :part-start 0 :part-end 1
-                           :value (fields :instrument 'event-notes-doc-tone :freq :a4))
-               (make-transport))
-  => ((EVENT-NOTES-DOC-TONE (:FREQ 440.0d0) 0 1/2))"
-  (let ((pitch-env (or pitch-env *empty-pitch-env*)))
-    (loop for e in (query (expand-tuples (per-cycle (event-value event))) 0 1)
-          append (value-notes event (event-value e) transport pitch-env))))
+                           :value (fields :instrument 'event-notes-doc-tone
+                                          :freq (nami-scales:degree 0)))
+               (make-transport)
+               (nami-scales:make-pitch-env :mode (nami-scales:mode :minor :a3)))
+  => ((EVENT-NOTES-DOC-TONE (:FREQ 220.0d0) 0 1/2))
+  (let ((tl (make-timeline)))
+    (timeline-set tl :mode (bar 1) (nami-scales:mode :minor :a3))
+    (event-notes (make-event :whole-start 0 :whole-end 1
+                             :part-start 0 :part-end 1
+                             :value (fields :instrument 'event-notes-doc-tone
+                                            :freq (nami-scales:degree 0)))
+                 (make-transport) (timeline-snapshot tl)))
+  => ((EVENT-NOTES-DOC-TONE (:FREQ 220.0d0) 0 1/2))"
+    (%event-notes event transport pitch-env pass 0)))
 
 (defmacro define-test-synth (name params)
   "Defines a trivial synthdef NAME with PARAMS (a list of parameter names, each

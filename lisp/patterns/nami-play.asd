@@ -31,6 +31,7 @@
                (:file "transport-tests")
                (:file "players-tests")
                (:file "pitch-tests")
+               (:file "render-tests")
                (:file "scheduler-tests")
                (:file "alias-tests")
                (:file "memory-tests")

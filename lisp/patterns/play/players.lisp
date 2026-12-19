@@ -6,23 +6,20 @@
 ;;; is queried with.
 
 (defstruct (player (:constructor make-player (name current pending swap-beats context
-                                              &optional (pending-context context)
-                                                pitch-env (pending-pitch-env pitch-env)))
+                                              &optional (pending-context context)))
                    (:copier nil))
-  name current pending swap-beats context pending-context pitch-env pending-pitch-env)
+  name current pending swap-beats context pending-context)
 
 (defun snapshot-player (player)
   "A copy of PLAYER, for rendering outside the lock that guards the table."
   (make-player (player-name player) (player-current player) (player-pending player)
                (player-swap-beats player) (player-context player)
-               (player-pending-context player) (player-pitch-env player)
-               (player-pending-pitch-env player)))
+               (player-pending-context player)))
 
 (defun promote-player (player)
   "Makes PLAYER's pending pattern (and its context) the current one."
   (setf (player-current player) (player-pending player)
         (player-context player) (player-pending-context player)
-        (player-pitch-env player) (player-pending-pitch-env player)
         (player-pending player) nil))
 
 (deftype contained-error ()
@@ -99,16 +96,43 @@ again, so it is logged once and its report says what failed."
   (when (and (typep condition 'bad-event) (null (bad-event-player condition)))
     (setf (slot-value condition 'player) (player-name player))))
 
+(defun split-loop-segments (snap from to)
+  "Splits the elapsed beat span [FROM, TO) at loop boundaries of SNAP (a
+TIMELINE-SNAPSHOT or NIL), returning a list of (E0 E1 P0 P1 PASS) tuples where
+[E0, E1) is the elapsed sub-span, [P0, P1) is the wrapped timeline position
+span (with P1 - P0 = E1 - E0), and PASS is the loop pass number (>= 0)."
+  (when (>= from to)
+    (return-from split-loop-segments '()))
+  (let ((lp (and snap (timeline-loop snap))))
+    (unless lp
+      (return-from split-loop-segments (list (list from to from to 0))))
+    (let ((ls (car lp))
+          (le (cdr lp))
+          (loop-len (- (cdr lp) (car lp)))
+          (cur from)
+          (out '()))
+      (loop while (< cur to) do
+        (if (< cur ls)
+            (let ((next (min to ls)))
+              (push (list cur next cur next 0) out)
+              (setf cur next))
+            (multiple-value-bind (pass rem) (floor (- cur ls) loop-len)
+              (let* ((p0 (+ ls rem))
+                     (chunk (min (- to cur) (- le p0)))
+                     (e1 (+ cur chunk))
+                     (p1 (+ p0 chunk)))
+                (push (list cur e1 p0 p1 pass) out)
+                (setf cur e1)))))
+      (nreverse out))))
+
 (defun render-segments (player from to)
-  "The (pattern from to context pitch-env) segments of PLAYER's window
+  "The (pattern from to context) segments of PLAYER's window
 [FROM, TO): CURRENT before the swap and PENDING from it on."
   (let ((pending (player-pending player))
         (swap (player-swap-beats player))
-        (current (list (player-current player) (player-context player)
-                       (player-pitch-env player)))
-        (next (list (player-pending player) (player-pending-context player)
-                    (player-pending-pitch-env player))))
-    (flet ((seg (which a b) (list (first which) a b (second which) (third which))))
+        (current (list (player-current player) (player-context player)))
+        (next (list (player-pending player) (player-pending-context player))))
+    (flet ((seg (which a b) (list (first which) a b (second which))))
       (cond ((and pending (<= swap from))
              (list (seg next from to)))
             ((and pending (< swap to))
@@ -123,13 +147,17 @@ again, so it is logged once and its report says what failed."
   (handler-bind ((play-error (lambda (c) (name-bad-event player c))))
     (query (expand-tuples pattern) from to context)))
 
-(defun send-event (player event transport backend log live &optional pitch-env)
-  "Sends the notes of EVENT, with pitches resolved in PITCH-ENV, returning how
-many were sent."
-  (let ((sent 0))
+(defun send-event (player event transport backend log live &key context (beat-offset 0))
+  "Sends the notes of EVENT, with pitches resolved against CONTEXT's timeline
+(or *EMPTY-PITCH-ENV* when CONTEXT or its timeline is NIL), shifting beats by
+BEAT-OFFSET before converting to seconds on TRANSPORT. Returns how many notes
+were sent."
+  (let ((sent 0)
+        (pitch-source (and context (context-timeline context)))
+        (pass (if context (context-pass context) 0)))
     (flet ((send ()
              (handler-bind ((play-error (lambda (c) (name-bad-event player c))))
-               (dolist (n (event-notes event transport pitch-env))
+               (dolist (n (%event-notes event transport pitch-source pass beat-offset))
                  (destructuring-bind (instrument args onset end) n
                    (backend-note backend instrument args onset end)
                    (incf sent))))))
@@ -168,7 +196,7 @@ live or not."
     (flet ((render ()
              (dolist (player (player-list players))
                (dolist (segment (render-segments player from-beat to-beat))
-                 (destructuring-bind (pattern from to context pitch-env) segment
+                 (destructuring-bind (pattern from to context) segment
                    (let ((events (if live
                                      (handler-case (player-query player pattern from to context)
                                        (contained-error (c)
@@ -179,7 +207,7 @@ live or not."
                      (dolist (event events)
                        (when (event-onset-p event)
                          (incf count (send-event player event transport backend log live
-                                                 pitch-env)))))))
+                                                 :context context)))))))
                (when (and (player-pending player) (< (player-swap-beats player) to-beat))
                  (promote-player player)))))
       (if (or live (not abort-restart))
@@ -196,8 +224,8 @@ live or not."
 signals. It touches no player table, so it needs no lock."
   (query (expand-tuples pattern) start (+ start *trial-beats*) context))
 
-(defun publish-player (table name pattern swap-beats context &optional pitch-env)
-  "Makes PATTERN, with CONTEXT and PITCH-ENV, the pending pattern of player NAME in TABLE,
+(defun publish-player (table name pattern swap-beats context)
+  "Makes PATTERN, with CONTEXT, the pending pattern of player NAME in TABLE,
 swapping in at SWAP-BEATS (a new player starts there). A swap of the old
 player that is already due, before SWAP-BEATS, takes effect first. Returns
 SWAP-BEATS."
@@ -209,9 +237,7 @@ SWAP-BEATS."
              (promote-player old))
            (setf (player-pending old) pattern
                  (player-pending-context old) context
-                 (player-pending-pitch-env old) pitch-env
                  (player-swap-beats old) swap-beats))
           (t (setf (gethash name table)
-                   (make-player name nil pattern swap-beats context context
-                                pitch-env pitch-env))))
+                   (make-player name nil pattern swap-beats context context))))
     swap-beats))

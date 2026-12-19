@@ -14,7 +14,7 @@
 ;;;; functions SBCL's TAN, SIN, ... call for a double, so references can match
 ;;;; bit for bit.
 
-(defparameter *compiler-version* "0.21.0"
+(defparameter *compiler-version* "0.22.0"
   "The version of the defsynth compiler, a string; part of every synthdef
 hash, so a new compiler rebuilds every synthdef.
 
@@ -101,7 +101,10 @@ digits becomes _, and a leading digit gets a s_ prefix."
             "MOD" "REM" "LOGAND" "LOGIOR" "LOGXOR" "LOGNOT" "ASH" "WRAP-BITS" "CONVERT"
             "F64" "I8" "I16" "I32" "I64" "U8" "U16" "U32" "U64"
             ;; Arrays (graph.lisp) and their IR ops.
-            "AREF" "LENGTH" "CHANNELS" "PARAM-ELT" "PARAM-LEN")
+            "AREF" "LENGTH" "CHANNELS" "PARAM-ELT" "PARAM-LEN"
+            ;; Loops (loops.lisp) and their IR ops.
+            "LOOP" "LOOP-REDUCE" "LOOP-COLLECT" "LOOP-DO" "LOOP-ELT" "LOOP-LEN" "LOOP-CARRY"
+            "LOOP-NEXT" "LOOP-FINAL" "PARAM-AT" "ARRAY-AT")
           (mapcar #'first *expression-operators*))
   "Names a ugen cannot take (see DEFUGEN).")
 

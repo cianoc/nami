@@ -86,6 +86,13 @@ operands: all of them, but the element of :convert and the bit count of
   (case op
     (:convert (list (second operands)))
     (:wrap-bits (list (first operands)))
+    ;; Loops (loops.lisp): the literal max, reduction op, test NIL and
+    ;; carry width are not node ids.
+    (:loop (list (first operands)))
+    (:loop-reduce (append (remove nil (subseq operands 1 4)) (nthcdr 4 operands)))
+    (:loop-collect (append (remove nil (subseq operands 0 3)) (nthcdr 3 operands)))
+    (:loop-elt (list (first operands)))
+    (:loop-carry (list (first operands) (second operands)))
     (t operands)))
 
 (defun node-element (op operands element-of)
@@ -104,6 +111,14 @@ INIT's type; an fb form's variable, without init, is :f64."
       ((:< :<= :> :>= := :/= :floor :sqrt :sin :cos :tan :exp :log) :f64)
       (:if (of (second operands)))
       (:fb-var (if (second operands) (of (second operands)) :f64))
+      ;; Loops (loops.lisp).
+      ((:loop :loop-len) :i64)
+      (:loop-reduce (of (third operands)))
+      ((:loop-collect :loop-carry) (of (second operands)))
+      (:loop-do :f64)
+      ((:loop-elt :loop-next :loop-final) (of (first operands)))
+      (:param-at :f64)
+      (:select (of (second operands)))
       (t (if operands (of (first operands)) :f64)))))
 
 (defun ir-integer-elements (types)

@@ -165,10 +165,14 @@ Examples:
 (defvar *width-check* nil)              ; a cons whose car is set on a width error, while checking
 (defvar *let-literals* '())             ; (binding . integer): GRAPH-PARAMS entries of LET-bound integer literals
 (defvar *array-allowed* nil)            ; true while compiling a form whose value may be an array (COMPILE-VALUE)
+(defvar *setf-log* nil)                 ; NIL, or a cons whose car collects the state bindings SETF sets
 
 (declaim (ftype function node-element node-operand-ids typed-flat-call unify-operands
                 convert-node value-to-f64 literal-integer literal-integers integer-operator-p
-                compile-integer-form)) ; types.lisp
+                compile-integer-form)  ; types.lisp
+         (ftype function state-array-p state-array-value) ; defugen.lisp
+         (notinline state-array-p)
+         (ftype function compile-loop)) ; loops.lisp
 
 (defun narrow-value-p (graph value)
   "True when VALUE (a node id or a nested list of them) depends on an
@@ -251,6 +255,11 @@ operand id; NIL for :out."
     (:fb-var (first operands))
     (:arg (second operands))
     (:out nil)
+    ;; Loops (loops.lisp).
+    ((:loop :loop-collect :loop-do :loop-elt :loop-len :param-at :select) 1)
+    (:loop-reduce (funcall width-of (third operands)))
+    (:loop-carry (third operands))
+    ((:loop-next :loop-final) (funcall width-of (first operands)))
     (t (reduce #'max (node-operand-ids op operands) :key width-of :initial-value 1))))
 
 (defun ir-value-types (ir)
@@ -566,7 +575,8 @@ of a LET body there)."
      (literal-array graph form))
     ((and (symbolp form) form (not (eq form t)) (not (keywordp form)))
      (let ((p (assoc form (graph-params graph))))
-       (cond (p (binding-value (cdr p)))
+       (cond ((and p (state-array-p (cdr p))) (state-array-value graph (cdr p)))
+             (p (binding-value (cdr p)))
              ((string= (symbol-name form) "PI") (add-node graph :const (list pi)))
              (t (compile-error form "~S is not bound: it is neither a parameter nor a let variable."
                                form)))))
@@ -622,6 +632,8 @@ of a LET body there)."
             (list-value graph (array-value-elements array) :form form)))
          ((string= name "SETF")
           (compile-setf graph form statement))
+         ((string= name "LOOP")
+          (compile-loop graph form statement))
          ((string= name "STATE")
           (compile-error form "STATE is only valid as the first form of a DEFUGEN body."))
          ((find name *expression-operators* :key #'first :test #'string=)

@@ -232,6 +232,7 @@ index i, with operands (FUNCALL REF operand-id channel)."
             ((eq op :fb-var) (list (format nil "~A := ~A_prev" base base)))
             ((eq op :fb) (list (format nil "~A := ~A" base (funcall ref (second operands) k))
                                (format nil "~A_prev = ~A" (channel-base lir (first operands) k) base)))
+            ((loop-value-op-p op) (list (format nil "~A := ~A" base (loop-value-expression lir id k))))
             (t (list (format nil "~A := ~A" base
                              (typed-expression lir id (mapcar (lambda (o) (funcall ref o k))
                                                               (node-operand-ids op operands))))))))))
@@ -248,6 +249,225 @@ channel)."
                         (typed-expression lir id (mapcar (lambda (o) (funcall ref o k))
                                                          (node-operand-ids op operands))
                                           :lanes 4)))))))
+
+;;; Runtime loops (loops.lisp; loop-ir.lisp). The node R that runs a loop
+;;; is emitted, where its phase computes it (UPDATE or SEGMENT), as:
+;;;
+;;;   nR_n := clamp(int(count), 0, max)          the count, clamped at run time
+;;;   nR_a<c> := T(0); nR_any<c> := false         per channel of a reduction
+;;;   nR_len := 0                                 COLLECT's length
+;;;   <carry> := <init>                           DO's carried state variables
+;;;   nS_tab := [N]T{...}                         an :array-at's elements
+;;;   nR_j := 0
+;;;   for ; nR_j + 4 <= nR_n; nR_j += 4 {...}     four iterations in SIMD lanes
+;;;   for ; nR_j < nR_n; nR_j += 1 {...}          the scalar tail (or every iteration)
+;;;   <result>
+;;;
+;;; Each iteration computes the body's members in IR order (j is the index).
+;;; A member reads its operands from the body (its local) or from outside
+;;; (the phase's value, broadcast to the lanes in SIMD code); its state is
+;;; element j of an array of the loop's maximum in the state (s.n<id>_prev).
+;;; A reduction folds each lane's term into nR_a<c> in iteration order (the
+;;; first term taken as it is, then op(acc, term)), so the SIMD build equals
+;;; the scalar one bit for bit; nothing folded gives 0. COLLECT stores into
+;;; s.nR_arr and its count into s.nR_len. A loop with carried state (DO)
+;;; runs scalar, one iteration at a time. The count is clamped here, always,
+;;; so no iteration reads past the arrays.
+
+(defun loop-simd-p (lir r)
+  "True when the runtime loop that R runs is emitted with SIMD across
+iterations: under *SIMD*, when its body carries no state from one
+iteration to the next."
+  (and *simd*
+       (notany (lambda (m) (eq (second (loop-ir-node lir m)) :loop-carry))
+               (loop-ir-loop-body lir (loop-run-loop (loop-ir-node lir r))))))
+
+(defun scalar-odin-type (element)
+  "The Odin type of one ELEMENT in emitted procs: f64, or the alias <t>_t of
+an integer type (the input locals i8, ... shadow the types' names)."
+  (if (eq element :f64) "f64" (format nil "~A_t" (element-odin-type element))))
+
+(defun reduce-expression (op element acc term)
+  "The Odin expression folding TERM into ACC by OP (:+, :max or :min) for
+ELEMENT, as the expression ops compute it."
+  (if (eq element :f64)
+      (ecase op
+        (:+ (format nil "(~A + ~A)" acc term))
+        (:max (format nil "ieee_max(~A, ~A)" acc term))
+        (:min (format nil "ieee_min(~A, ~A)" acc term)))
+      (ecase op
+        (:+ (format nil "(~A + ~A)" acc term))
+        (:max (format nil "(~A if ~A > ~A else ~A)" acc acc term term))
+        (:min (format nil "(~A if ~A < ~A else ~A)" acc acc term term)))))
+
+(defun loop-value-expression (lir id k)
+  "The Odin expression of channel K of the node ID that reads a runtime
+loop's result: COLLECT's element (0 at or past its length), its length,
+or a DO's carried variable after the loop."
+  (destructuring-bind (op &rest operands) (rest (loop-ir-node lir id))
+    (ecase op
+      (:loop-elt (format nil "(s.n~D_arr[~D] if ~D < s.n~D_len else 0)"
+                         (first operands) (second operands) (second operands) (first operands)))
+      (:loop-len (format nil "s.n~D_len" (first operands)))
+      (:loop-final (channel-base lir (first operands) k)))))
+
+(defun loop-lines (lir r ref assign)
+  "The lines of the runtime loop that node R runs (see above). (FUNCALL REF
+id k) is channel K of a node outside the loop, as the phase reads it;
+(FUNCALL ASSIGN k expression) the line storing channel K of a reduction's
+result."
+  (let* ((node (loop-ir-node lir r))
+         (op (second node))
+         (l (loop-run-loop node))
+         (lnode (loop-ir-node lir l))
+         (max (fourth lnode))
+         (body (loop-ir-loop-body lir l))
+         (simd (loop-simd-p lir r))
+         (name (format nil "n~D" r))
+         (lines '()))
+    (labels ((line (indent control &rest args)
+               (push (concatenate 'string (make-string indent :initial-element #\Tab)
+                                  (apply #'format nil control args))
+                     lines))
+             (in-body-p (id) (loop-ir-member-p lir id l))
+             (element (id) (loop-ir-element lir id))
+             (sref (id k)
+               (multiple-value-bind (rid rk) (resolve-channel lir id k)
+                 (if (in-body-p rid) (channel-base lir rid rk) (funcall ref rid rk))))
+             (vref (id k)
+               (multiple-value-bind (rid rk) (resolve-channel lir id k)
+                 (if (in-body-p rid)
+                     (channel-base lir rid rk)
+                     (format nil "~A(~A)" (vector-type (element rid) 4) (funcall ref rid rk)))))
+             (lane (expr l) (format nil "intrinsics.simd_extract(~A, ~D)" expr l))
+             (index (expr bound) (format nil "clamp(int(~A), 0, ~D)" expr (1- bound)))
+             (state-ref (field vector)
+               (if vector
+                   (format nil "intrinsics.unaligned_load((^~A)(&s.~A[j]))" vector field)
+                   (format nil "s.~A[j]" field)))
+             (state-store (field vector value)
+               (if vector
+                   (format nil "intrinsics.unaligned_store((^~A)(&s.~A[j]), ~A)" vector field value)
+                   (format nil "s.~A[j] = ~A" field value)))
+             (member-lines (m vector)
+               ;; Member M, one iteration (VECTOR: four, in lanes of that type).
+               (destructuring-bind (mop &rest operands) (rest (loop-ir-node lir m))
+                 (let* ((ref (if vector #'vref #'sref))
+                        (vtype (and vector (vector-type (element m) 4))))
+                   (flet ((each (fn)
+                            (dotimes (k (loop-ir-width lir m))
+                              (funcall fn k (channel-base lir m k)))))
+                     (case mop
+                       (:loop (line 1 (if vector
+                                          "~A := i64x4{i64_t(j), i64_t(j + 1), i64_t(j + 2), i64_t(j + 3)}"
+                                          "~A := i64_t(j)")
+                                    (channel-base lir m 0)))
+                       ((:pack :chan :loop-carry))
+                       (:loop-next
+                        (each (lambda (k base)
+                                (declare (ignore base))
+                                (line 1 "~A = ~A" (channel-base lir (first operands) k)
+                                      (sref (second operands) k)))))
+                       (:fb-var (each (lambda (k base)
+                                        (declare (ignore k))
+                                        (line 1 "~A := ~A" base (state-ref (format nil "~A_prev" base) vtype)))))
+                       (:z1 (each (lambda (k base)
+                                    (line 1 "~A := ~A" base (state-ref (format nil "~A_prev" base) vtype))
+                                    (line 1 "~A" (state-store (format nil "~A_prev" base) vtype
+                                                              (funcall ref (first operands) k))))))
+                       (:fb (each (lambda (k base)
+                                    (line 1 "~A := ~A" base (funcall ref (second operands) k))
+                                    (line 1 "~A" (state-store (format nil "~A_prev"
+                                                                      (channel-base lir (first operands) k))
+                                                              vtype base)))))
+                       (:param-at
+                        (let* ((pnode (loop-ir-node lir (first operands)))
+                               (p (third pnode))
+                               (pmax (nth 8 pnode)))
+                          (line 1 "~A := ~A" (channel-base lir m 0)
+                                (if vector
+                                    (format nil "f64x4{~{s.a~D[~A]~^, ~}}"
+                                            (loop for l below 4
+                                                  append (list p (index (lane (vref (second operands) 0) l) pmax))))
+                                    (format nil "s.a~D[~A]" p (index (sref (second operands) 0) pmax))))))
+                       (:array-at
+                        (let ((n (length (rest operands))))
+                          (line 1 "~A := ~A" (channel-base lir m 0)
+                                (if vector
+                                    (format nil "~A{~{n~D_tab[~A]~^, ~}}" vtype
+                                            (loop for l below 4
+                                                  append (list m (index (lane (vref (first operands) 0) l) n))))
+                                    (format nil "n~D_tab[~A]" m (index (sref (first operands) 0) n))))))
+                       (t (each (lambda (k base)
+                                  (line 1 "~A := ~A" base
+                                        (typed-expression lir m (mapcar (lambda (o) (funcall ref o k))
+                                                                        (node-operand-ids mop operands))
+                                                          :lanes (and vector 4)))))))))))
+             (fold-lines (term test vector)
+               ;; The fold of one iteration's (or, VECTOR, four iterations')
+               ;; term into the result, in iteration order.
+               (dotimes (l (if vector 4 1))
+                 (flet ((value (id k)
+                          (if vector (lane (vref id k) l) (sref id k))))
+                   (ecase op
+                     (:loop-reduce
+                      (let ((rop (third node)))
+                        (dotimes (k (loop-ir-width lir r))
+                          (let ((acc (format nil "~A_a~D" name k))
+                                (any (format nil "~A_any~D" name k))
+                                (e (value term k)))
+                            (when test (line 1 "if ~A != 0 {" (value test k)))
+                            (line (if test 2 1) "~A = (~A if ~A else ~A)"
+                                  acc (reduce-expression rop (element r) acc e) any e)
+                            (line (if test 2 1) "~A = true" any)
+                            (when test (line 1 "}"))))))
+                     (:loop-collect
+                      (when test (line 1 "if ~A != 0 {" (value test 0)))
+                      (line (if test 2 1) "s.~A_arr[~A_len] = ~A" name name (value term 0))
+                      (line (if test 2 1) "~A_len += 1" name)
+                      (when test (line 1 "}")))
+                     (:loop-do))))))
+      (destructuring-bind (term test) (ecase op
+                                        (:loop-reduce (list (fourth (cdr node)) (fifth (cdr node))))
+                                        (:loop-collect (list (fourth node) (fifth node)))
+                                        (:loop-do (list nil nil)))
+        (line 0 "~A_n := clamp(int(~A), 0, ~D)" name (funcall ref (third lnode) 0) max)
+        (when (eq op :loop-reduce)
+          (dotimes (k (loop-ir-width lir r))
+            (line 0 "~A_a~D := ~A(0)" name k (scalar-odin-type (element r)))
+            (line 0 "~A_any~D := false" name k)))
+        (when (eq op :loop-collect)
+          (line 0 "~A_len := 0" name))
+        (dolist (m body)
+          (let ((mnode (loop-ir-node lir m)))
+            (case (second mnode)
+              (:loop-carry
+               (dotimes (k (loop-ir-width lir m))
+                 (line 0 "~A := ~A" (channel-base lir m k) (funcall ref (fourth mnode) k))))
+              (:array-at
+               (line 0 "n~D_tab := [~D]~A{~{~A~^, ~}}" m (length (cdddr mnode))
+                     (scalar-odin-type (element m))
+                     (loop for e in (cdddr mnode) collect (funcall ref e 0)))))))
+        (line 0 "~A_j := 0" name)
+        (when simd
+          (line 0 "#no_bounds_check for ; ~A_j + 4 <= ~A_n; ~A_j += 4 {" name name name)
+          (line 1 "j := ~A_j" name)
+          (dolist (m body) (member-lines m t))
+          (fold-lines term test t)
+          (line 0 "}"))
+        (line 0 "#no_bounds_check for ; ~A_j < ~A_n; ~A_j += 1 {" name name name)
+        (line 1 "j := ~A_j" name)
+        (dolist (m body) (member-lines m nil))
+        (fold-lines term test nil)
+        (line 0 "}")
+        (ecase op
+          (:loop-reduce
+           (dotimes (k (loop-ir-width lir r))
+             (push (funcall assign k (format nil "~A_a~D" name k)) lines)))
+          (:loop-collect
+           (line 0 "s.~A_len = i64_t(~A_len)" name name))
+          (:loop-do)))
+      (nreverse lines))))
 
 ;;; SIMD across channels (see the file comment).
 
@@ -271,8 +491,10 @@ code. One group of 2 lanes for N = 2, of 4 for N = 3 or 4; above, groups of
   (and *simd* *vectorize-across-time* t))
 
 (defun simd-region-p (region)
-  "True when REGION is emitted with SIMD across channels."
-  (and *simd* (eq (region-kind region) :per-sample) (>= (getf region :width) 2)))
+  "True when REGION is emitted with SIMD across channels (never a region
+that runs a runtime loop: its loops are SIMD across iterations instead)."
+  (and *simd* (eq (region-kind region) :per-sample) (>= (getf region :width) 2)
+       (not (getf region :loop))))
 
 (defun simd-node-p (lir region id)
   "True when node ID of the SIMD region REGION is computed in vectors: it
@@ -304,8 +526,15 @@ written $name in the templates of EMIT-SYNTHDEF-BODY."
   "The libm functions the vectorised regions of the loop IR LIR call, on
 vectors of how many lanes: ((name lanes) ...), sorted (see
 MERGE-VECTOR-LIBM-FUNCTIONS). Four lanes in :vector regions when
-vectorising across time, and the groups' lane counts in SIMD regions."
+vectorising across time, the groups' lane counts in SIMD regions, and four
+lanes in runtime loops run SIMD across iterations (LOOP-SIMD-P)."
   (merge-vector-libm-functions
+   (cons
+    (loop for r in (loop-ir-loop-runs lir)
+          when (loop-simd-p lir r)
+            append (loop for m in (loop-ir-loop-body lir (loop-run-loop (loop-ir-node lir r)))
+                         for f = (libm-function-of-op (second (loop-ir-node lir m)))
+                         when f collect (list (string-downcase (symbol-name f)) 4)))
    (loop for region in (loop-ir-regions lir)
          collect (flet ((libm (id)
                           (let ((f (libm-function-of-op (second (loop-ir-node lir id)))))
@@ -317,7 +546,7 @@ vectorising across time, and the groups' lane counts in SIMD regions."
                           (loop for id in (region-nodes region)
                                 when (and (libm id) (simd-node-p lir region id))
                                   append (loop for (nil nil lanes) in (lane-groups (getf region :width))
-                                               when (> lanes 1) collect (list (libm id) lanes)))))))))
+                                               when (> lanes 1) collect (list (libm id) lanes))))))))))
 
 (defun loop-ir-integer-elements (lir)
   "The integer element types of LIR's nodes (see IR-INTEGER-ELEMENTS)."
@@ -579,17 +808,25 @@ library."
                ;; A LOAD or UPDATE step: its lines on every channel, with
                ;; operands (FUNCALL REF id channel).
                (destructuring-bind (kind id) step
-                 (let ((node (loop-ir-node lir id)))
-                   (dotimes (k (loop-ir-width lir id))
-                     (ecase kind
-                       (:value
-                        (emit-lines stream indent
-                                    (list (format nil "~A ~A ~A" (funcall ref id k)
-                                                  (if (eq (aref rates id) :block) "=" ":=")
-                                                  (typed-expression
-                                                   lir id
-                                                   (mapcar (lambda (o) (funcall ref o k))
-                                                           (node-operand-ids (second node) (cddr node))))))))))))))
+                 (let* ((node (loop-ir-node lir id))
+                        (assign (if (eq (aref rates id) :block) "=" ":=")))
+                   (ecase kind
+                     (:value
+                      (if (loop-run-op-p (second node))
+                          ;; A runtime loop, once for all its channels.
+                          (emit-lines stream indent
+                                      (loop-lines lir id ref
+                                                  (lambda (k value)
+                                                    (format nil "~A ~A ~A" (funcall ref id k) assign value))))
+                          (dotimes (k (loop-ir-width lir id))
+                            (emit-lines stream indent
+                                        (list (format nil "~A ~A ~A" (funcall ref id k) assign
+                                                      (if (loop-value-op-p (second node))
+                                                          (loop-value-expression lir id k)
+                                                          (typed-expression
+                                                           lir id
+                                                           (mapcar (lambda (o) (funcall ref o k))
+                                                                   (node-operand-ids (second node) (cddr node))))))))))))))))
       (out "// Synthdef ~A, block size ~D, hash ~A.~%" (odin-string-literal name) block-size hash)
       (out "$BLOCK_SIZE :: ~D~%$NUM_PARAMS :: ~D~%$NUM_IN :: ~D~%$NUM_OUT :: ~D~%~%"
            block-size num-params num-inputs num-outputs)
@@ -630,6 +867,7 @@ library."
             do (out "	a~D: [~D]f64, // array parameter ~D: its elements (0 past its length)~%	a~D_len: i64,~%"
                     index max index index))
       (dolist (f state-fields) (out "	~A: ~A,~%" f (element-odin-type (loop-ir-field-element lir f))))
+      (loop for (f type) in (loop-ir-loop-fields lir) do (out "	~A: ~A,~%" f type))
       ;; Layout rule: the image is Shared's first field, at offset 0, so the
       ;; harness (ah_state_equals_image) finds it at the start of shared.
       (out "}~%~%$Shared :: struct {~%	image: $State, // the initial state; first, at offset 0~%	sample_rate: f64,~%")
@@ -686,8 +924,10 @@ library."
                          for k from 0
                          do (out "	sh.image.a~D[~D] = opaque(~A)~%" index k (odin-f64 x)))
                    (out "	sh.image.a~D_len = ~D~%" index (length defaults))))
-      (loop for (f id k) in initial-values
-            do (out "	sh.image.~A = ~A~%" f (channel-base lir id k)))
+      (loop for (f id k length) in initial-values
+            do (if length
+                   (out "	for j in 0 ..< ~D {sh.image.~A[j] = ~A}~%" length f (channel-base lir id k))
+                   (out "	sh.image.~A = ~A~%" f (channel-base lir id k))))
       (out "	$update(&sh.image, sh, -1)~%")
       (out "}~%~%")
 
@@ -797,8 +1037,13 @@ library."
                    ;; HEADER, then REGION's nodes and outputs, one sample at a time.
                    (emit-lines stream indent (list header))
                    (dolist (id (region-nodes region))
-                     (dotimes (k (loop-ir-width lir id))
-                       (emit-lines stream (1+ indent) (scalar-node-lines lir id k local))))
+                     (if (loop-run-op-p (second (loop-ir-node lir id)))
+                         (emit-lines stream (1+ indent)
+                                     (loop-lines lir id local
+                                                 (lambda (k value)
+                                                   (format nil "~A := ~A" (channel-base lir id k) value))))
+                         (dotimes (k (loop-ir-width lir id))
+                           (emit-lines stream (1+ indent) (scalar-node-lines lir id k local)))))
                    (loop for (c id k) in (region-outputs region)
                          do (emit-lines stream (1+ indent)
                                         (list (format nil "o~D[i] = ~A" c (channel-base lir id k)))))

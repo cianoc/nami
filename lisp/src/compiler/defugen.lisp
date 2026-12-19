@@ -81,6 +81,30 @@
   "The node a name bound to BINDING (a value, or a STATE-BINDING) stands for."
   (if (state-binding-p binding) (state-binding-value binding) binding))
 
+;;; A state array, (state (s #(0 0 0 0) [:type type])): one state variable
+;;; per element, each its own STATE-BINDING, and the name an array
+;;; (graph.lisp) of their current values, of constant length.
+
+(defstruct (state-array (:constructor make-state-array (name bindings element)))
+  (name nil :read-only t)               ; the symbol
+  (bindings '() :read-only t)           ; a STATE-BINDING per element
+  (element :f64 :read-only t))          ; the elements' type
+
+(defun state-array-value (graph array)
+  "The ARRAY-VALUE of the state array ARRAY: its elements' current values."
+  (let ((n (length (state-array-bindings array))))
+    (make-array-value (mapcar #'state-binding-value (state-array-bindings array))
+                      (add-node graph :const (list n :i64)) n (state-array-element array) n)))
+
+(defun state-bindings-in-scope (graph)
+  "Every STATE-BINDING the names of GRAPH reach, a state array's elements
+included."
+  (let ((bindings '()))
+    (loop for (nil . b) in (graph-params graph)
+          do (cond ((state-binding-p b) (pushnew b bindings))
+                   ((state-array-p b) (dolist (e (state-array-bindings b)) (pushnew e bindings)))))
+    (nreverse bindings)))
+
 ;;; Templates
 
 (defun template-form (template)
@@ -108,7 +132,7 @@ the value stored into it."
                            (:chan (aref dependent (first operands)))
                            (t (some (lambda (o) (aref dependent o)) (node-operand-ids op operands))))
                      (mark id))
-                   (when (and (eq op :fb) (aref dependent (second operands)))
+                   (when (and (member op '(:fb :loop-next)) (aref dependent (second operands)))
                      (mark (first operands)))))))
     dependent))
 
@@ -125,7 +149,10 @@ once."
                            (let ((node (graph-node graph id)))
                              (case (second node)
                                ((:const :sample-rate) t)
-                               ((:arg :param :param-elt :param-len :input :fb-var :z1 :fb) nil)
+                               ((:arg :param :param-elt :param-len :input :fb-var :z1 :fb
+                                 :loop :loop-reduce :loop-collect :loop-do :loop-elt :loop-len
+                                 :loop-carry :loop-next :loop-final :param-at)
+                                nil)
                                (:chan (walk (third node)))
                                (t (every #'walk (node-operand-ids (second node) (cddr node)))))))))))
       (walk id))))
@@ -157,25 +184,55 @@ GRAPH and binds them; returns their STATE-BINDINGs in order."
         (when (find (symbol-name name) (ugen-inputs ugen)
                     :key (lambda (i) (symbol-name (input-name i))) :test #'string=)
           (compile-error form "State variable ~S has the name of an input." name))
-        (let* ((element (and (= (length spec) 4) (element-named (fourth spec))))
-               (init (if (and element (integer-element-p element) (integerp (second spec)))
-                         (integer-literal-node graph spec (second spec) element)
-                         (compile-expression graph (second spec)))))
-          (unless (flat-width-1-p graph init)
-            (compile-error spec "The init of state variable ~S must be one channel." name))
-          (when (and element (not (eq element (graph-element graph init))))
-            (if (eq element :f64)
-                (setf init (convert-node graph init :f64))
-                (compile-error spec "The init of state variable ~S is ~(~A~), not ~(~A~); convert ~
-                                     it, as in (~(~A~) x)."
-                               name (graph-element graph init) element element)))
-          (unless (constant-or-init-p graph init)
-            (compile-error spec "The init of state variable ~S must be a constant or init-rate ~
-                                 expression (of constants and (sample-rate) only)." name))
-          (let ((var (add-node graph :fb-var (list 1 init) :intern nil)))
-            (let ((binding (make-state-binding name var var)))
-              (push (cons name binding) (graph-params graph))
-              (push binding bindings))))))))
+        (if (and (vectorp (second spec)) (not (stringp (second spec))))
+            ;; A state array: a variable per element.
+            (setf bindings (revappend (compile-state-array graph spec name
+                                                           (and (= (length spec) 4)
+                                                                (element-named (fourth spec))))
+                                      bindings))
+            (let* ((element (and (= (length spec) 4) (element-named (fourth spec))))
+                   (init (if (and element (integer-element-p element) (integerp (second spec)))
+                             (integer-literal-node graph spec (second spec) element)
+                             (compile-expression graph (second spec)))))
+              (unless (flat-width-1-p graph init)
+                (compile-error spec "The init of state variable ~S must be one channel." name))
+              (when (and element (not (eq element (graph-element graph init))))
+                (if (eq element :f64)
+                    (setf init (convert-node graph init :f64))
+                    (compile-error spec "The init of state variable ~S is ~(~A~), not ~(~A~); convert ~
+                                         it, as in (~(~A~) x)."
+                                   name (graph-element graph init) element element)))
+              (unless (constant-or-init-p graph init)
+                (compile-error spec "The init of state variable ~S must be a constant or init-rate ~
+                                     expression (of constants and (sample-rate) only)." name))
+              (let ((var (add-node graph :fb-var (list 1 init) :intern nil)))
+                (let ((binding (make-state-binding name var var)))
+                  (push (cons name binding) (graph-params graph))
+                  (push binding bindings)))))))))
+
+(defun compile-state-array (graph spec name element)
+  "The state variables of the state array SPEC, (NAME #(init ...) [:type
+type]), ELEMENT the type or NIL (f64), bound to NAME; returns their
+STATE-BINDINGs in order."
+  (let ((init (second spec))
+        (element (or element :f64)))
+    (when (zerop (length init))
+      (compile-error spec "State array ~S needs at least one element." name))
+    (let ((bindings
+            (loop for x across init
+                  collect (let ((value (cond ((not (realp x))
+                                              (compile-error spec "The elements of state array ~S must be ~
+                                                                   numbers, not ~S." name x))
+                                             ((integer-element-p element)
+                                              (unless (integerp x)
+                                                (compile-error spec "State array ~S is ~(~A~): its element ~
+                                                                     ~S is not an integer." name element x))
+                                              (integer-literal-node graph spec x element))
+                                             (t (add-node graph :const (list (literal-double x spec)))))))
+                            (let ((var (add-node graph :fb-var (list 1 value) :intern nil)))
+                              (make-state-binding name var var))))))
+      (push (cons name (make-state-array name bindings element)) (graph-params graph))
+      bindings)))
 
 (defun compile-setf (graph form statement)
   "(setf var value ...): each VAR, a state variable, takes VALUE (one
@@ -187,26 +244,73 @@ channel), from here on and for the next sample. Returns the last value."
     (compile-error form "SETF takes pairs of a state variable and a value."))
   (let ((last nil))
     (loop for (name value) on (rest form) by #'cddr
-          do (let ((binding (cdr (assoc name (graph-params graph)))))
-               (unless (state-binding-p binding)
-                 (compile-error form "~S is not a state variable: SETF sets only the variables of ~
-                                      the ugen's STATE form." name))
-               (let ((v (compile-expression graph value))
-                     (element (graph-element graph (state-binding-var binding))))
-                 (unless (flat-width-1-p graph v)
-                   (compile-error form "The value given to state variable ~S must be one channel." name))
-                 ;; The variable's element type (types.lisp).
-                 (unless (eq (graph-element graph v) element)
-                   (setf v (cond ((eq element :f64) (convert-node graph v :f64))
-                                 ((literal-integer graph value)
-                                  (integer-literal-node graph form (literal-integer graph value) element))
-                                 (t (compile-error form "The value given to state variable ~S is ~
-                                                         ~(~A~), not ~(~A~); convert it, as in ~
-                                                         (~(~A~) x)."
-                                                   name (graph-element graph v) element element)))))
-                 (setf (state-binding-value binding) v
-                       last v))))
+          do (if (and (consp name) (symbolp (car name)) (string= (symbol-name (car name)) "AREF"))
+                 (setf last (compile-setf-element graph form name value))
+                 (let ((binding (cdr (assoc name (graph-params graph)))))
+                   (when (state-array-p binding)
+                     (compile-error form "~S is a state array: SETF sets one of its elements, as in ~
+                                          (SETF (AREF ~S i) x)." name name))
+                   (unless (state-binding-p binding)
+                     (compile-error form "~S is not a state variable: SETF sets only the variables of ~
+                                          the ugen's STATE form." name))
+                   (let ((v (setf-value graph form name value (graph-element graph (state-binding-var binding)))))
+                     (when *setf-log*
+                       (pushnew binding (car *setf-log*)))
+                     (setf (state-binding-value binding) v
+                           last v)))))
     last))
+
+(defun setf-value (graph form name value element)
+  "The node of VALUE, given by SETF to state variable NAME of type ELEMENT:
+one channel, of that type (an integer literal takes it, an integer given
+to an f64 variable is converted)."
+  (let ((v (compile-expression graph value)))
+    (unless (flat-width-1-p graph v)
+      (compile-error form "The value given to state variable ~S must be one channel." name))
+    ;; The variable's element type (types.lisp).
+    (if (eq (graph-element graph v) element)
+        v
+        (cond ((eq element :f64) (convert-node graph v :f64))
+              ((literal-integer graph value)
+               (integer-literal-node graph form (literal-integer graph value) element))
+              (t (compile-error form "The value given to state variable ~S is ~(~A~), not ~(~A~); ~
+                                      convert it, as in (~(~A~) x)."
+                                name (graph-element graph v) element element))))))
+
+(defun compile-setf-element (graph form place value)
+  "(setf (aref s i) value): element I of the state array S takes VALUE, I
+clamped to [0, length - 1] as AREF clamps it. A literal I sets one
+element; any other (an integer, one channel) sets each element to VALUE
+where it is I and to itself elsewhere. Returns VALUE's node."
+  (unless (and (proper-list-p place) (= (length place) 3))
+    (compile-error form "(SETF (AREF s i) x) takes a state array S and an index I."))
+  (let ((array (cdr (assoc (second place) (graph-params graph)))))
+    (unless (state-array-p array)
+      (compile-error form "~S is not a state array: (SETF (AREF s i) x) sets an element of an array ~
+                           of the ugen's STATE form." (second place)))
+    (let* ((bindings (state-array-bindings array))
+           (n (length bindings))
+           (literal (literal-integer graph (third place)))
+           (index (and (not literal) (compile-aref-index graph place)))
+           (v (setf-value graph form (second place) value (state-array-element array))))
+      (flet ((set-element (binding value)
+               (when *setf-log*
+                 (pushnew binding (car *setf-log*)))
+               (setf (state-binding-value binding) value)))
+        (if literal
+            (set-element (nth (max 0 (min literal (1- n))) bindings) v)
+            (let ((k (add-node graph :max (list (add-node graph :const (list 0 :i64))
+                                                (add-node graph :min (list index (add-node graph :const
+                                                                                           (list (1- n) :i64))))))))
+              (loop for binding in bindings
+                    for j from 0
+                    do (set-element binding
+                                    (typed-flat-call graph form :if
+                                                     (list (add-node graph := (list k (add-node graph :const
+                                                                                                 (list j :i64))))
+                                                           v (state-binding-value binding))
+                                                     '(nil nil nil)))))))
+      v)))
 
 (defun compile-template (ugen widths &key check)
   "UGEN's body compiled into a template, each input I an (:arg i w) node of
@@ -331,6 +435,25 @@ calls."
                              (setf (gethash var (graph-owners graph)) (ugen-name ugen))
                              var))
                   (:chan (value-channel graph (m (first operands)) (second operands)))
+                  ;; Runtime loops (loops.lisp): literal operands are kept,
+                  ;; and every loop, carry and run node is a new one.
+                  (:loop (add-node graph :loop (list (m (first operands)) (second operands)) :intern nil))
+                  (:loop-reduce (add-node graph op (list* (first operands) (m (second operands))
+                                                          (m (third operands))
+                                                          (and (fourth operands) (m (fourth operands)))
+                                                          (mapcar #'m (nthcdr 4 operands)))
+                                          :intern nil))
+                  (:loop-collect (add-node graph op (list* (m (first operands)) (m (second operands))
+                                                           (and (third operands) (m (third operands)))
+                                                           (mapcar #'m (nthcdr 3 operands)))
+                                           :intern nil))
+                  ((:loop-do :loop-next :loop-final) (add-node graph op (mapcar #'m operands) :intern nil))
+                  (:loop-elt (add-node graph op (list (m (first operands)) (second operands))))
+                  (:loop-carry (add-node graph op (list (m (first operands)) (m (second operands))
+                                                        (if (and width (aref dependent id))
+                                                            width
+                                                            (third operands)))
+                                         :intern nil))
                   ;; Literal operands (types.lisp) are kept.
                   (:convert (add-node graph op (list (first operands) (m (second operands)))))
                   (:wrap-bits (add-node graph op (list (m (first operands)) (second operands))))

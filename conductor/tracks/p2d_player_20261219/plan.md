@@ -23,12 +23,12 @@ Approved by Cian on 2026-12-19. **Full tier**: fresh agent per task, per-task re
   - [x] Per-task review.
   - [x] Audio check (wait for Cian): give Cian a `render-pattern` command (swing + tempo ramp) and what to listen for; wait for result before Task 4a.
 
-- [ ] Task 4a: Live scheduler multi-timeline clock, `:quant`, tempo ramps/live edits, and live loops (`nami-play`)
-  - [ ] Write failing recording-backend tests: multiple independent & derived timelines, `:quant` (`:bar` across meter changes, `(beats n)`, `nil`), live tempo ramps, live `:tempo` and `:loop` edits landing inside an already-scheduled window (no jumps, duplicate notes, or dropped bars), live loops (per-pass & `:repeat-each-pass`), stalls across timelines.
-  - [ ] Implement multi-timeline scheduler clock & loop-aware live rendering in `scheduler.lisp`, `players.lisp`, `api.lisp`.
-  - [ ] Verify `lisp/patterns/test.sh` and `lisp/patterns/test.sh engine`.
-  - [ ] Per-task review.
-  - [ ] Live check (wait for Cian): give Cian exact REPL commands and what to listen for (quant, loops, tempo ramps); wait for result before Task 4b.
+- [~] Task 4a: Live scheduler multi-timeline clock, `:quant`, tempo ramps/live edits, and live loops (`nami-play`)
+  - [x] Write failing recording-backend tests: multiple independent & derived timelines, `:quant` (`:bar` across meter changes, `(beats n)`, `nil`), live tempo ramps, live `:tempo` and `:loop` edits landing inside an already-scheduled window (no jumps, duplicate notes, or dropped bars), live loops (per-pass & `:repeat-each-pass`), stalls across timelines.
+  - [x] Implement multi-timeline scheduler clock & loop-aware live rendering in `scheduler.lisp`, `players.lisp`, `api.lisp`.
+  - [x] Verify `lisp/patterns/test.sh` and `lisp/patterns/test.sh engine`.
+  - [x] Per-task review.
+  - [~] Live check (wait for Cian): give Cian exact REPL commands and what to listen for (quant, loops, tempo ramps); wait for result before Task 4b.
 
 - [ ] Task 4b: Live swing, live `land-on :sam`, and derived-child error containment (`nami-play`)
   - [ ] Write failing recording-backend tests: live 4-level `:swing` (with `:part` and inner `with-swing`, no double-warp), live `land-on :sam` (`:end` & `:last-onset`, `:from-start :default` vs explicit `:from-start t` → `play-error`), and parent `:meter` edit breaking a derived child's `(bar n beat)` entry (player skipped for window, rate-limited log naming child timeline and entry, other players continue, clean recovery).

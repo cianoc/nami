@@ -129,6 +129,61 @@ Examples:
   (check-time beats)
   (* +cycle+ (ceiling beats +cycle+)))
 
+(defun exact-beats (x)
+  "An exact rational number of beats from X. A rational is kept as it is; a
+float (from a ramped tempo segment's SECONDS->BEATS) is rounded to the
+micro-beat, so timeline horizons always stay exact rationals."
+  (if (rationalp x)
+      x
+      (/ (round (* x 1000000)) 1000000)))
+
+(defun check-quant (quant)
+  "Validates QUANT for PLAY-PATTERN: :BAR, NIL, or a positive exact rational
+(as returned by BEATS). A float signals TIME-NOT-RATIONAL; any other invalid
+value signals PLAY-ERROR."
+  (cond ((or (eq quant :bar) (null quant)) quant)
+        ((floatp quant) (check-time quant))
+        ((rationalp quant)
+         (unless (plusp quant)
+           (error 'play-error :value quant
+                              :detail (format nil ":quant must be positive, got ~S" quant)))
+         quant)
+        (t (error 'play-error :value quant
+                              :detail (format nil ":quant must be :BAR, NIL, or a positive rational, got ~S" quant)))))
+
+(defun next-quant-boundary (horizon quant &optional snap)
+  "Returns the smallest swap beat >= HORIZON for QUANT (:BAR, NIL, or a
+positive exact rational) on SNAP (a TIMELINE-SNAPSHOT or NIL)."
+  (check-time horizon)
+  (cond
+    ((null quant) horizon)
+    ((eq quant :bar)
+     (if (null snap)
+         (next-boundary horizon)
+         (let ((lp (timeline-loop snap)))
+           (if (and lp (>= horizon (car lp)))
+               (let ((ls (car lp))
+                     (le (cdr lp)))
+                 (multiple-value-bind (pos pass) (elapsed->position snap horizon)
+                   (multiple-value-bind (b bin blen)
+                       (nami-patterns::snap-beats->bar-info snap pos)
+                     (declare (ignore b))
+                     (if (= bin 1)
+                         horizon
+                         (let ((next-bar (+ pos (- blen (- bin 1)))))
+                           (if (< next-bar le)
+                               (+ ls (* pass (- le ls)) (- next-bar ls))
+                               (+ ls (* (1+ pass) (- le ls)))))))))
+               (multiple-value-bind (b bin blen)
+                   (nami-patterns::snap-beats->bar-info snap horizon)
+                 (declare (ignore b))
+                 (if (= bin 1)
+                     horizon
+                     (+ horizon (- blen (- bin 1)))))))))
+    ((rationalp quant)
+     (* quant (ceiling horizon quant)))
+    (t (check-quant quant))))
+
 ;;; Loop-aware timeline transport: maps monotonic elapsed beats to engine
 ;;; seconds on an immutable TIMELINE-SNAPSHOT, repeating loop tempo segments
 ;;; across passes and offsetting by ORIGIN seconds.

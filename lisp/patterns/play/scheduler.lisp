@@ -74,12 +74,22 @@ so beat times never hold a float or an enormous denominator."
     (error 'play-error :value x
                        :detail (format nil "~A must be positive, got ~S" what x))))
 
+(defstruct (timeline-clock (:constructor make-timeline-clock
+                               (timeline origin horizon-beats horizon-seconds snapshot))
+                           (:copier nil))
+  timeline
+  origin
+  horizon-beats
+  horizon-seconds
+  snapshot)
+
 (defstruct (scheduler (:constructor %make-scheduler
                           (backend transport lookahead tick log))
                       (:copier nil))
   backend transport lookahead tick log
   (horizon 0)
   (players (make-player-table))
+  (timeline-clocks (make-hash-table :test 'eq)) ; timeline/snap -> timeline-clock
   (built (make-hash-table :test 'eq))    ; instrument -> t, or :failed if its build failed
   (late 0) (dropped 0)
   (stalled-beats 0) (stalled-seconds 0)  ; the spans stalls skipped, summed
@@ -191,6 +201,98 @@ caller holds SCHEDULER's lock."
                  (remhash id table)))
              table)))
 
+(defun timeline-current-horizon (scheduler timeline snap)
+  "The current elapsed-beat horizon of TIMELINE on SCHEDULER. Caller holds SCHEDULER's lock."
+  (let ((clock (gethash timeline (scheduler-timeline-clocks scheduler))))
+    (if clock
+        (timeline-clock-horizon-beats clock)
+        (let ((def-horizon (scheduler-horizon scheduler)))
+          (if (zerop def-horizon)
+              0
+              (let* ((def-tr (scheduler-transport scheduler))
+                     (origin (beats->seconds def-tr 0))
+                     (h-sec (beats->seconds def-tr def-horizon))
+                     (tr (make-timeline-transport snap :origin origin)))
+                (exact-beats (seconds->beats tr h-sec))))))))
+
+(defun ensure-timeline-clock (scheduler timeline snap)
+  "Returns the TIMELINE-CLOCK for TIMELINE on SCHEDULER, creating and anchoring
+it to the scheduler's origin and current horizon if not yet registered. Caller
+holds SCHEDULER's lock."
+  (let ((table (scheduler-timeline-clocks scheduler)))
+    (or (gethash timeline table)
+        (let* ((def-tr (scheduler-transport scheduler))
+               (def-horizon (scheduler-horizon scheduler))
+               (origin (beats->seconds def-tr 0)))
+          (if (zerop def-horizon)
+              (setf (gethash timeline table)
+                    (make-timeline-clock timeline origin 0 origin snap))
+              (let* ((h-sec (beats->seconds def-tr def-horizon))
+                     (tr (make-timeline-transport snap :origin origin))
+                     (hb (exact-beats (seconds->beats tr h-sec)))
+                     (hs (beats->seconds tr hb)))
+                (setf (gethash timeline table)
+                      (make-timeline-clock timeline origin hb hs snap))))))))
+
+(defun prune-timeline-clocks (scheduler)
+  "Removes timeline clocks not referenced by any player in SCHEDULER. Caller
+holds SCHEDULER's lock."
+  (let ((clocks (scheduler-timeline-clocks scheduler)))
+    (when (plusp (hash-table-count clocks))
+      (let ((active '()))
+        (maphash (lambda (name p)
+                   (declare (ignore name))
+                   (when (player-timeline p)
+                     (pushnew (player-timeline p) active :test #'eq))
+                   (when (player-pending-timeline p)
+                     (pushnew (player-pending-timeline p) active :test #'eq)))
+                 (scheduler-players scheduler))
+        (let ((dead '()))
+          (maphash (lambda (tl clock)
+                     (declare (ignore clock))
+                     (unless (member tl active :test #'eq)
+                       (push tl dead)))
+                   clocks)
+          (dolist (tl dead)
+            (remhash tl clocks)))))))
+
+(defun advance-timeline-clocks (scheduler now to-seconds stall)
+  "Advances every active timeline clock on SCHEDULER to TO-SECONDS (skipping to
+NOW first when STALL is non-nil), re-anchoring smoothly if a live :tempo or
+:loop edit changed the clock's time at its current horizon. Returns an alist of
+(timeline from-beats to-beats snap timeline-transport). Caller holds SCHEDULER's lock."
+  (let ((active '()))
+    (maphash (lambda (name p)
+               (declare (ignore name))
+               (when (player-timeline p)
+                 (pushnew (player-timeline p) active :test #'eq))
+               (when (player-pending-timeline p)
+                 (pushnew (player-pending-timeline p) active :test #'eq)))
+             (scheduler-players scheduler))
+    (let ((windows '()))
+      (dolist (tl active windows)
+        (let* ((snap (timeline-snapshot tl))
+               (clock (ensure-timeline-clock scheduler tl snap))
+               (origin (timeline-clock-origin clock))
+               (hb (timeline-clock-horizon-beats clock))
+               (hs (timeline-clock-horizon-seconds clock))
+               (tr (make-timeline-transport snap :origin origin)))
+          (unless (eq snap (timeline-clock-snapshot clock))
+            (let ((expected-hs (beats->seconds tr hb)))
+              (when (/= expected-hs hs)
+                (let ((s-at-0 (beats->seconds (make-timeline-transport snap :origin 0) hb)))
+                  (setf origin (- hs s-at-0)
+                        tr (make-timeline-transport snap :origin origin)
+                        (timeline-clock-origin clock) origin))))
+            (setf (timeline-clock-snapshot clock) snap))
+          (when stall
+            (setf hb (max hb (exact-beats (seconds->beats tr now)))
+                  hs (beats->seconds tr hb)))
+          (let ((tl-to (max hb (exact-beats (seconds->beats tr to-seconds)))))
+            (setf (timeline-clock-horizon-beats clock) tl-to
+                  (timeline-clock-horizon-seconds clock) (beats->seconds tr tl-to))
+            (push (list tl hb tl-to snap tr) windows)))))))
+
 ;;; Stepping
 
 (defun log-stall (scheduler seconds from to)
@@ -237,7 +339,7 @@ Examples:
     (multiple-value-list (scheduler-step s)))
   => (0 98/5 20)"
   (let ((now (clock-seconds (backend-now (scheduler-backend scheduler)))))
-    (multiple-value-bind (from to transport players stall)
+    (multiple-value-bind (from to transport players stall tl-windows)
         (with-scheduler-lock (scheduler)
           (let* ((from (scheduler-horizon scheduler))
                  (transport (scheduler-transport scheduler))
@@ -253,18 +355,23 @@ Examples:
                   (setf from beat))))
             (let ((to (max from (seconds->beats transport (+ now lookahead)))))
               (setf (scheduler-horizon scheduler) to)
-              (values from to transport
-                      (when (< from to)
-                        (mapcar #'snapshot-player
-                                (player-list (scheduler-players scheduler))))
-                      stall))))
+              (if (< from to)
+                  (let ((tl-windows (advance-timeline-clocks
+                                     scheduler now (beats->seconds transport to) stall)))
+                    (values from to transport
+                            (mapcar #'snapshot-player
+                                    (player-list (scheduler-players scheduler)))
+                            stall tl-windows))
+                  (values from to transport nil stall nil)))))
       (when stall
         (apply #'log-stall scheduler stall))
       (if (= from to)
           (values 0 from to)
           (let* ((backend (make-instance 'checked-backend :scheduler scheduler))
                  (count (render-window players from to transport backend
-                                       (scheduler-log scheduler) :live t)))
+                                       (scheduler-log scheduler)
+                                       :live t
+                                       :timeline-windows tl-windows)))
             (with-scheduler-lock (scheduler)
               (incf (scheduler-late scheduler) (checked-late backend))
               (incf (scheduler-dropped scheduler) (checked-dropped backend))
@@ -275,11 +382,21 @@ Examples:
               ;; An engine :LATE for a play arrives when the engine applies
               ;; it, at its onset: a second after that, none will come.
               (forget-sent-before scheduler (- now 1))
-              ;; Swaps before TO have happened. A replacement made since the
-              ;; claim swaps at or after TO, so it is not touched.
-              (loop for p being the hash-values of (scheduler-players scheduler)
-                    when (and (player-pending p) (< (player-swap-beats p) to))
-                      do (promote-player p)))
+              ;; Swaps before target TO have happened. A replacement made since
+              ;; the claim swaps at or after TO, so it is not touched.
+              (let ((switched nil))
+                (loop for p being the hash-values of (scheduler-players scheduler)
+                      when (player-pending p)
+                        do (let* ((ptl (player-pending-timeline p))
+                                  (target-to (if (null ptl)
+                                                 to
+                                                 (third (assoc ptl tl-windows :test #'eq)))))
+                             (when (and target-to (< (player-swap-beats p) target-to))
+                               (unless (eq (player-timeline p) ptl)
+                                 (setf switched t))
+                               (promote-player p))))
+                (when switched
+                  (prune-timeline-clocks scheduler))))
             (values (- count (checked-dropped backend)) from to))))))
 
 (defun set-scheduler-tempo (scheduler bpm)
@@ -390,7 +507,8 @@ hook as its previous hook."
   (uninstall-hook scheduler)
   (with-scheduler-lock (scheduler)
     (setf (scheduler-stopping scheduler) t)
-    (clrhash (scheduler-players scheduler))))
+    (clrhash (scheduler-players scheduler))
+    (clrhash (scheduler-timeline-clocks scheduler))))
 
 (defun condition-key (condition)
   "The scheduler's log key for CONDITION."
@@ -467,9 +585,16 @@ notes late. Returns SCHEDULER."
   (let ((now (clock-seconds (backend-now (scheduler-backend scheduler)))))
     (with-scheduler-lock (scheduler)
       (when (zerop (scheduler-horizon scheduler))
-        (setf (scheduler-transport scheduler)
-              (make-transport :bpm (transport-bpm (scheduler-transport scheduler))
-                              :origin (+ now (scheduler-lookahead scheduler)))))))
+        (let ((new-origin (+ now (scheduler-lookahead scheduler))))
+          (setf (scheduler-transport scheduler)
+                (make-transport :bpm (transport-bpm (scheduler-transport scheduler))
+                                :origin new-origin))
+          (maphash (lambda (tl clock)
+                     (declare (ignore tl))
+                     (when (zerop (timeline-clock-horizon-beats clock))
+                       (setf (timeline-clock-origin clock) new-origin
+                             (timeline-clock-horizon-seconds clock) new-origin)))
+                   (scheduler-timeline-clocks scheduler))))))
   (install-hook scheduler)
   (handler-bind ((error (lambda (c) (declare (ignore c)) (finish-scheduler scheduler))))
     (setf (scheduler-thread scheduler)

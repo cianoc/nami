@@ -32,16 +32,16 @@ logged and not sent until a later PLAY-PATTERN builds it."
         (log-error (scheduler-log scheduler)
                    (list nil (type-of c) (princ-to-string c)) c)))))
 
-(defun warn-empty-trial (log name events start)
+(defun warn-empty-trial (log name events start &optional (end (+ start *trial-beats*)))
   "Logs a warning on LOG under (NAME :EMPTY-TRIAL) when the trial EVENTS, from
-START beats, hold no onset, so no note: most often a phrase played at beats
-that have already gone by. Never signals."
+START to END beats, hold no onset, so no note: most often a phrase played at
+beats that have already gone by. Never signals."
   (unless (some #'event-onset-p events)
     (safe-log log (list name :empty-trial)
               (make-condition
                'simple-warning
                :format-control "the trial cycle, beats ~A–~A, has no notes; a phrase whose beats have gone by plays nothing: make PHRASE the outermost function, or play it with :FROM-START T"
-               :format-arguments (list start (+ start *trial-beats*)))
+               :format-arguments (list start end))
               name)))
 
 (defun phrase-pattern-p (pattern)
@@ -106,40 +106,48 @@ Examples:
     (format t "~&session seed: ~D~%" n)
     n))
 
-(defun play-on (scheduler name pattern &key (seed (session-seed)) (salt 0) (from-start :default) launch timeline)
+(defun play-on (scheduler name pattern &key (seed (session-seed)) (salt 0)
+                                            (from-start :default) (quant :bar)
+                                            launch timeline)
   "PLAY-PATTERN's work on SCHEDULER, and the only way a player is added or
 replaced live (the tests drive it on a manual scheduler). The trial runs
 outside the scheduler's lock, so a slow trial never stalls the loop and a
 pattern function may call the public API. The trial's instruments are built
 before the player is published, so the scheduler thread does not build them
-at the same time. The swap position is the boundary the trial assumed, or a later
-one if the horizon has passed it meanwhile. FROM-START (:DEFAULT means T for
-a phrase) plays PATTERN shifted so that its start (0 beats) is at the swap: the
-trial queries it shifted to the boundary it assumes, and the player gets it
-shifted to the swap actually used, chosen under the scheduler's lock at
-publication. When LAUNCH, the scheduler's thread is started, but only if the
-trial succeeded and no scheduler became active during the trial (a pattern
+at the same time. The swap position is the boundary the trial assumed (chosen
+by QUANT on TIMELINE's clock, or the default clock when TIMELINE is NIL), or a
+later one if the horizon has passed it meanwhile. FROM-START (:DEFAULT means T
+for a phrase) plays PATTERN shifted so that its start (0 beats) is at the
+swap: the trial queries it shifted to the boundary it assumes, and the player
+gets it shifted to the swap actually used, chosen under the scheduler's lock
+at publication. When LAUNCH, the scheduler's thread is started, but only if
+the trial succeeded and no scheduler became active during the trial (a pattern
 function may itself call PLAY-PATTERN, which starts one): then the player goes
 to that scheduler instead, and SCHEDULER, never launched, is dropped with no
 hook installed and no thread. Returns PLAY-PATTERN's values."
   (check-timeline timeline)
+  (check-quant quant)
   (let* ((from-start (if (eq from-start :default)
                          (phrase-pattern-p pattern)
                          from-start))
-         (context (make-context :seed seed :salt salt :timeline timeline))
+         (trial-snap (and timeline (timeline-snapshot timeline)))
          (log (scheduler-log scheduler)))
-    (flet ((placed (beat)
-             ;; SHIFT queries PATTERN at beat - BEAT, so its own cycles,
-             ;; passes and random values count from BEAT.
-             (if from-start (shift beat pattern) pattern)))
-      (let* ((start (with-scheduler-lock (scheduler)
-                      (next-boundary (scheduler-horizon scheduler))))
-             (events (handler-case (trial-player (placed start) start context)
-                       (contained-error (c)
-                         (log-error log (list name (type-of c) (princ-to-string c)) c
-                                    :player name)
-                         (return-from play-on (values :kept nil c))))))
-        (warn-empty-trial log name events start)
+    (let* ((start (with-scheduler-lock (scheduler)
+                    (let ((horizon (if timeline
+                                       (timeline-current-horizon scheduler timeline trial-snap)
+                                       (scheduler-horizon scheduler))))
+                      (next-quant-boundary horizon quant trial-snap))))
+           (trial-context (make-context :seed seed :salt salt
+                                        :timeline trial-snap
+                                        :loop (and trial-snap (timeline-loop trial-snap))
+                                        :swap-beats start)))
+      (multiple-value-bind (events trial-end)
+          (handler-case (trial-player pattern start trial-context :from-start from-start)
+            (contained-error (c)
+              (log-error log (list name (type-of c) (princ-to-string c)) c
+                         :player name)
+              (return-from play-on (values :kept nil c))))
+        (warn-empty-trial log name events start trial-end)
         (when launch
           ;; Checked under the API lock, which PLAY-PATTERN holds until the
           ;; launch, so no other scheduler can start in between.
@@ -150,17 +158,51 @@ hook installed and no thread. Returns PLAY-PATTERN's values."
                     launch nil))))
         (build-instruments scheduler (trial-instruments events))
         (let ((swap (with-scheduler-lock (scheduler)
-                      (let ((swap (max start (next-boundary (scheduler-horizon scheduler)))))
-                        (publish-player (scheduler-players scheduler) name (placed swap)
-                                        swap context)))))
+                      ;; If an earlier pending swap on ANY timeline is already
+                      ;; past its timeline's claimed horizon (e.g. a step is in
+                      ;; flight outside the lock), promote it before installing
+                      ;; the new replacement so it is not lost on a timeline switch.
+                      (let ((old (gethash name (scheduler-players scheduler))))
+                        (when (and old (player-pending old))
+                          (let* ((old-ptl (player-pending-timeline old))
+                                 (old-horizon
+                                   (if (null old-ptl)
+                                       (scheduler-horizon scheduler)
+                                       (let ((clk (gethash old-ptl (scheduler-timeline-clocks scheduler))))
+                                         (if clk
+                                             (timeline-clock-horizon-beats clk)
+                                             (timeline-current-horizon scheduler old-ptl
+                                                                       (timeline-snapshot old-ptl)))))))
+                            (when (< (player-swap-beats old) old-horizon)
+                              (promote-player old)))))
+                      (let* ((pub-snap (and timeline (timeline-snapshot timeline)))
+                             (horizon (if timeline
+                                          (progn
+                                            (ensure-timeline-clock scheduler timeline pub-snap)
+                                            (timeline-current-horizon scheduler timeline pub-snap))
+                                          (scheduler-horizon scheduler)))
+                             (swap (max start (next-quant-boundary horizon quant pub-snap)))
+                             (pub-context (make-context :seed seed :salt salt
+                                                        :timeline pub-snap
+                                                        :loop (and pub-snap (timeline-loop pub-snap))
+                                                        :swap-beats swap)))
+                        (publish-player (scheduler-players scheduler) name
+                                        pattern swap pub-context timeline
+                                        (and from-start swap))))))
           (when launch
             (launch-scheduler scheduler))
           (values :scheduled swap))))))
 
-(defun play-pattern (name pattern &key (seed (session-seed)) (salt 0) (from-start :default) timeline)
-  "Plays PATTERN as player NAME, from the first cycle boundary (a multiple of
-+CYCLE+ beats) not yet sent; a player already named NAME is replaced there,
-so no onset is played by both versions. SEED is the integer seed of the
+(defun play-pattern (name pattern &key (seed (session-seed)) (salt 0)
+                                       (from-start :default) (quant :bar)
+                                       timeline)
+  "Plays PATTERN as player NAME, from the next quantisation boundary not yet
+sent; a player already named NAME is replaced there, so no onset is played by
+both versions. QUANT controls the swap boundary: :BAR (the default, next bar
+boundary on TIMELINE, or a multiple of +CYCLE+ beats when TIMELINE is NIL), a
+positive exact rational number of beats (as from BEATS), or NIL to swap
+immediately at the current horizon. A float QUANT signals TIME-NOT-RATIONAL;
+any other invalid QUANT signals PLAY-ERROR. SEED is the integer seed of the
 pattern's random choices, defaulting to (SESSION-SEED). SALT is an integer
 player salt (default 0) mixed independently into every random function's own
 salt. Players sharing a seed share random choices unless separated by a
@@ -176,7 +218,8 @@ Called by a pattern function in the scheduler's own thread, it never starts a
 scheduler: with none running (it is shutting down), the call is logged as a
 PLAY-ERROR and the values are :KEPT, NIL and the condition.
 
-First PATTERN is queried over one cycle from the boundary (a trial). If that
+First PATTERN is queried over one bar of TIMELINE (or one cycle when TIMELINE
+is NIL) from the boundary (a trial). If that
 fails, the error is logged, any old player goes on unchanged, and the values
 are :KEPT, NIL and the condition. Otherwise every instrument found in the
 trial is built (in the caller's thread, so the scheduler rarely compiles),
@@ -194,12 +237,13 @@ the scheduler trying the build again. A later PLAY-PATTERN whose trial uses
 the instrument builds it again, so after fixing a synthdef, play the pattern
 again.
 
-TIMELINE (a TIMELINE, TIMELINE-SNAPSHOT, or NIL) provides the player's meter,
-scale, mode, harmony, and transposition lanes: each field whose value is a
-symbolic pitch (:A4, (NAMI-SCALES:DEGREE 2), ...) is resolved to Hz at the
-event's onset via PITCH-ENV-AT. A pitch that cannot resolve (a degree with no
-mode, say) is an error in that event: logged, and that note dropped. Any other
-value signals PLAY-ERROR.
+TIMELINE (a TIMELINE, TIMELINE-SNAPSHOT, or NIL) provides the player's own
+clock (tempo maps, ramps, and loops), meter, scale, mode, harmony, and
+transposition lanes: each field whose value is a symbolic pitch (:A4,
+(NAMI-SCALES:DEGREE 2), ...) is resolved to Hz at the event's onset via
+PITCH-ENV-AT. A pitch that cannot resolve (a degree with no mode, say) is an
+error in that event: logged, and that note dropped. Any other value signals
+PLAY-ERROR.
 
 FROM-START T places PATTERN's 0 beats at the swap, so it plays from its
 beginning whenever it is played, and its cycle and pass numbers (and so its
@@ -271,7 +315,8 @@ Examples:
     ;; thread starts, so the first player starts at 0 beats.
     (let ((running (active-scheduler)))
       (cond (running
-             (play-on running name pattern :seed seed :salt salt :from-start from-start :timeline timeline))
+             (play-on running name pattern :seed seed :salt salt
+                      :from-start from-start :quant quant :timeline timeline))
             (*in-scheduler-thread*
              ;; A pattern function in a scheduler thread that is stopping:
              ;; starting a scheduler here would outlive the shutdown.
@@ -283,7 +328,8 @@ Examples:
                          (list name 'play-error :in-scheduler-thread) c name)
                (values :kept nil c)))
             (t
-             (play-on (engine-scheduler) name pattern :seed seed :salt salt :from-start from-start :timeline timeline
+             (play-on (engine-scheduler) name pattern :seed seed :salt salt
+                      :from-start from-start :quant quant :timeline timeline
                       :launch t))))))
 
 (defun stop-pattern (name)
@@ -297,7 +343,8 @@ Examples:
   (let ((s (active-scheduler)))
     (when s
       (with-scheduler-lock (s)
-        (remhash name (scheduler-players s)))))
+        (remhash name (scheduler-players s))
+        (prune-timeline-clocks s))))
   nil)
 
 (defun stop-all-patterns ()
@@ -310,7 +357,8 @@ Examples:
   (let ((s (active-scheduler)))
     (when s
       (with-scheduler-lock (s)
-        (clrhash (scheduler-players s)))))
+        (clrhash (scheduler-players s))
+        (clrhash (scheduler-timeline-clocks s)))))
   nil)
 
 (defun pattern-players ()

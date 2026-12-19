@@ -33,6 +33,7 @@
                (:file "pitch-tests")
                (:file "render-tests")
                (:file "scheduler-tests")
+               (:file "timeline-scheduler-tests")
                (:file "alias-tests")
                (:file "memory-tests")
                (:file "doc-tests"))

@@ -6,21 +6,35 @@
 ;;; is queried with.
 
 (defstruct (player (:constructor make-player (name current pending swap-beats context
-                                              &optional (pending-context context)))
+                                              &optional (pending-context context)
+                                                        timeline
+                                                        (pending-timeline timeline)
+                                                        origin-beats
+                                                        pending-origin-beats))
                    (:copier nil))
-  name current pending swap-beats context pending-context)
+  name current pending swap-beats context pending-context
+  timeline pending-timeline origin-beats pending-origin-beats)
 
 (defun snapshot-player (player)
   "A copy of PLAYER, for rendering outside the lock that guards the table."
   (make-player (player-name player) (player-current player) (player-pending player)
                (player-swap-beats player) (player-context player)
-               (player-pending-context player)))
+               (player-pending-context player)
+               (player-timeline player)
+               (player-pending-timeline player)
+               (player-origin-beats player)
+               (player-pending-origin-beats player)))
 
 (defun promote-player (player)
-  "Makes PLAYER's pending pattern (and its context) the current one."
+  "Makes PLAYER's pending pattern (and its context, timeline and origin-beats)
+the current one."
   (setf (player-current player) (player-pending player)
         (player-context player) (player-pending-context player)
-        (player-pending player) nil))
+        (player-timeline player) (player-pending-timeline player)
+        (player-origin-beats player) (player-pending-origin-beats player)
+        (player-pending player) nil
+        (player-pending-timeline player) nil
+        (player-pending-origin-beats player) nil))
 
 (deftype contained-error ()
   "The errors a live render logs and carries on from: every error but
@@ -126,13 +140,15 @@ span (with P1 - P0 = E1 - E0), and PASS is the loop pass number (>= 0)."
       (nreverse out))))
 
 (defun render-segments (player from to)
-  "The (pattern from to context) segments of PLAYER's window
+  "The (pattern from to context origin-beats) segments of PLAYER's window
 [FROM, TO): CURRENT before the swap and PENDING from it on."
   (let ((pending (player-pending player))
         (swap (player-swap-beats player))
-        (current (list (player-current player) (player-context player)))
-        (next (list (player-pending player) (player-pending-context player))))
-    (flet ((seg (which a b) (list (first which) a b (second which))))
+        (current (list (player-current player) (player-context player)
+                       (player-origin-beats player)))
+        (next (list (player-pending player) (player-pending-context player)
+                    (player-pending-origin-beats player))))
+    (flet ((seg (which a b) (list (first which) a b (second which) (third which))))
       (cond ((and pending (<= swap from))
              (list (seg next from to)))
             ((and pending (< swap to))
@@ -172,14 +188,61 @@ were sent."
               nil))))
     sent))
 
-(defun render-window (players from-beat to-beat transport backend log &key live (abort-restart t))
-  "Queries every player over [FROM-BEAT, TO-BEAT) and sends the onsets to
-BACKEND as notes, returning the number of notes sent. PLAYERS is the player
-table. A player's current pattern is used before its swap and its
-pending one from it on (the pending one then becomes current). Only onsets
-make notes, so a note whose whole crosses the window edge is sent once, with
-the window it starts in. When LIVE, an error in a player's query is logged on
-LOG and that player is skipped for the window, and an error in a note is
+(defun render-segment-events (player pattern from to base-context snap seg-transport backend log live
+                              &optional origin-beats)
+  "Queries PATTERN for PLAYER over elapsed beats [FROM, TO) on SNAP (or directly
+when SNAP is NIL), splitting across loop boundaries when SNAP has a loop, and
+sends onset notes to BACKEND via SEG-TRANSPORT. When ORIGIN-BEATS is non-nil
+(:FROM-START T), shifts PATTERN per segment so it is queried at elapsed offset
+[e0 - ORIGIN-BEATS, e1 - ORIGIN-BEATS) while emitted events sit in [p0, p1).
+Returns the number of notes sent."
+  (when (>= from to)
+    (return-from render-segment-events 0))
+  (let ((count 0))
+    (flet ((query-and-send (pat qfrom qto ctx beat-offset)
+             (let ((events (if live
+                               (handler-case (player-query player pat qfrom qto ctx)
+                                 (contained-error (c)
+                                   (safe-log log (note-error-key player c) c
+                                             (player-name player))
+                                   nil))
+                               (player-query player pat qfrom qto ctx))))
+               (dolist (event events)
+                 (when (event-onset-p event)
+                   (incf count (send-event player event seg-transport backend log live
+                                           :context ctx
+                                           :beat-offset beat-offset)))))))
+      (if (null snap)
+          (let ((pat (if (and origin-beats (not (zerop origin-beats)))
+                         (shift origin-beats pattern)
+                         pattern)))
+            (query-and-send pat from to base-context 0))
+          (let ((lp (timeline-loop snap)))
+            (dolist (seg (split-loop-segments snap from to))
+              (destructuring-bind (e0 e1 p0 p1 pass) seg
+                (declare (ignore e1))
+                (let* ((ctx (if (and (eq (context-timeline base-context) snap)
+                                     (equal (context-loop base-context) lp)
+                                     (= (context-pass base-context) pass))
+                                base-context
+                                (context-with base-context :timeline snap :loop lp :pass pass)))
+                       (delta (and origin-beats (+ origin-beats (- p0 e0))))
+                       (pat (if (and delta (not (zerop delta)))
+                                (shift delta pattern)
+                                pattern)))
+                  (query-and-send pat p0 p1 ctx (- e0 p0))))))))
+    count))
+
+(defun render-window (players from-beat to-beat transport backend log
+                      &key live (abort-restart t) timeline-windows)
+  "Queries every player over [FROM-BEAT, TO-BEAT) (or over each player's own
+timeline window from TIMELINE-WINDOWS) and sends the onsets to BACKEND as
+notes, returning the number of notes sent. PLAYERS is the player table or a
+list of player snapshots. A player's current pattern is used before its swap
+and its pending one from it on (the pending one then becomes current). Only
+onsets make notes, so a note whose whole crosses the window edge is sent once,
+with the window it starts in. When LIVE, an error in a player's query is logged
+on LOG and that player is skipped for the window, and an error in a note is
 logged and that note skipped. When not LIVE, a note error is signalled with
 the restarts SKIP-EVENT and ABORT (abandon the window, returning the count so
 far; not offered when ABORT-RESTART is NIL, so ABORT is the caller's) and a
@@ -193,23 +256,68 @@ live or not."
   (when (= from-beat to-beat)
     (return-from render-window 0))
   (let ((count 0))
-    (flet ((render ()
-             (dolist (player (player-list players))
-               (dolist (segment (render-segments player from-beat to-beat))
-                 (destructuring-bind (pattern from to context) segment
-                   (let ((events (if live
-                                     (handler-case (player-query player pattern from to context)
-                                       (contained-error (c)
-                                         (safe-log log (note-error-key player c) c
-                                                   (player-name player))
-                                         nil))
-                                     (player-query player pattern from to context))))
-                     (dolist (event events)
-                       (when (event-onset-p event)
-                         (incf count (send-event player event transport backend log live
-                                                 :context context)))))))
-               (when (and (player-pending player) (< (player-swap-beats player) to-beat))
-                 (promote-player player)))))
+    (labels ((window-for (tl)
+               (if (null tl)
+                   (values from-beat to-beat nil transport)
+                   (let ((entry (assoc tl timeline-windows :test #'eq)))
+                     (if entry
+                         (values (second entry) (third entry) (fourth entry) (fifth entry))
+                         (values from-beat to-beat (timeline-snapshot tl) transport)))))
+             (render-player (player)
+               (let ((cur-tl (player-timeline player))
+                     (pend-tl (player-pending-timeline player)))
+                 (cond
+                   ;; Fast path: neither current nor pending has a timeline.
+                   ((and (null cur-tl) (null pend-tl))
+                    (dolist (segment (render-segments player from-beat to-beat))
+                      (destructuring-bind (pattern from to context origin) segment
+                        (incf count (render-segment-events player pattern from to context
+                                                           nil transport backend log live origin))))
+                    (when (and (player-pending player) (< (player-swap-beats player) to-beat))
+                      (promote-player player)))
+                   ;; Timeline path: player uses one or two timelines.
+                   (t
+                    (let ((cur-pat (player-current player))
+                          (cur-ctx (player-context player))
+                          (cur-orig (player-origin-beats player))
+                          (pend-pat (player-pending player))
+                          (pend-ctx (player-pending-context player))
+                          (pend-orig (player-pending-origin-beats player))
+                          (swap (player-swap-beats player)))
+                      (cond
+                        ((null pend-pat)
+                         (when cur-pat
+                           (multiple-value-bind (f1 t1 s1 tr1) (window-for cur-tl)
+                             (incf count (render-segment-events player cur-pat f1 t1 cur-ctx
+                                                                s1 tr1 backend log live cur-orig)))))
+                        (t
+                         (multiple-value-bind (f2 t2 s2 tr2) (window-for pend-tl)
+                           (cond
+                             ((<= swap f2)
+                              (incf count (render-segment-events player pend-pat f2 t2 pend-ctx
+                                                                 s2 tr2 backend log live pend-orig)))
+                             ((< swap t2)
+                              (when cur-pat
+                                (if (eq cur-tl pend-tl)
+                                    (incf count (render-segment-events player cur-pat f2 swap cur-ctx
+                                                                       s2 tr2 backend log live cur-orig))
+                                    (multiple-value-bind (f1 t1 s1 tr1) (window-for cur-tl)
+                                      (let* ((swap-sec (beats->seconds tr2 swap))
+                                             (cut1 (min t1 (max f1 (exact-beats (seconds->beats tr1 swap-sec))))))
+                                        (incf count (render-segment-events player cur-pat f1 cut1 cur-ctx
+                                                                           s1 tr1 backend log live cur-orig))))))
+                              (incf count (render-segment-events player pend-pat swap t2 pend-ctx
+                                                                 s2 tr2 backend log live pend-orig)))
+                             (t
+                              (when cur-pat
+                                (multiple-value-bind (f1 t1 s1 tr1) (window-for cur-tl)
+                                  (incf count (render-segment-events player cur-pat f1 t1 cur-ctx
+                                                                     s1 tr1 backend log live cur-orig))))))
+                           (when (< swap t2)
+                             (promote-player player))))))))))
+             (render ()
+               (dolist (player (player-list players))
+                 (render-player player))))
       (if (or live (not abort-restart))
           (render)
           (restart-case (render)
@@ -218,26 +326,62 @@ live or not."
               nil))))
     count))
 
-(defun trial-player (pattern start context)
+(defun trial-player (pattern start context &key from-start)
   "The trial of PATTERN for a swap at START: its events over one cycle
-(*TRIAL-BEATS*) from START, queried with CONTEXT. Signals what the query
-signals. It touches no player table, so it needs no lock."
-  (query (expand-tuples pattern) start (+ start *trial-beats*) context))
+(*TRIAL-BEATS*) from START, or over one bar of CONTEXT's timeline when
+present (splitting across loop boundaries), queried with CONTEXT. When
+FROM-START is true, shifts PATTERN per segment so it is queried from 0 at
+elapsed beat START. Signals what the query signals. It touches no player table,
+so it needs no lock. Returns (values events trial-end)."
+  (let* ((expanded (expand-tuples pattern))
+         (tl (and context (context-timeline context))))
+    (if (null tl)
+        (let ((end (+ start *trial-beats*))
+              (pat (if (and from-start (not (zerop start)))
+                       (shift start expanded)
+                       expanded)))
+          (values (query pat start end context) end))
+        (let* ((snap (timeline-snapshot tl))
+               (lp (timeline-loop snap))
+               (pos (elapsed->position snap start))
+               (blen (nth-value 2 (nami-patterns::snap-beats->bar-info snap pos)))
+               (end (+ start blen))
+               (out '()))
+          (dolist (seg (split-loop-segments snap start end))
+            (destructuring-bind (e0 e1 p0 p1 pass) seg
+              (declare (ignore e1))
+              (let* ((ctx (if (and (eq (context-timeline context) snap)
+                                   (equal (context-loop context) lp)
+                                   (= (context-pass context) pass))
+                              context
+                              (context-with context :timeline snap :loop lp :pass pass)))
+                     (delta (and from-start (+ start (- p0 e0))))
+                     (pat (if (and delta (not (zerop delta)))
+                              (shift delta expanded)
+                              expanded)))
+                (dolist (ev (query pat p0 p1 ctx))
+                  (push ev out)))))
+          (values (nreverse out) end)))))
 
-(defun publish-player (table name pattern swap-beats context)
-  "Makes PATTERN, with CONTEXT, the pending pattern of player NAME in TABLE,
-swapping in at SWAP-BEATS (a new player starts there). A swap of the old
-player that is already due, before SWAP-BEATS, takes effect first. Returns
-SWAP-BEATS."
+(defun publish-player (table name pattern swap-beats context &optional timeline origin-beats)
+  "Makes PATTERN, with CONTEXT (and optional TIMELINE and ORIGIN-BEATS), the
+pending pattern of player NAME in TABLE, swapping in at SWAP-BEATS (a new
+player starts there). A swap of the old player that is already due, before
+SWAP-BEATS (on the same timeline), takes effect first. Returns SWAP-BEATS."
   (let ((old (gethash name table)))
     (cond (old
            ;; A swap that is already due lies before SWAP-BEATS, so before the
            ;; horizon: it takes effect before the new one is pending.
-           (when (and (player-pending old) (< (player-swap-beats old) swap-beats))
+           (when (and (player-pending old)
+                      (eq (player-pending-timeline old) timeline)
+                      (< (player-swap-beats old) swap-beats))
              (promote-player old))
            (setf (player-pending old) pattern
                  (player-pending-context old) context
+                 (player-pending-timeline old) timeline
+                 (player-pending-origin-beats old) origin-beats
                  (player-swap-beats old) swap-beats))
           (t (setf (gethash name table)
-                   (make-player name nil pattern swap-beats context context))))
+                   (make-player name nil pattern swap-beats context context
+                                nil timeline nil origin-beats))))
     swap-beats))

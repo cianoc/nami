@@ -4,9 +4,9 @@ Approved by Cian on 2026-12-19. **Full tier**: fresh agent per task, per-task re
 
 ## Phase 1: Spec & Core Pattern Support
 
-- [ ] Task 1: Spec amendments
-  - [ ] Update `docs/superpowers/specs/2026-12-05-patterns-design.md`: remove P2a `:pitch-env` spec note; add P2d amendment (4-level swing exact-unwarp combination rule, `land-on :sam` anchor & `:from-start t` conflict, `:quant`, ahead-of-time `:cue` handlers, live tempo/loop re-anchoring, and derived-child error containment).
-  - [ ] Per-task review.
+- [x] Task 1: Spec amendments
+  - [x] Update `docs/superpowers/specs/2026-12-05-patterns-design.md`: remove P2a `:pitch-env` spec note; add P2d amendment (4-level swing exact-unwarp combination rule, `land-on :sam` anchor & `:from-start t` conflict, `:quant`, ahead-of-time `:cue` handlers, live tempo/loop re-anchoring, and derived-child error containment).
+  - [x] Per-task review.
 
 - [ ] Task 2: Query context, exact single-warp 4-level swing, `land-on :sam`, and `cues-in :pass` (`nami-patterns`)
   - [ ] Write failing Parachute tests: 4-level swing + no-double-warp tests for `fast`, `slow`, `shift`, `rotate`, `rotate-each`, `zoom`, `linger`, `stack`, `pmap`, merges, `pflatmap` (including dynamically built `with-swing`), `join` (including dynamically built `with-swing`); `check-query-properties` on mixed stacks; `land-on :sam` (`:end` and `:last-onset`, meter changes, `eduppu :unit :nadai`); `cues-in :pass`.

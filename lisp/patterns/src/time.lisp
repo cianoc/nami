@@ -26,7 +26,9 @@ Examples:
                   :value x
                   :detail (format nil "time must be an exact rational, got ~S" x)))))
 
-(defstruct (context (:constructor %make-context (cycle seed pass loop salt timeline &optional cycle-explicit))
+(defstruct (context (:constructor %make-context
+                        (cycle seed pass loop salt timeline
+                         &optional cycle-explicit swing part (swap-beats 0) swing-pending))
                     (:copier nil))
   (cycle 4 :read-only t)
   (seed 0 :read-only t)
@@ -34,7 +36,11 @@ Examples:
   (loop nil :read-only t)
   (salt 0 :read-only t)
   (timeline nil :read-only t)
-  (cycle-explicit nil :read-only t))
+  (cycle-explicit nil :read-only t)
+  (swing nil :read-only t)
+  (part nil :read-only t)
+  (swap-beats 0 :read-only t)
+  (swing-pending nil :read-only t))
 
 (setf (documentation 'context-cycle 'function)
       "The context's cycle length in beats (a positive rational), :bar, or :free.
@@ -84,15 +90,47 @@ Examples:
 (context-timeline (make-context))
 => NIL
 (timeline-snapshot-p (context-timeline (make-context :timeline (make-timeline))))
-=> T")
+=> T"
+      (documentation 'context-swing 'function)
+      "The player-level swing spec bound to CTX, or NIL.
 
-(defun make-context (&key (cycle 4 cycle-p) (seed 0) (pass 0) loop (salt 0) timeline)
+Examples:
+(context-swing (make-context))
+=> NIL
+(context-swing (make-context :swing 1/3))
+=> 1/3"
+      (documentation 'context-part 'function)
+      "The optional keyword part name bound to CTX for Level 3 timeline :SWING
+lane lookup, or NIL.
+
+Examples:
+(context-part (make-context))
+=> NIL
+(context-part (make-context :part :drums))
+=> :DRUMS"
+      (documentation 'context-swap-beats 'function)
+      "The exact rational beat position where a phrase starts playing (0 offline,
+the swap point live). Used by (land-on :sam ...).
+
+Examples:
+(context-swap-beats (make-context))
+=> 0
+(context-swap-beats (make-context :swap-beats 8))
+=> 8")
+
+(declaim (notinline parse-swing-level))
+
+(defun make-context (&key (cycle 4 cycle-p) (seed 0) (pass 0) loop (salt 0) timeline
+                          swing part (swap-beats 0))
   "Return a query context. CYCLE is a positive rational number of beats, :BAR
 (default when TIMELINE is given), or :FREE; SEED an integer; PASS an integer
 >= 0; LOOP nil or a cons of rationals (start . end) with start < end; SALT an
-integer (default 0); and TIMELINE a TIMELINE or TIMELINE-SNAPSHOT (captured as
-an immutable snapshot). Defaults without TIMELINE are a 4-beat cycle, seed 0,
-pass 0, no loop, salt 0, and no timeline.
+integer (default 0); TIMELINE a TIMELINE or TIMELINE-SNAPSHOT (captured as
+an immutable snapshot); SWING an optional player-level swing spec; PART an
+optional keyword naming the part for timeline :SWING lookup; and SWAP-BEATS an
+exact rational beat position (default 0) where a phrase starts playing.
+Defaults without TIMELINE are a 4-beat cycle, seed 0, pass 0, no loop, salt 0,
+no timeline, no swing, no part, and swap-beats 0.
 
 Examples:
 (context-cycle (make-context :cycle 2))
@@ -129,11 +167,19 @@ Examples:
       (unless (< (car loop) (cdr loop))
         (error 'bad-span :start (car loop) :end (cdr loop) :value loop
                          :detail "loop start must be before loop end")))
-    (%make-context cycle seed pass loop salt snap cycle-p)))
+    (when swing
+      (parse-swing-level swing))
+    (unless (or (null part) (keywordp part))
+      (error 'pattern-error :value part
+                            :detail (format nil "context :part must be nil or a keyword, got ~S" part)))
+    (check-time swap-beats)
+    (%make-context cycle seed pass loop salt snap cycle-p swing part swap-beats nil)))
 
 (defun context-with (ctx &key (cycle (context-cycle ctx) cycle-p) (seed (context-seed ctx))
                            (pass (context-pass ctx)) (loop (context-loop ctx))
-                           (salt (context-salt ctx)) (timeline (context-timeline ctx)))
+                           (salt (context-salt ctx)) (timeline (context-timeline ctx))
+                           (swing (context-swing ctx)) (part (context-part ctx))
+                           (swap-beats (context-swap-beats ctx)))
   "Return a copy of CTX with the given slots changed. Slots not given keep
 their value in CTX; the new values are checked as by MAKE-CONTEXT.
 
@@ -142,11 +188,48 @@ Examples:
 => 2
 (context-seed (context-with (make-context :seed 5) :cycle 2))
 => 5"
-  (let ((nctx (make-context :cycle cycle :seed seed :pass pass :loop loop :salt salt :timeline timeline))
+  (let ((nctx (make-context :cycle cycle :seed seed :pass pass :loop loop :salt salt
+                            :timeline timeline :swing swing :part part :swap-beats swap-beats))
         (explicit (if cycle-p t (context-cycle-explicit ctx))))
     (%make-context (context-cycle nctx) (context-seed nctx) (context-pass nctx)
                    (context-loop nctx) (context-salt nctx) (context-timeline nctx)
-                   explicit)))
+                   explicit (context-swing nctx) (context-part nctx)
+                   (context-swap-beats nctx) (context-swing-pending ctx))))
+
+(defstruct (swing-pending (:constructor %make-swing-pending (pattern-swing part scale offset))
+                          (:copier nil))
+  "Internal state carried while delegating context/with-swing warp through
+mixed/dynamic combinators. SCALE and OFFSET encode the affine map
+t_inner = SCALE * t_outer + OFFSET."
+  (pattern-swing nil :read-only t)
+  (part nil :read-only t)
+  (scale 1 :type rational :read-only t)
+  (offset 0 :type rational :read-only t))
+
+(sb-ext:define-load-time-global +default-swing-pending+
+    (%make-swing-pending nil nil 1 0))
+
+(defun context-with-swing-pending (ctx pending)
+  "Return CTX with SWING-PENDING set to PENDING (returning CTX unchanged if already equal)."
+  (if (eq (context-swing-pending ctx) pending)
+      ctx
+      (%make-context (context-cycle ctx) (context-seed ctx) (context-pass ctx)
+                     (context-loop ctx) (context-salt ctx) (context-timeline ctx)
+                     (context-cycle-explicit ctx) (context-swing ctx) (context-part ctx)
+                     (context-swap-beats ctx) pending)))
+
+(defun compose-swing-pending (ctx a b)
+  "Compose child affine map t_child = A * t_inner + B onto CTX's SWING-PENDING.
+Returns CTX unchanged when no swing is pending or when A = 1 and B = 0."
+  (let ((sp (context-swing-pending ctx)))
+    (if (or (null sp) (and (= a 1) (zerop b)))
+        ctx
+        (context-with-swing-pending
+         ctx
+         (%make-swing-pending (swing-pending-pattern-swing sp)
+                              (swing-pending-part sp)
+                              (* a (swing-pending-scale sp))
+                              (+ (* a (swing-pending-offset sp)) b))))))
 
 (defun cycle-length (ctx)
   (let ((c (context-cycle ctx)))
@@ -156,10 +239,18 @@ Examples:
     c))
 
 (declaim (notinline timeline-snapshot-meter-segments
+                    timeline-snapshot-has-swing
                     timeline-snapshot-bar-cache-1
                     timeline-snapshot-bar-cache-2
                     (setf timeline-snapshot-bar-cache-1)
                     (setf timeline-snapshot-bar-cache-2)))
+
+(declaim (inline context-has-swing-p))
+(defun context-has-swing-p (ctx)
+  "True when CTX has either a player-level :SWING or a timeline with a :SWING lane."
+  (or (not (null (context-swing ctx)))
+      (let ((tl (context-timeline ctx)))
+        (and tl (timeline-snapshot-has-swing tl)))))
 
 (defun bar-index->beats (snap bar-num)
   "Convert any integer BAR-NUM (1-based, including <= 0 for negative cycles)

@@ -135,9 +135,10 @@ tl :swing ...`) → timeline overall, with `(:scale factor)` chaining:
 => 2/3
 (mapcar #'event-part-start (query (swing-by 1/3 2 (fast 2 (seq :a :b))) 0 4))
 => (0 4/3 2 10/3)
-(timeline-set *tl* :swing 0 2/3)
-(timeline-set *tl* :swing (bar 2) '(:default 2/3 :lead (:scale 1/2)))
-(resolve-swing *tl* (bar 2) :part :lead)
+(let ((st (make-timeline)))
+  (timeline-set st :swing 0 2/3)
+  (timeline-set st :swing (bar 2) '(:default 2/3 :lead (:scale 1/2)))
+  (resolve-swing st (bar 2) :part :lead))
 => 1/3
 ```
 

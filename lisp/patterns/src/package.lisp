@@ -13,7 +13,8 @@
    ;; time and context
    #:check-time
    #:make-context #:context-cycle #:context-seed #:context-pass #:context-loop
-   #:context-salt #:context-timeline #:context-with
+   #:context-salt #:context-timeline #:context-swing #:context-part
+   #:context-swap-beats #:context-with
    #:cycle-of #:cycle-start #:cycle-end #:map-cycles
    ;; meters, talas and nadai
    #:make-meter #:meter #:meter-p #:meter-numerator #:meter-denominator

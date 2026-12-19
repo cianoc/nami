@@ -48,8 +48,8 @@
   (fail (land-on 8 (seq :a :b)) 'pattern-error)
   ;; Float target rejected with time-not-rational.
   (fail (land-on 8.0 (phrase (seq :a :b) 2)) 'time-not-rational)
-  ;; :sam rejected (deferred to P2d).
-  (fail (land-on :sam (phrase (seq :a :b) 2)) 'pattern-error)
+  ;; :sam with no timeline in context signals pattern-error on query.
+  (fail (query (land-on :sam (phrase (seq :a :b) 2)) 0 8) 'pattern-error)
   ;; Unknown :align rejected.
   (fail (land-on 8 (phrase (seq :a :b) 2) :align :middle) 'pattern-error)
   ;; (bar ...) target with no timeline in context signals pattern-error on query.
@@ -203,3 +203,95 @@
     (true (typep err 'pattern-error))
     (true (search "negative" (string-downcase (princ-to-string err))))
     (true (search "phrase length" (string-downcase (princ-to-string err))))))
+
+(define-test land-on-sam
+  :parent alignment-tests
+  ;; 4/4 timeline: bars at 0, 4, 8, 12...
+  (let* ((tl (make-timeline :meter '(4 4)))
+         (p (then (phrase :a 1) (phrase :b 1) (phrase :c 1))) ; length 3, last onset at 2
+         (ls-end (land-on :sam p))
+         (ls-last (land-on :sam p :align :last-onset)))
+    ;; Drops phrase length, retains :land-on-target :sam in pattern-meta
+    (fail (phrase-length ls-end) 'pattern-error)
+    (is eq :sam (getf (pattern-meta ls-end) :land-on-target))
+    (is eq :sam (getf (pattern-meta (pmap #'identity ls-end)) :land-on-target))
+    (is eq :sam (getf (pattern-meta (with-swing 1/3 ls-end)) :land-on-target))
+    ;; :swap-beats 0, :align :end -> first sam >= 0 + 3 = 4 -> phrase at [1, 4)
+    (let* ((ctx0 (make-context :timeline tl))
+           (evs (query ls-end 0 8 ctx0)))
+      (is equal '(1 2 3) (mapcar #'event-whole-start evs))
+      (is equal '(2 3 4) (mapcar #'event-whole-end evs))
+      (check-query-properties "land-on :sam end swap=0" ls-end ctx0 0 8 '(1 3/2 2 3 4)))
+    ;; :swap-beats 0, :align :last-onset -> first sam >= 0 + 2 = 4 -> phrase starts at 2, last onset at 4
+    (let* ((ctx0 (make-context :timeline tl))
+           (evs (query ls-last 0 8 ctx0)))
+      (is equal '(2 3 4) (mapcar #'event-whole-start evs))
+      (is equal '(3 4 5) (mapcar #'event-whole-end evs))
+      (check-query-properties "land-on :sam last-onset swap=0" ls-last ctx0 0 8 '(2 5/2 3 4 5)))
+    ;; Non-zero :swap-beats = 5:
+    ;; :end -> first sam >= 5 + 3 = 8 -> exact hit at bar 3 (beat 8), phrase at [5, 8)
+    (let* ((ctx5 (make-context :timeline tl :swap-beats 5))
+           (evs-end (query ls-end 4 12 ctx5))
+           ;; :last-onset -> first sam >= 5 + 2 = 7 -> bar 3 (beat 8), phrase starts at 6, last onset at 8
+           (evs-last (query ls-last 4 12 ctx5)))
+      (is equal '(5 6 7) (mapcar #'event-whole-start evs-end))
+      (is equal '(6 7 8) (mapcar #'event-whole-end evs-end))
+      (is equal '(6 7 8) (mapcar #'event-whole-start evs-last))
+      (is equal '(7 8 9) (mapcar #'event-whole-end evs-last)))
+    ;; :swap-beats = 6:
+    ;; :end -> first sam >= 6 + 3 = 9 -> bar 4 (beat 12), phrase at [9, 12)
+    (let* ((ctx6 (make-context :timeline tl :swap-beats 6))
+           (evs-end (query ls-end 8 14 ctx6)))
+      (is equal '(9 10 11) (mapcar #'event-whole-start evs-end))))
+  ;; Meter changes: bar 1 = 4/4 [0,4), bar 2 = 7/8 [4,15/2), bar 3 = 3/4 [15/2,21/2)
+  (let ((tl (make-timeline :meter '(4 4))))
+    (timeline-set tl :meter (bar 2) (meter '(7 8)))
+    (timeline-set tl :meter (bar 3) (meter '(3 4)))
+    (let* ((p (then (phrase :a 1) (phrase :b 1))) ; length 2, last onset 1
+           ;; :swap-beats 5, :end -> first sam >= 7 is bar 3 = 15/2 -> starts at 11/2
+           (ctx5 (make-context :timeline tl :swap-beats 5))
+           (evs-end (query (land-on :sam p) 4 10 ctx5))
+           ;; :swap-beats 7, :last-onset -> first sam >= 8 is bar 4 = 21/2 -> starts at 19/2
+           (ctx7 (make-context :timeline tl :swap-beats 7))
+           (evs-last (query (land-on :sam p :align :last-onset) 8 12 ctx7)))
+      (is equal '(11/2 13/2) (mapcar #'event-whole-start evs-end))
+      (is equal '(13/2 15/2) (mapcar #'event-whole-end evs-end))
+      (is equal '(19/2 21/2) (mapcar #'event-whole-start evs-last))))
+  ;; eduppu :unit :nadai over (land-on :sam ...) reads nadai at the RESOLVED sam!
+  (let ((tl (make-timeline :meter '(4 4))))
+    (timeline-set tl :nadai (bar 1) :tisra)  ; 3 at bar 1 (beat 0)
+    (timeline-set tl :nadai (bar 2) :khanda) ; 5 at bar 2 (beat 4)
+    (timeline-set tl :nadai (bar 3) :misra)  ; 7 at bar 3 (beat 8)
+    (let* ((p (then (phrase :a 1) (phrase :b 1))) ; length 2
+           (ed (eduppu -1 (land-on :sam p) :unit :nadai)))
+      (is eq :sam (getf (pattern-meta ed) :land-on-target))
+      ;; swap-beats 0 -> sam = bar 2 (beat 4, khanda = 5) -> offset = -1/5 -> [9/5, 19/5)
+      (let* ((ctx0 (make-context :timeline tl :swap-beats 0))
+             (evs0 (query ed 0 6 ctx0)))
+        (is equal '(9/5 14/5) (mapcar #'event-whole-start evs0))
+        (is equal '(14/5 19/5) (mapcar #'event-whole-end evs0))
+        (check-query-properties "eduppu nadai land-on :sam" ed ctx0 0 6 '(9/5 2 14/5 19/5)))
+      ;; swap-beats 4 -> sam = bar 3 (beat 8, misra = 7) -> offset = -1/7 -> [41/7, 55/7)
+      (let* ((ctx4 (make-context :timeline tl :swap-beats 4))
+             (evs4 (query ed 4 10 ctx4)))
+        (is equal '(41/7 48/7) (mapcar #'event-whole-start evs4)))))
+  ;; tihai :target :sam and korvai :target :sam
+  (let ((tl (make-timeline :meter :adi))) ; 8-beat Adi tala: sams at 0, 8, 16
+    (let* ((pala (then (phrase :ta 1) (phrase :dha 1)))
+           ;; tihai gap 1/2 -> length 7, last onset at 6; :target :sam (:align :last-onset default)
+           ;; swap-beats 0 -> first sam >= 6 is beat 8 -> starts at 2, last :dha onset at 8!
+           (th (tihai pala :gap 1/2 :target :sam))
+           (ctx0 (make-context :timeline tl))
+           (evs (query th 0 10 ctx0)))
+      (is eq :sam (getf (pattern-meta th) :land-on-target))
+      (is eql 8 (event-whole-start (car (last evs))))
+      (is eql 2 (event-whole-start (first evs))))
+    (let* ((purvanga (then (phrase :a 1) (phrase :b 1)))
+           (uttaranga (tihai (then (phrase :ta 1/2) (phrase :dha 1/2)) :gap 1/2))
+           ;; korvai length 6, last onset at 11/2; swap-beats 4 -> first sam >= 19/2 is 16!
+           (k (korvai purvanga uttaranga :target :sam))
+           (ctx4 (make-context :timeline tl :swap-beats 4))
+           (evs (query k 8 18 ctx4)))
+      (is eq :sam (getf (pattern-meta k) :land-on-target))
+      (is eql 16 (event-whole-start (car (last evs))))
+      (is eql 21/2 (event-whole-start (first evs))))))

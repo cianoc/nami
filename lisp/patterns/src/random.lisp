@@ -249,7 +249,7 @@ midpoint of the event's whole (its part, if continuous)."
                                    (rand-at seed pass (/ (+ (or ws ps) (or we pe)) 2)
                                             salt csalt))
                       (funcall emit ws we ps pe v))))))
-      (length-meta (pattern-length p)) (pattern-ordered p))
+      (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p))
      repeat-each-pass)))
 
 (defun degrade-by (x p &key (salt 0) repeat-each-pass)
@@ -368,10 +368,13 @@ Examples:
                (csalt (context-salt ctx)))
            (map-cycles
             (lambda (n s e)
-              (%query (if (< (rand-at seed pass (cycle-start ctx n) salt csalt) x) q p)
-                      s e ctx emit))
+              (let ((chosen (if (< (rand-at seed pass (cycle-start ctx n) salt csalt) x) q p)))
+                (if (context-swing-pending ctx)
+                    (apply-context-swing chosen s e ctx emit)
+                    (%query chosen s e ctx emit))))
             ctx start end)))
-       nil (and (pattern-ordered p) (pattern-ordered q)))
+       nil (and (pattern-ordered p) (pattern-ordered q))
+       (combine-swing-modes (list p q)))
       p)
      repeat-each-pass)))
 

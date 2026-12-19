@@ -8,11 +8,11 @@ Approved by Cian on 2026-12-19. **Full tier**: fresh agent per task, per-task re
   - [x] Update `docs/superpowers/specs/2026-12-05-patterns-design.md`: remove P2a `:pitch-env` spec note; add P2d amendment (4-level swing exact-unwarp combination rule, `land-on :sam` anchor & `:from-start t` conflict, `:quant`, ahead-of-time `:cue` handlers, live tempo/loop re-anchoring, and derived-child error containment).
   - [x] Per-task review.
 
-- [ ] Task 2: Query context, exact single-warp 4-level swing, `land-on :sam`, and `cues-in :pass` (`nami-patterns`)
-  - [ ] Write failing Parachute tests: 4-level swing + no-double-warp tests for `fast`, `slow`, `shift`, `rotate`, `rotate-each`, `zoom`, `linger`, `stack`, `pmap`, merges, `pflatmap` (including dynamically built `with-swing`), `join` (including dynamically built `with-swing`); `check-query-properties` on mixed stacks; `land-on :sam` (`:end` and `:last-onset`, meter changes, `eduppu :unit :nadai`); `cues-in :pass`.
-  - [ ] Implement in `time.lisp`, `lanes.lisp`, `align.lisp`, `pattern.lisp`, `sequence.lisp`, `transform.lisp`, `combine.lisp`, `join.lisp`.
-  - [ ] Verify `lisp/patterns/test.sh` and `lisp/patterns/test.sh bench`.
-  - [ ] Per-task review (specifically checking dynamic `pflatmap` and `join` with `with-swing`).
+- [x] Task 2: Query context, exact single-warp 4-level swing, `land-on :sam`, and `cues-in :pass` (`nami-patterns`)
+  - [x] Write failing Parachute tests: 4-level swing + no-double-warp tests for `fast`, `slow`, `shift`, `rotate`, `rotate-each`, `zoom`, `linger`, `stack`, `pmap`, merges, `pflatmap` (including dynamically built `with-swing`), `join` (including dynamically built `with-swing`); `check-query-properties` on mixed stacks; `land-on :sam` (`:end` and `:last-onset`, meter changes, `eduppu :unit :nadai`); `cues-in :pass`.
+  - [x] Implement in `time.lisp`, `lanes.lisp`, `align.lisp`, `pattern.lisp`, `sequence.lisp`, `transform.lisp`, `combine.lisp`, `join.lisp`.
+  - [x] Verify `lisp/patterns/test.sh` and `lisp/patterns/test.sh bench`.
+  - [x] Per-task review (specifically checking dynamic `pflatmap` and `join` with `with-swing`).
 
 ## Phase 2: Offline & Live Player Integration
 

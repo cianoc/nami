@@ -19,49 +19,59 @@ value is passed second, (FN vb va), which is how :right calls it with the
 roles swapped. The result keeps A's phrase length."
   (%make-pattern
    (lambda (start end ctx emit)
-     (flet ((on-a (ws we ps pe va)
-              (flet ((on-b (bws bwe bps bpe vb)
-                       (declare (ignore bws bwe))
-                       (let ((s (sect-start ps bps))
-                             (e (sect-end pe bpe)))
-                         (when (< s e)
-                           (funcall emit ws we s e
-                                    (check-value
-                                     (if a-first
-                                         (funcall fn va vb)
-                                         (funcall fn vb va))))))))
-                (declare (dynamic-extent #'on-b))
-                (%query b (or ws ps) (or we pe) ctx #'on-b))))
-       (declare (dynamic-extent #'on-a))
-       (%query a start end ctx #'on-a)))
-   (length-meta (pattern-length a)) nil))
+     (let ((pending (context-swing-pending ctx)))
+       (flet ((on-a (ws we ps pe va)
+                (flet ((on-b (bws bwe bps bpe vb)
+                         (declare (ignore bws bwe))
+                         (let ((s (sect-start ps bps))
+                               (e (sect-end pe bpe)))
+                           (when (< s e)
+                             (funcall emit ws we s e
+                                      (check-value
+                                       (if a-first
+                                           (funcall fn va vb)
+                                           (funcall fn vb va))))))))
+                  (declare (dynamic-extent #'on-b))
+                  (if pending
+                      (apply-context-swing b (or ws ps) (or we pe) ctx #'on-b)
+                      (%query b (or ws ps) (or we pe) ctx #'on-b)))))
+         (declare (dynamic-extent #'on-a))
+         (if pending
+             (apply-context-swing a start end ctx #'on-a)
+             (%query a start end ctx #'on-a)))))
+   (preserve-meta a) nil (combine-swing-modes (list a b))))
 
 (defun combine-both (fn a b)
   "Tidal's appBoth: the whole is the intersection of the wholes (the other
 side's whole when one is continuous), the part the intersection of the parts."
   (%make-pattern
    (lambda (start end ctx emit)
-     (let ((others '()))
-       (%query b start end ctx
-               (lambda (ws we ps pe vb) (push (list ws we ps pe vb) others)))
+     (let ((others '())
+           (pending (context-swing-pending ctx)))
+       (flet ((collect-b (ws we ps pe vb) (push (list ws we ps pe vb) others)))
+         (if pending
+             (apply-context-swing b start end ctx #'collect-b)
+             (%query b start end ctx #'collect-b)))
        (setf others (nreverse others))
-       (%query a start end ctx
-               (lambda (aws awe aps ape va)
-                 (dolist (o others)
-                   (destructuring-bind (bws bwe bps bpe vb) o
-                     (let ((ps (sect-start aps bps))
-                           (pe (sect-end ape bpe)))
-                       (when (< ps pe)
-                         (let ((ws (cond ((and aws bws) (sect-start aws bws))
-                                         (aws aws)
-                                         (t bws)))
-                               (we (cond ((and awe bwe) (sect-end awe bwe))
-                                         (awe awe)
-                                         (t bwe))))
-                           (when (or (null ws) (< ws we))
-                             (funcall emit ws we ps pe
-                                      (check-value (funcall fn va vb)))))))))))))
-   nil nil))
+       (flet ((on-a (aws awe aps ape va)
+                (dolist (o others)
+                  (destructuring-bind (bws bwe bps bpe vb) o
+                    (let ((ps (sect-start aps bps))
+                          (pe (sect-end ape bpe)))
+                      (when (< ps pe)
+                        (let ((ws (cond ((and aws bws) (sect-start aws bws))
+                                        (aws aws)
+                                        (t bws)))
+                              (we (cond ((and awe bwe) (sect-end awe bwe))
+                                        (awe awe)
+                                        (t bwe))))
+                          (when (or (null ws) (< ws we))
+                            (funcall emit ws we ps pe
+                                     (check-value (funcall fn va vb)))))))))))
+         (if pending
+             (apply-context-swing a start end ctx #'on-a)
+             (%query a start end ctx #'on-a)))))
+   nil nil (combine-swing-modes (list a b))))
 
 (defun combine (fn a b &key (structure :both))
   "Return a pattern of the events of A and B joined by (FN va vb), the
@@ -606,7 +616,7 @@ Examples:
                  (if (needs-expansion-p v)
                      (expand-value v (lambda (x) (funcall emit ws we ps pe x)))
                      (funcall emit ws we ps pe v)))))
-     (length-meta (pattern-length p)) (pattern-ordered p))))
+     (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p))))
 
 ;;; Fields helpers
 

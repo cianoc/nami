@@ -22,16 +22,37 @@
 ;;; streams such a pattern without sorting, so a false claim gives wrongly
 ;;; ordered events. A combinator that merges several inputs or reorders time
 ;;; must pass nil unless it can prove the order.
-(defstruct (pattern (:constructor %make-pattern (fn meta ordered))
+(defstruct (pattern (:constructor %make-pattern (fn meta ordered &optional swing-mode))
                     (:copier nil)
                     (:predicate pattern-p))
-  "A pattern: query function FN, META plist, ORDERED flag. Construct with
-%make-pattern (fn meta ordered): ordered must be true only if FN always emits
-in query order (part start, then whole start); combinators that merge inputs or
-reorder time pass nil unless they can prove the order."
+  "A pattern: query function FN, META plist, ORDERED flag, and SWING-MODE
+(nil = unswung, :swung = already warped by with-swing, :delegate = mixed or
+dynamic combinator that dispatches pending context swing to children).
+Construct with %make-pattern (fn meta ordered &optional swing-mode): ordered
+must be true only if FN always emits in query order (part start, then whole
+start); combinators that merge inputs or reorder time pass nil unless they can
+prove the order."
   (fn nil :type function :read-only t)
   (meta nil :type list :read-only t)
-  (ordered nil :read-only t))
+  (ordered nil :read-only t)
+  (swing-mode nil :read-only t))
+
+(declaim (notinline apply-context-swing query-swung))
+
+(defun combine-swing-modes (patterns)
+  "Combine SWING-MODE across PATTERNS (a sequence): :SWUNG if all are :SWUNG,
+NIL if all are NIL, else :DELEGATE."
+  (let ((all-swung t)
+        (all-nil t))
+    (map nil (lambda (p)
+               (let ((m (pattern-swing-mode p)))
+                 (unless (eq m :swung) (setf all-swung nil))
+                 (when m (setf all-nil nil))))
+         patterns)
+    (cond
+      (all-nil nil)
+      (all-swung :swung)
+      (t :delegate))))
 
 (setf (documentation 'pattern-p 'function)
       "Return true when the argument is a pattern.
@@ -109,6 +130,17 @@ pattern."
   "The meta plist of a pattern of LENGTH beats: nil when LENGTH is nil."
   (and length (list :length length)))
 
+(defun preserve-meta (p &optional (length (pattern-length p)))
+  "Build a meta plist preserving LENGTH and any :LAND-ON-TARGET :SAM marker from P."
+  (let ((meta (length-meta length))
+        (target (and (pattern-p p) (getf (pattern-meta p) :land-on-target))))
+    (if (eq target :sam)
+        (let ((resolver (getf (pattern-meta p) :land-on-sam-resolver)))
+          (if resolver
+              (list* :land-on-target :sam :land-on-sam-resolver resolver meta)
+              (list* :land-on-target :sam meta)))
+        meta)))
+
 (defun clip-to-length (p length)
   "P with every whole and part clipped to [0, LENGTH), as a phrase."
   (%make-pattern
@@ -122,12 +154,13 @@ pattern."
                             (and ws (max ws 0)) (and we (min we length))
                             ps pe v))))))
    (list :length length)
-   (pattern-ordered p)))
+   (pattern-ordered p)
+   (pattern-swing-mode p)))
 
 (defun drop-length (p)
   "P without a phrase length: P itself when it has none."
   (if (pattern-length p)
-      (%make-pattern (pattern-fn p) nil (pattern-ordered p))
+      (%make-pattern (pattern-fn p) nil (pattern-ordered p) (pattern-swing-mode p))
       p))
 
 (defun keep-length (result source)
@@ -246,7 +279,7 @@ Examples:
                 (funcall emit ws we ps pe (check-value (funcall fn v)))))
          (declare (dynamic-extent #'on-ev))
          (%query p start end ctx #'on-ev)))
-     (length-meta (pattern-length p)) (pattern-ordered p))))
+     (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p))))
 
 (defun pfilter (pred p)
   "Return the events of P whose value satisfies the predicate PRED. P is made
@@ -262,7 +295,7 @@ Examples:
                (lambda (ws we ps pe v)
                  (when (funcall pred v)
                    (funcall emit ws we ps pe v)))))
-     (length-meta (pattern-length p)) (pattern-ordered p))))
+     (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p))))
 
 (defun pfilter-onsets (p)
   "Return the events of P that are onsets: they have a whole that starts where
@@ -281,7 +314,7 @@ Examples:
                (lambda (ws we ps pe v)
                  (when (and ws (= ws ps))
                    (funcall emit ws we ps pe v)))))
-     (length-meta (pattern-length p)) (pattern-ordered p))))
+     (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p))))
 
 ;;; Time combinators. These are the rational-only versions; join.lisp
 ;;; defines the public fast, slow and shift, which also take patterns.
@@ -302,10 +335,12 @@ silence. A phrase's length is divided by FACTOR."
                                   (and ws (/ ws factor)) (and we (/ we factor))
                                   (/ ps factor) (/ pe factor) v)))
                   (declare (dynamic-extent #'on-ev))
-                  (%query p (* start factor) (* end factor) ctx #'on-ev)))
+                  (%query p (* start factor) (* end factor)
+                          (compose-swing-pending ctx factor 0) #'on-ev)))
               (let ((length (pattern-length p)))
                 (length-meta (and length (/ length factor))))
-              (pattern-ordered p))))))
+              (pattern-ordered p)
+              (pattern-swing-mode p))))))
 
 (defun %slow (factor p)
   "P slowed down by FACTOR about 0 beats. FACTOR is a rational >= 0; 0 gives
@@ -330,14 +365,16 @@ when no length remains the result is silence."
           (t (let ((shifted
                      (%make-pattern
                       (lambda (start end ctx emit)
-                        (%query p (- start amount) (- end amount) ctx
+                        (%query p (- start amount) (- end amount)
+                                (compose-swing-pending ctx 1 (- amount))
                                 (lambda (ws we ps pe v)
                                   (funcall emit
                                            (and ws (+ ws amount)) (and we (+ we amount))
                                            (+ ps amount) (+ pe amount) v))))
                       ;; Moved later, the events stay inside the new length.
                       (and (plusp amount) (length-meta new-length))
-                      (pattern-ordered p))))
+                      (pattern-ordered p)
+                      (pattern-swing-mode p))))
                (if (and new-length (minusp amount))
                    (clip-to-length shifted new-length)
                    shifted))))))
@@ -364,7 +401,7 @@ Examples:
     (%make-pattern
      (lambda (start end ctx emit)
        (%query p start end (context-with ctx :cycle cycle) emit))
-     (length-meta (pattern-length p)) (pattern-ordered p))))
+     (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p))))
 
 (defun repeat-each-pass (p)
   "Return P queried with pass 0, so every pass repeats the first. P is made a
@@ -382,7 +419,7 @@ Examples:
        (%query p start end
                (if (zerop (context-pass ctx)) ctx (context-with ctx :pass 0))
                emit))
-     (length-meta (pattern-length p)) (pattern-ordered p))))
+     (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p))))
 
 ;;; Querying
 
@@ -442,14 +479,17 @@ Examples:
           (last-ws nil)
           (*query-snapshots* (or *query-snapshots* (list nil))))
       (with-wrapped-errors (pattern start end ctx)
-        (%query pattern start end ctx
-                (lambda (ws we ps pe v)
-                  (when (and last-ps (event-key< ps ws last-ps last-ws))
-                    (setf sorted nil))
-                  (setf last-ps ps last-ws ws)
-                  (push (make-event :whole-start ws :whole-end we
-                                    :part-start ps :part-end pe :value v)
-                        events))))
+        (flet ((on-ev (ws we ps pe v)
+                 (when (and last-ps (event-key< ps ws last-ps last-ws))
+                   (setf sorted nil))
+                 (setf last-ps ps last-ws ws)
+                 (push (make-event :whole-start ws :whole-end we
+                                   :part-start ps :part-end pe :value v)
+                       events)))
+          (declare (dynamic-extent #'on-ev))
+          (if (context-has-swing-p ctx)
+              (apply-context-swing pattern start end ctx #'on-ev)
+              (%query pattern start end ctx #'on-ev))))
       (setf events (nreverse events))
       (if sorted events (stable-sort events #'event<)))))
 
@@ -499,36 +539,40 @@ event struct passed to FN is reused."
         (in-body nil)
         (*query-snapshots* (or *query-snapshots* (list nil))))
     (check-span start end)
-    (if (pattern-ordered pattern)
-        (let ((ev (make-event)))
-          (with-wrapped-errors (pattern start end ctx in-body)
-            (%query pattern start end ctx
-                    (lambda (ws we ps pe v)
-                      (set-event ev ws we ps pe v)
-                      (setf in-body t)
-                      (funcall fn ev)
-                      (setf in-body nil)))))
-        (let ((buf (take-event-buffer))
-              (sorted t)
-              (last-ps nil)
-              (last-ws nil))
-          (with-wrapped-errors (pattern start end ctx)
-            (%query pattern start end ctx
-                    (lambda (ws we ps pe v)
-                      (when (and last-ps (event-key< ps ws last-ps last-ws))
-                        (setf sorted nil))
-                      (setf last-ps ps last-ws ws)
-                      (let ((i (fill-pointer buf)))
-                        (if (< i (array-dimension buf 0))
-                            (progn (incf (fill-pointer buf))
-                                   (unless (typep (aref buf i) 'event)
-                                     (setf (aref buf i) (make-event))))
-                            (vector-push-extend (make-event) buf))
-                        (set-event (aref buf i) ws we ps pe v)))))
-          (unless sorted
-            (setf buf (stable-sort buf #'event<)))
-          (loop for ev across buf do (funcall fn ev))
-          (give-event-buffer buf)))
+    (let ((has-swing (context-has-swing-p ctx)))
+      (if (and (pattern-ordered pattern) (not has-swing))
+          (let ((ev (make-event)))
+            (with-wrapped-errors (pattern start end ctx in-body)
+              (%query pattern start end ctx
+                      (lambda (ws we ps pe v)
+                        (set-event ev ws we ps pe v)
+                        (setf in-body t)
+                        (funcall fn ev)
+                        (setf in-body nil)))))
+          (let ((buf (take-event-buffer))
+                (sorted t)
+                (last-ps nil)
+                (last-ws nil))
+            (with-wrapped-errors (pattern start end ctx)
+              (flet ((on-ev (ws we ps pe v)
+                       (when (and last-ps (event-key< ps ws last-ps last-ws))
+                         (setf sorted nil))
+                       (setf last-ps ps last-ws ws)
+                       (let ((i (fill-pointer buf)))
+                         (if (< i (array-dimension buf 0))
+                             (progn (incf (fill-pointer buf))
+                                    (unless (typep (aref buf i) 'event)
+                                      (setf (aref buf i) (make-event))))
+                             (vector-push-extend (make-event) buf))
+                         (set-event (aref buf i) ws we ps pe v))))
+                (declare (dynamic-extent #'on-ev))
+                (if has-swing
+                    (apply-context-swing pattern start end ctx #'on-ev)
+                    (%query pattern start end ctx #'on-ev))))
+            (unless sorted
+              (setf buf (stable-sort buf #'event<)))
+            (loop for ev across buf do (funcall fn ev))
+            (give-event-buffer buf))))
     nil))
 
 (defmacro do-events (((var) pattern start end &optional ctx) &body body)

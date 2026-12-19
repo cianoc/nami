@@ -20,11 +20,17 @@ either is continuous. The caller checks start < end."
 outer event's part, and its events are kept as they are."
   (%make-pattern
    (lambda (start end ctx emit)
-     (%query outer start end ctx
-             (lambda (ows owe ops ope ov)
-               (declare (ignore ows owe))
-               (%query (to-pattern (funcall fn ov)) ops ope ctx emit))))
-   nil nil))
+     (if (context-swing-pending ctx)
+         (let ((ictx (context-with-swing-pending ctx nil)))
+           (%query outer start end ictx
+                   (lambda (ows owe ops ope ov)
+                     (declare (ignore ows owe))
+                     (apply-context-swing (to-pattern (funcall fn ov)) ops ope ctx emit))))
+         (%query outer start end ctx
+                 (lambda (ows owe ops ope ov)
+                   (declare (ignore ows owe))
+                   (%query (to-pattern (funcall fn ov)) ops ope ctx emit)))))
+   nil nil :delegate))
 
 (defun pflatmap-outer (outer fn)
   "Wholes from the outer events: each inner pattern is sampled where its
@@ -34,35 +40,71 @@ part. A continuous inner event is sampled by a zero-width query at that point,
 so a signal gives its value at the start, not over the whole."
   (%make-pattern
    (lambda (start end ctx emit)
-     (%query outer start end ctx
-             (lambda (ows owe ops ope ov)
-               (let ((at (or ows ops))
-                     (inner (to-pattern (funcall fn ov))))
-                 (%query inner at (or owe ope) ctx
-                         (lambda (iws iwe ips ipe iv)
+     (let ((pending (context-swing-pending ctx)))
+       (flet ((on-outer (ows owe ops ope ov)
+                (let ((at (or ows ops))
+                      (inner (to-pattern (funcall fn ov))))
+                  (flet ((on-disc (iws iwe ips ipe iv)
                            (declare (ignore iwe ipe))
                            (when (and iws (= ips at))
-                             (funcall emit ows owe ops ope iv))))
-                 (%query inner at at ctx
-                         (lambda (iws iwe ips ipe iv)
+                             (funcall emit ows owe ops ope iv)))
+                         (on-cont (iws iwe ips ipe iv)
                            (declare (ignore iwe ips ipe))
                            (unless iws
-                             (funcall emit ows owe ops ope iv))))))))
-   nil nil))
+                             (funcall emit ows owe ops ope iv))))
+                    (if pending
+                        (progn
+                          (apply-context-swing inner at (or owe ope) ctx #'on-disc)
+                          (apply-context-swing inner at at ctx #'on-cont))
+                        (progn
+                          (%query inner at (or owe ope) ctx #'on-disc)
+                          (%query inner at at ctx #'on-cont)))))))
+         (if pending
+             (apply-context-swing outer start end ctx #'on-outer)
+             (%query outer start end ctx #'on-outer)))))
+   nil nil :delegate))
 
 (defun pflatmap-mix (outer fn)
   "Tidal's unwrap: the whole is the intersection of the outer and inner
 wholes (continuous when either is), the part the intersection of the parts."
   (%make-pattern
    (lambda (start end ctx emit)
-     (%query outer start end ctx
-             (lambda (ows owe ops ope ov)
-               (%query (to-pattern (funcall fn ov)) ops ope ctx
-                       (lambda (iws iwe ips ipe iv)
-                         (multiple-value-bind (ws we) (sect-whole ows owe iws iwe)
-                           (when (or (null ws) (< ws we))
-                             (funcall emit ws we ips ipe iv))))))))
-   nil nil))
+     (let ((pending (context-swing-pending ctx)))
+       (flet ((on-outer (ows owe ops ope ov)
+                (let ((inner (to-pattern (funcall fn ov))))
+                  (flet ((on-inner (iws iwe ips ipe iv)
+                           (multiple-value-bind (ws we) (sect-whole ows owe iws iwe)
+                             (when (or (null ws) (< ws we))
+                               (funcall emit ws we ips ipe iv)))))
+                    (if pending
+                        (apply-context-swing inner ops ope ctx #'on-inner)
+                        (%query inner ops ope ctx #'on-inner))))))
+         (if pending
+             (apply-context-swing outer start end ctx #'on-outer)
+             (%query outer start end ctx #'on-outer)))))
+   nil nil :delegate))
+
+(defun squeeze-query-inner (ows owe ops ope inner ctx emit &optional use-apply)
+  (let* ((from (or ows ops))
+         (to (or owe ope))
+         (cn (cycle-of ctx from))
+         (len (cycle-length-of ctx cn))
+         (base (cycle-start ctx cn))
+         (scale (/ len (- to from)))) ; inner beats per outer beat
+    (flet ((in (time) (+ base (* (- time from) scale)))
+           (out (time) (+ from (/ (- time base) scale))))
+      (flet ((on-inner (iws iwe ips ipe iv)
+               (multiple-value-bind (ws we)
+                   (if (and ows iws)
+                       (sect-whole ows owe (out iws) (out iwe))
+                       (values nil nil))
+                 (when (or (null ws) (< ws we))
+                   (funcall emit ws we (out ips) (out ipe) iv)))))
+        (if use-apply
+            (apply-context-swing inner (in ops) (in ope)
+                                 (compose-swing-pending ctx scale (- base (* scale from)))
+                                 #'on-inner)
+            (%query inner (in ops) (in ope) ctx #'on-inner))))))
 
 (defun pflatmap-squeeze (outer fn)
   "Each inner pattern's cycle (the cycle containing the outer whole's start) is
@@ -70,26 +112,41 @@ compressed into the outer whole. An inner whole that leaves its cycle is cut
 to the outer whole."
   (%make-pattern
    (lambda (start end ctx emit)
-     (%query outer start end ctx
-             (lambda (ows owe ops ope ov)
-               (let* ((from (or ows ops))
-                      (to (or owe ope))
-                      (cn (cycle-of ctx from))
-                      (len (cycle-length-of ctx cn))
-                      (base (cycle-start ctx cn))
-                      (scale (/ len (- to from))) ; inner beats per outer beat
-                      (inner (to-pattern (funcall fn ov))))
-                 (flet ((in (time) (+ base (* (- time from) scale)))
-                        (out (time) (+ from (/ (- time base) scale))))
-                   (%query inner (in ops) (in ope) ctx
-                           (lambda (iws iwe ips ipe iv)
-                             (multiple-value-bind (ws we)
-                                 (if (and ows iws)
-                                     (sect-whole ows owe (out iws) (out iwe))
-                                     (values nil nil))
-                               (when (or (null ws) (< ws we))
-                                 (funcall emit ws we (out ips) (out ipe) iv))))))))))
-   nil nil))
+     (let ((pending (context-swing-pending ctx)))
+       (cond
+         ((not pending)
+          (%query outer start end ctx
+                  (lambda (ows owe ops ope ov)
+                    (squeeze-query-inner ows owe ops ope (to-pattern (funcall fn ov)) ctx emit))))
+         ((eq (pattern-swing-mode outer) :swung)
+          (let ((ictx (context-with-swing-pending ctx nil)))
+            (%query outer start end ictx
+                    (lambda (ows owe ops ope ov)
+                      (squeeze-query-inner ows owe ops ope (to-pattern (funcall fn ov)) ictx emit)))))
+         (t
+          (let ((ictx (context-with-swing-pending ctx nil)))
+            ;; Pass 1: unswung inner patterns warped once as a whole via exact swing-unwarp.
+            (query-swung
+             (%make-pattern
+              (lambda (s e c em)
+                (%query outer s e c
+                        (lambda (ows owe ops ope ov)
+                          (let ((inner (to-pattern (funcall fn ov))))
+                            (when (null (pattern-swing-mode inner))
+                              (squeeze-query-inner ows owe ops ope inner c em))))))
+              nil nil)
+             start end ctx emit)
+            ;; Pass 2: already-swung or delegate inner patterns, without double-warping.
+            (%query outer start end ictx
+                    (lambda (ows owe ops ope ov)
+                      (let* ((inner (to-pattern (funcall fn ov)))
+                             (m (pattern-swing-mode inner)))
+                        (cond
+                          ((eq m :swung)
+                           (squeeze-query-inner ows owe ops ope inner ictx emit))
+                          ((eq m :delegate)
+                           (squeeze-query-inner ows owe ops ope inner ctx emit t)))))))))))
+   nil nil :delegate))
 
 (defun pflatmap (p fn &key (mode :inner))
   "The events of P with each value v replaced by the events of the pattern

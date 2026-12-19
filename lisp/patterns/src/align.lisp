@@ -3,17 +3,35 @@
 (in-package #:nami-patterns)
 
 (defun check-land-on-target (target)
-  "Validate TARGET for LAND-ON: a BAR-POS or an exact rational beat count."
+  "Validate TARGET for LAND-ON: :SAM, a BAR-POS, or an exact rational beat count."
   (cond
     ((bar-pos-p target) target)
-    ((eq target :sam)
-     (error 'pattern-error
-            :value target
-            :detail ":sam target for land-on is deferred to P2d (needs player swap point); use (bar n [beat]) or (beats b)"))
+    ((eq target :sam) :sam)
     ((realp target) (check-time target))
     (t (error 'pattern-error
               :value target
-              :detail (format nil "land-on target must be (bar n [beat]) or (beats b), got ~S" target)))))
+              :detail (format nil "land-on target must be :sam, (bar n [beat]), or (beats b), got ~S" target)))))
+
+(defun first-sam-at-or-after (snap min-beat)
+  "Return the smallest sam (bar beat 1) on SNAP at or after MIN-BEAT."
+  (multiple-value-bind (n cs ce) (cached-bar-for-beat snap min-beat)
+    (declare (ignore n))
+    (if (= min-beat cs) cs ce)))
+
+(defun resolve-sam-target (phrase len align ctx)
+  "Resolve :SAM target for PHRASE (length LEN, alignment ALIGN) in CTX.
+Returns (values sam-beats anchor)."
+  (let ((snap (context-timeline ctx)))
+    (unless snap
+      (error 'pattern-error
+             :value :sam
+             :context ctx
+             :detail "land-on :sam requires a timeline in the query context"))
+    (let* ((anchor (if (eq align :end)
+                       len
+                       (phrase-last-onset phrase len ctx)))
+           (min-beat (+ (context-swap-beats ctx) anchor)))
+      (values (first-sam-at-or-after snap min-beat) anchor))))
 
 (defun resolve-target-beats (target ctx)
   "Resolve TARGET (a BAR-POS or rational beats) to beats using CTX's timeline."
@@ -45,10 +63,11 @@ or signal PATTERN-ERROR if PHRASE has no discrete events there."
     last-ws))
 
 (defun land-on (target phrase &key (align :end))
-  "Place finite PHRASE so that it lands on fixed TARGET, a (bar n [beat])
-position or exact rational (beats b). (bar ...) targets resolve at query time
-against the context's timeline (signalling PATTERN-ERROR if no timeline is
-present). :SAM is deferred to P2d.
+  "Place finite PHRASE so that it lands on TARGET: :SAM, a (bar n [beat])
+position, or an exact rational (beats b). (bar ...) and :SAM targets resolve at
+query time against the context's timeline (signalling PATTERN-ERROR if no
+timeline is present). With :SAM, lands on the first sam (bar beat 1) at or
+after (context-swap-beats ctx) + anchor.
 
 ALIGN is :END (default), landing the phrase's end (PHRASE-LENGTH) on TARGET,
 or :LAST-ONSET, landing the onset of the phrase's last discrete event on
@@ -66,20 +85,30 @@ Examples:
       (error 'pattern-error
              :value align
              :detail (format nil "land-on :align must be :end or :last-onset, got ~S" align)))
-    (%make-pattern
-     (lambda (start end ctx emit)
-       (let* ((target-beats (resolve-target-beats target ctx))
-              (anchor (if (eq align :end)
-                          len
-                          (phrase-last-onset phrase len ctx)))
-              (delta (- target-beats anchor)))
-         (%query phrase (- start delta) (- end delta) ctx
-                 (lambda (ws we ps pe v)
-                   (funcall emit
-                            (and ws (+ ws delta)) (and we (+ we delta))
-                            (+ ps delta) (+ pe delta) v)))))
-     (list :land-on-target target)
-     (pattern-ordered phrase))))
+    (let ((meta (if (eq target :sam)
+                    (list :land-on-target :sam
+                          :land-on-sam-resolver
+                          (lambda (ctx) (values (resolve-sam-target phrase len align ctx))))
+                    (list :land-on-target target))))
+      (%make-pattern
+       (lambda (start end ctx emit)
+         (multiple-value-bind (target-beats anchor)
+             (if (eq target :sam)
+                 (resolve-sam-target phrase len align ctx)
+                 (values (resolve-target-beats target ctx)
+                         (if (eq align :end)
+                             len
+                             (phrase-last-onset phrase len ctx))))
+           (let ((delta (- target-beats anchor)))
+             (%query phrase (- start delta) (- end delta)
+                     (compose-swing-pending ctx 1 (- delta))
+                     (lambda (ws we ps pe v)
+                       (funcall emit
+                                (and ws (+ ws delta)) (and we (+ we delta))
+                                (+ ps delta) (+ pe delta) v))))))
+       meta
+       (pattern-ordered phrase)
+       (pattern-swing-mode phrase)))))
 
 (defun eduppu (offset pattern &key (unit :beats))
   "Offset PATTERN relative to sam by OFFSET, a signed exact rational (positive
@@ -105,16 +134,20 @@ Examples:
            :detail (format nil "eduppu :unit must be :beats or :nadai, got ~S" unit)))
   (let* ((p (to-pattern pattern))
          (target (getf (pattern-meta p) :land-on-target))
+         (sam-resolver (getf (pattern-meta p) :land-on-sam-resolver))
          (len (pattern-length p))
          (endless-nadai-p (and (eq unit :nadai) (null target) (null len)))
+         (target-meta (cond
+                        ((and (eq target :sam) sam-resolver)
+                         (list :land-on-target :sam :land-on-sam-resolver sam-resolver))
+                        (target (list :land-on-target target))
+                        (t nil)))
          (new-meta (cond
                      ((minusp offset)
-                      (if target
-                          (list :land-on-target target :negative-eduppu t)
-                          (list :negative-eduppu t)))
+                      (append target-meta (list :negative-eduppu t)))
                      ((and (eq unit :beats) len)
                       (length-meta (+ len offset)))
-                     (target (list :land-on-target target))
+                     (target target-meta)
                      (t nil))))
     (if (and (eq unit :beats) (zerop offset))
         p
@@ -122,7 +155,8 @@ Examples:
          (lambda (start end ctx emit)
            (cond
              ((eq unit :beats)
-              (%query p (- start offset) (- end offset) ctx
+              (%query p (- start offset) (- end offset)
+                      (compose-swing-pending ctx 1 (- offset))
                       (lambda (ws we ps pe v)
                         (funcall emit
                                  (and ws (+ ws offset)) (and we (+ we offset))
@@ -143,7 +177,8 @@ Examples:
                       for sc-e = (+ ce delta)
                       do (if (= start end)
                              (when (and (<= sc-s start) (< start sc-e))
-                               (%query p (- start delta) (- start delta) ctx
+                               (%query p (- start delta) (- start delta)
+                                       (compose-swing-pending ctx 1 (- delta))
                                        (lambda (ws we ps pe v)
                                          (funcall emit
                                                   (and ws (+ ws delta)) (and we (+ we delta))
@@ -151,7 +186,8 @@ Examples:
                              (let ((qs (max start sc-s))
                                    (qe (min end sc-e)))
                                (when (< qs qe)
-                                 (%query p (- qs delta) (- qe delta) ctx
+                                 (%query p (- qs delta) (- qe delta)
+                                         (compose-swing-pending ctx 1 (- delta))
                                          (lambda (ws we ps pe v)
                                            (funcall emit
                                                     (and ws (+ ws delta)) (and we (+ we delta))
@@ -159,6 +195,8 @@ Examples:
              (t
               (let* ((snap (context-timeline ctx))
                      (sam-pos (cond
+                                ((and (eq target :sam) sam-resolver)
+                                 (funcall sam-resolver ctx))
                                 ((bar-pos-p target) (bar (bar-pos-bar target) 1))
                                 ((realp target) target)
                                 (t 0)))
@@ -166,13 +204,15 @@ Examples:
                                 (nadai-at snap sam-pos :pass (context-pass ctx))
                                 4))
                      (delta (/ offset nadai)))
-                (%query p (- start delta) (- end delta) ctx
+                (%query p (- start delta) (- end delta)
+                        (compose-swing-pending ctx 1 (- delta))
                         (lambda (ws we ps pe v)
                           (funcall emit
                                    (and ws (+ ws delta)) (and we (+ we delta))
                                    (+ ps delta) (+ pe delta) v)))))))
          new-meta
-         (and (not endless-nadai-p) (pattern-ordered p))))))
+         (and (not endless-nadai-p) (pattern-ordered p))
+         (pattern-swing-mode p)))))
 
 (defun tihai (pala &key (gap 0 gap-p) (repeats 3) total-length target (align :last-onset))
   "Build a tihai by repeating finite phrase PALA REPEATS times (default 3) with

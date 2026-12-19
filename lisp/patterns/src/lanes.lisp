@@ -474,14 +474,6 @@ KIND is :AMOUNT, :SCALE, or NIL."
     ((realp spec)
      (check-swing-amount spec)
      (values :amount spec nil))
-    ((and (consp spec) (eq (first spec) :scale))
-     (let ((factor (second spec))
-           (every (getf (cddr spec) :every)))
-       (check-time factor)
-       (when (minusp factor)
-         (error 'bad-span :value factor :detail "swing :scale factor must not be negative"))
-       (when every (check-swing-subdivision every))
-       (values :scale factor every)))
     ((and (consp spec) (keywordp (first spec)))
      (let ((amt (getf spec :amount))
            (scale (getf spec :scale))
@@ -490,8 +482,15 @@ KIND is :AMOUNT, :SCALE, or NIL."
          (error 'pattern-error :value spec
                                :detail "swing spec cannot specify both :amount and :scale"))
        (when amt (check-swing-amount amt))
+       (when scale
+         (check-time scale)
+         (when (minusp scale)
+           (error 'bad-span :value scale :detail "swing :scale factor must not be negative")))
        (when every (check-swing-subdivision every))
-       (values (if amt :amount nil) amt every)))
+       (cond
+         (amt (values :amount amt every))
+         (scale (values :scale scale every))
+         (t (values nil nil every)))))
     (t (error 'pattern-error :value spec :detail (format nil "invalid swing spec ~S" spec)))))
 
 (defun apply-swing-level (amt every spec)
@@ -540,10 +539,11 @@ Examples:
         (multiple-value-setq (amt every) (apply-swing-level amt every spec))))
     (values amt every)))
 
-(defun warp-point-for-with-swing (pt tl swing-spec part pass amt sub)
+(defun warp-point-for-swing (pt tl player-swing pattern-swing part pass amt sub)
   (if tl
       (multiple-value-bind (p-amt p-every)
-          (resolve-swing tl pt :part part :pattern-swing swing-spec :pass pass)
+          (resolve-swing tl pt :part part :player-swing player-swing
+                               :pattern-swing pattern-swing :pass pass)
         (if (zerop p-amt)
             pt
             (swing-warp p-amt (or p-every 1) pt)))
@@ -567,52 +567,111 @@ parent entries scaled by ratio) strictly greater than POS and < LIMIT, or LIMIT.
               (setf best (min best (* p-next r))))))))
     best))
 
+(defun query-swung (p start end ctx emit &optional pattern-swing part)
+  "Query P over [START, END) with exact 4-level swing resolved from CTX's
+timeline, (or PART pending-part (context-part ctx)), (context-swing ctx), and
+(or PATTERN-SWING pending-pattern-swing). Runs each query piece backwards
+through SWING-UNWARP in outer beat time (honouring any affine coordinate map in
+CTX's SWING-PENDING) and warps emitted events through SWING-WARP."
+  (let* ((sp (context-swing-pending ctx))
+         (scale (if sp (swing-pending-scale sp) 1))
+         (offset (if sp (swing-pending-offset sp) 0))
+         (identity-p (and (= scale 1) (zerop offset)))
+         (tl (context-timeline ctx))
+         (pass (context-pass ctx))
+         (eff-part (or part (and sp (swing-pending-part sp)) (context-part ctx)))
+         (eff-pat-swing (or pattern-swing (and sp (swing-pending-pattern-swing sp))))
+         (player-swing (context-swing ctx))
+         (inner-ctx (context-with-swing-pending ctx nil)))
+    (flet ((to-outer (t-in) (if identity-p t-in (/ (- t-in offset) scale)))
+           (to-inner (t-out) (if identity-p t-out (+ (* t-out scale) offset))))
+      (declare (inline to-outer to-inner))
+      (let* ((o1 (to-outer start))
+             (o2 (to-outer end))
+             (o-start (if (plusp scale) o1 o2))
+             (o-end (if (plusp scale) o2 o1)))
+        (multiple-value-bind (amt every)
+            (resolve-swing tl o-start :part eff-part :player-swing player-swing
+                                      :pattern-swing eff-pat-swing :pass pass)
+          (let ((sub (or every 1)))
+            (flet ((run-piece (s-amt s-sub os oe)
+                     (let* ((uo-s (if (zerop s-amt) os (swing-unwarp s-amt s-sub os)))
+                            (uo-e (if (zerop s-amt) oe (swing-unwarp s-amt s-sub oe)))
+                            (ui-s (to-inner (if (plusp scale) uo-s uo-e)))
+                            (ui-e (to-inner (if (plusp scale) uo-e uo-s))))
+                       (%query p ui-s ui-e inner-ctx
+                               (lambda (ws we ps pe v)
+                                 (funcall emit
+                                          (and ws (to-inner (warp-point-for-swing (to-outer ws) tl player-swing eff-pat-swing eff-part pass s-amt s-sub)))
+                                          (and we (to-inner (warp-point-for-swing (to-outer we) tl player-swing eff-pat-swing eff-part pass s-amt s-sub)))
+                                          (let ((ops (to-outer ps)))
+                                            (to-inner (if (zerop s-amt) ops (swing-warp s-amt s-sub ops))))
+                                          (let ((ope (to-outer pe)))
+                                            (to-inner (if (zerop s-amt) ope (swing-warp s-amt s-sub ope))))
+                                          v))))))
+              (if (= o-start o-end)
+                  (run-piece amt sub o-start o-end)
+                  (loop with snap = (and tl (timeline-snapshot tl))
+                        with pos = o-start
+                        while (< pos o-end)
+                        do (multiple-value-bind (s-amt s-every)
+                               (if tl
+                                   (resolve-swing tl pos :part eff-part :player-swing player-swing
+                                                         :pattern-swing eff-pat-swing :pass pass)
+                                   (values amt every))
+                             (let* ((s-sub (or s-every 1))
+                                    (grid-end (* (1+ (floor pos s-sub)) s-sub))
+                                    (change-end (next-swing-change-after snap pos o-end))
+                                    (piece-end (min o-end grid-end change-end)))
+                               (run-piece s-amt s-sub pos piece-end)
+                               (setf pos piece-end))))))))))))
+
+(defun apply-context-swing (p start end ctx emit)
+  "Query P over [START, END) in CTX, applying context-level swing exactly once
+to unswung patterns, skipping already-swung patterns, and delegating through
+mixed/dynamic (:DELEGATE) combinators."
+  (let ((sp (context-swing-pending ctx)))
+    (if (and (not (context-has-swing-p ctx))
+             (not (and sp (swing-pending-pattern-swing sp))))
+        (%query p start end (context-with-swing-pending ctx nil) emit)
+        (ecase (pattern-swing-mode p)
+          (:swung
+           (%query p start end (context-with-swing-pending ctx nil) emit))
+          (:delegate
+           (%query p start end (if sp ctx (context-with-swing-pending ctx +default-swing-pending+)) emit))
+          ((nil)
+           (query-swung p start end ctx emit))))))
+
 (defun with-swing (swing-spec p &key part)
-  "Apply swing SWING-SPEC (resolved against the context's timeline when
-present, for optional PART) to P using SWING-WARP/SWING-UNWARP. When swing
-changes partway through a held event, each end of its whole is warped with the
-swing active at that end. A phrase keeps its length.
+  "Apply swing SWING-SPEC (resolved across the 4-level hierarchy against the
+context's timeline, optional PART / context-part, and context-swing) to P using
+SWING-WARP/SWING-UNWARP. Marks the returned pattern as already warped so outer
+context swing or nested WITH-SWING never double-warps it. When swing changes
+partway through a held event, each end of its whole is warped with the swing
+active at that end. A phrase keeps its length.
 
 Examples:
 (mapcar #'event-whole-end
         (query (with-swing '(:amount 1/3 :every 1) (seq :a :b)) 0 1 (make-context :cycle 1)))
 => (2/3 1)"
+  (when swing-spec
+    (parse-swing-level swing-spec))
+  (unless (or (null part) (keywordp part))
+    (error 'pattern-error :value part
+                          :detail (format nil "with-swing :part must be nil or a keyword, got ~S" part)))
   (let ((p (to-pattern p)))
+    (when (eq (pattern-swing-mode p) :swung)
+      (return-from with-swing p))
     (keep-length
      (%make-pattern
-      (lambda (start end ctx emit)
-        (let ((tl (context-timeline ctx))
-              (pass (context-pass ctx)))
-          (multiple-value-bind (amt every)
-              (resolve-swing tl start :part part :pattern-swing swing-spec :pass pass)
-            (let ((sub (or every 1)))
-              (flet ((run-piece (s-amt s-sub s e)
-                       (let ((us (if (zerop s-amt) s (swing-unwarp s-amt s-sub s)))
-                             (ue (if (zerop s-amt) e (swing-unwarp s-amt s-sub e))))
-                         (%query p us ue ctx
-                                 (lambda (ws we ps pe v)
-                                   (funcall emit
-                                            (and ws (warp-point-for-with-swing ws tl swing-spec part pass s-amt s-sub))
-                                            (and we (warp-point-for-with-swing we tl swing-spec part pass s-amt s-sub))
-                                            (if (zerop s-amt) ps (swing-warp s-amt s-sub ps))
-                                            (if (zerop s-amt) pe (swing-warp s-amt s-sub pe))
-                                            v))))))
-                (if (= start end)
-                    (run-piece amt sub start end)
-                    (loop with snap = (and tl (timeline-snapshot tl))
-                          with pos = start
-                          while (< pos end)
-                          do (multiple-value-bind (s-amt s-every)
-                                 (if tl
-                                     (resolve-swing tl pos :part part :pattern-swing swing-spec :pass pass)
-                                     (values amt every))
-                               (let* ((s-sub (or s-every 1))
-                                      (grid-end (* (1+ (floor pos s-sub)) s-sub))
-                                      (change-end (next-swing-change-after snap pos end))
-                                      (piece-end (min end grid-end change-end)))
-                                 (run-piece s-amt s-sub pos piece-end)
-                                 (setf pos piece-end))))))))))
-      nil nil)
+      (if (eq (pattern-swing-mode p) :delegate)
+          (lambda (start end ctx emit)
+            (let* ((sp (%make-swing-pending swing-spec part 1 0))
+                   (dctx (context-with-swing-pending ctx sp)))
+              (%query p start end dctx emit)))
+          (lambda (start end ctx emit)
+            (query-swung p start end ctx emit swing-spec part)))
+      (preserve-meta p nil) nil :swung)
      p)))
 
 ;;; Suggested standard lanes
@@ -894,7 +953,7 @@ Examples:
                                           (ce (min end npe)))
                                       (when (< cs ce)
                                         (funcall emit nws nwe cs ce nv)))))))))))))
-      nil nil)
+      (preserve-meta p nil) nil (pattern-swing-mode p))
      p)))
 
 ;;; Cues (pure data only)
@@ -951,34 +1010,37 @@ Examples:
 => NIL"
   (lane-at tl :cue pos :pass pass :default default))
 
-(defun snap-cues-in (snap s e)
+(defun snap-cues-in (snap s e &optional (pass 0))
   (let ((entries (cdr (assoc :cue (timeline-snapshot-resolved-lanes snap)))))
     (if entries
         (loop for entry in entries
               for b = (lane-entry-pos entry)
               when (and (<= s b) (< b e))
                 collect (cons b (if (eq (lane-entry-kind entry) :computed)
-                                    (check-computed-value (funcall (lane-entry-value entry) snap b 0))
+                                    (check-computed-value (funcall (lane-entry-value entry) snap b pass))
                                     (lane-entry-value entry))))
         (let ((psnap (timeline-snapshot-parent-snapshot snap))
               (ratio (timeline-snapshot-ratio snap)))
           (when psnap
             (mapcar (lambda (pair) (cons (* (car pair) ratio) (cdr pair)))
-                    (snap-cues-in psnap (/ s ratio) (/ e ratio))))))))
+                    (snap-cues-in psnap (/ s ratio) (/ e ratio) pass)))))))
 
-(defun cues-in (tl start end)
+(defun cues-in (tl start end &key (pass 0))
   "Return a list of (BEATS . CUE) pairs for all :CUE entries on TL whose
-position in beats lies in [START, END). Never executes any action.
+position in beats lies in [START, END). PASS (default 0) is passed to
+:COMPUTED cue functions. Never executes any action.
 
 Examples:
 (let ((tl (make-timeline)))
   (timeline-set tl :cue 4 (make-cue :a :go))
   (length (cues-in tl 0 8)))
 => 1"
+  (unless (and (integerp pass) (>= pass 0))
+    (error 'pattern-error :value pass :detail "pass must be an integer >= 0"))
   (let* ((snap (timeline-snapshot tl))
          (s (snap-bar->beats snap start))
          (e (snap-bar->beats snap end)))
-    (snap-cues-in snap s e)))
+    (snap-cues-in snap s e pass)))
 
 ;;; Timeline pitch resolution
 
@@ -1052,8 +1114,13 @@ Examples:
                     (context-cycle ctx))
                    (t :bar)))
               (nctx (context-with ctx :timeline snap :cycle c)))
-         (%query p start end nctx emit)))
-     (length-meta (pattern-length p)) (pattern-ordered p))))
+         (if (or (context-swing-pending ctx)
+                 (and (not (context-has-swing-p ctx))
+                      (timeline-snapshot-has-swing snap)))
+             (apply-context-swing p start end nctx emit)
+             (%query p start end nctx emit))))
+     (preserve-meta p) (pattern-ordered p)
+     (if (eq (pattern-swing-mode p) :swung) :swung :delegate))))
 
 (defun lane (name &key (default nil default-p))
   "Return a continuous pattern reading lane NAME from the query context's

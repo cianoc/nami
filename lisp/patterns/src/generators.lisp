@@ -659,7 +659,7 @@ Examples:
              (unwind-protect (unfold-query u start end ctx emit)
                (decf (unfolding-depth u))))))
        ;; The events are the structure's, so a phrase keeps its length.
-       (length-meta (pattern-length structure)) nil))))
+       (preserve-meta structure) nil (pattern-swing-mode structure)))))
 
 (defun counter (structure &key (from 0) (by 1) (region-start 0) (salt 0)
                             repeat-each-pass)

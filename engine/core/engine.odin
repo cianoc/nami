@@ -414,10 +414,44 @@ engine_destroy :: proc(e: ^Engine) {
 	e^ = {}
 }
 
+// Which of a new node's allocations failed (see engine_make_node).
+Node_Buffer :: enum u8 {
+	None, // nothing failed
+	Node, // the Node record
+	State, // the instance state
+	Channels, // the channel table
+	Scratch, // the input and output buffers
+	Events, // the event buffer
+	Start_Params, // the temporary arrays for the start parameters
+}
+
+// An allocation engine_make_node could not make: which buffer, and the bytes it asked for.
+Node_Alloc_Failure :: struct {
+	buffer: Node_Buffer,
+	bytes:  int,
+}
+
+// The name of a node buffer in error messages, e.g. "state".
+node_buffer_name :: proc(b: Node_Buffer) -> string {
+	switch b {
+	case .None:         return "nothing"
+	case .Node:         return "node record"
+	case .State:        return "state"
+	case .Channels:     return "channel table"
+	case .Scratch:      return "scratch buffers"
+	case .Events:       return "events"
+	case .Start_Params: return "start parameters"
+	}
+	return "?"
+}
+
 // Control side. Allocates the instance state (aligned) and its buffers, then
 // calls prepare and start (out-of-range parameter indices are skipped; the
 // caller checks each value count against its parameter).
 // The node is Pending; post Rt_Start{node} to schedule it at `time`.
+// If an allocation fails it frees what it allocated for the node and returns
+// nil with the failed buffer and its byte count; prepare and start are not
+// called, the def's refcount and e.node_bytes_touched are unchanged.
 engine_make_node :: proc(
 	e: ^Engine,
 	def: ^Loaded_Def,
@@ -425,10 +459,27 @@ engine_make_node :: proc(
 	params: []Param_Value,
 	time: i64 = RT_ASAP,
 	frac: f64 = 0,
-) -> ^Node {
+) -> (
+	node: ^Node,
+	fail: Node_Alloc_Failure,
+) {
 	d := def.desc
 	bs := e.cfg.block_size
-	n := new(Node)
+	n, n_err := new(Node)
+	if n_err != nil || n == nil {return nil, {.Node, size_of(Node)}}
+	indices, counts: []u16
+	values: []f64
+	defer delete(indices)
+	defer delete(counts)
+	defer delete(values)
+	// Every return below that sets fail frees the node's buffers (refcount not yet taken).
+	defer if fail.buffer != .None {
+		free(n.state)
+		free(n.scratch)
+		free(n.events)
+		delete(n.channels)
+		free(n)
+	}
 	n.id = id
 	n.def = def
 	n.start_time, n.start_frac = split_frac(time, frac)
@@ -436,39 +487,46 @@ engine_make_node :: proc(
 	n.status = .Pending
 	n.block_end = bs
 
+	// Allocate everything first, so a failure calls nothing in the synthdef.
+	state_bytes := d.state_size(e.cfg.sample_rate)
+	if state_bytes > 0 {
+		p, err := mem.alloc(state_bytes, max(d.state_align, BUFFER_ALIGN))
+		if err != nil || p == nil {return nil, {.State, state_bytes}}
+		n.state = p
+	}
+	num_ch := d.num_in + d.num_out
+	scratch_bytes := num_ch * bs * size_of(f64)
+	if num_ch > 0 {
+		ch, ch_err := make([][^]f64, num_ch)
+		if ch_err != nil {return nil, {.Channels, num_ch * size_of([^]f64)}}
+		n.channels = ch
+		p, err := mem.alloc(scratch_bytes, BUFFER_ALIGN)
+		if err != nil || p == nil {return nil, {.Scratch, scratch_bytes}}
+		n.scratch = ([^]f64)(p)
+		for c in 0 ..< num_ch {n.channels[c] = n.scratch[c * bs:]}
+	}
+	event_bytes := NODE_EVENT_CAPACITY * max_event_size(d)
+	{
+		p, err := mem.alloc(event_bytes, BUFFER_ALIGN)
+		if err != nil || p == nil {return nil, {.Events, event_bytes}}
+		n.events = ([^]u8)(p)
+	}
+	total := 0
+	for p in params {total += len(p.values)}
+	err: mem.Allocator_Error
+	if indices, err = make([]u16, len(params)); err != nil {return nil, {.Start_Params, len(params) * size_of(u16)}}
+	if counts, err = make([]u16, len(params)); err != nil {return nil, {.Start_Params, len(params) * size_of(u16)}}
+	if values, err = make([]f64, total); err != nil {return nil, {.Start_Params, total * size_of(f64)}}
+
 	// Large allocations come back as lazily mapped zero pages: touch every
 	// page here, on the control thread, so the RT thread's first writes to
 	// the state, the scratch buffers and the events never page-fault.
-	if size := d.state_size(e.cfg.sample_rate); size > 0 {
-		n.state, _ = mem.alloc(size, max(d.state_align, BUFFER_ALIGN))
-		pre_touch(n.state, size)
-		e.node_bytes_touched += size
-	}
-	num_ch := d.num_in + d.num_out
-	n.channels = make([][^]f64, num_ch)
-	if num_ch > 0 {
-		scratch_bytes := num_ch * bs * size_of(f64)
-		p, _ := mem.alloc(scratch_bytes, BUFFER_ALIGN)
-		n.scratch = ([^]f64)(p)
-		for c in 0 ..< num_ch {n.channels[c] = n.scratch[c * bs:]}
-		pre_touch(p, scratch_bytes)
-		e.node_bytes_touched += scratch_bytes
-	}
-	event_bytes := NODE_EVENT_CAPACITY * max_event_size(d)
-	ev, _ := mem.alloc(event_bytes, BUFFER_ALIGN)
-	n.events = ([^]u8)(ev)
-	pre_touch(ev, event_bytes)
-	e.node_bytes_touched += event_bytes
+	pre_touch(n.state, state_bytes)
+	pre_touch(n.scratch, scratch_bytes)
+	pre_touch(n.events, event_bytes)
+	e.node_bytes_touched += max(state_bytes, 0) + scratch_bytes + event_bytes
 
 	d.prepare(n.state, def.shared)
-	total := 0
-	for p in params {total += len(p.values)}
-	indices := make([]u16, len(params))
-	counts := make([]u16, len(params))
-	values := make([]f64, total)
-	defer delete(indices)
-	defer delete(counts)
-	defer delete(values)
 	count, nvalues := 0, 0
 	for p in params {
 		if int(p.index) >= d.num_params {continue}
@@ -487,7 +545,7 @@ engine_make_node :: proc(
 	}
 	d.start(n.state, def.shared, &args)
 	def.refcount += 1
-	return n
+	return n, {}
 }
 
 // Control side. Reads and writes every page of [p, p + n), keeping its

@@ -56,6 +56,140 @@ in_garbage :: proc(e: ^Engine, n: ^Node) -> bool {
 	return false
 }
 
+// engine_make_node for tests whose allocations cannot fail: asserts success.
+test_make_node :: proc(
+	e: ^Engine,
+	def: ^Loaded_Def,
+	id: u64,
+	params: []Param_Value,
+	time: i64 = RT_ASAP,
+	frac: f64 = 0,
+	loc := #caller_location,
+) -> ^Node {
+	n, fail := engine_make_node(e, def, id, params, time, frac)
+	assert(fail.buffer == .None && n != nil, "engine_make_node failed", loc)
+	return n
+}
+
+// An allocator that fails one chosen allocation and passes everything else to
+// `backing`: the `fail_at`-th allocation counted from 1 (0 = none), and every
+// allocation of exactly `fail_size` bytes at alignment `fail_align` (0 = none).
+Fail_Allocator :: struct {
+	backing:    mem.Allocator,
+	fail_at:    int,
+	fail_size:  int,
+	fail_align: int,
+	count:      int, // allocations seen
+	failed:     int, // allocations refused
+}
+
+fail_allocator :: proc(f: ^Fail_Allocator) -> mem.Allocator {
+	return {procedure = fail_allocator_proc, data = f}
+}
+
+fail_allocator_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	f := (^Fail_Allocator)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		f.count += 1
+		if f.count == f.fail_at || (f.fail_size > 0 && size == f.fail_size && alignment == f.fail_align) {
+			f.failed += 1
+			return nil, .Out_Of_Memory
+		}
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(thread_local)
+oom_prepares, oom_starts: int
+
+// rec_desc with prepare and start counted, to show neither runs after a failed allocation.
+oom_desc := abi.Synth_Desc {
+	struct_size   = size_of(abi.Synth_Desc),
+	abi_version   = abi.SYNTH_ABI_VERSION,
+	name          = "oom",
+	state_size    = proc "c" (sr: f64) -> int {return size_of(Rec_State)},
+	state_align   = 64,
+	num_params    = len(rec_params),
+	params        = raw_data(rec_params[:]),
+	num_out       = 1,
+	num_out_ports = 1,
+	out_ports     = raw_data(rec_out_ports[:]),
+	shared_size   = proc "c" (sr: f64) -> int {return 0},
+	load          = proc "c" (shared: rawptr, env: ^abi.Load_Env) {},
+	prepare       = proc "c" (state: rawptr, shared: rawptr) {oom_prepares += 1},
+	start         = proc "c" (state: rawptr, shared: rawptr, args: ^abi.Start_Args) {oom_starts += 1},
+	process       = rec_process,
+	reset         = proc "c" (state: rawptr, shared: rawptr) {},
+}
+
+@(test)
+test_make_node_alloc_failure :: proc(t: ^testing.T) {
+	// Each of engine_make_node's allocations, in order, fails in turn: the
+	// failure names that buffer and its bytes, and nothing is left behind.
+	def := Loaded_Def{desc = &oom_desc, refcount = 1}
+	e: Engine
+	test_engine(&e)
+	defer engine_destroy(&e)
+	params := []Param_Value{{index = 0, values = {0.5}}, {index = 2, values = {1, 2, 3}}}
+	want := []Node_Alloc_Failure {
+		{.Node, size_of(Node)},
+		{.State, size_of(Rec_State)},
+		{.Channels, 1 * size_of([^]f64)},
+		{.Scratch, 1 * BS * size_of(f64)},
+		{.Events, NODE_EVENT_CAPACITY * param_event_size(4)},
+		{.Start_Params, 2 * size_of(u16)}, // indices
+		{.Start_Params, 2 * size_of(u16)}, // counts
+		{.Start_Params, 4 * size_of(f64)}, // values
+	}
+	oom_prepares, oom_starts = 0, 0
+	for w, i in want {
+		tr: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&tr, context.allocator)
+		fa := Fail_Allocator{backing = mem.tracking_allocator(&tr), fail_at = i + 1}
+		n: ^Node
+		fail: Node_Alloc_Failure
+		{
+			context.allocator = fail_allocator(&fa)
+			n, fail = engine_make_node(&e, &def, 1, params)
+		}
+		testing.expectf(t, n == nil, "allocation %d: got a node", i + 1)
+		testing.expect_value(t, fail, w)
+		testing.expect_value(t, fa.failed, 1)
+		testing.expect_value(t, fa.count, i + 1) // stopped at the failure
+		testing.expect_value(t, len(tr.allocation_map), 0) // everything allocated was freed
+		testing.expect_value(t, len(tr.bad_free_array), 0)
+		testing.expect_value(t, def.refcount, 1)
+		testing.expect_value(t, e.node_bytes_touched, 0)
+		testing.expect_value(t, oom_prepares, 0)
+		testing.expect_value(t, oom_starts, 0)
+		mem.tracking_allocator_destroy(&tr)
+	}
+
+	// With nothing failing the same call makes the node.
+	fa := Fail_Allocator{backing = context.allocator}
+	n: ^Node
+	fail: Node_Alloc_Failure
+	{
+		context.allocator = fail_allocator(&fa)
+		n, fail = engine_make_node(&e, &def, 1, params)
+	}
+	testing.expect_value(t, fail, Node_Alloc_Failure{})
+	testing.expect_value(t, fa.count, len(want))
+	testing.expect(t, n != nil)
+	testing.expect_value(t, def.refcount, 2)
+	testing.expect_value(t, oom_prepares, 1)
+	testing.expect_value(t, oom_starts, 1)
+	engine_free_node(n)
+}
+
 @(test)
 test_start_mid_block :: proc(t: ^testing.T) {
 	f, ok := load_fixture_defs(t)
@@ -65,7 +199,7 @@ test_start_mid_block :: proc(t: ^testing.T) {
 	test_engine(&e)
 	defer engine_destroy(&e)
 
-	n := engine_make_node(&e, f.ramp, 1, nil, time = 100)
+	n := test_make_node(&e, f.ramp, 1, nil, time = 100)
 	testing.expect(t, rt_post(&e, Rt_Start{node = n}))
 	out: [dynamic]f64
 	defer delete(out)
@@ -87,7 +221,7 @@ test_free_mid_block :: proc(t: ^testing.T) {
 	test_engine(&e)
 	defer engine_destroy(&e)
 
-	n := engine_make_node(&e, f.ramp, 7, nil, time = 0)
+	n := test_make_node(&e, f.ramp, 7, nil, time = 0)
 	rt_post(&e, Rt_Start{node = n})
 	rt_post(&e, Rt_Free{node_id = 7, time = 4000})
 	out: [dynamic]f64
@@ -114,7 +248,7 @@ test_set_param_offset :: proc(t: ^testing.T) {
 	test_engine(&e)
 	defer engine_destroy(&e)
 
-	n := engine_make_node(&e, f.level, 1, {{index = 0, values = {0.5}}}, time = 0)
+	n := test_make_node(&e, f.level, 1, {{index = 0, values = {0.5}}}, time = 0)
 	rt_post(&e, Rt_Start{node = n})
 	rt_post(&e, Rt_Set{node_id = 1, time = 1000, index = 0, values = {0.25}})
 	out: [dynamic]f64
@@ -144,7 +278,7 @@ test_late_event :: proc(t: ^testing.T) {
 	out: [dynamic]f64
 	defer delete(out)
 	render(&e, &out, 2)
-	n := engine_make_node(&e, f.ramp, 3, nil, time = 10)
+	n := test_make_node(&e, f.ramp, 3, nil, time = 10)
 	rt_post(&e, Rt_Start{node = n})
 	render(&e, &out, 1) // block 2: 128..191
 	for i in 0 ..< 192 {
@@ -166,8 +300,8 @@ test_two_nodes_sum :: proc(t: ^testing.T) {
 	test_engine(&e)
 	defer engine_destroy(&e)
 
-	a := engine_make_node(&e, f.level, 1, {{index = 0, values = {0.5}}}, time = 0)
-	b := engine_make_node(&e, f.level, 2, {{index = 0, values = {0.25}}}, time = 0)
+	a := test_make_node(&e, f.level, 1, {{index = 0, values = {0.5}}}, time = 0)
+	b := test_make_node(&e, f.level, 2, {{index = 0, values = {0.25}}}, time = 0)
 	rt_post(&e, Rt_Start{node = a})
 	rt_post(&e, Rt_Start{node = b})
 	out: [dynamic]f64
@@ -190,7 +324,7 @@ test_same_time_keeps_order :: proc(t: ^testing.T) {
 	test_engine(&e)
 	defer engine_destroy(&e)
 
-	n := engine_make_node(&e, f.level, 1, nil, time = 0)
+	n := test_make_node(&e, f.level, 1, nil, time = 0)
 	rt_post(&e, Rt_Start{node = n})
 	rt_post(&e, Rt_Set{node_id = 1, time = 500, index = 0, values = {0.1}})
 	rt_post(&e, Rt_Set{node_id = 1, time = 500, index = 0, values = {0.2}})
@@ -223,11 +357,11 @@ test_free_before_start :: proc(t: ^testing.T) {
 	defer engine_destroy(&e)
 
 	// Free scheduled before the start: never produces output, garbage once its start arrives.
-	a := engine_make_node(&e, f.ramp, 1, nil, time = 1000)
+	a := test_make_node(&e, f.ramp, 1, nil, time = 1000)
 	rt_post(&e, Rt_Start{node = a})
 	rt_post(&e, Rt_Free{node_id = 1, time = 500})
 	// Free at exactly the start time: zero frames, same outcome.
-	b := engine_make_node(&e, f.level, 2, nil, time = 1000)
+	b := test_make_node(&e, f.level, 2, nil, time = 1000)
 	rt_post(&e, Rt_Start{node = b})
 	rt_post(&e, Rt_Free{node_id = 2, time = 1000})
 
@@ -256,7 +390,7 @@ test_set_before_start :: proc(t: ^testing.T) {
 	test_engine(&e)
 	defer engine_destroy(&e)
 
-	n := engine_make_node(&e, f.level, 1, nil, time = 1000)
+	n := test_make_node(&e, f.level, 1, nil, time = 1000)
 	rt_post(&e, Rt_Start{node = n})
 	rt_post(&e, Rt_Set{node_id = 1, time = 200, index = 0, values = {0.25}}) // applies at the start offset
 	out: [dynamic]f64
@@ -277,21 +411,21 @@ test_garbage_full_retries :: proc(t: ^testing.T) {
 	test_engine(&e, max_nodes = 1)
 	defer engine_destroy(&e)
 
-	a := engine_make_node(&e, f.ramp, 1, nil)
+	a := test_make_node(&e, f.ramp, 1, nil)
 	testing.expect(t, rt_post(&e, Rt_Start{node = a}))
 	rt_post(&e, Rt_Free{node_id = 1, time = 10})
 	rt_process_block(&e)
 	testing.expect_value(t, e.garbage_count, 1)
 	testing.expect_value(t, e.num_nodes, 0)
 
-	b := engine_make_node(&e, f.ramp, 2, nil)
+	b := test_make_node(&e, f.ramp, 2, nil)
 	testing.expect(t, rt_post(&e, Rt_Start{node = b}))
 	rt_post(&e, Rt_Free{node_id = 2, time = 100})
 	rt_process_block(&e)
 	rt_process_block(&e) // b done, but garbage_out is full: b stays in the node list
 	testing.expect_value(t, b.status, Node_Status.Done)
 	testing.expect_value(t, e.num_nodes, 1)
-	c := engine_make_node(&e, f.ramp, 3, nil)
+	c := test_make_node(&e, f.ramp, 3, nil)
 	testing.expect(t, !rt_post(&e, Rt_Start{node = c})) // node list full
 	testing.expect_value(t, e.posts_dropped, 1)
 	engine_free_node(c)
@@ -315,7 +449,7 @@ test_process_block_does_not_allocate :: proc(t: ^testing.T) {
 
 	nodes: [8]^Node
 	for i in 0 ..< len(nodes) {
-		nodes[i] = engine_make_node(&e, i % 2 == 0 ? f.level : f.ramp, u64(i + 1), nil, time = i64(i * 37))
+		nodes[i] = test_make_node(&e, i % 2 == 0 ? f.level : f.ramp, u64(i + 1), nil, time = i64(i * 37))
 	}
 	{
 		// RT side only from here: any allocation through context panics.
@@ -440,7 +574,7 @@ rec_def :: proc() -> Loaded_Def {
 }
 
 make_rec_node :: proc(e: ^Engine, def: ^Loaded_Def, rec: ^Recording, id: u64, time: i64, frac: f64 = 0) -> ^Node {
-	n := engine_make_node(e, def, id, nil, time = time, frac = frac)
+	n := test_make_node(e, def, id, nil, time = time, frac = frac)
 	(^Rec_State)(n.state).rec = rec
 	return n
 }
@@ -557,7 +691,7 @@ test_start_frac_first_block_only :: proc(t: ^testing.T) {
 		testing.expect_value(t, rec.calls[2].start_frac, 0)
 	}
 	// start_frac is split like event fracs: floor carried into start_time.
-	m := engine_make_node(&e, &def, 2, nil, time = 10, frac = 1.5)
+	m := test_make_node(&e, &def, 2, nil, time = 10, frac = 1.5)
 	defer engine_free_node(m)
 	testing.expect_value(t, m.start_time, 11)
 	testing.expect_value(t, m.start_frac, 0.5)
@@ -909,7 +1043,7 @@ big_process :: proc "c" (state: rawptr, shared: rawptr, ctx: ^abi.Process_Ctx) {
 }
 
 make_big_node :: proc(e: ^Engine, def: ^Loaded_Def, rec: ^Big_Rec, id: u64, time: i64) -> ^Node {
-	n := engine_make_node(e, def, id, nil, time = time)
+	n := test_make_node(e, def, id, nil, time = time)
 	(^Big_State)(n.state).rec = rec
 	return n
 }
@@ -1072,13 +1206,13 @@ test_make_node_pretouches_buffers :: proc(t: ^testing.T) {
 	e: Engine
 	test_engine(&e)
 	defer engine_destroy(&e)
-	n := engine_make_node(&e, &def, 1, nil)
+	n := test_make_node(&e, &def, 1, nil)
 	defer engine_free_node(n)
 	want := size_of(Big_State) + NODE_EVENT_CAPACITY * param_event_size(abi.MAX_ARRAY_LENGTH)
 	testing.expect_value(t, e.node_bytes_touched, want)
 	def2 := rec_def()
 	before := e.node_bytes_touched
-	m := engine_make_node(&e, &def2, 2, nil)
+	m := test_make_node(&e, &def2, 2, nil)
 	defer engine_free_node(m)
 	testing.expect_value(t, e.node_bytes_touched - before,
 		size_of(Rec_State) + 1 * BS * size_of(f64) + NODE_EVENT_CAPACITY * param_event_size(4))

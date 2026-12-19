@@ -150,6 +150,8 @@ Sizes never depend on runtime arguments: a parameter that bounds a size uses its
 
 **Errors.** Every error is structured: kind, node ID, synthdef name and version, source location of the Lisp form, and a suggested fix. Over the wire it resolves the request's future as a Lisp condition, or arrives as a notification. The engine's error kinds (`engine-error-kind`) are `:bad-message`, `:protocol-version`, `:load-failed`, `:unknown-synthdef`, `:unknown-node`, `:bad-param`, `:not-offline`, `:io-error`, `:invalid-argument` and `:array-pool-full` (wire codes 1 to 10, protocol v6).
 
+**Spec note:** synth memory has no budget yet. If the engine cannot allocate a new synth's memory it refuses the synth with `:bad-message`, naming the synth and the bytes requested. The `:out-of-memory` error kind and the memory budget come in plan 3c.
+
 **NaN/inf protection.** A per-synth check of outputs each block (a SIMD max). On NaN or inf the node is muted and reported once; then handled as follows. A NaN from an input clears once the input is valid; a NaN in internal state (filter memory, feedback delays) never clears on its own.
 
 1. **Watch while muted.** The node keeps running silently and is still checked. If its outputs stay finite for about 100 ms, it fades back in and recovery is reported.

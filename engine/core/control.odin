@@ -555,7 +555,17 @@ control_handle_command :: proc(c: ^Control, request_id: u64, cmd: Command) {
 				used += int(e.count)
 			}
 		}
-		n := engine_make_node(&c.engine, def, v.node_id, params, speaker_to_render(c, v.time), v.frac)
+		n, fail := engine_make_node(&c.engine, def, v.node_id, params, speaker_to_render(c, v.time), v.frac)
+		if fail.buffer != .None {
+			// No budget yet (plan 3c brings :out-of-memory); refuse the synth, leaving nothing behind.
+			label := def_label(v.def_name, hash)
+			defer delete(label)
+			reply_error(c, rid, .bad_message, v.node_id, fmt.aprintf(
+				"out of memory: node %d (%s) needs %d bytes for its %s; not started",
+				v.node_id, label, fail.bytes, node_buffer_name(fail.buffer),
+			))
+			return
+		}
 		n.def_name = strings.clone(v.def_name)
 		c.nodes[v.node_id] = n
 		post_to_rt(c, Rt_Start{node = n})

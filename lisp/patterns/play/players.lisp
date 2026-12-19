@@ -97,6 +97,10 @@ again, so it is logged once and its report says what failed."
         ((and (not note) (typep condition 'pattern-function-error))
          (list (player-name player) (type-of condition)
                (type-of (pattern-error-cause condition))))
+        ((and (not note) (typep condition 'timeline-error))
+         (list (player-name player) (type-of condition)
+               (timeline-error-timeline condition)
+               (timeline-error-lane condition)))
         ((and (not note) (typep condition 'pattern-error))
          (list (player-name player) (type-of condition)
                (pattern-error-detail condition)))
@@ -258,11 +262,19 @@ live or not."
   (let ((count 0))
     (labels ((window-for (tl)
                (if (null tl)
-                   (values from-beat to-beat nil transport)
+                   (values from-beat to-beat nil transport nil)
                    (let ((entry (assoc tl timeline-windows :test #'eq)))
                      (if entry
-                         (values (second entry) (third entry) (fourth entry) (fifth entry))
-                         (values from-beat to-beat (timeline-snapshot tl) transport)))))
+                         (values (second entry) (third entry) (fourth entry)
+                                 (fifth entry) (sixth entry))
+                         (handler-case
+                             (values from-beat to-beat (timeline-snapshot tl) transport nil)
+                           (contained-error (c)
+                             (values nil nil nil nil c)))))))
+             (handle-tl-error (player err)
+               (if live
+                   (safe-log log (note-error-key player err) err (player-name player))
+                   (error err)))
              (render-player (player)
                (let ((cur-tl (player-timeline player))
                      (pend-tl (player-pending-timeline player)))
@@ -287,34 +299,50 @@ live or not."
                       (cond
                         ((null pend-pat)
                          (when cur-pat
-                           (multiple-value-bind (f1 t1 s1 tr1) (window-for cur-tl)
-                             (incf count (render-segment-events player cur-pat f1 t1 cur-ctx
-                                                                s1 tr1 backend log live cur-orig)))))
+                           (multiple-value-bind (f1 t1 s1 tr1 err1) (window-for cur-tl)
+                             (if err1
+                                 (handle-tl-error player err1)
+                                 (incf count (render-segment-events player cur-pat f1 t1 cur-ctx
+                                                                    s1 tr1 backend log live cur-orig))))))
                         (t
-                         (multiple-value-bind (f2 t2 s2 tr2) (window-for pend-tl)
-                           (cond
-                             ((<= swap f2)
-                              (incf count (render-segment-events player pend-pat f2 t2 pend-ctx
-                                                                 s2 tr2 backend log live pend-orig)))
-                             ((< swap t2)
-                              (when cur-pat
-                                (if (eq cur-tl pend-tl)
-                                    (incf count (render-segment-events player cur-pat f2 swap cur-ctx
-                                                                       s2 tr2 backend log live cur-orig))
-                                    (multiple-value-bind (f1 t1 s1 tr1) (window-for cur-tl)
-                                      (let* ((swap-sec (beats->seconds tr2 swap))
-                                             (cut1 (min t1 (max f1 (exact-beats (seconds->beats tr1 swap-sec))))))
-                                        (incf count (render-segment-events player cur-pat f1 cut1 cur-ctx
-                                                                           s1 tr1 backend log live cur-orig))))))
-                              (incf count (render-segment-events player pend-pat swap t2 pend-ctx
-                                                                 s2 tr2 backend log live pend-orig)))
-                             (t
-                              (when cur-pat
-                                (multiple-value-bind (f1 t1 s1 tr1) (window-for cur-tl)
-                                  (incf count (render-segment-events player cur-pat f1 t1 cur-ctx
-                                                                     s1 tr1 backend log live cur-orig))))))
-                           (when (< swap t2)
-                             (promote-player player))))))))))
+                         (multiple-value-bind (f2 t2 s2 tr2 err2) (window-for pend-tl)
+                           (if err2
+                               (progn
+                                 (handle-tl-error player err2)
+                                 (when (and cur-pat (not (eq cur-tl pend-tl)))
+                                   (multiple-value-bind (f1 t1 s1 tr1 err1) (window-for cur-tl)
+                                     (if err1
+                                         (handle-tl-error player err1)
+                                         (incf count (render-segment-events player cur-pat f1 t1 cur-ctx
+                                                                            s1 tr1 backend log live cur-orig))))))
+                               (progn
+                                 (cond
+                                   ((<= swap f2)
+                                    (incf count (render-segment-events player pend-pat f2 t2 pend-ctx
+                                                                       s2 tr2 backend log live pend-orig)))
+                                   ((< swap t2)
+                                    (when cur-pat
+                                      (if (eq cur-tl pend-tl)
+                                          (incf count (render-segment-events player cur-pat f2 swap cur-ctx
+                                                                             s2 tr2 backend log live cur-orig))
+                                          (multiple-value-bind (f1 t1 s1 tr1 err1) (window-for cur-tl)
+                                            (if err1
+                                                (handle-tl-error player err1)
+                                                (let* ((swap-sec (beats->seconds tr2 swap))
+                                                       (cut1 (min t1 (max f1 (exact-beats (seconds->beats tr1 swap-sec))))))
+                                                  (incf count (render-segment-events player cur-pat f1 cut1 cur-ctx
+                                                                                     s1 tr1 backend log live cur-orig)))))))
+                                    (incf count (render-segment-events player pend-pat swap t2 pend-ctx
+                                                                       s2 tr2 backend log live pend-orig)))
+                                   (t
+                                    (when cur-pat
+                                      (multiple-value-bind (f1 t1 s1 tr1 err1) (window-for cur-tl)
+                                        (if err1
+                                            (handle-tl-error player err1)
+                                            (incf count (render-segment-events player cur-pat f1 t1 cur-ctx
+                                                                               s1 tr1 backend log live cur-orig)))))))
+                                 (when (< swap t2)
+                                   (promote-player player))))))))))))
              (render ()
                (dolist (player (player-list players))
                  (render-player player))))

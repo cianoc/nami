@@ -446,3 +446,184 @@
         (is equal '(11/5 27/10 16/5 37/10) (onsets-for-freq backend 200))
         ;; Beat 4 on tl2 (21/5 s): pat3 (300)
         (is equal '(21/5) (onsets-for-freq backend 300))))))
+
+(define-test live-four-level-swing
+  :parent nami-play/tests
+  ;; 4-level swing: (4) timeline overall -> (3) timeline part -> (2) player :swing -> (1) inner with-swing.
+  ;; At 60 bpm (1 beat = 1 s), origin = 1/5 s: beat b sounds at 1/5 + b seconds.
+  ;; With swing s over :every 1 (default), eighth notes at 0, 1/2, 1, 3/2 warp to:
+  ;;   0, (1 + s)/2, 1, 1 + (1 + s)/2.
+  (let ((backend (make-recording-backend))
+        (tl (nami-patterns:make-timeline :tempo 60)))
+    (nami-patterns:timeline-set tl :swing 0 '(:default 1/3 :drums 1/2 :bass (:scale 1/2)))
+    (with-scheduler (s backend :lookahead 1/5)
+      ;; 8th-note pattern: 8 notes per 4-beat bar -> beats 0, 1/2, 1, 3/2, ...
+      ;; 1. Player 'overall (no :part, no :swing): uses Level 4 (:default 1/3) -> 1/2 warps to 2/3.
+      (play-pattern 'overall (nami-patterns:fast 8 (tone 100)) :timeline tl)
+      ;; 2. Player 'drums (:part :drums, no :swing): uses Level 3 (1/2) -> 1/2 warps to 3/4.
+      (play-pattern 'drums (nami-patterns:fast 8 (tone 200)) :timeline tl :part :drums)
+      ;; 3. Player 'bass (:part :bass, :swing (:scale 1/2)):
+      ;;    Level 4 = 1/3 -> Level 3 (:scale 1/2) = 1/6 -> Level 2 (:scale 1/2) = 1/12 -> 1/2 warps to 13/24.
+      (play-pattern 'bass (nami-patterns:fast 8 (tone 300)) :timeline tl
+                    :part :bass :swing '(:scale 1/2))
+      ;; 4. Player 'mixed (:part :drums, :swing (:scale 1/2)):
+      ;;    stack of unwarped branch (freq 400: gets Level 3=1/2 * Level 2=1/2 = 1/4 -> 1/2 warps to 5/8)
+      ;;    and inner (with-swing 0 ...) branch (freq 401: Level 1=0, straight 1/2, NO double-warp!).
+      (play-pattern 'mixed
+                    (nami-patterns:stack
+                     (nami-patterns:fast 8 (tone 400))
+                     (nami-patterns:with-swing 0 (nami-patterns:fast 8 (tone 401))))
+                    :timeline tl :part :drums :swing '(:scale 1/2))
+      ;; Step to 1 s (window [0, 1) beats: beats 0 and 1/2).
+      (loop for now from 0 to 1 by 1/10 do (step-at s backend now))
+      (is equal (list 1/5 (+ 1/5 2/3)) (subseq (onsets-for-freq backend 100) 0 2))
+      (is equal (list 1/5 (+ 1/5 3/4)) (subseq (onsets-for-freq backend 200) 0 2))
+      (is equal (list 1/5 (+ 1/5 13/24)) (subseq (onsets-for-freq backend 300) 0 2))
+      (is equal (list 1/5 (+ 1/5 5/8)) (subseq (onsets-for-freq backend 400) 0 2))
+      (is equal (list 1/5 (+ 1/5 1/2)) (subseq (onsets-for-freq backend 401) 0 2))
+      ;; Live :swing lane edit takes effect on the next window (beat 1..2)!
+      ;; Change :default to 0 (straight) while running.
+      (nami-patterns:timeline-set tl :swing 0 '(:default 0 :drums 1/2 :bass (:scale 1/2)))
+      (loop for now from 11/10 to 2 by 1/10 do (step-at s backend now))
+      ;; 'overall now plays beat 1 (6/5 s) and straight 3/2 (17/10 s), while earlier 2/3 stayed untouched.
+      (is equal (list 1/5 (+ 1/5 2/3) (+ 1/5 1) (+ 1/5 3/2))
+          (subseq (onsets-for-freq backend 100) 0 4))
+      ;; Validation errors at REPL do not disturb running players.
+      (fail (play-pattern 'bad (tone 1) :timeline tl :swing 0.5) 'nami-patterns:time-not-rational)
+      (fail (play-pattern 'bad (tone 1) :timeline tl :swing 1) 'nami-patterns:pattern-error)
+      (fail (play-pattern 'bad (tone 1) :timeline tl :part "drums") 'nami-patterns:pattern-error))))
+
+(define-test live-swing-without-timeline
+  :parent nami-play/tests
+  ;; :swing works on the default 4/4 transport (no :timeline) with no double-warping.
+  (let ((backend (make-recording-backend)))
+    (with-scheduler (s backend :lookahead 1/5 :bpm 60)
+      (play-pattern 'a (nami-patterns:fast 8 (tone 100)) :swing 1/3)
+      (play-pattern 'b (nami-patterns:with-swing '(:scale 1/2) (nami-patterns:fast 8 (tone 200)))
+                    :swing 1/2)
+      (loop for now from 0 to 2 by 1/10 do (step-at s backend now))
+      ;; 'a: swing 1/3 -> 0, 2/3, 1, 5/3 beats (+ 1/5 s origin)
+      (is equal (list 1/5 (+ 1/5 2/3) (+ 1/5 1) (+ 1/5 5/3))
+          (subseq (onsets-for-freq backend 100) 0 4))
+      ;; 'b: player 1/2 * inner (:scale 1/2) = 1/4 -> 0, 5/8, 1, 13/8 beats (+ 1/5 s origin)
+      (is equal (list 1/5 (+ 1/5 5/8) (+ 1/5 1) (+ 1/5 13/8))
+          (subseq (onsets-for-freq backend 200) 0 4)))))
+
+(define-test live-land-on-sam
+  :parent nami-play/tests
+  ;; 1. :align :end and :align :last-onset at swap = 0 and non-zero swap, across meter changes.
+  ;; Bar 1: 4/4 [0, 4), Bar 2: 3/4 [4, 7), Bar 3: 5/4 [7, 12) at 60 bpm (1 beat = 1 s, origin 1/5 s).
+  (let ((backend (make-recording-backend))
+        (tl (nami-patterns:make-timeline :tempo 60)))
+    (nami-patterns:timeline-set tl :meter (nami-patterns:bar 2) (nami-patterns:meter '(3 4)))
+    (nami-patterns:timeline-set tl :meter (nami-patterns:bar 3) (nami-patterns:meter '(5 4)))
+    (with-scheduler (s backend :lookahead 1/5)
+      ;; 2-beat phrase (notes at 0, 1) with :align :end at swap = 0:
+      ;; first sam >= 0 + 2 is beat 4 -> plays at beats 2, 3.
+      (let ((phr (nami-patterns:then (nami-patterns:phrase (tone 100) 1)
+                                     (nami-patterns:phrase (tone 100) 1))))
+        (is equal '(:scheduled 0)
+            (multiple-value-list (play-pattern 'end0 (nami-patterns:land-on :sam phr :align :end)
+                                               :timeline tl))))
+      ;; Same phrase with :align :last-onset at swap = 0:
+      ;; last onset = 1, first sam >= 0 + 1 is beat 4 -> plays at beats 3, 4.
+      (let ((phr (nami-patterns:then (nami-patterns:phrase (tone 200) 1)
+                                     (nami-patterns:phrase (tone 200) 1))))
+        (is equal '(:scheduled 0)
+            (multiple-value-list (play-pattern 'lo0 (nami-patterns:land-on :sam phr :align :last-onset)
+                                               :timeline tl :from-start nil))))
+      ;; Explicit :from-start t with (land-on :sam ...) or (eduppu ... (land-on :sam ...)) signals play-error!
+      (let ((sam-pat (nami-patterns:land-on :sam (nami-patterns:phrase (tone 999) 1))))
+        (fail (play-pattern 'bad1 sam-pat :timeline tl :from-start t) 'play-error)
+        (fail (play-pattern 'bad2 (nami-patterns:eduppu 1/2 sam-pat) :timeline tl :from-start t)
+              'play-error))
+      ;; Step to 2 s (horizon = 2 beats, inside bar 1).
+      (loop for now from 0 to 2 by 1/10 do (step-at s backend now))
+      ;; Now play a tihai :target :sam with :quant :bar -> swaps at bar 2 = beat 4!
+      ;; pala = 1 beat, repeats = 3, gap = 0 -> length 3, last onset = 2.
+      ;; swap = 4, min-beat = 4 + 2 = 6, first sam >= 6 is bar 3 = beat 7!
+      ;; Plays at beats 5, 6, 7 (landing last onset on sam of bar 3 = beat 7!).
+      (let ((tih (nami-patterns:tihai (nami-patterns:phrase (tone 300) 1) :target :sam)))
+        (is equal '(:scheduled 4)
+            (multiple-value-list (play-pattern 'tih tih :timeline tl :quant :bar))))
+      ;; Step to 10 s.
+      (loop for now from 21/10 to 10 by 1/10 do (step-at s backend now))
+      (is equal (list (+ 1/5 2) (+ 1/5 3)) (onsets-for-freq backend 100))
+      (is equal (list (+ 1/5 3) (+ 1/5 4)) (onsets-for-freq backend 200))
+      (is equal (list (+ 1/5 5) (+ 1/5 6) (+ 1/5 7)) (onsets-for-freq backend 300)))))
+
+(define-test derived-child-snapshot-error-containment
+  :parent nami-play/tests
+  ;; Parent :meter edit breaks a derived child's (bar 2 4) entry during live playback.
+  ;; Other players continue uninterrupted; broken child is skipped and logged rate-limited
+  ;; naming the child timeline and offending entry; fixing the child recovers cleanly!
+  (let* ((backend (make-recording-backend))
+         (stream (make-string-output-stream))
+         (clock 0)
+         (log (make-rate-limited-log :stream stream :interval 10 :clock (lambda () clock)))
+         (parent (nami-patterns:make-timeline :name :parent :tempo 120))
+         (child (nami-patterns:derive-timeline parent :name :child :ratio 1)))
+    ;; Child has an entry at (bar 2 4) — valid in 4/4, invalid if parent changes bar 2 to 3/4.
+    (nami-patterns:timeline-set child :energy (nami-patterns:bar 2 4) 1)
+    (with-scheduler (s backend :lookahead 1/5 :log log)
+      (play-pattern 'p (nami-patterns:with-cycle (nami-patterns:beats 1) (tone 100)) :timeline parent)
+      (play-pattern 'c (nami-patterns:with-cycle (nami-patterns:beats 1) (tone 200)) :timeline child)
+      (play-pattern 'indep (nami-patterns:with-cycle (nami-patterns:beats 1) (tone 300)))
+      ;; Step to 1/2 s (origin 1/5, 120 bpm -> beat 0 at 1/5 s sent on all three; horizon = 1 beat = 7/10 s).
+      (loop for now from 0 to 1/2 by 1/10 do (step-at s backend now))
+      (is equal '(1/5) (onsets-for-freq backend 100))
+      (is equal '(1/5) (onsets-for-freq backend 200))
+      (is equal '(1/5) (onsets-for-freq backend 300))
+      ;; Break child by changing parent's bar 2 meter to 3/4!
+      (nami-patterns:timeline-set parent :meter (nami-patterns:bar 2) (nami-patterns:meter '(3 4)))
+      ;; Step 10 ticks (6/10 s to 3/2 s): beats 1 and 2 (7/10 s, 6/5 s) arrive!
+      (loop for now from 6/10 to 3/2 by 1/10
+            do (setf clock now)
+               (step-at s backend now))
+      ;; Parent and indep kept playing uninterrupted!
+      (is equal '(1/5 7/10 6/5) (onsets-for-freq backend 100))
+      (is equal '(1/5 7/10 6/5) (onsets-for-freq backend 300))
+      ;; Child was skipped for all 10 broken ticks (still only beat 0).
+      (is equal '(1/5) (onsets-for-freq backend 200))
+      ;; Log has ONE rate-limited key for child's timeline-error, counted 10 times!
+      (let ((counts (log-counts log))
+            (output (get-output-stream-string stream)))
+        (is = 1 (length counts))
+        (is = 10 (cdar counts))
+        (is eq 'c (first (caar counts)))
+        (is eq 'nami-patterns:timeline-error (second (caar counts)))
+        ;; Output printed once (rate-limited), naming the child timeline and offending entry.
+        (let ((up (string-upcase output)))
+          (true (search "CHILD" up))
+          (true (search "ENERGY" up))
+          (true (search "BAR 2" up))
+          (let ((first-pos (search "TIMELINE-ERROR" up)))
+            (true first-pos)
+            (false (search "TIMELINE-ERROR" up :start2 (+ first-pos 1))
+                   "expected one rate-limited print within interval, got: ~S" output))))
+      ;; Fix child at the REPL by removing the offending entry.
+      (nami-patterns:timeline-remove child :energy (nami-patterns:bar 2 4))
+      ;; Step further (16/10 s to 5/2 s): beats 3 and 4 (17/10 s, 11/5 s) arrive!
+      (loop for now from 16/10 to 5/2 by 1/10
+            do (setf clock now)
+               (step-at s backend now))
+      ;; Child recovered cleanly on the next step, in exact phase with parent,
+      ;; without replaying skipped beats 1..2 and with 0 late / 0 dropped notes!
+      (is equal '(1/5 7/10 6/5 17/10 11/5) (onsets-for-freq backend 100))
+      (is equal '(1/5 17/10 11/5) (onsets-for-freq backend 200))
+      (is equal '(0 0 0) (subseq (multiple-value-list (late-count)) 0 3))))
+  ;; Also verify clean recovery via overriding child's own :meter at bar 2!
+  (let* ((backend (make-recording-backend))
+         (log (quiet-log))
+         (parent (nami-patterns:make-timeline :name :parent2 :tempo 120))
+         (child (nami-patterns:derive-timeline parent :name :child2 :ratio 1)))
+    (nami-patterns:timeline-set child :energy (nami-patterns:bar 2 4) 1)
+    (with-scheduler (s backend :lookahead 1/5 :log log)
+      (play-pattern 'c (nami-patterns:with-cycle (nami-patterns:beats 1) (tone 200)) :timeline child)
+      (loop for now from 0 to 1/2 by 1/10 do (step-at s backend now))
+      (nami-patterns:timeline-set parent :meter (nami-patterns:bar 2) (nami-patterns:meter '(3 4)))
+      (loop for now from 6/10 to 3/2 by 1/10 do (step-at s backend now))
+      (is equal '(1/5) (onsets-for-freq backend 200))
+      (nami-patterns:timeline-set child :meter (nami-patterns:bar 2) (nami-patterns:meter '(4 4)))
+      (loop for now from 16/10 to 5/2 by 1/10 do (step-at s backend now))
+      (is equal '(1/5 17/10 11/5) (onsets-for-freq backend 200)))))

@@ -30,12 +30,12 @@ Approved by Cian on 2026-12-19. **Full tier**: fresh agent per task, per-task re
   - [x] Per-task review.
   - [x] Live check (wait for Cian): give Cian exact REPL commands and what to listen for (quant, loops, tempo ramps); wait for result before Task 4b.
 
-- [ ] Task 4b: Live swing, live `land-on :sam`, and derived-child error containment (`nami-play`)
-  - [ ] Write failing recording-backend tests: live 4-level `:swing` (with `:part` and inner `with-swing`, no double-warp), live `land-on :sam` (`:end` & `:last-onset`, `:from-start :default` vs explicit `:from-start t` → `play-error`), and parent `:meter` edit breaking a derived child's `(bar n beat)` entry (player skipped for window, rate-limited log naming child timeline and entry, other players continue, clean recovery).
-  - [ ] Implement in `api.lisp`, `players.lisp`, `scheduler.lisp`.
-  - [ ] Verify `lisp/patterns/test.sh` and `lisp/patterns/test.sh engine`.
-  - [ ] Per-task review.
-  - [ ] Live check (wait for Cian): give Cian exact REPL commands and what to listen for (live swing); wait for result before Task 5.
+- [~] Task 4b: Live swing, live `land-on :sam`, and derived-child error containment (`nami-play`)
+  - [x] Write failing recording-backend tests: live 4-level `:swing` (with `:part` and inner `with-swing`, no double-warp), live `land-on :sam` (`:end` & `:last-onset`, `:from-start :default` vs explicit `:from-start t` → `play-error`), and parent `:meter` edit breaking a derived child's `(bar n beat)` entry (player skipped for window, rate-limited log naming child timeline and entry, other players continue, clean recovery).
+  - [x] Implement in `api.lisp`, `players.lisp`, `scheduler.lisp`.
+  - [x] Verify `lisp/patterns/test.sh` and `lisp/patterns/test.sh engine`.
+  - [x] Per-task review.
+  - [~] Live check (wait for Cian): give Cian exact REPL commands and what to listen for (live swing); wait for result before Task 5.
 
 - [ ] Task 5: Live `:cue` handler registry and once-per-window firing (`nami-play`)
   - [ ] Write failing tests: `register-cue-handler` / `unregister-cue-handler` / `cue-handler`, once-per-window firing with multiple players on one timeline, loop passes, stall skipping, error containment & rate-limited logging, unregistered action warning, cue starting a player at the cue's exact beat position (not window time), never firing offline.

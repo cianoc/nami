@@ -81,7 +81,8 @@ so beat times never hold a float or an enormous denominator."
   origin
   horizon-beats
   horizon-seconds
-  snapshot)
+  snapshot
+  (failed-seconds nil))
 
 (defstruct (scheduler (:constructor %make-scheduler
                           (backend transport lookahead tick log))
@@ -259,8 +260,13 @@ holds SCHEDULER's lock."
 (defun advance-timeline-clocks (scheduler now to-seconds stall)
   "Advances every active timeline clock on SCHEDULER to TO-SECONDS (skipping to
 NOW first when STALL is non-nil), re-anchoring smoothly if a live :tempo or
-:loop edit changed the clock's time at its current horizon. Returns an alist of
-(timeline from-beats to-beats snap timeline-transport). Caller holds SCHEDULER's lock."
+:loop edit changed the clock's time at its current horizon. A snapshot refresh
+that signals a CONTAINED-ERROR (for example a derived child invalidated by a
+parent :meter edit) is contained per timeline: that timeline's window records
+the error without affecting other timelines, and its clock resumes cleanly on
+the next step after recovery. Returns an alist of
+(timeline from-beats to-beats snap timeline-transport error). Caller holds
+SCHEDULER's lock."
   (let ((active '()))
     (maphash (lambda (name p)
                (declare (ignore name))
@@ -271,27 +277,38 @@ NOW first when STALL is non-nil), re-anchoring smoothly if a live :tempo or
              (scheduler-players scheduler))
     (let ((windows '()))
       (dolist (tl active windows)
-        (let* ((snap (timeline-snapshot tl))
-               (clock (ensure-timeline-clock scheduler tl snap))
-               (origin (timeline-clock-origin clock))
-               (hb (timeline-clock-horizon-beats clock))
-               (hs (timeline-clock-horizon-seconds clock))
-               (tr (make-timeline-transport snap :origin origin)))
-          (unless (eq snap (timeline-clock-snapshot clock))
-            (let ((expected-hs (beats->seconds tr hb)))
-              (when (/= expected-hs hs)
-                (let ((s-at-0 (beats->seconds (make-timeline-transport snap :origin 0) hb)))
-                  (setf origin (- hs s-at-0)
-                        tr (make-timeline-transport snap :origin origin)
-                        (timeline-clock-origin clock) origin))))
-            (setf (timeline-clock-snapshot clock) snap))
-          (when stall
-            (setf hb (max hb (exact-beats (seconds->beats tr now)))
-                  hs (beats->seconds tr hb)))
-          (let ((tl-to (max hb (exact-beats (seconds->beats tr to-seconds)))))
-            (setf (timeline-clock-horizon-beats clock) tl-to
-                  (timeline-clock-horizon-seconds clock) (beats->seconds tr tl-to))
-            (push (list tl hb tl-to snap tr) windows)))))))
+        (handler-case
+            (let* ((snap (timeline-snapshot tl))
+                   (clock (ensure-timeline-clock scheduler tl snap))
+                   (origin (timeline-clock-origin clock))
+                   (hb (timeline-clock-horizon-beats clock))
+                   (hs (timeline-clock-horizon-seconds clock))
+                   (tr (make-timeline-transport snap :origin origin)))
+              (unless (eq snap (timeline-clock-snapshot clock))
+                (let ((expected-hs (beats->seconds tr hb)))
+                  (when (/= expected-hs hs)
+                    (let ((s-at-0 (beats->seconds (make-timeline-transport snap :origin 0) hb)))
+                      (setf origin (- hs s-at-0)
+                            tr (make-timeline-transport snap :origin origin)
+                            (timeline-clock-origin clock) origin))))
+                (setf (timeline-clock-snapshot clock) snap))
+              (let ((failed-sec (timeline-clock-failed-seconds clock)))
+                (when failed-sec
+                  (setf (timeline-clock-failed-seconds clock) nil)
+                  (setf hb (max hb (exact-beats (seconds->beats tr failed-sec)))
+                        hs (beats->seconds tr hb))))
+              (when stall
+                (setf hb (max hb (exact-beats (seconds->beats tr now)))
+                      hs (beats->seconds tr hb)))
+              (let ((tl-to (max hb (exact-beats (seconds->beats tr to-seconds)))))
+                (setf (timeline-clock-horizon-beats clock) tl-to
+                      (timeline-clock-horizon-seconds clock) (beats->seconds tr tl-to))
+                (push (list tl hb tl-to snap tr nil) windows)))
+          (contained-error (c)
+            (let ((clock (gethash tl (scheduler-timeline-clocks scheduler))))
+              (when clock
+                (setf (timeline-clock-failed-seconds clock) to-seconds)))
+            (push (list tl nil nil nil nil c) windows)))))))
 
 ;;; Stepping
 

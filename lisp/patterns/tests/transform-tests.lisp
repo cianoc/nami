@@ -39,6 +39,64 @@
   (is equal '(:a :b :a :b :b :a :b :a)
       (tvals (whenmod 4 2 #'rev (seq :a :b)) 0 4)))
 
+(define-test rotate
+  :parent nami-patterns/tests
+  (is equal '(:b :c :d :a :b :c :d :a) (tvals (rotate 1/4 (abcd)) 0 2))
+  (is equal '(:d :a :b :c :d :a :b :c) (tvals (rotate -1/4 (abcd)) 0 2))
+  (is equal '(:a :b :c :d) (tvals (rotate 0 (abcd)) 0 1))
+  (fail (rotate 0.25 (abcd)) 'time-not-rational)
+  (fail (rotate 1/4 (phrase (seq 1 2) 4) :over 3) 'pattern-error)
+  (fail (rotate 1/4 (abcd) :over 0) 'bad-span)
+  ;; Phrase without :over wraps within [0, L) keeping length L
+  (let ((rp (rotate 1/4 (phrase (seq 1 2 3 4) 4))))
+    (is eql 4 (phrase-length rp))
+    (is equal '(2 3 4 1) (tvals rp 0 4 :cycle 4))
+    (is equal '(2 3 4 1) (tvals rp -4 8 :cycle 4)))
+  (let ((rnp (rotate -1/4 (phrase (seq 1 2 3 4) 4))))
+    (is eql 4 (phrase-length rnp))
+    (is equal '(4 1 2 3) (tvals rnp 0 4 :cycle 4)))
+  ;; Phrase with :over wraps each span in place keeping length L
+  (let ((rpo (rotate 1/2 (phrase (seq 1 2 3 4) 4) :over 2)))
+    (is eql 4 (phrase-length rpo))
+    (is equal '(2 1 4 3) (tvals rpo 0 4 :cycle 4)))
+  ;; Patterned amount (including negative), drops phrase length
+  (is equal '(2 3 4 1 4 1 2 3)
+      (tvals (rotate (cat 1/4 -1/4) (seq 1 2 3 4)) 0 8 :cycle 4))
+  (is eql nil (getf (pattern-meta (rotate (cat 1/4 -1/4) (phrase (seq 1 2 3 4) 4))) :length))
+  (fail (query (rotate (cat 1/4 0.5) (abcd)) 0 8 (make-context :cycle 4)) 'time-not-rational)
+  ;; Property checks: endless, phrase, with/without :over, negative, patterned
+  (let ((ctx4 (make-context :cycle 4)))
+    (check-query-properties :rotate-endless
+                            (rotate 1/4 (seq 1 2 3 4)) ctx4 0 8 '(1/2 1 3 4 11/2 7))
+    (check-query-properties :rotate-neg
+                            (rotate -1/4 (seq 1 2 3 4)) ctx4 0 8 '(1/2 1 3 4 11/2 7))
+    (check-query-properties :rotate-pat
+                            (rotate (cat 1/4 -1/4) (seq 1 2 3 4)) ctx4 0 8 '(1 3/2 4 6))
+    (check-query-properties :rotate-over
+                            (rotate 1/2 (seq 1 2 3 4) :over 2) ctx4 0 8 '(1/2 2 5/2 4 6))
+    (check-query-properties :rotate-phrase
+                            (rotate 1/4 (phrase (seq 1 2 3 4) 4)) ctx4 0 4 '(1/2 1 3/2 3))
+    (check-query-properties :rotate-phrase-neg
+                            (rotate -1/4 (phrase (seq 1 2 3 4) 4)) ctx4 0 4 '(1/2 1 3/2 3))
+    (check-query-properties :rotate-phrase-over
+                            (rotate 1/2 (phrase (seq 1 2 3 4) 4) :over 2) ctx4 0 4 '(1/2 1 2 3)))
+  ;; Meter changes (4/4 -> 2/4 and 4/4 -> 3/4): follows bar lengths unlike shift
+  (let ((tl (make-timeline)))
+    (timeline-set tl :meter (bar 2) (meter '(2 4)))
+    (let ((ctx (make-context :timeline tl)))
+      (check-query-properties :rotate-meter-2/4
+                              (rotate 1/2 (seq :a :b :c :d)) ctx 0 6 '(1 2 4 9/2 5))
+      (check-query-properties :rotate-meter-2/4-neg
+                              (rotate -1/2 (seq :a :b :c :d)) ctx 0 6 '(1 2 4 9/2 5))))
+  (let ((tl (make-timeline)))
+    (timeline-set tl :meter (bar 2) (meter '(3 4)))
+    (let ((ctx (make-context :timeline tl)))
+      ;; Bar 2 [4, 7) has length 3, so rotate 1/4 shifts by 3/4 -> starts on :b at beat 4
+      (is eq :b (event-value (first (query (rotate 1/4 (seq :a :b :c :d)) 4 7 ctx))))
+      (check-query-properties :rotate-meter-3/4
+                              (rotate 1/4 (seq :a :b :c :d)) ctx 0 7 '(1 2 4 5 6)
+                              :check-wholes nil))))
+
 (define-test rotate-each
   :parent nami-patterns/tests
   (is equal '(:a :b :c :d) (tvals (rotate-each 4 (abcd)) 0 1))
@@ -296,7 +354,8 @@
 (define-test zero-width-span-passes-through
   :parent nami-patterns/tests
   (let ((ctx (make-context :cycle 1)))
-    (dolist (p (list (rev saw) (rotate-each 4 saw) (rotate-each -4 saw) (linger 1/4 saw)
+    (dolist (p (list (rev saw) (rotate 1/4 saw) (rotate -1/4 saw) (rotate 1/4 saw :over 2)
+                     (rotate-each 4 saw) (rotate-each -4 saw) (linger 1/4 saw)
                      (linger -1/4 saw) (linger 3/2 saw) (linger -3/2 saw) (ratchet 2 saw) (every-n 2 #'rev saw)
                      (palindrome saw) (within 0 1/2 #'rev saw)
                      (chunk 2 #'rev saw) (superimpose #'rev saw)))

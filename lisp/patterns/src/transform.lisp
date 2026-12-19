@@ -211,6 +211,79 @@ over [S, E) inside [FROM, FROM + LEN)."
               (when (< split e)
                 (with-source-shift p (- shift-amt len) (max s split) e ctx emit)))))))
 
+(defun rotate (amount p &key over)
+  "Return P with every cycle shifted by AMOUNT of a cycle in the same direction
+as ROTATE-EACH: positive AMOUNT starts later in the source pattern (moving
+events earlier), negative starts earlier (moving events later). AMOUNT is a
+rational or a pattern of them, applied with an inner PFLATMAP; a float signals
+TIME-NOT-RATIONAL. Unlike SHIFT (which works in beats), ROTATE follows bar
+lengths when the meter changes.
+
+With OVER, a positive rational number of beats, each OVER-beat span from 0 beats
+rotates by AMOUNT * OVER instead. On a phrase of length L without OVER, the
+rotation wraps within [0, L) keeping length L; with OVER (a divisor of L), each
+OVER-beat span wraps in place keeping length L. When AMOUNT is a pattern, the
+result is endless.
+
+Examples:
+(mapcar #'event-value (query (rotate 1/4 (seq 1 2 3 4)) 0 8))
+=> (2 3 4 1 2 3 4 1)
+(mapcar #'event-value (query (rotate -1/4 (seq 1 2 3 4)) 0 4))
+=> (4 1 2 3)
+(mapcar #'event-value (query (rotate (cat 1/4 -1/4) (seq 1 2 3 4)) 0 8))
+=> (2 3 4 1 4 1 2 3)
+(let ((p (rotate 1/4 (phrase (seq 1 2 3 4) 4))))
+  (list (phrase-length p) (mapcar #'event-value (query p 0 4))))
+=> (4 (2 3 4 1))"
+  (let* ((p (to-pattern p))
+         (length (pattern-length p)))
+    (when over (check-over over length "rotate"))
+    (when (pattern-p amount)
+      (return-from rotate
+        (pflatmap amount (lambda (a) (rotate a p :over over)) :mode :inner)))
+    (check-time amount)
+    (cond
+      ((and length over)
+       (let ((shift-amt (mod (* amount over) over)))
+         (%make-pattern
+          (lambda (start end ctx emit)
+            (let ((qs (max start 0))
+                  (qe (min end length)))
+              (when (or (< qs qe) (and (= start end) (<= 0 start) (< start length)))
+                (each-over-piece
+                 (lambda (j from to s e)
+                   (declare (ignore j to))
+                   (wrap-rotate-span p from over shift-amt s e ctx emit))
+                 over qs qe))))
+          (length-meta length) nil)))
+      (length
+       (let ((shift-amt (mod (* amount length) length)))
+         (%make-pattern
+          (lambda (start end ctx emit)
+            (let ((qs (max start 0))
+                  (qe (min end length)))
+              (when (or (< qs qe) (and (= start end) (<= 0 start) (< start length)))
+                (wrap-rotate-span p 0 length shift-amt qs qe ctx emit))))
+          (length-meta length) nil)))
+      (over
+       (let ((shift-amt (* amount over)))
+         (%make-pattern
+          (lambda (start end ctx emit)
+            (each-over-piece
+             (lambda (j from to s e)
+               (declare (ignore j from to))
+               (with-source-shift p shift-amt s e ctx emit))
+             over start end))
+          nil (pattern-ordered p))))
+      (t
+       (%make-pattern
+        (lambda (start end ctx emit)
+          (each-cycle-piece
+           (lambda (c s e)
+             (with-source-shift p (* amount (cycle-length-of ctx c)) s e ctx emit))
+           ctx start end))
+        nil (pattern-ordered p))))))
+
 (defun rotate-each-by (n p direction what over)
   (check-count n what)
   (let* ((p (to-pattern p))

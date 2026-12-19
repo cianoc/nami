@@ -9,8 +9,8 @@
 - [x] Task 4: Extend `linger` for patterned amount and `|n| > 1` (cycle-aware meter changes, phrase no-`:over` length `⌈|n|⌉·L`, phrase `:over` clipped final group, `|n| <= 1` unchanged, negative, property helper tests, docstring examples) — **per-task review after Task 4**
 
 ## Phase 3: `rotate` & `zoom`
-- [~] Task 5: Implement `rotate` with `:over`, phrases, negative & patterned amounts, meter changes, property helper tests & docstring examples
-- [ ] Task 6: Implement `zoom` with `:over`, phrases (wrapping within `[0, L)`), cycle-aware unrestricted `s < e`, patterned `s`/`e`, meter changes, property helper tests & docstring examples — **per-task review after Task 6**
+- [x] Task 5: Implement `rotate` with `:over`, phrases, negative & patterned amounts, meter changes, property helper tests & docstring examples
+- [~] Task 6: Implement `zoom` with `:over`, phrases (wrapping within `[0, L)`), cycle-aware unrestricted `s < e`, patterned `s`/`e`, meter changes, property helper tests & docstring examples — **per-task review after Task 6**
 
 ## Phase 4: Docs, Verification & PR Gate
 - [ ] Task 7: Regenerate `docs/reference/*.md`, run full macOS suites (`lisp/patterns/test.sh`, `lisp/patterns/test.sh engine`), run `nami-linux` VM check, push branch, and open PR with the Linux check's last lines

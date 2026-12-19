@@ -23,29 +23,35 @@ own cycle n, mapped linearly onto the slot."
         (fractions (coerce fractions 'simple-vector)))
     (%make-pattern
      (lambda (start end ctx emit)
-       (map-cycles
-        (lambda (n s e)
-          (let* ((cs (cycle-start ctx n))
-                 (clen (- (cycle-end ctx n) cs)))
-            (dotimes (i (length children))
-              (let* ((f (svref fractions i))
-                     (ss (+ cs (* clen (car f))))
-                     (se (+ cs (* clen (cdr f))))
-                     (qs (max s ss))
-                     (qe (min e se)))
-                (when (< qs qe)
-                  (let ((scale (/ clen (- se ss))))
-                    (flet ((back (time) (+ ss (/ (- time cs) scale))))
-                      (declare (inline back))
-                      (%query (svref children i)
-                              (+ cs (* (- qs ss) scale))
-                              (+ cs (* (- qe ss) scale))
-                              ctx
-                              (lambda (ws we ps pe v)
-                                (funcall emit
-                                         (and ws (back ws)) (and we (back we))
-                                         (back ps) (back pe) v))))))))))
-        ctx start end))
+       (flet ((on-cycle (n s e)
+                (let* ((cs (cycle-start ctx n))
+                       (clen (cycle-length-of ctx n))
+                       (rel-s (/ (- s cs) clen))
+                       (rel-e (/ (- e cs) clen)))
+                  (dotimes (i (length children))
+                    (let* ((f (svref fractions i))
+                           (f0 (car f))
+                           (f1 (cdr f)))
+                      (when (and (< f0 rel-e) (> f1 rel-s))
+                        (let* ((ss (+ cs (* clen f0)))
+                               (se (+ cs (* clen f1)))
+                               (qs (max s ss))
+                               (qe (min e se)))
+                          (when (< qs qe)
+                            (let ((scale (/ clen (- se ss))))
+                              (flet ((back (time) (+ ss (/ (- time cs) scale))))
+                                (declare (inline back))
+                                (flet ((on-ev (ws we ps pe v)
+                                         (funcall emit
+                                                  (and ws (back ws)) (and we (back we))
+                                                  (back ps) (back pe) v)))
+                                  (declare (dynamic-extent #'on-ev))
+                                  (%query (svref children i)
+                                          (+ cs (* (- qs ss) scale))
+                                          (+ cs (* (- qe ss) scale))
+                                          ctx #'on-ev))))))))))))
+         (declare (dynamic-extent #'on-cycle))
+         (map-cycles #'on-cycle ctx start end)))
      nil
      (every #'pattern-ordered children))))
 
@@ -178,8 +184,11 @@ Examples:
 => :NOT-A-PHRASE"
   (let ((len (and (pattern-p x) (getf (pattern-meta x) :length))))
     (unless len
-      (error 'pattern-error :value x
-                            :detail "expected a phrase (a pattern with a length)"))
+      (error 'pattern-error
+             :value x
+             :detail (if (and (pattern-p x) (getf (pattern-meta x) :negative-eduppu))
+                         "a pattern with a negative eduppu offset has no phrase length"
+                         "expected a phrase (a pattern with a length)")))
     len))
 
 (defun check-length (length)

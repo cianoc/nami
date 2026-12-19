@@ -247,3 +247,29 @@ without colliding:
             (mapcar #'event-value (query (fast 8 (choose '(:a :b :c :d))) 0 4 (make-context :seed 1 :salt 1)))))
 => T
 ```
+
+
+## Alignment operators: `land-on`, `eduppu`, `tihai`, `korvai`
+
+Alignment operators place finite phrases relative to a target bar/beat or sam:
+
+- `land-on` places a phrase so its end (`:align :end`, default) or last discrete
+  event onset (`:align :last-onset`) lands on a fixed `(bar n [beat])` or
+  `(beats b)` target, dropping phrase length.
+- `eduppu` offsets a pattern by a signed exact rational in `:beats` (default) or
+  `:nadai` subdivisions (using the nadai active at the sam being offset from).
+- `tihai` repeats a phrase `pala` 3 times (default) with an exact rational `:gap`
+  (or solved from `:total-length`), optionally landing on `:target` (default
+  `:align :last-onset`).
+- `korvai` concatenates a `purvanga` and `uttaranga` with `then`, optionally
+  landing on `:target`.
+
+```lisp
+(let* ((pala (then (phrase :ta 1) (phrase :dha 1)))
+       (th (tihai pala :gap 1/2 :target (bar 3 1))))
+  (mapcar #'event-whole-start (query th 0 12 (make-context :timeline *tl*))))
+=> (2 3 9/2 11/2 7 8)
+(mapcar #'event-whole-start
+        (query (eduppu -1/2 (then (phrase :a 1) (phrase :b 1))) -1 3))
+=> (-1/2 1/2)
+```

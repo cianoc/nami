@@ -149,9 +149,10 @@ Examples:
   (setf value (check-value value))
   (%make-pattern
    (lambda (start end ctx emit)
-     (map-cycles (lambda (n s e)
-                   (funcall emit (cycle-start ctx n) (cycle-end ctx n) s e value))
-                 ctx start end))
+     (flet ((on-cycle (n s e)
+              (funcall emit (cycle-start ctx n) (cycle-end ctx n) s e value)))
+       (declare (dynamic-extent #'on-cycle))
+       (map-cycles #'on-cycle ctx start end)))
    nil t))
 
 (sb-ext:define-load-time-global +silence+
@@ -241,9 +242,10 @@ Examples:
   (let ((p (to-pattern p)))
     (%make-pattern
      (lambda (start end ctx emit)
-       (%query p start end ctx
-               (lambda (ws we ps pe v)
-                 (funcall emit ws we ps pe (check-value (funcall fn v))))))
+       (flet ((on-ev (ws we ps pe v)
+                (funcall emit ws we ps pe (check-value (funcall fn v)))))
+         (declare (dynamic-extent #'on-ev))
+         (%query p start end ctx #'on-ev)))
      (length-meta (pattern-length p)) (pattern-ordered p))))
 
 (defun pfilter (pred p)
@@ -295,11 +297,12 @@ silence. A phrase's length is divided by FACTOR."
           ((= factor 1) p)
           (t (%make-pattern
               (lambda (start end ctx emit)
-                (%query p (* start factor) (* end factor) ctx
-                        (lambda (ws we ps pe v)
-                          (funcall emit
-                                   (and ws (/ ws factor)) (and we (/ we factor))
-                                   (/ ps factor) (/ pe factor) v))))
+                (flet ((on-ev (ws we ps pe v)
+                         (funcall emit
+                                  (and ws (/ ws factor)) (and we (/ we factor))
+                                  (/ ps factor) (/ pe factor) v)))
+                  (declare (dynamic-extent #'on-ev))
+                  (%query p (* start factor) (* end factor) ctx #'on-ev)))
               (let ((length (pattern-length p)))
                 (length-meta (and length (/ length factor))))
               (pattern-ordered p))))))

@@ -185,3 +185,55 @@
       (dolist (pass '(0 1))
         (let ((es (query pat 0 15/2 (make-context :pass pass))))
           (is equal '(4 15/2) (mapcar #'event-whole-end es)))))))
+
+(define-test concurrent-timeline-versions-do-not-thrash-generator-cache
+  :parent nami-patterns/tests
+  (let* ((steps 0)
+         (tl (make-timeline :name :thrash))
+         (snap1 (timeline-snapshot tl)))
+    (timeline-set tl :section (bar 1) :a)
+    (let* ((snap2 (timeline-snapshot tl))
+           (ctx1 (make-context :timeline snap1))
+           (ctx2 (make-context :timeline snap2))
+           (g (unfold (per-cycle :x) 0
+                      (lambda (s time ctx)
+                        (declare (ignore time ctx))
+                        (incf steps)
+                        (values s (1+ s))))))
+      ;; First query on each snapshot computes 2 steps each (4 total).
+      (is equal '(0 1) (mapcar #'event-value (query g 0 8 ctx1)))
+      (is equal '(0 1) (mapcar #'event-value (query g 0 8 ctx2)))
+      (is = 4 steps)
+      ;; Re-querying both snapshots alternately must hit both cached runs (0 extra steps).
+      (is equal '(0 1) (mapcar #'event-value (query g 0 8 ctx1)))
+      (is equal '(0 1) (mapcar #'event-value (query g 0 8 ctx2)))
+      (is = 4 steps)))
+  ;; Derived timeline whose parent mutates >4 times evicts oldest parent versions, keeping newest.
+  (let* ((steps 0)
+         (parent (make-timeline :name :parent))
+         (child (derive-timeline parent :name :child))
+         (g (unfold (per-cycle :x) 0
+                    (lambda (s time ctx)
+                      (declare (ignore time ctx))
+                      (incf steps)
+                      (values s (1+ s)))))
+         (snaps (loop for i from 1 to 6
+                      do (timeline-set parent :section (bar 1) i)
+                      collect (timeline-snapshot child))))
+    (dolist (s snaps)
+      (query g 0 8 (make-context :timeline s)))
+    (let ((after-fill steps))
+      ;; Newest snapshot (6th) must still be cached (0 extra steps).
+      (query g 0 8 (make-context :timeline (sixth snaps)))
+      (is = after-fill steps)
+      ;; Oldest snapshot (1st) was evicted (>4 versions), so re-querying it recomputes.
+      (query g 0 8 (make-context :timeline (first snaps)))
+      (true (> steps after-fill)))))
+
+(define-test sample-pattern-at-freezes-with-timeline-outside-query
+  :parent nami-patterns/tests
+  (let ((tl1 (make-timeline :name :tl1))
+        (tl2 (make-timeline :name :tl2)))
+    (timeline-set tl2 :v (bar 1) 42)
+    (timeline-set tl1 :p (bar 1) (with-timeline tl2 (lane :v)) :kind :pattern)
+    (is eql 42 (lane-at tl1 :p 0))))

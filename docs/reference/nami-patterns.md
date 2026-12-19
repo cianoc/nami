@@ -1103,9 +1103,11 @@ Examples:
 
 Create a new TIMELINE derived from PARENT with speed RATIO (exact positive
 rational; child-beats = parent-beats * RATIO). Unset lanes (including :METER,
-:TEMPO, and :BEAT-UNIT unless explicitly passed) inherit from PARENT; setting
-a local :METER or :TEMPO copies the parent's map when it is set, so parent
-changes made after that do not reach the child.
+:TEMPO, and :BEAT-UNIT unless explicitly passed) inherit from PARENT; for :METER
+and :TEMPO, the child inherits the parent's scaled entries only up to its first
+own entry for that lane (whether set at creation or later), and from that entry
+onward only the child's entries apply. As-written (bar n) entries resolve
+against the resulting merged map.
 
 Examples:
 
@@ -1114,6 +1116,30 @@ Examples:
        (c (derive-timeline p :name :poly :ratio 3/2)))
   (convert-position p c 2))
 => 3
+```
+
+### eduppu
+
+`(offset pattern &key (unit :beats))`
+
+Offset PATTERN relative to sam by OFFSET, a signed exact rational (positive
+is anagata, after sam; negative is atita, before sam). UNIT is :BEATS (default)
+or :NADAI. With :UNIT :NADAI, OFFSET is measured in nadai subdivisions: on an
+endless pattern each sam uses its own nadai, on a fixed LAND-ON target it uses
+the nadai at that target, and on a phrase it uses the nadai at bar 1 beat 1
+(defaulting to 4 when no timeline is in the query context).
+
+Negative offsets are never clipped at beat 0 and drop phrase length; passing
+the result to THEN (or PHRASE-LENGTH) signals PATTERN-ERROR stating that a
+negative eduppu offset has no phrase length.
+
+Examples:
+
+```lisp
+(mapcar #'event-whole-start (query (eduppu 1/2 (then (phrase :a 1) (phrase :b 1))) 0 4))
+=> (1/2 3/2)
+(mapcar #'event-whole-start (query (eduppu -1/2 (then (phrase :a 1) (phrase :b 1))) -2 4))
+=> (-1/2 1/2)
 ```
 
 ### elapsed->position
@@ -1528,6 +1554,50 @@ Examples:
   (timeline-set tl :mode (bar 1) (nami-scales:mode :major :g4))
   (key-signature-at tl (bar 1)))
 => 1
+```
+
+### korvai
+
+`(purvanga uttaranga &key target (align :last-onset))`
+
+Concatenate finite phrases PURVANGA and UTTARANGA (typically a TIHAI) with
+THEN. Without TARGET, returns a finite phrase of their combined length. With
+TARGET, lands the korvai via LAND-ON using ALIGN (default :LAST-ONSET).
+
+Examples:
+
+```lisp
+(phrase-length (korvai (phrase :a 2) (tihai (phrase :dha 1) :gap 1/2)))
+=> 6
+(event-whole-start
+ (car (last (query (korvai (phrase :a 2)
+                           (tihai (then (phrase :ta 1/2) (phrase :dha 1/2)) :gap 1/2)
+                           :target (beats 8))
+                   0 10))))
+=> 8
+```
+
+### land-on
+
+`(target phrase &key (align :end))`
+
+Place finite PHRASE so that it lands on fixed TARGET, a (bar n [beat])
+position or exact rational (beats b). (bar ...) targets resolve at query time
+against the context's timeline (signalling PATTERN-ERROR if no timeline is
+present). :SAM is deferred to P2d.
+
+ALIGN is :END (default), landing the phrase's end (PHRASE-LENGTH) on TARGET,
+or :LAST-ONSET, landing the onset of the phrase's last discrete event on
+TARGET. Drops phrase length on the returned pattern so live playback does not
+re-shift a positioned phrase.
+
+Examples:
+
+```lisp
+(mapcar #'event-whole-start (query (land-on (beats 16) (then (phrase :a 1) (phrase :b 1) (phrase :c 1))) 12 18))
+=> (13 14 15)
+(mapcar #'event-whole-start (query (land-on (beats 16) (then (phrase :a 1) (phrase :b 1) (phrase :c 1)) :align :last-onset) 12 18))
+=> (14 15 16)
 ```
 
 ### lane
@@ -2824,9 +2894,8 @@ Examples:
 
 `(tl start &optional (end nil end-p))`
 
-Set the loop region on TL and return TL. Loop bounds are stored in beats
-resolved at set time, so a later meter change moves (bar n) bounds (storing
-entries as written is planned for P2c).
+Set the loop region on TL and return TL. Loop bounds are stored as written
+(bar or beat), so a later :METER change keeps (bar n) bounds.
 - (set-loop tl nil): clear the loop.
 - (set-loop tl n): loop bars 1 through N (i.e. [bar 1, bar N+1)).
 - (set-loop tl start end): loop [START, END) where START and END are BAR-POS
@@ -3141,6 +3210,32 @@ Examples:
 => (6 (:A :B) (0 4))
 ```
 
+### tihai
+
+`(pala &key (gap 0 gap-p) (repeats 3) total-length target (align :last-onset))`
+
+Build a tihai by repeating finite phrase PALA REPEATS times (default 3) with
+GAP beats of silence between repetitions (default 0, a bedam tihai).
+
+If TOTAL-LENGTH (a positive exact rational) is given without GAP, GAP is solved
+as (TOTAL-LENGTH - REPEATS * L) / (REPEATS - 1), signalling BAD-SPAN if
+negative. Giving both GAP and TOTAL-LENGTH signals PATTERN-ERROR unless they
+agree: REPEATS * L + (REPEATS - 1) * GAP = TOTAL-LENGTH.
+
+Without TARGET, returns a finite phrase of length REPEATS * L + (REPEATS - 1) * GAP.
+With TARGET, lands the tihai via LAND-ON using ALIGN (default :LAST-ONSET, so
+the final stroke strikes on TARGET).
+
+Examples:
+
+```lisp
+(phrase-length (tihai (then (phrase :ta 1) (phrase :dha 1)) :gap 1/2))
+=> 7
+(mapcar #'event-whole-start
+        (query (tihai (then (phrase :ta 1) (phrase :dha 1)) :total-length 8) 0 9))
+=> (0 1 3 4 6 7)
+```
+
 ### timecat
 
 `(&rest weight-pattern-pairs)`
@@ -3177,7 +3272,9 @@ Examples:
 `(tl lane)`
 
 Remove all entries in LANE on TL (keeping the bar 1 / 0-beats anchor for
-:METER and :TEMPO) and return TL.
+:METER and :TEMPO on an independent timeline) and return TL. Clearing :METER
+when it would leave an existing (bar n beat) entry past its bar's end signals
+TIMELINE-ERROR naming the entry without applying the change.
 
 Examples:
 
@@ -3260,7 +3357,9 @@ Examples:
 `(tl lane pos)`
 
 Remove the entry at POS in LANE on TL and return TL. Removing the anchor
-entry at bar 1 of :METER or 0 beats of :TEMPO signals PATTERN-ERROR.
+entry at bar 1 of :METER or 0 beats of :TEMPO signals PATTERN-ERROR. Removing a
+:METER entry that would leave an existing (bar n beat) entry past its bar's end
+signals TIMELINE-ERROR naming the entry without applying the change.
 
 Examples:
 
@@ -3281,11 +3380,12 @@ Set LANE on TL at POS (a BAR-POS or exact rational beats) to VALUE and
 return TL. KIND is :HELD (default), :RAMP (numeric; CURVE is :LINEAR, :EXP,
 :SINE, :SMOOTHSTEP, or a positive real exponent), :COMPUTED (pure function
 (lambda (snap beats pass) ...)), or :PATTERN (a pattern queried at beats).
-Non-:METER entries and loops are stored in beats resolved at set time, so a
-later meter change moves (bar n) positions (storing entries as written is
-planned for P2c). Setting a local :METER or :TEMPO on a derived timeline
-copies the parent's map when it is set, so parent changes made after that
-do not reach the child.
+Entries are stored as written (bar or beat), so a later :METER change keeps
+(bar n) positions; a :METER change that would leave an existing (bar n beat)
+entry past its bar's end signals TIMELINE-ERROR naming the entry without
+applying the change. On a derived timeline, :METER and :TEMPO inherit the
+parent's scaled entries only up to the child's first own entry for that lane,
+and from that entry onward only the child's entries apply.
 
 Examples:
 

@@ -19,22 +19,21 @@ value is passed second, (FN vb va), which is how :right calls it with the
 roles swapped. The result keeps A's phrase length."
   (%make-pattern
    (lambda (start end ctx emit)
-     (%query a start end ctx
-             (lambda (ws we ps pe va)
-               (let ((others '()))
-                 (%query b (or ws ps) (or we pe) ctx
-                         (lambda (bws bwe bps bpe vb)
-                           (declare (ignore bws bwe))
-                           (push (list bps bpe vb) others)))
-                 (dolist (o (nreverse others))
-                   (let ((s (sect-start ps (first o)))
-                         (e (sect-end pe (second o))))
-                     (when (< s e)
-                       (funcall emit ws we s e
-                                (check-value
-                                 (if a-first
-                                     (funcall fn va (third o))
-                                     (funcall fn (third o) va)))))))))))
+     (flet ((on-a (ws we ps pe va)
+              (flet ((on-b (bws bwe bps bpe vb)
+                       (declare (ignore bws bwe))
+                       (let ((s (sect-start ps bps))
+                             (e (sect-end pe bpe)))
+                         (when (< s e)
+                           (funcall emit ws we s e
+                                    (check-value
+                                     (if a-first
+                                         (funcall fn va vb)
+                                         (funcall fn vb va))))))))
+                (declare (dynamic-extent #'on-b))
+                (%query b (or ws ps) (or we pe) ctx #'on-b))))
+       (declare (dynamic-extent #'on-a))
+       (%query a start end ctx #'on-a)))
    (length-meta (pattern-length a)) nil))
 
 (defun combine-both (fn a b)

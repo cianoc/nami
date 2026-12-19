@@ -224,40 +224,45 @@ onto [SRC-FROM, SRC-TO), and map events back to [OUT-FROM, OUT-TO)."
                          (and ws (out ws)) (and we (out we))
                          (out ps) (out pe) v))))))
 
+(defun beat->cycle-coord (ctx beat)
+  "Convert exact rational BEAT to its continuous cycle coordinate c + f in CTX,
+where c = (cycle-of ctx beat) and f in [0, 1) is the fraction within cycle c."
+  (let* ((c (cycle-of ctx beat))
+         (cs (cycle-start ctx c))
+         (clen (cycle-length-of ctx c)))
+    (+ c (/ (- beat cs) clen))))
+
+(defun cycle-coord->beat (ctx u)
+  "Convert continuous cycle coordinate U to exact rational beats in CTX:
+the exact inverse of BEAT->CYCLE-COORD."
+  (multiple-value-bind (c f) (floor u)
+    (+ (cycle-start ctx c) (* f (cycle-length-of ctx c)))))
+
+(defun uniform-cycle-length-p (ctx)
+  "True when every cycle in CTX has the same beat length (fixed cycle or a
+timeline with no meter changes)."
+  (or (not (eq (context-cycle ctx) :bar))
+      (null (rest (timeline-snapshot-meter-segments (context-timeline ctx))))))
+
 (defun rotate-cycle-span (p ctx c amount s e emit)
   "Query cycle C of P shifted by AMOUNT cycles in cycle coordinates over [S, E):
 fraction f in cycle C reads source at cycle coordinate C + f + AMOUNT, with each
-cycle at its own length. When all involved cycles share the same length, reduces
-to a single WITH-SOURCE-SHIFT with no extra fragmentation."
-  (multiple-value-bind (k rem) (floor amount)
-    (let* ((out-cs (cycle-start ctx c))
-           (out-ce (cycle-end ctx c))
-           (out-len (- out-ce out-cs))
-           (c1 (+ c k))
-           (src1-cs (cycle-start ctx c1))
-           (src1-ce (cycle-end ctx c1))
-           (len1 (- src1-ce src1-cs)))
-      (if (zerop rem)
-          (if (= len1 out-len)
-              (with-source-shift p (- src1-cs out-cs) s e ctx emit)
-              (zoom-span p out-cs out-ce src1-cs src1-ce s e ctx emit))
-          (let* ((c2 (1+ c1))
-                 (src2-cs (cycle-start ctx c2))
-                 (len2 (cycle-length-of ctx c2))
-                 (src1-from (+ src1-cs (* rem len1))))
-            (if (and (= len1 out-len) (= len2 out-len))
-                (with-source-shift p (- src1-from out-cs) s e ctx emit)
-                (let ((split (+ out-cs (* (- 1 rem) out-len)))
-                      (src2-to (+ src2-cs (* rem len2))))
-                  (if (= s e)
-                      (if (< s split)
-                          (zoom-span p out-cs split src1-from src1-ce s e ctx emit)
-                          (zoom-span p split out-ce src2-cs src2-to s e ctx emit))
-                      (progn
-                        (when (< s split)
-                          (zoom-span p out-cs split src1-from src1-ce s (min e split) ctx emit))
-                        (when (< split e)
-                          (zoom-span p split out-ce src2-cs src2-to (max s split) e ctx emit)))))))))))
+cycle at its own length. Every point (whole and part) is mapped through the
+same cycle-coordinate bijection so cross-bar source events agree on their whole
+and only the first piece is an onset."
+  (if (uniform-cycle-length-p ctx)
+      (with-source-shift p (* amount (cycle-length-of ctx c)) s e ctx emit)
+      (let* ((u-s (+ (beat->cycle-coord ctx s) amount))
+             (u-e (+ (beat->cycle-coord ctx e) amount))
+             (src-s (cycle-coord->beat ctx u-s))
+             (src-e (cycle-coord->beat ctx u-e)))
+        (flet ((out (t-src)
+                 (cycle-coord->beat ctx (- (beat->cycle-coord ctx t-src) amount))))
+          (%query p src-s src-e ctx
+                  (lambda (ws we ps pe v)
+                    (funcall emit
+                             (and ws (out ws)) (and we (out we))
+                             (out ps) (out pe) v)))))))
 
 (defun rotate (amount p &key over)
   "Return P with every cycle shifted by AMOUNT of a cycle in the same direction
@@ -916,9 +921,11 @@ Examples:
         (lambda (start end ctx emit)
           (each-cycle-piece
            (lambda (c ps pe)
-             (zoom-span p (cycle-start ctx c) (cycle-end ctx c)
-                        (zoom-cycle-point ctx c s) (zoom-cycle-point ctx c e)
-                        ps pe ctx emit))
+             (if (= (- e s) 1)
+                 (rotate-cycle-span p ctx c s ps pe emit)
+                 (zoom-span p (cycle-start ctx c) (cycle-end ctx c)
+                            (zoom-cycle-point ctx c s) (zoom-cycle-point ctx c e)
+                            ps pe ctx emit)))
            ctx start end))
         nil nil)))))
 

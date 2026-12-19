@@ -215,13 +215,34 @@ checkpoints of each full pass, and the start state of each trimmed pass."
                (and loop (eql (car rl) (car loop)) (eql (cdr rl) (cdr loop)))
                (null loop))))))
 
+(defconstant +max-timeline-versions-per-run+ 4
+  "Maximum distinct snapshot versions retained per (seed cycle loop salt
+timeline-id) so concurrent players holding different versions of the same
+timeline do not thrash each other's cached generator runs.")
+
+(defun timeline-key< (a b)
+  "Compare two TIMELINE-KEYs lexicographically across all version slots
+(child-to-root) so derived timelines whose parent version advances evict oldest
+versions first."
+  (loop for ta = a then (cddr ta)
+        for tb = b then (cddr tb)
+        while (and (consp ta) (consp (cdr ta))
+                   (consp tb) (consp (cdr tb)))
+        for va = (second ta)
+        for vb = (second tb)
+        do (cond ((< va vb) (return t))
+                 ((> va vb) (return nil)))
+        finally (return nil)))
+
 (defun evict-stale-timeline-runs (runs seed cycle loop salt snap)
-  "Remove cached runs in RUNS for the same SEED/CYCLE/LOOP/SALT and timeline
-ID whose snapshot key differs from SNAP."
+  "When RUNS already holds at least +MAX-TIMELINE-VERSIONS-PER-RUN+ cached runs
+for the same SEED/CYCLE/LOOP/SALT and timeline ID with keys differing from SNAP,
+evict the oldest versions to keep the cache bounded without thrashing when
+multiple players hold different snapshots of the same timeline."
   (when snap
     (let ((id (timeline-snapshot-id snap))
           (cur-key (timeline-key snap))
-          (stale '()))
+          (others '()))
       (maphash (lambda (k v)
                  (declare (ignore v))
                  (when (and (eql (first k) seed)
@@ -231,10 +252,14 @@ ID whose snapshot key differs from SNAP."
                             (consp (fifth k))
                             (eql (car (fifth k)) id)
                             (not (equal (fifth k) cur-key)))
-                   (push k stale)))
+                   (push k others)))
                runs)
-      (dolist (k stale)
-        (remhash k runs)))))
+      (when (>= (length others) +max-timeline-versions-per-run+)
+        (setf others (sort others #'timeline-key< :key #'fifth))
+        (let ((to-drop (1+ (- (length others) +max-timeline-versions-per-run+))))
+          (loop repeat to-drop
+                for k in others
+                do (remhash k runs)))))))
 
 (defun find-run (u ctx)
   "The run for CTX's seed, cycle, loop, salt and timeline. The last run is

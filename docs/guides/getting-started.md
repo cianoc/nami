@@ -255,6 +255,40 @@ scheduler starts; use it to line a phrase up with absolute beats at the start
 of a session. A phrase whose beats have gone by plays nothing, and
 `play-pattern` logs a warning suggesting `:from-start t`.
 
+## Bracket modifiers
+
+Inside `{ }` and `#{ }`, Tidal-style modifiers attach directly (with no
+whitespace) to atoms and compound forms:
+
+- `*r` speeds up (`fast`), `/r` slows down (`slow`). Numeric literals such as
+  `1/2` or `1.5` are never split at `/` or `.`, so `{1/2/2}` slows `1/2` by 2.
+- `?` (or `?p`) thins events (`degrade-by`, default `1/2`). Note that any
+  symbol ending in `?` inside braces is read as a degrade modifier, not as a
+  Lisp predicate name.
+- `(k n)` or `(k n r)` right after an element (no space before `(`) spreads it
+  over a Euclidean rhythm (`euclid`).
+- `!n` repeats the element `n` times in the enclosing braces.
+- `@w` sets a `timecat` weight inside `{ }` (unweighted siblings default to 1;
+  `@w` inside `#{ }` signals a `reader-error`).
+
+Pattern modifiers (`*`, `/`, `?`, `(k n [r])`) chain left-to-right, followed by
+`!n` and `@w`:
+
+```lisp
+(mapcar #'event-value (query {:a*2 :b} 0 4))
+=> (:A :A :B)
+```
+
+```lisp
+(mapcar #'event-part-end (query {:a@3 :b} 0 4))
+=> (3 4)
+```
+
+```lisp
+(mapcar #'event-whole-start (query {:bd(3 8)} 0 4))
+=> (0 3/2 3)
+```
+
 ## Render to a file
 
 `render-pattern` renders a pattern from 0 beats through a fixed number of beats

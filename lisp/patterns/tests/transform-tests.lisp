@@ -840,3 +840,53 @@
     (check-case :stacked-amounts
                 (swing-by (stack 1/3 1/5) 2 (shift 1 (per-cycle :x)))
                 (make-context :cycle 4) 0 8 '(1 4/3 2 3 4 16/3) '(1 2 3))))
+
+(define-test rotate-integer-and-cross-bar-meter-change
+  :parent nami-patterns/tests
+  ;; Integer rotate (1 and -1) across a 4/4 -> 3/4 meter change.
+  (let ((tl (make-timeline :meter '(4 4))))
+    (timeline-set tl :meter (bar 2) (meter '(3 4)))
+    (let* ((ctx (make-context :timeline tl))
+           (src (cat (seq :a1 :a2) (seq :b1 :b2) (seq :c1 :c2)))
+           (r1 (rotate 1 src))
+           (rm1 (rotate -1 src)))
+      ;; Bar 1 [0, 4) of (rotate 1 src) plays bar 2's :b1 :b2 scaled to [0, 4).
+      (is equal '(:b1 :b2) (mapcar #'event-value (query r1 0 4 ctx)))
+      (is equal '((0 2) (2 4))
+          (mapcar (lambda (e) (list (event-whole-start e) (event-whole-end e)))
+                  (query r1 0 4 ctx)))
+      ;; Bar 2 [4, 7) plays bar 3's :c1 :c2 scaled to [4, 7).
+      (is equal '(:c1 :c2) (mapcar #'event-value (query r1 4 7 ctx)))
+      ;; (rotate -1 src) bar 2 [4, 7) plays bar 1's :a1 :a2 scaled to [4, 7).
+      (is equal '(:a1 :a2) (mapcar #'event-value (query rm1 4 7 ctx)))
+      (check-query-properties :rotate-int-pos r1 ctx 0 7 '(1 2 4 5 6))
+      (check-query-properties :rotate-int-neg rm1 ctx 0 7 '(1 2 4 5 6))))
+  ;; Cross-bar source events under rotate and zoom across a 4/4 -> 3/4 meter change:
+  ;; every piece of a cross-bar note agrees on the same whole and only the first is an onset.
+  (let ((tl (make-timeline :meter '(4 4))))
+    (timeline-set tl :meter (bar 2) (meter '(3 4)))
+    (let* ((ctx (make-context :timeline tl))
+           ;; Source events cross bar lines: [1, 5) crosses bar 1->2, [5, 8) crosses bar 2->3.
+           (cross (shift 1 (per-cycle :x)))
+           (r-half (rotate 1/2 cross))
+           (r-qtr (rotate 1/4 cross))
+           (r-neg (rotate -1/4 cross))
+           (r-int (rotate 1 cross))
+           (z-unit (zoom 1/2 3/2 cross)))
+      ;; For each transform, check that across [0, 7) the event crossing bar 1->2
+      ;; has identical wholes on both pieces and only ONE onset.
+      (dolist (pair (list (cons :r-half r-half)
+                          (cons :r-qtr r-qtr)
+                          (cons :r-neg r-neg)
+                          (cons :r-int r-int)
+                          (cons :z-unit z-unit)))
+        (let* ((label (car pair))
+               (pat (cdr pair))
+               (raw (query pat 0 7 ctx))
+               (defrag (defragment (mapcar #'event->tuple raw)))
+               (onsets (remove-if-not #'event-onset-p raw))
+               (defrag-onsets (remove-if-not (lambda (e) (and (first e) (eql (first e) (third e))))
+                                             defrag)))
+          ;; Same number of onsets before and after defragmenting (no duplicate onset at bar line).
+          (is = (length defrag-onsets) (length onsets) "~A duplicate onset" label)
+          (check-query-properties label pat ctx 0 7 '(1 2 3 4 5 6)))))))

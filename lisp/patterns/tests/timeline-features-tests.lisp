@@ -341,3 +341,37 @@
                                       (event-part-start e) (event-part-end e)
                                       (event-value e)))
                     split))))))
+
+(define-test swing-shared-property-helper
+  :parent nami-patterns/tests
+  ;; swing-by with constant amount, patterned amount, and meter change
+  (let ((ctx4 (make-context :cycle 4)))
+    (check-query-properties :swing-by-const
+                            (swing-by 1/3 4 (fast 2 (seq :a :b :c :d)))
+                            ctx4 0 8 '(1/3 1/2 2/3 1 5/3 2 4 14/3 6))
+    (check-query-properties :swing-by-pat
+                            (swing-by (cat 1/3 0) 4 (seq :a :b :c :d))
+                            ctx4 0 8 '(1/2 2/3 1 2 4 5 6)))
+  (let ((tl (make-timeline :meter '(4 4))))
+    (timeline-set tl :meter (bar 2) (meter '(3 4)))
+    (let ((ctx (make-context :timeline tl)))
+      (check-query-properties :swing-by-meter
+                              (swing-by 1/3 4 (seq :a :b :c :d))
+                              ctx 0 7 '(1/2 2/3 1 2 4 9/2 5 6))))
+  ;; with-swing: explicit :every, lane change, and NO :every (falls back to 1 beat)
+  (let ((tl (make-timeline :meter '(4 4))))
+    (timeline-set tl :swing (bar 1) 1/3) ; no :every!
+    (let ((ctx (make-context :timeline tl)))
+      (check-query-properties :with-swing-no-every-tl
+                              (with-swing nil (fast 2 (seq :a :b :c :d)))
+                              ctx 0 4 '(1/3 1/2 2/3 1 5/3 2 3))
+      (check-query-properties :with-swing-no-every-pat
+                              (with-swing 1/3 (fast 2 (seq :a :b :c :d)))
+                              (make-context :cycle 4) 0 4 '(1/3 1/2 2/3 1 5/3 2 3))))
+  (let ((tl (make-timeline :meter '(4 4))))
+    (timeline-set tl :swing (bar 1) '(:amount 1/3 :every 1/2))
+    (timeline-set tl :swing (bar 2) '(:amount 1/4 :every 1))
+    (let ((ctx (make-context :timeline tl)))
+      (check-query-properties :with-swing-lane-change
+                              (with-swing nil (seq :a :b :c :d))
+                              ctx 0 8 '(1/3 1/2 1 2 4 9/2 5 6)))))

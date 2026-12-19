@@ -278,7 +278,7 @@ Examples:
               ;; Swaps before TO have happened. A replacement made since the
               ;; claim swaps at or after TO, so it is not touched.
               (loop for p being the hash-values of (scheduler-players scheduler)
-                    when (and (player-pending p) (< (player-swap-beat p) to))
+                    when (and (player-pending p) (< (player-swap-beats p) to))
                       do (promote-player p)))
             (values (- count (checked-dropped backend)) from to))))))
 

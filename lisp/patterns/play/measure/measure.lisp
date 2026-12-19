@@ -225,7 +225,7 @@ lookahead in seconds.
 
 The measured window starts at the swap PLAY-PATTERN returns, when the
 dense pattern begins (up to a cycle after the call): the run waits until the
-engine's clock reaches that beat (for at most 10 real seconds; the :NULL
+engine's clock reaches that point (for at most 10 real seconds; the :NULL
 clock never does), then resets the late counts and the note count, starts
 recording GCs, and runs for SECONDS. If a scheduler is already running,
 GC-PAUSE-RUN refuses with PLAY-ERROR rather than stopping it. The engine it

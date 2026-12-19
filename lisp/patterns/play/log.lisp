@@ -43,7 +43,9 @@ sending a note that is neither a PLAY-ERROR nor a build's; (player PLAY-ERROR
 (player :EMPTY-TRIAL) for a PLAY-PATTERN whose trial cycle has no notes;
 (:SCHEDULER condition-type report), (:SCHEDULER ENGINE-GONE), (:SCHEDULER
 :QOS), (:SCHEDULER :JOIN-TIMEOUT) and (:SCHEDULER :STALL) for the scheduler
-thread; and (NIL ENGINE-LATE-NOTE) and (NIL ENGINE-NOTIFICATION-ERROR kind)
+thread; (:CUE :INVALID-VALUE timeline), (:CUE :UNREGISTERED action), (:CUE :QUERY
+timeline condition-type) and (:CUE cue-name action condition-type) for live cues;
+and (NIL ENGINE-LATE-NOTE) and (NIL ENGINE-NOTIFICATION-ERROR kind)
 for the engine's notifications. The first occurrence prints a line with the
 player, the condition's type and its report. Later ones within the log's
 interval are only counted; the next one after it prints \"(repeated N

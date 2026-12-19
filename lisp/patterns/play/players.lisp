@@ -257,7 +257,7 @@ live or not."
   (when (> from-beat to-beat)
     (error 'bad-span :start from-beat :end to-beat
                      :detail "the window must not end before it starts"))
-  (when (= from-beat to-beat)
+  (when (and (= from-beat to-beat) (null timeline-windows))
     (return-from render-window 0))
   (let ((count 0))
     (labels ((window-for (tl)

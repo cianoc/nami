@@ -236,11 +236,16 @@ holds SCHEDULER's lock."
                       (make-timeline-clock timeline origin hb hs snap))))))))
 
 (defun prune-timeline-clocks (scheduler)
-  "Removes timeline clocks not referenced by any player in SCHEDULER. Caller
-holds SCHEDULER's lock."
+  "Removes timeline clocks not referenced by any player in SCHEDULER (preserving
+any timeline currently dispatching a live cue). Caller holds SCHEDULER's lock."
   (let ((clocks (scheduler-timeline-clocks scheduler)))
     (when (plusp (hash-table-count clocks))
       (let ((active '()))
+        (when (and *active-cue-context*
+                   (eq scheduler (getf *active-cue-context* :scheduler)))
+          (pushnew (getf *active-cue-context* :timeline) active :test #'eq)
+          (dolist (pair (getf *active-cue-context* :tl-beats))
+            (pushnew (car pair) active :test #'eq)))
         (maphash (lambda (name p)
                    (declare (ignore name))
                    (when (player-timeline p)
@@ -321,6 +326,86 @@ log under the key (:SCHEDULER :STALL). Never signals."
                             :format-arguments (list seconds from to))
             :scheduler))
 
+(defun ensure-window-entries (slice-windows players)
+  "Ensures every timeline referenced by PLAYERS has an entry in SLICE-WINDOWS,
+adding an empty window (tl 0 0 nil nil nil) for any timeline newly introduced
+mid-step by a cue handler so RENDER-WINDOW does not fall back to the default
+transport."
+  (let ((extra slice-windows))
+    (dolist (p players extra)
+      (dolist (tl (list (player-timeline p) (player-pending-timeline p)))
+        (when (and tl (not (assoc tl extra :test #'eq)))
+          (push (list tl 0 0 nil nil nil) extra))))))
+
+(defun render-step-with-cues (scheduler players from to transport backend log tl-windows cues)
+  "Renders a scheduler step that contains one or more live CUES, slicing the
+window at each cue's exact beat position so cue handlers that start, replace,
+or stop players take effect at the cue's beat rather than the window edge."
+  (let* ((count 0)
+         (cur-players players)
+         (cur-def from)
+         ;; Mutable cursor state per timeline in tl-windows:
+         ;; (tl cur-beat to-beat snap tr err-remaining)
+         (states (mapcar (lambda (entry)
+                           (destructuring-bind (tl tl-from tl-to snap tr err) entry
+                             (list tl tl-from tl-to snap tr err)))
+                         tl-windows)))
+    (flet ((render-slice (target-def target-tl-alist)
+             (let ((any-work (< cur-def target-def))
+                   (slice-windows '()))
+               (dolist (st states)
+                 (destructuring-bind (tl c-from c-to snap tr err) st
+                   (declare (ignore c-to))
+                   (cond
+                     (err
+                      (setf any-work t)
+                      (push (list tl nil nil nil nil err) slice-windows)
+                      ;; Report snapshot error at most once per step.
+                      (setf (sixth st) nil))
+                     ((null snap)
+                      (push (list tl 0 0 nil nil nil) slice-windows))
+                     (t
+                      (let ((t-to (cdr (assoc tl target-tl-alist :test #'eq))))
+                        (when (< c-from t-to)
+                          (setf any-work t))
+                        (push (list tl c-from t-to snap tr nil) slice-windows)
+                        (setf (second st) t-to))))))
+               (when any-work
+                 (incf count
+                       (render-window cur-players cur-def target-def transport backend log
+                                      :live t
+                                      :timeline-windows
+                                      (ensure-window-entries (nreverse slice-windows) cur-players))))
+               (setf cur-def target-def))))
+      (dolist (cue-item cues)
+        (destructuring-bind (sec cue-tl cb val pass snap win-from win-to) cue-item
+          (let ((target-def (min to (max cur-def (exact-beats (seconds->beats transport sec)))))
+                (target-alist
+                  (loop for st in states
+                        for tl = (first st)
+                        for c-from = (second st)
+                        for c-to = (third st)
+                        for tr = (fifth st)
+                        when tr
+                          collect (cons tl
+                                        (if (eq tl cue-tl)
+                                            (min c-to (max c-from cb))
+                                            (min c-to (max c-from
+                                                           (exact-beats (seconds->beats tr sec)))))))))
+            (render-slice target-def target-alist)
+            (fire-cue scheduler log val cue-tl cb pass snap win-from win-to
+                      :def-beats target-def :tl-beats target-alist)
+            (setf cur-players
+                  (with-scheduler-lock (scheduler)
+                    (mapcar #'snapshot-player
+                            (player-list (scheduler-players scheduler))))))))
+      ;; Render remaining tail [cur-def, to) and [c-from, c-to) for every timeline.
+      (let ((final-alist (loop for st in states
+                               when (fifth st)
+                                 collect (cons (first st) (third st)))))
+        (render-slice to final-alist)))
+    count))
+
 (defun scheduler-step (scheduler)
   "Renders SCHEDULER's next window live: from its horizon to the beat at the
 backend's time now plus the lookahead, then moves the horizon there. A clock
@@ -385,10 +470,14 @@ Examples:
       (if (= from to)
           (values 0 from to)
           (let* ((backend (make-instance 'checked-backend :scheduler scheduler))
-                 (count (render-window players from to transport backend
-                                       (scheduler-log scheduler)
-                                       :live t
-                                       :timeline-windows tl-windows)))
+                 (log (scheduler-log scheduler))
+                 (cues (and tl-windows (collect-window-cues log tl-windows)))
+                 (count (if cues
+                            (render-step-with-cues scheduler players from to transport
+                                                   backend log tl-windows cues)
+                            (render-window players from to transport backend log
+                                           :live t
+                                           :timeline-windows tl-windows))))
             (with-scheduler-lock (scheduler)
               (incf (scheduler-late scheduler) (checked-late backend))
               (incf (scheduler-dropped scheduler) (checked-dropped backend))
@@ -412,7 +501,7 @@ Examples:
                                (unless (eq (player-timeline p) ptl)
                                  (setf switched t))
                                (promote-player p))))
-                (when switched
+                (when (or switched cues)
                   (prune-timeline-clocks scheduler))))
             (values (- count (checked-dropped backend)) from to))))))
 

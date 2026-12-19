@@ -1,12 +1,12 @@
 # Plan: P2-names
 
 ## Phase 1: Specs, Renames & Removals
-- [ ] Task 1: Add 2026-12-19 spec amendment to `docs/superpowers/specs/2026-12-05-patterns-design.md` and update `docs/superpowers/specs/2026-12-15-p2b-decisions.md`
-- [ ] Task 2: Rename `pure` → `per-cycle`, `ply` → `ratchet`, `bind` → `pflatmap`, `iter` → `rotate-each`, and remove `fastcat` and `iter-back` across `lisp/patterns/` (core, `play`, tests, docstrings) and `docs/guides/`
+- [x] Task 1: Add 2026-12-19 spec amendment to `docs/superpowers/specs/2026-12-05-patterns-design.md` and update `docs/superpowers/specs/2026-12-15-p2b-decisions.md` (`f56c033`)
+- [x] Task 2: Rename `pure` → `per-cycle`, `ply` → `ratchet`, `bind` → `pflatmap`, `iter` → `rotate-each`, and remove `fastcat` and `iter-back` across `lisp/patterns/` (core, `play`, tests, docstrings) and `docs/guides/`
 
 ## Phase 2: `rotate-each` & `linger`
-- [ ] Task 3: Add reusable split-invariance + whole-completeness property helper in `lisp/patterns/tests/helpers.lisp` and extend `rotate-each` for negative `n` and patterned `n` (TDD tests + docstring examples)
-- [ ] Task 4: Extend `linger` for patterned amount and `|n| > 1` (cycle-aware meter changes, phrase no-`:over` length `⌈|n|⌉·L`, phrase `:over` clipped final group, `|n| <= 1` unchanged, negative, property helper tests, docstring examples) — **per-task review after Task 4**
+- [x] Task 3: Add reusable split-invariance + whole-completeness property helper in `lisp/patterns/tests/helpers.lisp` and extend `rotate-each` for negative `n` and patterned `n` (TDD tests + docstring examples)
+- [~] Task 4: Extend `linger` for patterned amount and `|n| > 1` (cycle-aware meter changes, phrase no-`:over` length `⌈|n|⌉·L`, phrase `:over` clipped final group, `|n| <= 1` unchanged, negative, property helper tests, docstring examples) — **per-task review after Task 4**
 
 ## Phase 3: `rotate` & `zoom`
 - [ ] Task 5: Implement `rotate` with `:over`, phrases, negative & patterned amounts, meter changes, property helper tests & docstring examples

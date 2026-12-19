@@ -43,7 +43,46 @@
   :parent nami-patterns/tests
   (is equal '(:a :b :c :d) (tvals (rotate-each 4 (abcd)) 0 1))
   (is equal '(:b :c :d :a) (tvals (rotate-each 4 (abcd)) 1 2))
-  (is equal '(:d :a :b :c) (tvals (rotate-each -4 (abcd)) 1 2)))
+  (is equal '(:d :a :b :c) (tvals (rotate-each -4 (abcd)) 1 2))
+  ;; Zero and non-integers error
+  (fail (rotate-each 0 (abcd)) 'pattern-error)
+  (fail (rotate-each 1/2 (abcd)) 'pattern-error)
+  ;; Patterned n (including negative), drops phrase length
+  (let ((p (rotate-each (cat 4 -4) (seq 1 2 3 4))))
+    (is equal '(1 2 3 4 4 1 2 3) (tvals p 0 8 :cycle 4)))
+  (is eql nil (getf (pattern-meta (rotate-each (cat 2 -2) (phrase (seq 1 2 3 4) 4))) :length))
+  (fail (query (rotate-each (cat 2 0) (abcd)) 0 8 (make-context :cycle 4)) 'pattern-error)
+  ;; Property checks: endless, phrase, with/without :over, negative, patterned, meter change
+  (let ((ctx4 (make-context :cycle 4)))
+    (check-query-properties :rotate-each-endless
+                            (rotate-each 4 (seq 1 2 3 4)) ctx4 0 16 '(1 3/2 4 7 11/2 12))
+    (check-query-properties :rotate-each-neg
+                            (rotate-each -4 (seq 1 2 3 4)) ctx4 0 16 '(1 5/2 4 7 12))
+    (check-query-properties :rotate-each-pat
+                            (rotate-each (cat 4 -4) (seq 1 2 3 4)) ctx4 0 8 '(1 3/2 4 11/2))
+    (check-query-properties :rotate-each-over
+                            (rotate-each 2 (seq 1 2 3 4) :over 2) ctx4 0 8 '(1/2 2 5/2 4 6))
+    (check-query-properties :rotate-each-phrase
+                            (rotate-each -4 (phrase (seq 1 2 3 4) 4)) ctx4 0 16 '(1 3/2 4 9 12))
+    (check-query-properties :rotate-each-phrase-over
+                            (rotate-each -2 (phrase (seq 1 2 3 4) 4) :over 2) ctx4 0 4 '(1/2 1 2 3)))
+  ;; Meter change (4/4 -> 2/4 and 4/4 -> 3/4)
+  (let ((tl (make-timeline)))
+    (timeline-set tl :meter (bar 2) (meter '(2 4)))
+    (let ((ctx (make-context :timeline tl)))
+      (check-query-properties :rotate-each-meter
+                              (rotate-each 2 (seq :a :b :c :d)) ctx 0 6 '(1 2 4 9/2 5))
+      (check-query-properties :rotate-each-meter-neg
+                              (rotate-each -2 (seq :a :b :c :d)) ctx 0 6 '(1 2 4 9/2 5))))
+  (let ((tl (make-timeline)))
+    (timeline-set tl :meter (bar 2) (meter '(3 4)))
+    (let ((ctx (make-context :timeline tl)))
+      (check-query-properties :rotate-each-meter-3/4
+                              (rotate-each 4 (seq :a :b :c :d)) ctx 0 7 '(1 2 4 5 6)
+                              :check-wholes nil)
+      (check-query-properties :rotate-each-meter-3/4-neg
+                              (rotate-each -4 (seq :a :b :c :d)) ctx 0 7 '(1 2 4 5 6)
+                              :check-wholes nil))))
 
 (define-test palindrome
   :parent nami-patterns/tests

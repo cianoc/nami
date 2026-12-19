@@ -277,22 +277,30 @@ over [S, E) inside [FROM, FROM + LEN)."
 
 (defun rotate-each (n p &key over)
   "Return P with cycle c (numbered from 0) starting (mod c |N|)/|N| of a cycle
-later in the pattern (earlier when N is negative). N must be a nonzero integer,
-else PATTERN-ERROR is signalled. With OVER, a positive rational number of beats,
-each OVER-beat span j from 0 beats shifts by (mod j |N|)/|N| of OVER instead.
-On a phrase of length L without OVER, the phrase plays once per step with
-wrapping rotation, yielding a phrase of length |N| * L; with OVER (a divisor of
-L), it splits the phrase in place and keeps length L.
+later in the pattern (earlier when N is negative). N is a nonzero integer or a
+pattern of them, applied with an inner PFLATMAP; 0 or any non-integer signals
+PATTERN-ERROR. With OVER, a positive rational number of beats, each OVER-beat
+span j from 0 beats shifts by (mod j |N|)/|N| of OVER instead. On a phrase of
+length L without OVER, the phrase plays once per step with wrapping rotation,
+yielding a phrase of length |N| * L; with OVER (a divisor of L), it splits the
+phrase in place and keeps length L. When N is a pattern, the result is endless.
 
 Examples:
 (mapcar #'event-value (query (rotate-each 4 (seq 1 2 3 4)) 0 16))
 => (1 2 3 4 2 3 4 1 3 4 1 2 4 1 2 3)
 (mapcar #'event-value (query (rotate-each -4 (seq 1 2 3 4)) 0 16))
-=> (1 2 3 4 4 1 2 3 3 4 1 2 2 3 4 1)"
-  (unless (and (integerp n) (not (zerop n)))
-    (error 'pattern-error :value n
-                          :detail (format nil "rotate-each needs a nonzero integer, got ~S" n)))
-  (rotate-each-by (abs n) p (if (minusp n) -1 1) "rotate-each" over))
+=> (1 2 3 4 4 1 2 3 3 4 1 2 2 3 4 1)
+(mapcar #'event-value (query (rotate-each (cat 4 -4) (seq 1 2 3 4)) 0 8))
+=> (1 2 3 4 4 1 2 3)"
+  (let ((p (to-pattern p)))
+    (when over (check-over over (pattern-length p) "rotate-each"))
+    (if (pattern-p n)
+        (pflatmap n (lambda (k) (rotate-each k p :over over)) :mode :inner)
+        (progn
+          (unless (and (integerp n) (not (zerop n)))
+            (error 'pattern-error :value n
+                                  :detail (format nil "rotate-each needs a nonzero integer, got ~S" n)))
+          (rotate-each-by (abs n) p (if (minusp n) -1 1) "rotate-each" over)))))
 
 ;;; Conditions on the cycle
 

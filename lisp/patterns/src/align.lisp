@@ -130,3 +130,92 @@ Examples:
                                 (+ ps delta) (+ pe delta) v)))))
          new-meta
          (pattern-ordered p)))))
+
+(defun tihai (pala &key (gap 0 gap-p) (repeats 3) total-length target (align :last-onset))
+  "Build a tihai by repeating finite phrase PALA REPEATS times (default 3) with
+GAP beats of silence between repetitions (default 0, a bedam tihai).
+
+If TOTAL-LENGTH (a positive exact rational) is given without GAP, GAP is solved
+as (TOTAL-LENGTH - REPEATS * L) / (REPEATS - 1), signalling BAD-SPAN if
+negative. Giving both GAP and TOTAL-LENGTH signals PATTERN-ERROR unless they
+agree: REPEATS * L + (REPEATS - 1) * GAP = TOTAL-LENGTH.
+
+Without TARGET, returns a finite phrase of length REPEATS * L + (REPEATS - 1) * GAP.
+With TARGET, lands the tihai via LAND-ON using ALIGN (default :LAST-ONSET, so
+the final stroke strikes on TARGET).
+
+Examples:
+(phrase-length (tihai (then (phrase :ta 1) (phrase :dha 1)) :gap 1/2))
+=> 7
+(mapcar #'event-whole-start
+        (query (tihai (then (phrase :ta 1) (phrase :dha 1)) :total-length 8) 0 9))
+=> (0 1 3 4 6 7)"
+  (let ((len (phrase-length pala)))
+    (unless (and (integerp repeats) (plusp repeats))
+      (error 'pattern-error
+             :value repeats
+             :detail (format nil "tihai :repeats must be a positive integer, got ~S" repeats)))
+    (when gap-p
+      (check-time gap)
+      (when (minusp gap)
+        (error 'bad-span :value gap :detail "tihai :gap must not be negative")))
+    (when total-length
+      (check-time total-length)
+      (unless (plusp total-length)
+        (error 'bad-span :value total-length :detail "tihai :total-length must be positive")))
+    (let ((resolved-gap
+            (cond
+              ((and gap-p total-length)
+               (let ((expected (+ (* repeats len) (* (1- repeats) gap))))
+                 (unless (= expected total-length)
+                   (error 'pattern-error
+                          :value (list gap total-length)
+                          :detail (format nil "tihai :gap ~A and :total-length ~A disagree (repeats ~D * length ~A + ~D * gap = ~A)"
+                                          gap total-length repeats len (1- repeats) expected)))
+                 gap))
+              (total-length
+               (if (= repeats 1)
+                   (progn
+                     (unless (= len total-length)
+                       (error 'pattern-error
+                              :value total-length
+                              :detail (format nil "tihai with :repeats 1 cannot match :total-length ~A to pala length ~A"
+                                              total-length len)))
+                     0)
+                   (let ((g (/ (- total-length (* repeats len)) (1- repeats))))
+                     (when (minusp g)
+                       (error 'bad-span
+                              :value total-length
+                              :detail (format nil "tihai :total-length ~A is shorter than ~D * pala length ~A"
+                                              total-length repeats len)))
+                     g)))
+              (t gap))))
+      (let* ((parts (loop for i below repeats
+                          collect pala
+                          when (and (< i (1- repeats)) (plusp resolved-gap))
+                            collect (phrase silence resolved-gap)))
+             (result (apply #'then parts)))
+        (if target
+            (land-on target result :align align)
+            result)))))
+
+(defun korvai (purvanga uttaranga &key target (align :last-onset))
+  "Concatenate finite phrases PURVANGA and UTTARANGA (typically a TIHAI) with
+THEN. Without TARGET, returns a finite phrase of their combined length. With
+TARGET, lands the korvai via LAND-ON using ALIGN (default :LAST-ONSET).
+
+Examples:
+(phrase-length (korvai (phrase :a 2) (tihai (phrase :dha 1) :gap 1/2)))
+=> 6
+(event-whole-start
+ (car (last (query (korvai (phrase :a 2)
+                           (tihai (then (phrase :ta 1/2) (phrase :dha 1/2)) :gap 1/2)
+                           :target (beats 8))
+                   0 10))))
+=> 8"
+  (phrase-length purvanga)
+  (phrase-length uttaranga)
+  (let ((result (then purvanga uttaranga)))
+    (if target
+        (land-on target result :align align)
+        result)))

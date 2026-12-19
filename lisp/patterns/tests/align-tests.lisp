@@ -100,3 +100,78 @@
   ;; Validation errors.
   (fail (eduppu 0.5 (seq :a :b)) 'time-not-rational)
   (fail (eduppu 1 (seq :a :b) :unit :bars) 'pattern-error))
+
+(define-test tihai-basic-and-solved-gap
+  :parent alignment-tests
+  ;; Bedam (gap 0): 3 copies of a 2-beat pala -> 6-beat phrase.
+  (let* ((pala (then (phrase :ta 1) (phrase :dha 1)))
+         (th (tihai pala))
+         (evs (query th 0 8)))
+    (is = 6 (phrase-length th))
+    (is equal '(:ta :dha :ta :dha :ta :dha) (mapcar #'event-value evs))
+    (is equal '(0 1 2 3 4 5) (mapcar #'event-whole-start evs)))
+  ;; Damdar (explicit gap 1/2): 3*2 + 2*(1/2) = 7 beats.
+  (let* ((pala (then (phrase :ta 1) (phrase :dha 1)))
+         (th (tihai pala :gap 1/2))
+         (evs (query th 0 8)))
+    (is = 7 (phrase-length th))
+    (is equal '(0 1 5/2 7/2 5 6) (mapcar #'event-whole-start evs))
+    (check-query-properties "tihai damdar" th (make-context) 0 8 '(1 2 5/2 4 5 6)))
+  ;; Solved gap from :total-length: 3*2 + 2*gap = 8 -> gap = 1.
+  (let* ((pala (then (phrase :ta 1) (phrase :dha 1)))
+         (th (tihai pala :total-length 8))
+         (evs (query th 0 9)))
+    (is = 8 (phrase-length th))
+    (is equal '(0 1 3 4 6 7) (mapcar #'event-whole-start evs)))
+  ;; Giving both :gap and :total-length succeeds when they agree, errors when they disagree.
+  (let ((pala (then (phrase :ta 1) (phrase :dha 1))))
+    (is = 8 (phrase-length (tihai pala :gap 1 :total-length 8)))
+    (fail (tihai pala :gap 1/2 :total-length 8) 'pattern-error))
+  ;; :target defaults :align to :last-onset (final :dha strikes on beat 16).
+  (let* ((pala (then (phrase :ta 1) (phrase :dha 1)))
+         (th (tihai pala :gap 1/2 :target (beats 16)))
+         (evs (query th 8 18)))
+    (fail (phrase-length th) 'pattern-error)
+    ;; Unshifted last onset is at 6; shifted by +10 so final :dha starts at 16!
+    (is equal '(10 11 25/2 27/2 15 16) (mapcar #'event-whole-start evs)))
+  ;; :target with :align :end and (bar ...) on a timeline with meter change.
+  (let ((tl (make-timeline :meter :adi))) ; 8-beat Adi tala
+    (let* ((pala (then (phrase :ta 1) (phrase :dha 1)))
+           (th (tihai pala :gap 1/2 :target (bar 2 1) :align :end))
+           (ctx (make-context :timeline tl))
+           (evs (query th 0 10 ctx)))
+      ;; Bar 2 beat 1 is beat 8; 7-beat tihai starts at beat 1 and ends at 8.
+      (is equal '(1 2 7/2 9/2 6 7) (mapcar #'event-whole-start evs))
+      (is = 8 (event-whole-end (car (last evs))))
+      (check-query-properties "tihai bar target" th ctx 0 10 '(1 2 7/2 5 6 8))))
+  ;; Error cases.
+  (let ((pala (phrase :ta 2)))
+    (fail (tihai (seq :ta :dha)) 'pattern-error)
+    (fail (tihai pala :gap -1) 'bad-span)
+    (fail (tihai pala :gap 0.5) 'time-not-rational)
+    (fail (tihai pala :total-length 5) 'bad-span)
+    (fail (tihai pala :repeats 0) 'pattern-error)))
+
+(define-test korvai-basic-and-target
+  :parent alignment-tests
+  (let* ((purvanga (then (phrase :a 1) (phrase :b 1)))
+         (uttaranga (tihai (then (phrase :ta 1/2) (phrase :dha 1/2)) :gap 1/2))
+         ;; purvanga = 2, uttaranga = 3*1 + 2*(1/2) = 4 -> total = 6
+         (k (korvai purvanga uttaranga))
+         (evs (query k 0 8)))
+    (is = 6 (phrase-length k))
+    (is equal '(:a :b :ta :dha :ta :dha :ta :dha) (mapcar #'event-value evs))
+    (is equal '(0 1 2 5/2 7/2 4 5 11/2) (mapcar #'event-whole-start evs))
+    (check-query-properties "korvai phrase" k (make-context) 0 8 '(1 2 3 4 5 11/2)))
+  ;; With :target (default :align :last-onset): final :dha lands at beat 8.
+  (let* ((purvanga (then (phrase :a 1) (phrase :b 1)))
+         (uttaranga (tihai (then (phrase :ta 1/2) (phrase :dha 1/2)) :gap 1/2))
+         (k (korvai purvanga uttaranga :target (beats 8)))
+         (evs (query k 0 10)))
+    (fail (phrase-length k) 'pattern-error)
+    ;; Unshifted last onset is 11/2; shifted by +5/2 -> final :dha starts at 8.
+    (is = 8 (event-whole-start (car (last evs))))
+    (is = 5/2 (event-whole-start (first evs))))
+  ;; Non-phrase argument errors.
+  (fail (korvai (seq :a :b) (phrase :c 1)) 'pattern-error)
+  (fail (korvai (phrase :a 1) (seq :c :d)) 'pattern-error))

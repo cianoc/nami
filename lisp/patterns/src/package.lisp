@@ -59,7 +59,7 @@
    #:seq #:cat #:timecat #:stack
    #:phrase #:phrase-length #:then #:par #:fit #:loop-phrase
    ;; alignment operators
-   #:land-on #:eduppu
+   #:land-on #:eduppu #:tihai #:korvai
    ;; combining values
    #:combine #:merge-patterns #:value-op #:pmin #:pmax
    #:!> #:>! #:!>! #:!< #:<! #:!<! #:!+ #:+! #:!+! #:!- #:-! #:!-! #:!* #:*! #:!*! #:!/ #:/! #:!/! #:!% #:%! #:!%!

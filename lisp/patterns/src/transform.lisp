@@ -211,13 +211,62 @@ over [S, E) inside [FROM, FROM + LEN)."
               (when (< split e)
                 (with-source-shift p (- shift-amt len) (max s split) e ctx emit)))))))
 
+(defun zoom-span (p out-from out-to src-from src-to qs qe ctx emit)
+  "Query P over the linear mapping of [QS, QE) inside [OUT-FROM, OUT-TO)
+onto [SRC-FROM, SRC-TO), and map events back to [OUT-FROM, OUT-TO)."
+  (let ((scale (/ (- src-to src-from) (- out-to out-from))))
+    (flet ((in (t0) (+ src-from (* (- t0 out-from) scale)))
+           (out (t0) (+ out-from (/ (- t0 src-from) scale))))
+      (declare (inline in out))
+      (%query p (in qs) (in qe) ctx
+              (lambda (ws we ps pe v)
+                (funcall emit
+                         (and ws (out ws)) (and we (out we))
+                         (out ps) (out pe) v))))))
+
+(defun rotate-cycle-span (p ctx c amount s e emit)
+  "Query cycle C of P shifted by AMOUNT cycles in cycle coordinates over [S, E):
+fraction f in cycle C reads source at cycle coordinate C + f + AMOUNT, with each
+cycle at its own length. When all involved cycles share the same length, reduces
+to a single WITH-SOURCE-SHIFT with no extra fragmentation."
+  (multiple-value-bind (k rem) (floor amount)
+    (let* ((out-cs (cycle-start ctx c))
+           (out-ce (cycle-end ctx c))
+           (out-len (- out-ce out-cs))
+           (c1 (+ c k))
+           (src1-cs (cycle-start ctx c1))
+           (src1-ce (cycle-end ctx c1))
+           (len1 (- src1-ce src1-cs)))
+      (if (zerop rem)
+          (if (= len1 out-len)
+              (with-source-shift p (- src1-cs out-cs) s e ctx emit)
+              (zoom-span p out-cs out-ce src1-cs src1-ce s e ctx emit))
+          (let* ((c2 (1+ c1))
+                 (src2-cs (cycle-start ctx c2))
+                 (len2 (cycle-length-of ctx c2))
+                 (src1-from (+ src1-cs (* rem len1))))
+            (if (and (= len1 out-len) (= len2 out-len))
+                (with-source-shift p (- src1-from out-cs) s e ctx emit)
+                (let ((split (+ out-cs (* (- 1 rem) out-len)))
+                      (src2-to (+ src2-cs (* rem len2))))
+                  (if (= s e)
+                      (if (< s split)
+                          (zoom-span p out-cs split src1-from src1-ce s e ctx emit)
+                          (zoom-span p split out-ce src2-cs src2-to s e ctx emit))
+                      (progn
+                        (when (< s split)
+                          (zoom-span p out-cs split src1-from src1-ce s (min e split) ctx emit))
+                        (when (< split e)
+                          (zoom-span p split out-ce src2-cs src2-to (max s split) e ctx emit)))))))))))
+
 (defun rotate (amount p &key over)
   "Return P with every cycle shifted by AMOUNT of a cycle in the same direction
 as ROTATE-EACH: positive AMOUNT starts later in the source pattern (moving
 events earlier), negative starts earlier (moving events later). AMOUNT is a
 rational or a pattern of them, applied with an inner PFLATMAP; a float signals
-TIME-NOT-RATIONAL. Unlike SHIFT (which works in beats), ROTATE follows bar
-lengths when the meter changes.
+TIME-NOT-RATIONAL. Unlike SHIFT (which works in beats), ROTATE works in cycle
+coordinates across meter changes: cycle c at fraction f reads from c + f + AMOUNT
+with each cycle at its own bar length.
 
 With OVER, a positive rational number of beats, each OVER-beat span from 0 beats
 rotates by AMOUNT * OVER instead. On a phrase of length L without OVER, the
@@ -280,7 +329,7 @@ Examples:
         (lambda (start end ctx emit)
           (each-cycle-piece
            (lambda (c s e)
-             (with-source-shift p (* amount (cycle-length-of ctx c)) s e ctx emit))
+             (rotate-cycle-span p ctx c amount s e emit))
            ctx start end))
         nil (pattern-ordered p))))))
 
@@ -343,8 +392,7 @@ Examples:
         (lambda (start end ctx emit)
           (each-cycle-piece
            (lambda (c s e)
-             (with-source-shift p (* direction (cycle-length-of ctx c) (/ (mod c n) n))
-                                s e ctx emit))
+             (rotate-cycle-span p ctx c (* direction (/ (mod c n) n)) s e emit))
            ctx start end))
         nil (pattern-ordered p))))))
 
@@ -647,7 +695,7 @@ Examples:
 => :SIGNALLED"
   (let ((p (to-pattern p)))
     (when (pattern-p fraction)
-      (when over (check-over over nil "linger"))
+      (when over (check-over over (pattern-length p) "linger"))
       (return-from linger
         (pflatmap fraction (lambda (f) (linger f p :over over)) :mode :inner)))
     (check-time fraction)
@@ -758,19 +806,6 @@ cycle-aware across neighbouring cycles at their own lengths."
   (multiple-value-bind (k rem) (floor frac)
     (let ((tc (+ c k)))
       (+ (cycle-start ctx tc) (* rem (cycle-length-of ctx tc))))))
-
-(defun zoom-span (p out-from out-to src-from src-to qs qe ctx emit)
-  "Query P over the linear mapping of [QS, QE) inside [OUT-FROM, OUT-TO)
-onto [SRC-FROM, SRC-TO), and map events back to [OUT-FROM, OUT-TO)."
-  (let ((scale (/ (- src-to src-from) (- out-to out-from))))
-    (flet ((in (t0) (+ src-from (* (- t0 out-from) scale)))
-           (out (t0) (+ out-from (/ (- t0 src-from) scale))))
-      (declare (inline in out))
-      (%query p (in qs) (in qe) ctx
-              (lambda (ws we ps pe v)
-                (funcall emit
-                         (and ws (out ws)) (and we (out we))
-                         (out ps) (out pe) v))))))
 
 (defun query-wrapped-span (p span-from span-len start end ctx emit)
   "Query P's [SPAN-FROM, SPAN-FROM + SPAN-LEN) repeated every SPAN-LEN beats

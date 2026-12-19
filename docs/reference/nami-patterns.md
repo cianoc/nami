@@ -2703,8 +2703,9 @@ Return P with every cycle shifted by AMOUNT of a cycle in the same direction
 as ROTATE-EACH: positive AMOUNT starts later in the source pattern (moving
 events earlier), negative starts earlier (moving events later). AMOUNT is a
 rational or a pattern of them, applied with an inner PFLATMAP; a float signals
-TIME-NOT-RATIONAL. Unlike SHIFT (which works in beats), ROTATE follows bar
-lengths when the meter changes.
+TIME-NOT-RATIONAL. Unlike SHIFT (which works in beats), ROTATE works in cycle
+coordinates across meter changes: cycle c at fraction f reads from c + f + AMOUNT
+with each cycle at its own bar length.
 
 With OVER, a positive rational number of beats, each OVER-beat span from 0 beats
 rotates by AMOUNT * OVER instead. On a phrase of length L without OVER, the

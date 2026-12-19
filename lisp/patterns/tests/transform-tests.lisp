@@ -80,22 +80,33 @@
                             (rotate -1/4 (phrase (seq 1 2 3 4) 4)) ctx4 0 4 '(1/2 1 3/2 3))
     (check-query-properties :rotate-phrase-over
                             (rotate 1/2 (phrase (seq 1 2 3 4) 4) :over 2) ctx4 0 4 '(1/2 1 2 3)))
-  ;; Meter changes (4/4 -> 2/4 and 4/4 -> 3/4): follows bar lengths unlike shift
+  ;; Meter changes (4/4 -> 2/4 and 4/4 -> 3/4): cycle-aware in cycle coordinates
   (let ((tl (make-timeline)))
     (timeline-set tl :meter (bar 2) (meter '(2 4)))
     (let ((ctx (make-context :timeline tl)))
       (check-query-properties :rotate-meter-2/4
                               (rotate 1/2 (seq :a :b :c :d)) ctx 0 6 '(1 2 4 9/2 5))
       (check-query-properties :rotate-meter-2/4-neg
-                              (rotate -1/2 (seq :a :b :c :d)) ctx 0 6 '(1 2 4 9/2 5))))
+                              (rotate -1/2 (seq :a :b :c :d)) ctx 0 6 '(1 2 4 9/2 5))
+      (check-query-properties :rotate-meter-2/4-over
+                              (rotate 1/2 (seq :a :b :c :d) :over 2) ctx 0 6 '(1 2 4 9/2 5))))
   (let ((tl (make-timeline)))
     (timeline-set tl :meter (bar 2) (meter '(3 4)))
-    (let ((ctx (make-context :timeline tl)))
-      ;; Bar 2 [4, 7) has length 3, so rotate 1/4 shifts by 3/4 -> starts on :b at beat 4
-      (is eq :b (event-value (first (query (rotate 1/4 (seq :a :b :c :d)) 4 7 ctx))))
-      (check-query-properties :rotate-meter-3/4
-                              (rotate 1/4 (seq :a :b :c :d)) ctx 0 7 '(1 2 4 5 6)
-                              :check-wholes nil))))
+    (let* ((ctx (make-context :timeline tl))
+           (r (rotate 1/4 (seq :a :b :c :d)))
+           (b1 (query r 0 4 ctx))
+           (b2 (query r 4 7 ctx)))
+      ;; Bar 1 [0, 4) is :b :c :d :a with every whole inside [0, 4)
+      (is equal '(:b :c :d :a) (mapcar #'event-value b1))
+      (is equal '((0 1) (1 2) (2 3) (3 4))
+          (mapcar (lambda (e) (list (event-whole-start e) (event-whole-end e))) b1))
+      ;; Bar 2 [4, 7) is :b :c :d :a with every whole inside [4, 7)
+      (is equal '(:b :c :d :a) (mapcar #'event-value b2))
+      (is equal '((4 19/4) (19/4 11/2) (11/2 25/4) (25/4 7))
+          (mapcar (lambda (e) (list (event-whole-start e) (event-whole-end e))) b2))
+      (check-query-properties :rotate-meter-3/4 r ctx 0 7 '(1 2 3 4 5 6))
+      (check-query-properties :rotate-meter-3/4-neg
+                              (rotate -1/4 (seq :a :b :c :d)) ctx 0 7 '(1 2 3 4 5 6)))))
 
 (define-test rotate-each
   :parent nami-patterns/tests
@@ -131,16 +142,16 @@
       (check-query-properties :rotate-each-meter
                               (rotate-each 2 (seq :a :b :c :d)) ctx 0 6 '(1 2 4 9/2 5))
       (check-query-properties :rotate-each-meter-neg
-                              (rotate-each -2 (seq :a :b :c :d)) ctx 0 6 '(1 2 4 9/2 5))))
+                              (rotate-each -2 (seq :a :b :c :d)) ctx 0 6 '(1 2 4 9/2 5))
+      (check-query-properties :rotate-each-meter-over
+                              (rotate-each 2 (seq :a :b :c :d) :over 2) ctx 0 6 '(1 2 4 9/2 5))))
   (let ((tl (make-timeline)))
     (timeline-set tl :meter (bar 2) (meter '(3 4)))
     (let ((ctx (make-context :timeline tl)))
       (check-query-properties :rotate-each-meter-3/4
-                              (rotate-each 4 (seq :a :b :c :d)) ctx 0 7 '(1 2 4 5 6)
-                              :check-wholes nil)
+                              (rotate-each 4 (seq :a :b :c :d)) ctx 0 7 '(1 2 4 5 6))
       (check-query-properties :rotate-each-meter-3/4-neg
-                              (rotate-each -4 (seq :a :b :c :d)) ctx 0 7 '(1 2 4 5 6)
-                              :check-wholes nil))))
+                              (rotate-each -4 (seq :a :b :c :d)) ctx 0 7 '(1 2 4 5 6)))))
 
 (define-test palindrome
   :parent nami-patterns/tests
@@ -213,10 +224,11 @@
                             (make-context :cycle 4) -4 4 '(-5/2 -2 0 3/2 2)))
   ;; |n| <= 1 phrase with non-divisor :over still errors
   (fail (linger 1/2 (phrase (seq 1 2) 5) :over 2) 'pattern-error)
-  ;; Patterned fraction, drops phrase length
+  ;; Patterned fraction, drops phrase length, validates :over eagerly on phrase
   (is equal '(1 2 1 2 3 4 3 4)
       (tvals (linger (cat 1/2 -1/2) (seq 1 2 3 4)) 0 8 :cycle 4))
   (is eql nil (getf (pattern-meta (linger (cat 1/2 3/2) (phrase (seq 1 2 3 4) 4))) :length))
+  (fail (linger (cat 1/2 3/2) (phrase (seq 1 2 3 4) 4) :over 3) 'pattern-error)
   (fail (query (linger (cat 1/2 0) (abcd)) 0 8 (make-context :cycle 4)) 'bad-span)
   ;; Cycle-aware meter changes (4/4 -> 3/4):
   ;; Bar 1 [0,4) has :a [0,2) :b [2,4); Bar 2 [4,7) has :c [4,11/2) :d [11/2,7).
@@ -234,6 +246,12 @@
       (is eql 5 (event-part-start (fourth (query neg 0 7 ctx))))
       (check-query-properties :linger-meter-pos pos ctx 0 7 '(1 2 4 5 11/2 6))
       (check-query-properties :linger-meter-neg neg ctx 0 7 '(1 2 7/2 4 5 6))))
+  ;; :over across a meter change (4/4 -> 2/4)
+  (let ((tl (make-timeline)))
+    (timeline-set tl :meter (bar 2) (meter '(2 4)))
+    (check-query-properties :linger-meter-over
+                            (linger 3/2 (seq :a :b :c :d) :over 2)
+                            (make-context :timeline tl) 0 8 '(1 3 4 5 7)))
   ;; Shared property helper: endless, phrase, with/without :over, patterned
   (let ((ctx4 (make-context :cycle 4)))
     (check-query-properties :linger-endless-frac
@@ -324,6 +342,12 @@
       (check-query-properties :zoom-meter z ctx 0 7 '(1 16/11 32/11 4 5 6))
       (check-query-properties :zoom-meter-neg
                               (zoom -1/2 1/2 src) ctx 0 7 '(1 2 4 5 6))))
+  ;; :over across a meter change (4/4 -> 2/4)
+  (let ((tl (make-timeline)))
+    (timeline-set tl :meter (bar 2) (meter '(2 4)))
+    (check-query-properties :zoom-meter-over
+                            (zoom 1/2 1 (seq :a :b :c :d) :over 2)
+                            (make-context :timeline tl) 0 6 '(1 2 4 5)))
   ;; Shared property helper: endless, phrase, with/without :over, negative, patterned
   (let ((ctx4 (make-context :cycle 4)))
     (check-query-properties :zoom-endless

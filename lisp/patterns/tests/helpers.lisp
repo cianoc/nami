@@ -86,6 +86,10 @@ for make-context."
 1. Every discrete event in the defragmented [A, B) query has ws <= ps <= pe <= we;
    when CHECK-WHOLES is true (the default), every event whose whole lies inside
    [A, B) (A <= ws and we <= B) has part = whole (ps = ws and pe = we).
+   The part = whole check assumes the output's cuts line up with event
+   boundaries; functions that cut events by design (such as LINGER 1/3 or ZOOM
+   across event boundaries) do not satisfy it, and that is expected as in Tidal
+   (pass :CHECK-WHOLES NIL for those).
 2. For every split point M in SPLITS, defragmenting [A, M) ++ [M, B) matches
    the defragmented [A, B) query (same multiset of events), and a zero-width
    query at M emits parts [M, M) whose (ws we value) entries belong to the

@@ -105,10 +105,98 @@
 
 (define-test linger
   :parent nami-patterns/tests
+  ;; |n| <= 1 unchanged
   (is equal '((0 1/4 0 1/4 :a) (1/4 1/2 1/4 1/2 :a)
               (1/2 3/4 1/2 3/4 :a) (3/4 1 3/4 1 :a))
       (evs (linger 1/4 (abcd)) 0 1))
-  (is equal '(:d :d :d :d) (tvals (linger -1/4 (abcd)) 0 1)))
+  (is equal '(:d :d :d :d) (tvals (linger -1/4 (abcd)) 0 1))
+  (fail (linger 0 (abcd)) 'bad-span)
+  (fail (linger 0.5 (abcd)) 'time-not-rational)
+  ;; |n| > 1 endless (no :over): 3/2 plays 1.5 cycles then first 0.5 again every 2 cycles
+  (let ((p (cat (seq :a :b) (seq :c :d))))
+    (is equal '(:a :b :c :a :a :b :c :a)
+        (tvals (linger 3/2 p) 0 16 :cycle 4))
+    ;; Negative -3/2 takes last 1.5 cycles (:b :c :d) then repeats first 0.5 (:b)
+    (is equal '(:b :c :d :b :b :c :d :b)
+        (tvals (linger -3/2 p) 0 16 :cycle 4))
+    ;; Exact integer 2 and -2 are identity over 2-cycle spans
+    (is equal '(:a :b :c :d) (tvals (linger 2 p) 0 8 :cycle 4))
+    (is equal '(:a :b :c :d) (tvals (linger -2 p) 0 8 :cycle 4)))
+  ;; |n| > 1 endless with :over
+  (is equal '(1 2 3 1 5 6 7 5)
+      (tvals (linger 3/2 (seq 1 2 3 4 5 6 7 8) :over 1) 0 4 :cycle 4))
+  (is equal '(2 3 4 2 6 7 8 6)
+      (tvals (linger -3/2 (seq 1 2 3 4 5 6 7 8) :over 1) 0 4 :cycle 4))
+  ;; |n| > 1 phrase of length L, no :over -> length ceiling(|n|)*L, wraps within [0, L)
+  (let ((lp (linger 3/2 (phrase (seq :a :b :c :d) 4))))
+    (is eql 8 (phrase-length lp))
+    (is equal '(:a :b :c :d :a :b :a :b) (tvals lp 0 8 :cycle 4))
+    (is equal '(:a :b :c :d :a :b :a :b) (tvals lp -4 12 :cycle 4)))
+  (let ((lnp (linger -3/2 (phrase (seq :a :b :c :d) 4))))
+    (is eql 8 (phrase-length lnp))
+    (is equal '(:c :d :a :b :c :d :c :d) (tvals lnp 0 8 :cycle 4)))
+  ;; |n| > 1 phrase of length L, with :over -> groups ceiling(|n|) spans in place, keeps length L,
+  ;; short final group clipped to L so :over need not divide L
+  (let ((lp (linger 3/2 (phrase (seq 1 2 3 4 5) 5) :over 2)))
+    (is eql 5 (phrase-length lp))
+    ;; Group 0 [0, 4) repeats [0, 3) -> 1 2 3 1; Group 1 [4, 8) clipped to [4, 5) -> 5
+    (is equal '(1 2 3 1 5) (tvals lp 0 5 :cycle 5)))
+  (let ((lnp (linger -3/2 (phrase (seq 1 2 3 4 5) 5) :over 2)))
+    (is eql 5 (phrase-length lnp))
+    ;; Group 0 [0, 4) repeats [1, 4) -> 2 3 4 2; Group 1 clipped to [4, 5) -> 5
+    (is equal '(2 3 4 2 5) (tvals lnp 0 5 :cycle 5))
+    (check-query-properties :linger-phrase-over-neg lnp (make-context :cycle 5) 0 5 '(1 3 4)))
+  ;; Negative-time queries for |n| > 1 endless and :over
+  (let ((p (cat (seq :a :b) (seq :c :d))))
+    (is equal '(:a :b :c :a) (tvals (linger 3/2 p) -8 0 :cycle 4))
+    (check-query-properties :linger-neg-time (linger 3/2 p) (make-context :cycle 4) -8 8 '(-6 -4 -2 0 4 6))
+    (check-query-properties :linger-over-neg-time
+                            (linger 3/2 (seq 1 2 3 4 5 6 7 8) :over 1)
+                            (make-context :cycle 4) -4 4 '(-5/2 -2 0 3/2 2)))
+  ;; |n| <= 1 phrase with non-divisor :over still errors
+  (fail (linger 1/2 (phrase (seq 1 2) 5) :over 2) 'pattern-error)
+  ;; Patterned fraction, drops phrase length
+  (is equal '(1 2 1 2 3 4 3 4)
+      (tvals (linger (cat 1/2 -1/2) (seq 1 2 3 4)) 0 8 :cycle 4))
+  (is eql nil (getf (pattern-meta (linger (cat 1/2 3/2) (phrase (seq 1 2 3 4) 4))) :length))
+  (fail (query (linger (cat 1/2 0) (abcd)) 0 8 (make-context :cycle 4)) 'bad-span)
+  ;; Cycle-aware meter changes (4/4 -> 3/4):
+  ;; Bar 1 [0,4) has :a [0,2) :b [2,4); Bar 2 [4,7) has :c [4,11/2) :d [11/2,7).
+  ;; linger 3/2: first 3/2 cycles = [0, 11/2) (5.5 beats), repeated in [0, 7) -> [11/2, 7) replays [0, 3/2) (:a).
+  ;; linger -3/2: last 3/2 cycles = [2, 7) (5 beats), repeated in [0, 7) -> [0, 5) is :b :c :d, [5, 7) replays [2, 4) (:b).
+  (let ((tl (make-timeline)))
+    (timeline-set tl :meter (bar 2) (meter '(3 4)))
+    (let* ((ctx (make-context :timeline tl))
+           (src (cat (seq :a :b) (seq :c :d)))
+           (pos (linger 3/2 src))
+           (neg (linger -3/2 src)))
+      (is equal '(:a :b :c :a) (mapcar #'event-value (query pos 0 7 ctx)))
+      (is eql 11/2 (event-part-start (fourth (query pos 0 7 ctx))))
+      (is equal '(:b :c :d :b) (mapcar #'event-value (query neg 0 7 ctx)))
+      (is eql 5 (event-part-start (fourth (query neg 0 7 ctx))))
+      (check-query-properties :linger-meter-pos pos ctx 0 7 '(1 2 4 5 11/2 6))
+      (check-query-properties :linger-meter-neg neg ctx 0 7 '(1 2 7/2 4 5 6))))
+  ;; Shared property helper: endless, phrase, with/without :over, patterned
+  (let ((ctx4 (make-context :cycle 4)))
+    (check-query-properties :linger-endless-frac
+                            (linger 1/2 (seq 1 2 3 4)) ctx4 0 8 '(1/2 2 3 4 6))
+    (check-query-properties :linger-endless-gt1
+                            (linger 3/2 (cat (seq 1 2) (seq 3 4))) ctx4 0 16 '(2 4 6 8 10 14))
+    (check-query-properties :linger-endless-neg-gt1
+                            (linger -3/2 (cat (seq 1 2) (seq 3 4))) ctx4 0 16 '(2 4 6 8 10 14))
+    (check-query-properties :linger-endless-over
+                            (linger 3/2 (seq 1 2 3 4 5 6 7 8) :over 1) ctx4 0 4 '(1/2 3/2 2 7/2))
+    (check-query-properties :linger-phrase-frac
+                            (linger 1/2 (phrase (seq 1 2 3 4) 4)) ctx4 0 4 '(1 2 3))
+    (check-query-properties :linger-phrase-gt1
+                            (linger 3/2 (phrase (seq 1 2 3 4) 4)) ctx4 0 8 '(1 4 6 7))
+    (check-query-properties :linger-phrase-neg-gt1
+                            (linger -3/2 (phrase (seq 1 2 3 4) 4)) ctx4 0 8 '(1 2 6 7))
+    (check-query-properties :linger-phrase-over
+                            (linger 3/2 (phrase (seq 1 2 3 4 5) 5) :over 2)
+                            (make-context :cycle 5) 0 5 '(1 3 4))
+    (check-query-properties :linger-pat
+                            (linger (cat 1/2 -1/2) (seq 1 2 3 4)) ctx4 0 8 '(1 2 4 6))))
 
 (define-test chunk
   :parent nami-patterns/tests
@@ -209,7 +297,7 @@
   :parent nami-patterns/tests
   (let ((ctx (make-context :cycle 1)))
     (dolist (p (list (rev saw) (rotate-each 4 saw) (rotate-each -4 saw) (linger 1/4 saw)
-                     (linger -1/4 saw) (ratchet 2 saw) (every-n 2 #'rev saw)
+                     (linger -1/4 saw) (linger 3/2 saw) (linger -3/2 saw) (ratchet 2 saw) (every-n 2 #'rev saw)
                      (palindrome saw) (within 0 1/2 #'rev saw)
                      (chunk 2 #'rev saw) (superimpose #'rev saw)))
       (let ((vals '()))

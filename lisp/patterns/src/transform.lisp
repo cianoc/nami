@@ -471,84 +471,213 @@ Examples:
                                  (funcall emit sub-start sub-end lo hi v)))))))))
          (length-meta (pattern-length p)) nil))))
 
+(defun query-wrapped-phrase (p length start end ctx emit)
+  "Query phrase P of length LENGTH repeated every LENGTH beats over [START, END)."
+  (each-over-piece
+   (lambda (k from to s e)
+     (declare (ignore k to))
+     (with-source-shift p (- from) s e ctx emit))
+   length start end))
+
+(defun with-wrapped-source-shift (p length amount start end ctx emit)
+  "Query wrapped phrase P (period LENGTH) over [START + AMOUNT, END + AMOUNT)
+and emit its events moved by -AMOUNT."
+  (query-wrapped-phrase p length (+ start amount) (+ end amount) ctx
+                        (lambda (ws we ps pe v)
+                          (funcall emit
+                                   (and ws (- ws amount)) (and we (- we amount))
+                                   (- ps amount) (- pe amount) v))))
+
+(defun linger-region (p cs from len s e ctx emit)
+  "Repeat P's [FROM, FROM + LEN) starting at CS, querying over [S, E)."
+  (if (= s e)
+      (let* ((k (floor (- s cs) len))
+             (rep-start (+ cs (* k len))))
+        (with-source-shift p (- from rep-start) s e ctx emit))
+      (loop for k = (floor (- s cs) len) then (1+ k)
+            for rep-start = (+ cs (* k len))
+            for rep-end = (+ rep-start len)
+            do (with-source-shift p (- from rep-start)
+                 (max s rep-start) (min e rep-end) ctx emit)
+            while (< rep-end e))))
+
+(defun linger-wrapped-region (p length cs from len s e ctx emit)
+  "Repeat wrapped phrase P's [FROM, FROM + LEN) starting at CS, querying over [S, E)."
+  (if (= s e)
+      (let* ((k (floor (- s cs) len))
+             (rep-start (+ cs (* k len))))
+        (with-wrapped-source-shift p length (- from rep-start) s e ctx emit))
+      (loop for k = (floor (- s cs) len) then (1+ k)
+            for rep-start = (+ cs (* k len))
+            for rep-end = (+ rep-start len)
+            do (with-wrapped-source-shift p length (- from rep-start)
+                 (max s rep-start) (min e rep-end) ctx emit)
+            while (< rep-end e))))
+
 (defun linger-span (p fraction cs ce s e ctx emit)
   "Repeat the first (or last, when FRACTION < 0) |FRACTION| of [CS, CE) to
 fill [CS, CE), querying over [S, E)."
   (let* ((len (* (abs fraction) (- ce cs)))
          (from (if (minusp fraction) (- ce len) cs)))
-    (if (= s e)
-        (let* ((k (floor (- s cs) len))
-               (rep-start (+ cs (* k len))))
-          (with-source-shift p (- from rep-start) s e ctx emit))
-        (loop for k = (floor (- s cs) len) then (1+ k)
-              for rep-start = (+ cs (* k len))
-              for rep-end = (+ rep-start len)
-              do (with-source-shift p (- from rep-start)
-                   (max s rep-start) (min e rep-end) ctx emit)
-              while (< rep-end e)))))
+    (linger-region p cs from len s e ctx emit)))
+
+(defun each-cycle-group-piece (fn m ctx start end)
+  "Call (FN c0 c1 cs ce s e) for each M-cycle group [g*M, (g+1)*M) intersecting
+[START, END), where CS = (cycle-start ctx c0) and CE = (cycle-start ctx c1).
+A zero-width query calls FN once for the group containing START."
+  (if (= start end)
+      (let* ((g (floor (cycle-of ctx start) m))
+             (c0 (* g m))
+             (c1 (+ c0 m)))
+        (funcall fn c0 c1 (cycle-start ctx c0) (cycle-start ctx c1) start end))
+      (loop for g = (floor (cycle-of ctx start) m) then (1+ g)
+            for c0 = (* g m)
+            for c1 = (+ c0 m)
+            for cs = (cycle-start ctx c0)
+            for ce = (cycle-start ctx c1)
+            do (funcall fn c0 c1 cs ce (max start cs) (min end ce))
+            while (< ce end))))
 
 (defun linger (fraction p &key over)
   "Return P with the first FRACTION of each cycle repeated to fill it; a
-negative FRACTION takes the last |FRACTION| of the cycle instead. FRACTION is
-a nonzero rational with |FRACTION| <= 1, else BAD-SPAN is signalled. With OVER,
-a positive rational number of beats, each OVER-beat span from 0 beats is
-lingered instead. On a phrase of length L without OVER, [0, L) is lingered
-whole keeping length L; with OVER (a divisor of L), each OVER-beat span is
-lingered in place keeping length L. A whole that reaches past the repeated part
-keeps its extent.
+negative FRACTION takes from the end instead. FRACTION is a nonzero rational or
+a pattern of them (applied with an inner PFLATMAP); 0 signals BAD-SPAN and a
+float signals TIME-NOT-RATIONAL.
+
+When |FRACTION| <= 1, each cycle (or each OVER-beat span from 0 beats) repeats
+its first (or last) |FRACTION|; on a phrase of length L without OVER, [0, L) is
+lingered whole keeping length L, and with OVER (a divisor of L) each OVER-beat
+span is lingered in place keeping length L.
+
+When |FRACTION| > 1 with m = (ceiling |FRACTION|): on an endless pattern without
+OVER, each m-cycle span repeats its first (or last) |FRACTION| cycles, measured
+cycle-aware across meter changes (whole cycles at their own lengths plus the
+fractional part of the next or previous cycle); with OVER, each (m * OVER)-beat
+span repeats its first (or last) |FRACTION| * OVER beats. On a phrase of length
+L without OVER, the result is a phrase of length m * L playing the first (or
+last) |FRACTION| phrase-lengths wrapping within [0, L) repeated to fill. On a
+phrase of length L with OVER, m OVER-beat spans are grouped in place keeping
+length L, with a short final group clipped to L (OVER need not divide L). When
+FRACTION is a pattern, the result is endless. A whole that reaches past the
+repeated part keeps its extent.
 
 Examples:
 (mapcar #'event-value (query (linger 1/4 (seq 1 2 3 4 5 6 7 8)) 0 4))
 => (1 2 1 2 1 2 1 2)
 (mapcar #'event-value (query (linger -1/2 (seq 1 2 3 4)) 0 4))
 => (3 4 3 4)
+(mapcar #'event-value (query (linger 3/2 (cat (seq 1 2) (seq 3 4))) 0 8))
+=> (1 2 3 1)
+(mapcar #'event-value (query (linger (cat 1/2 -1/2) (seq 1 2 3 4)) 0 8))
+=> (1 2 1 2 3 4 3 4)
 (handler-case (linger 0 (seq 1)) (bad-span () :signalled))
 => :SIGNALLED"
-  (check-time fraction)
-  (when (or (zerop fraction) (> (abs fraction) 1))
-    (error 'bad-span :value fraction
-                     :detail "linger needs a nonzero fraction between -1 and 1"))
-  (let* ((p (to-pattern p))
-         (length (pattern-length p)))
-    (when over (check-over over length "linger"))
-    (cond
-      ((and length over)
-       (%make-pattern
-        (lambda (start end ctx emit)
-          (let ((qs (max start 0))
-                (qe (min end length)))
-            (when (or (< qs qe) (and (= start end) (<= 0 start) (< start length)))
+  (let ((p (to-pattern p)))
+    (when (pattern-p fraction)
+      (when over (check-over over nil "linger"))
+      (return-from linger
+        (pflatmap fraction (lambda (f) (linger f p :over over)) :mode :inner)))
+    (check-time fraction)
+    (when (zerop fraction)
+      (error 'bad-span :value fraction
+                       :detail "linger needs a nonzero rational"))
+    (let* ((an (abs fraction))
+           (m (ceiling an))
+           (length (pattern-length p)))
+      (when over
+        (check-over over (if (<= an 1) length nil) "linger"))
+      (cond
+        ((and length over (<= an 1))
+         (%make-pattern
+          (lambda (start end ctx emit)
+            (let ((qs (max start 0))
+                  (qe (min end length)))
+              (when (or (< qs qe) (and (= start end) (<= 0 start) (< start length)))
+                (each-over-piece
+                 (lambda (j from to s e)
+                   (declare (ignore j))
+                   (linger-span p fraction from to s e ctx emit))
+                 over qs qe))))
+          (length-meta length) nil))
+        ((and length over)
+         (let ((group-len (* m over))
+               (rep-len (* an over)))
+           (%make-pattern
+            (lambda (start end ctx emit)
+              (let ((qs (max start 0))
+                    (qe (min end length)))
+                (when (or (< qs qe) (and (= start end) (<= 0 start) (< start length)))
+                  (each-over-piece
+                   (lambda (j gfrom gto s e)
+                     (declare (ignore j))
+                     (let* ((gto-eff (min gto length))
+                            (eff-rep (min rep-len (- gto-eff gfrom)))
+                            (src-from (if (minusp fraction) (- gto-eff eff-rep) gfrom)))
+                       (linger-region p gfrom src-from eff-rep s e ctx emit)))
+                   group-len qs qe))))
+            (length-meta length) nil)))
+        ((and length (<= an 1))
+         (%make-pattern
+          (lambda (start end ctx emit)
+            (let ((qs (max start 0))
+                  (qe (min end length)))
+              (when (or (< qs qe) (and (= start end) (<= 0 start) (< start length)))
+                (linger-span p fraction 0 length qs qe ctx emit))))
+          (length-meta length) nil))
+        (length
+         (let* ((total (* m length))
+                (rep-len (* an length))
+                (src-from (if (minusp fraction) (- total rep-len) 0)))
+           (%make-pattern
+            (lambda (start end ctx emit)
+              (let ((qs (max start 0))
+                    (qe (min end total)))
+                (when (or (< qs qe) (and (= start end) (<= 0 start) (< start total)))
+                  (linger-wrapped-region p length 0 src-from rep-len qs qe ctx emit))))
+            (length-meta total) nil)))
+        (over
+         (let ((group-len (* m over))
+               (rep-len (* an over)))
+           (%make-pattern
+            (lambda (start end ctx emit)
               (each-over-piece
-               (lambda (j from to s e)
+               (lambda (j gfrom gto s e)
                  (declare (ignore j))
-                 (linger-span p fraction from to s e ctx emit))
-               over qs qe))))
-        (length-meta length) nil))
-      (length
-       (%make-pattern
-        (lambda (start end ctx emit)
-          (let ((qs (max start 0))
-                (qe (min end length)))
-            (when (or (< qs qe) (and (= start end) (<= 0 start) (< start length)))
-              (linger-span p fraction 0 length qs qe ctx emit))))
-        (length-meta length) nil))
-      (over
-       (%make-pattern
-        (lambda (start end ctx emit)
-          (each-over-piece
-           (lambda (j from to s e)
-             (declare (ignore j))
-             (linger-span p fraction from to s e ctx emit))
-           over start end))
-        nil nil))
-      (t
-       (%make-pattern
-        (lambda (start end ctx emit)
-          (each-cycle-piece
-           (lambda (n s e)
-             (linger-span p fraction (cycle-start ctx n) (cycle-end ctx n) s e ctx emit))
-           ctx start end))
-        nil nil)))))
+                 (let ((src-from (if (minusp fraction) (- gto rep-len) gfrom)))
+                   (linger-region p gfrom src-from rep-len s e ctx emit)))
+               group-len start end))
+            nil nil)))
+        ((<= an 1)
+         (%make-pattern
+          (lambda (start end ctx emit)
+            (each-cycle-piece
+             (lambda (n s e)
+               (linger-span p fraction (cycle-start ctx n) (cycle-end ctx n) s e ctx emit))
+             ctx start end))
+          nil nil))
+        (t
+         (multiple-value-bind (k frac) (floor an)
+           (%make-pattern
+            (lambda (start end ctx emit)
+              (each-cycle-group-piece
+               (lambda (c0 c1 cs ce s e)
+                 (multiple-value-bind (from len)
+                     (if (plusp fraction)
+                         (let ((prefix-end
+                                 (if (zerop frac)
+                                     (cycle-start ctx (+ c0 k))
+                                     (+ (cycle-start ctx (+ c0 k))
+                                        (* frac (cycle-length-of ctx (+ c0 k)))))))
+                           (values cs (- prefix-end cs)))
+                         (let ((src-from
+                                 (if (zerop frac)
+                                     (cycle-start ctx (- c1 k))
+                                     (- (cycle-end ctx (- c1 k 1))
+                                        (* frac (cycle-length-of ctx (- c1 k 1)))))))
+                           (values src-from (- ce src-from))))
+                   (linger-region p cs from len s e ctx emit)))
+               m ctx start end))
+            nil nil)))))))
 
 ;;; Applying a function to part of a cycle
 

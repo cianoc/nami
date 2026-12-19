@@ -13,4 +13,4 @@
 - [x] Task 6: Implement `zoom` with `:over`, phrases (wrapping within `[0, L)`), cycle-aware unrestricted `s < e`, patterned `s`/`e`, meter changes, property helper tests & docstring examples — **per-task review after Task 6**
 
 ## Phase 4: Docs, Verification & PR Gate
-- [~] Task 7: Regenerate `docs/reference/*.md`, run full macOS suites (`lisp/patterns/test.sh`, `lisp/patterns/test.sh engine`), run `nami-linux` VM check, push branch, and open PR with the Linux check's last lines
+- [x] Task 7: Regenerate `docs/reference/*.md`, run full macOS suites (`lisp/patterns/test.sh`, `lisp/patterns/test.sh engine`), run `nami-linux` VM check, push branch, and open PR with the Linux check's last lines

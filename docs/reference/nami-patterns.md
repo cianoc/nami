@@ -665,35 +665,6 @@ Examples:
 => 3/2
 ```
 
-### bind
-
-`(p fn &key (mode :inner))`
-
-The events of P with each value v replaced by the events of the pattern
-(FN v) (a plain value is (pure v); a function signals fields-error), joined as
-in Tidal. MODE says whose wholes the result has:
-  :inner   the inner patterns' (innerJoin);
-  :outer   the outer events' (outerJoin); the inner pattern is sampled at the
-           start of each outer whole;
-  :squeeze each inner pattern's cycle is compressed into its outer event's
-           whole (squeezeJoin);
-  :mix     the intersection of the outer and inner wholes (unwrap).
-Return a pattern. FN is called with each value of P; it returns a pattern or a
-plain value. An unknown MODE signals an error.
-
-Examples:
-
-```lisp
-(mapcar #'event-value (query (bind (seq 1 2) (lambda (v) (seq v 10))) 0 4))
-=> (1 10)
-(mapcar #'event-value
-        (query (bind (seq 1 2) (lambda (v) (seq v 10)) :mode :squeeze) 0 4))
-=> (1 10 2 10)
-(mapcar #'event-part-end
-        (query (bind (seq 1 2) (lambda (v) (seq v 10)) :mode :squeeze) 0 4))
-=> (1 2 3 4)
-```
-
 ### cat
 
 `(&rest ps)`
@@ -1202,9 +1173,9 @@ are not onsets.
 Examples:
 
 ```lisp
-(mapcar #'event-onset-p (query (pure :a) 0 2))
+(mapcar #'event-onset-p (query (per-cycle :a) 0 2))
 => (T)
-(mapcar #'event-onset-p (query (pure :a) 2 6))
+(mapcar #'event-onset-p (query (per-cycle :a) 2 6))
 => (NIL T)
 ```
 
@@ -1308,10 +1279,10 @@ its length.
 Examples:
 
 ```lisp
-(mapcar #'event-value (query (expand-tuples (pure (tuple 60 64 67))) 0 4))
+(mapcar #'event-value (query (expand-tuples (per-cycle (tuple 60 64 67))) 0 4))
 => (60 64 67)
 (mapcar #'event-value
-        (query (expand-tuples (pure (fields :note (tuple 60 64) :amp 1))) 0 4))
+        (query (expand-tuples (per-cycle (fields :note (tuple 60 64) :amp 1))) 0 4))
 => (#<FIELDS :NOTE 60 :AMP 1> #<FIELDS :NOTE 64 :AMP 1>)
 ```
 
@@ -1320,7 +1291,7 @@ Examples:
 `(factor p)`
 
 Return P sped up by FACTOR about 0 beats. FACTOR is a rational >= 0 (0 gives
-silence) or a pattern of them, applied with an inner BIND. A negative FACTOR
+silence) or a pattern of them, applied with an inner PFLATMAP. A negative FACTOR
 signals BAD-SPAN, a float TIME-NOT-RATIONAL. By a number, a phrase's length is
 divided by FACTOR; by a pattern, the result is endless.
 
@@ -1333,19 +1304,6 @@ Examples:
 => (:A :B :A :B)
 (phrase-length (fast 2 (phrase (seq :a :b) 4)))
 => 2
-```
-
-### fastcat
-
-`(&rest ps)`
-
-Return the patterns PS in equal slots of each cycle: an alias of SEQ.
-
-Examples:
-
-```lisp
-(mapcar #'event-value (query (fastcat :a :b :c) 0 4))
-=> (:A :B :C)
 ```
 
 ### field
@@ -1541,50 +1499,17 @@ Examples:
 => :SIGNALLED
 ```
 
-### iter
-
-`(n p &key over)`
-
-Return P with cycle c (numbered from 0) starting (mod c N)/N of a cycle
-later in the pattern. N must be a positive integer, else PATTERN-ERROR is
-signalled. With OVER, a positive rational number of beats, each OVER-beat span
-j from 0 beats shifts by (mod j N)/N of OVER instead. On a phrase of length L
-without OVER, the phrase plays once per step with wrapping rotation, yielding
-a phrase of length N * L; with OVER (a divisor of L), it splits the phrase in
-place and keeps length L.
-
-Examples:
-
-```lisp
-(mapcar #'event-value (query (iter 4 (seq 1 2 3 4)) 0 16))
-=> (1 2 3 4 2 3 4 1 3 4 1 2 4 1 2 3)
-```
-
-### iter-back
-
-`(n p &key over)`
-
-Return P like ITER, but with cycle c (numbered from 0) starting (mod c N)/N
-earlier. N and OVER are as for ITER.
-
-Examples:
-
-```lisp
-(mapcar #'event-value (query (iter-back 4 (seq 1 2 3 4)) 0 16))
-=> (1 2 3 4 4 1 2 3 3 4 1 2 2 3 4 1)
-```
-
 ### join
 
 `(pp &key (mode :inner))`
 
-Return the pattern of patterns PP flattened: BIND with the identity
-function, so MODE is as for BIND (:inner, :outer, :squeeze or :mix).
+Return the pattern of patterns PP flattened: PFLATMAP with the identity
+function, so MODE is as for PFLATMAP (:inner, :outer, :squeeze or :mix).
 
 Examples:
 
 ```lisp
-(query (join (pure (seq :a :b))) 0 4)
+(query (join (per-cycle (seq :a :b))) 0 4)
 => (#<EVENT :A whole [0, 2) part [0, 2)> #<EVENT :B whole [2, 4) part [2, 4)>)
 ```
 
@@ -1647,13 +1572,26 @@ Examples:
 `(fraction p &key over)`
 
 Return P with the first FRACTION of each cycle repeated to fill it; a
-negative FRACTION takes the last |FRACTION| of the cycle instead. FRACTION is
-a nonzero rational with |FRACTION| <= 1, else BAD-SPAN is signalled. With OVER,
-a positive rational number of beats, each OVER-beat span from 0 beats is
-lingered instead. On a phrase of length L without OVER, [0, L) is lingered
-whole keeping length L; with OVER (a divisor of L), each OVER-beat span is
-lingered in place keeping length L. A whole that reaches past the repeated part
-keeps its extent.
+negative FRACTION takes from the end instead. FRACTION is a nonzero rational or
+a pattern of them (applied with an inner PFLATMAP); 0 signals BAD-SPAN and a
+float signals TIME-NOT-RATIONAL.
+
+When |FRACTION| <= 1, each cycle (or each OVER-beat span from 0 beats) repeats
+its first (or last) |FRACTION|; on a phrase of length L without OVER, [0, L) is
+lingered whole keeping length L, and with OVER (a divisor of L) each OVER-beat
+span is lingered in place keeping length L.
+
+When |FRACTION| > 1 with m = (ceiling |FRACTION|): on an endless pattern without
+OVER, each m-cycle span repeats its first (or last) |FRACTION| cycles, measured
+cycle-aware across meter changes (whole cycles at their own lengths plus the
+fractional part of the next or previous cycle); with OVER, each (m * OVER)-beat
+span repeats its first (or last) |FRACTION| * OVER beats. On a phrase of length
+L without OVER, the result is a phrase of length m * L playing the first (or
+last) |FRACTION| phrase-lengths wrapping within [0, L) repeated to fill. On a
+phrase of length L with OVER, m OVER-beat spans are grouped in place keeping
+length L, with a short final group clipped to L (OVER need not divide L). When
+FRACTION is a pattern, the result is endless. A whole that reaches past the
+repeated part keeps its extent.
 
 Examples:
 
@@ -1662,6 +1600,10 @@ Examples:
 => (1 2 1 2 1 2 1 2)
 (mapcar #'event-value (query (linger -1/2 (seq 1 2 3 4)) 0 4))
 => (3 4 3 4)
+(mapcar #'event-value (query (linger 3/2 (cat (seq 1 2) (seq 3 4))) 0 8))
+=> (1 2 3 1)
+(mapcar #'event-value (query (linger (cat 1/2 -1/2) (seq 1 2 3 4)) 0 8))
+=> (1 2 1 2 3 4 3 4)
 (handler-case (linger 0 (seq 1)) (bad-span () :signalled))
 => :SIGNALLED
 ```
@@ -2154,7 +2096,7 @@ result is endless.
 Examples:
 
 ```lisp
-(query (off 1/2 #'identity (pure :a)) 0 4)
+(query (off 1/2 #'identity (per-cycle :a)) 0 4)
 => (#<EVENT :A whole [-7/2, 1/2) part [0, 1/2)> #<EVENT :A whole [0, 4) part [0, 4)> #<EVENT :A whole [1/2, 9/2) part [1/2, 4)>)
 (mapcar #'event-value
         (query (off 1 (lambda (p) (!+! p 10)) (seq 1 2)) 0 4))
@@ -2209,7 +2151,7 @@ that is not a phrase signals it too.
 Examples:
 
 ```lisp
-(let ((p (par (phrase (pure :a) 4) (phrase (pure :b) 2))))
+(let ((p (par (phrase (per-cycle :a) 4) (phrase (per-cycle :b) 2))))
   (list (phrase-length p)
         (mapcar #'event-value (query p 0 8))
         (mapcar #'event-part-end (query p 0 8))))
@@ -2244,7 +2186,7 @@ Examples:
                               (declare (ignore start end ctx emit)))
                             '(:name "x")))
 => (:NAME "x")
-(pattern-meta (phrase (pure 1) 4))
+(pattern-meta (phrase (per-cycle 1) 4))
 => (:LENGTH 4)
 ```
 
@@ -2257,10 +2199,25 @@ Return true when the argument is a pattern.
 Examples:
 
 ```lisp
-(pattern-p (pure 1))
+(pattern-p (per-cycle 1))
 => T
 (pattern-p 1)
 => NIL
+```
+
+### per-cycle
+
+`(value)`
+
+Return a pattern with one event per cycle, with VALUE as its value and the
+cycle as its whole. A function as VALUE signals FIELDS-ERROR. A non-empty
+list VALUE becomes a tuple, as for CHECK-VALUE.
+
+Examples:
+
+```lisp
+(query (per-cycle :x) 0 8)
+=> (#<EVENT :X whole [0, 4) part [0, 4)> #<EVENT :X whole [4, 8) part [4, 8)>)
 ```
 
 ### perlin
@@ -2309,6 +2266,35 @@ Examples:
 => 2
 ```
 
+### pflatmap
+
+`(p fn &key (mode :inner))`
+
+The events of P with each value v replaced by the events of the pattern
+(FN v) (a plain value is (per-cycle v); a function signals fields-error), joined as
+in Tidal. MODE says whose wholes the result has:
+  :inner   the inner patterns' (innerJoin);
+  :outer   the outer events' (outerJoin); the inner pattern is sampled at the
+           start of each outer whole;
+  :squeeze each inner pattern's cycle is compressed into its outer event's
+           whole (squeezeJoin);
+  :mix     the intersection of the outer and inner wholes (unwrap).
+Return a pattern. FN is called with each value of P; it returns a pattern or a
+plain value. An unknown MODE signals an error.
+
+Examples:
+
+```lisp
+(mapcar #'event-value (query (pflatmap (seq 1 2) (lambda (v) (seq v 10))) 0 4))
+=> (1 10)
+(mapcar #'event-value
+        (query (pflatmap (seq 1 2) (lambda (v) (seq v 10)) :mode :squeeze) 0 4))
+=> (1 10 2 10)
+(mapcar #'event-part-end
+        (query (pflatmap (seq 1 2) (lambda (v) (seq v 10)) :mode :squeeze) 0 4))
+=> (1 2 3 4)
+```
+
 ### phrase
 
 `(p length)`
@@ -2325,7 +2311,7 @@ is. FAST and SLOW by a number scale it, and SHIFT by a number changes it by
 the amount (a negative amount cuts the start; with no length left, the result
 is silence). REV reverses the whole phrase. The other transformations keep
 the length, cutting at its end any event they move past it. A patterned
-amount (FAST, SLOW, SHIFT, PLY, OFF, SWING-BY, SEGMENT) makes the result
+amount (FAST, SLOW, SHIFT, RATCHET, ROTATE, ROTATE-EACH, LINGER, ZOOM, OFF, SWING-BY, SEGMENT) makes the result
 endless.
 
 Examples:
@@ -2353,7 +2339,7 @@ Examples:
 ```lisp
 (phrase-length (phrase (seq :a :b) 3))
 => 3
-(handler-case (phrase-length (pure 1)) (pattern-error () :not-a-phrase))
+(handler-case (phrase-length (per-cycle 1)) (pattern-error () :not-a-phrase))
 => :NOT-A-PHRASE
 ```
 
@@ -2372,27 +2358,6 @@ Examples:
   (timeline-set tl :scale (bar 1) (nami-scales:mode :major :c4))
   (nami-scales:pitch-env-p (pitch-env-at tl (bar 1))))
 => T
-```
-
-### ply
-
-`(n p)`
-
-Return P with each event repeated N times within its whole, as N equal
-events. N is a positive integer or a pattern of them, applied with an inner
-BIND; any other N signals PATTERN-ERROR. A continuous event is left as it
-is. P is made a pattern by TO-PATTERN. A phrase keeps its length, unless N is
-a pattern: then the result is endless.
-
-Examples:
-
-```lisp
-(query (ply 2 (seq 1 2)) 0 4)
-=> (#<EVENT 1 whole [0, 1) part [0, 1)> #<EVENT 1 whole [1, 2) part [1, 2)> #<EVENT 2 whole [2, 3) part [2, 3)> #<EVENT 2 whole [3, 4) part [3, 4)>)
-(mapcar #'event-value (query (ply (seq 1 2) (seq :a :b)) 0 4))
-=> (:A :B :B)
-(query (ply 2 saw) 0 4)
-=> (#<EVENT 0.5d0 continuous part [0, 4)>)
 ```
 
 ### pmap
@@ -2457,21 +2422,6 @@ Examples:
 => 20
 ```
 
-### pure
-
-`(value)`
-
-Return a pattern with one event per cycle, with VALUE as its value and the
-cycle as its whole. A function as VALUE signals FIELDS-ERROR. A non-empty
-list VALUE becomes a tuple, as for CHECK-VALUE.
-
-Examples:
-
-```lisp
-(query (pure :x) 0 8)
-=> (#<EVENT :X whole [0, 4) part [0, 4)> #<EVENT :X whole [4, 8) part [4, 8)>)
-```
-
 ### query
 
 `(pattern start end &optional (ctx (make-context)))`
@@ -2488,7 +2438,7 @@ Examples:
 ```lisp
 (query (seq :a :b) 0 4)
 => (#<EVENT :A whole [0, 2) part [0, 2)> #<EVENT :B whole [2, 4) part [2, 4)>)
-(query (pure :a) 1 2)
+(query (per-cycle :a) 1 2)
 => (#<EVENT :A whole [0, 4) part [1, 2)>)
 ```
 
@@ -2577,6 +2527,27 @@ Examples:
 (mapcar #'event-value
         (query (rarely (lambda (p) (!+! p 100)) (seq 1 2 3 4)) 0 4))
 => (101 2 3 4)
+```
+
+### ratchet
+
+`(n p)`
+
+Return P with each event repeated N times within its whole, as N equal
+events. N is a positive integer or a pattern of them, applied with an inner
+PFLATMAP; any other N signals PATTERN-ERROR. A continuous event is left as it
+is. P is made a pattern by TO-PATTERN. A phrase keeps its length, unless N is
+a pattern: then the result is endless.
+
+Examples:
+
+```lisp
+(query (ratchet 2 (seq 1 2)) 0 4)
+=> (#<EVENT 1 whole [0, 1) part [0, 1)> #<EVENT 1 whole [1, 2) part [1, 2)> #<EVENT 2 whole [2, 3) part [2, 3)> #<EVENT 2 whole [3, 4) part [3, 4)>)
+(mapcar #'event-value (query (ratchet (seq 1 2) (seq :a :b)) 0 4))
+=> (:A :B :B)
+(query (ratchet 2 saw) 0 4)
+=> (#<EVENT 0.5d0 continuous part [0, 4)>)
 ```
 
 ### register-at
@@ -2724,6 +2695,61 @@ Examples:
 => NIL
 ```
 
+### rotate
+
+`(amount p &key over)`
+
+Return P with every cycle shifted by AMOUNT of a cycle in the same direction
+as ROTATE-EACH: positive AMOUNT starts later in the source pattern (moving
+events earlier), negative starts earlier (moving events later). AMOUNT is a
+rational or a pattern of them, applied with an inner PFLATMAP; a float signals
+TIME-NOT-RATIONAL. Unlike SHIFT (which works in beats), ROTATE follows bar
+lengths when the meter changes.
+
+With OVER, a positive rational number of beats, each OVER-beat span from 0 beats
+rotates by AMOUNT * OVER instead. On a phrase of length L without OVER, the
+rotation wraps within [0, L) keeping length L; with OVER (a divisor of L), each
+OVER-beat span wraps in place keeping length L. When AMOUNT is a pattern, the
+result is endless.
+
+Examples:
+
+```lisp
+(mapcar #'event-value (query (rotate 1/4 (seq 1 2 3 4)) 0 8))
+=> (2 3 4 1 2 3 4 1)
+(mapcar #'event-value (query (rotate -1/4 (seq 1 2 3 4)) 0 4))
+=> (4 1 2 3)
+(mapcar #'event-value (query (rotate (cat 1/4 -1/4) (seq 1 2 3 4)) 0 8))
+=> (2 3 4 1 4 1 2 3)
+(let ((p (rotate 1/4 (phrase (seq 1 2 3 4) 4))))
+  (list (phrase-length p) (mapcar #'event-value (query p 0 4))))
+=> (4 (2 3 4 1))
+```
+
+### rotate-each
+
+`(n p &key over)`
+
+Return P with cycle c (numbered from 0) starting (mod c |N|)/|N| of a cycle
+later in the pattern (earlier when N is negative). N is a nonzero integer or a
+pattern of them, applied with an inner PFLATMAP; 0 or any non-integer signals
+PATTERN-ERROR. With OVER, a positive rational number of beats, each OVER-beat
+span j from 0 beats shifts by (mod j |N|)/|N| of OVER instead. On a phrase of
+length L without OVER, the phrase plays once per step with wrapping rotation,
+yielding a phrase of length |N| * L; with OVER (a divisor of L), it splits the
+phrase in place and keeps length L. When N is a pattern, the result is endless.
+
+Examples:
+
+```lisp
+(mapcar #'event-value (query (rotate-each 4 (seq 1 2 3 4)) 0 16))
+=> (1 2 3 4 2 3 4 1 3 4 1 2 4 1 2 3)
+(mapcar #'event-value (query (rotate-each -4 (seq 1 2 3 4)) 0 16))
+=> (1 2 3 4 4 1 2 3 3 4 1 2 2 3 4 1)
+(mapcar #'event-value (query (rotate-each (cat 4 -4) (seq 1 2 3 4)) 0 8))
+=> (1 2 3 4 4 1 2 3)
+```
+
 ### scale-at
 
 `(tl pos &key (pass 0))`
@@ -2819,7 +2845,7 @@ Examples:
 `(amount p)`
 
 Return P moved later by AMOUNT beats (earlier when negative). AMOUNT is a
-rational or a pattern of them, applied with an inner BIND. A float AMOUNT
+rational or a pattern of them, applied with an inner PFLATMAP. A float AMOUNT
 signals TIME-NOT-RATIONAL. By a number, a phrase's length changes by AMOUNT:
 a negative AMOUNT cuts the phrase's start, and when no length remains the
 result is silence. By a pattern, the result is endless.
@@ -2827,7 +2853,7 @@ result is silence. By a pattern, the result is endless.
 Examples:
 
 ```lisp
-(query (shift 1 (pure :a)) 0 4)
+(query (shift 1 (per-cycle :a)) 0 4)
 => (#<EVENT :A whole [-3, 1) part [0, 1)> #<EVENT :A whole [1, 5) part [1, 4)>)
 (mapcar #'event-part-start (query (shift -1 (seq :a :b)) 0 4))
 => (0 1 3)
@@ -2843,7 +2869,7 @@ Examples:
 `(factor p)`
 
 Return P slowed down by FACTOR about 0 beats. FACTOR is a rational >= 0 (0
-gives silence) or a pattern of them, applied with an inner BIND. A negative
+gives silence) or a pattern of them, applied with an inner PFLATMAP. A negative
 FACTOR signals BAD-SPAN, a float TIME-NOT-RATIONAL. By a number, a phrase's
 length is multiplied by FACTOR; by a pattern, the result is endless.
 
@@ -2870,7 +2896,7 @@ Examples:
 
 ```lisp
 (mapcar #'event-value
-        (query (some-cycles-by 1/4 (lambda (p) (!+! p 100)) (pure 1)) 0 32))
+        (query (some-cycles-by 1/4 (lambda (p) (!+! p 100)) (per-cycle 1)) 0 32))
 => (101 101 101 1 1 1 1 1)
 ```
 
@@ -3107,7 +3133,7 @@ signals it too.
 Examples:
 
 ```lisp
-(let ((p (then (phrase (pure :a) 4) (phrase (pure :b) 2))))
+(let ((p (then (phrase (per-cycle :a) 4) (phrase (per-cycle :b) 2))))
   (list (phrase-length p)
         (mapcar #'event-value (query p 0 8))
         (mapcar #'event-part-start (query p 0 8))))
@@ -3327,7 +3353,7 @@ Examples:
 
 `(x)`
 
-Return X when it is a pattern, else (pure X). A function signals
+Return X when it is a pattern, else (per-cycle X). A function signals
 FIELDS-ERROR. A non-empty list becomes a tuple, so it plays as a chord; nil
 stays nil, the empty fields map; a vector stays one array value. A list with
 a pattern among its elements is instead the STACK of its elements made
@@ -3340,7 +3366,7 @@ Examples:
 ```lisp
 (mapcar #'event-value (query (to-pattern 5) 0 8))
 => (5 5)
-(let ((p (pure 1))) (eq p (to-pattern p)))
+(let ((p (per-cycle 1))) (eq p (to-pattern p)))
 => T
 (event-value (first (query (to-pattern '(60 64 67)) 0 4)))
 => #<TUPLE 60 64 67>
@@ -3680,7 +3706,7 @@ Examples:
 ```lisp
 (let ((tl (make-timeline)))
   (timeline-set tl :meter (bar 2) (meter '(7 8)))
-  (mapcar #'event-whole-end (query (with-timeline tl (pure :x)) 0 15/2)))
+  (mapcar #'event-whole-end (query (with-timeline tl (per-cycle :x)) 0 15/2)))
 => (4 15/2)
 ```
 
@@ -3701,6 +3727,37 @@ Examples:
 (mapcar #'event-value
         (query (within 1/2 1 (lambda (p) (!+! p 10)) (seq 1 2 3 4)) 0 4))
 => (1 2 13 14)
+```
+
+### zoom
+
+`(s e p &key over)`
+
+Return P with the window [S, E) of each cycle stretched to fill the cycle
+(Tidal's zoom). S and E are rationals or patterns of them (applied with an
+inner PFLATMAP) with S < E; S >= E signals BAD-SPAN and a float signals
+TIME-NOT-RATIONAL.
+
+On an endless pattern without OVER, [S, E) may reach into neighbouring cycles,
+measured cycle-aware at their own lengths across meter changes. With OVER, a
+positive rational number of beats, each OVER-beat span from 0 beats zooms its
+[S, E) window in OVER-beat units instead. On a phrase of length L without OVER,
+read positions wrap within [0, L) and length stays L; with OVER (a divisor of
+L), each OVER-beat span zooms in place with reads wrapping within that span,
+keeping length L. When S or E is a pattern, the result is endless.
+
+Examples:
+
+```lisp
+(mapcar #'event-value (query (zoom 1/4 3/4 (seq 1 2 3 4)) 0 4))
+=> (2 3)
+(mapcar #'event-value (query (zoom (cat 0 1/2) (cat 1/2 1) (seq 1 2 3 4)) 0 8))
+=> (1 2 3 4)
+(let ((p (zoom 0 2 (phrase (seq 1 2) 4))))
+  (list (phrase-length p) (mapcar #'event-value (query p 0 4))))
+=> (4 (1 2 1 2))
+(handler-case (zoom 1/2 1/2 (seq 1 2)) (bad-span () :signalled))
+=> :SIGNALLED
 ```
 
 ## Macros
@@ -3781,7 +3838,7 @@ The original condition wrapped by a pattern-function-error.
 Examples:
 
 ```lisp
-(handler-case (query (pmap (lambda (x) (/ x 0)) (pure 1)) 0 1)
+(handler-case (query (pmap (lambda (x) (/ x 0)) (per-cycle 1)) 0 1)
   (pattern-function-error (c) (type-of (pattern-error-cause c))))
 => DIVISION-BY-ZERO
 ```
@@ -3824,7 +3881,7 @@ The end of the query span of a pattern-error, or nil.
 Examples:
 
 ```lisp
-(handler-case (query (pure 1) 2 1) (pattern-error (c) (pattern-error-end c)))
+(handler-case (query (per-cycle 1) 2 1) (pattern-error (c) (pattern-error-end c)))
 => 1
 ```
 
@@ -3837,7 +3894,7 @@ The pattern a pattern-error was signalled for, or nil.
 Examples:
 
 ```lisp
-(handler-case (query (pmap (lambda (x) (/ x 0)) (pure 1)) 0 1)
+(handler-case (query (pmap (lambda (x) (/ x 0)) (per-cycle 1)) 0 1)
   (pattern-error (c) (pattern-p (pattern-error-pattern c))))
 => T
 (handler-case (check-time 0.5) (pattern-error (c) (pattern-error-pattern c)))
@@ -3853,7 +3910,7 @@ The start of the query span of a pattern-error, or nil.
 Examples:
 
 ```lisp
-(handler-case (query (pure 1) 2 1) (pattern-error (c) (pattern-error-start c)))
+(handler-case (query (per-cycle 1) 2 1) (pattern-error (c) (pattern-error-start c)))
 => 2
 (handler-case (check-time 0.5) (pattern-error (c) (pattern-error-start c)))
 => NIL
@@ -4029,9 +4086,9 @@ PATTERN-ERROR-START and PATTERN-ERROR-END hold the span when there is one.
 Examples:
 
 ```lisp
-(handler-case (query (pure 1) 2 1) (bad-span (c) (pattern-error-start c)))
+(handler-case (query (per-cycle 1) 2 1) (bad-span (c) (pattern-error-start c)))
 => 2
-(handler-case (fast -1 (pure 1)) (bad-span (c) (offending-value c)))
+(handler-case (fast -1 (per-cycle 1)) (bad-span (c) (offending-value c)))
 => -1
 ```
 
@@ -4045,7 +4102,7 @@ Examples:
 ```lisp
 (handler-case (fields :a) (fields-error (c) (offending-value c)))
 => (:A)
-(handler-case (pure #'car) (fields-error () :signalled))
+(handler-case (per-cycle #'car) (fields-error () :signalled))
 => :SIGNALLED
 ```
 
@@ -4075,7 +4132,7 @@ Examples:
 (handler-case (error 'pattern-error :detail "boom")
   (pattern-error (c) (princ-to-string c)))
 => "boom"
-(handler-case (query (pure 1) 2 1) (pattern-error () :signalled))
+(handler-case (query (per-cycle 1) 2 1) (pattern-error () :signalled))
 => :SIGNALLED
 ```
 
@@ -4088,7 +4145,7 @@ the pattern, span and context are those of the query.
 Examples:
 
 ```lisp
-(handler-case (query (pmap (lambda (x) (/ x 0)) (pure 1)) 0 1)
+(handler-case (query (pmap (lambda (x) (/ x 0)) (per-cycle 1)) 0 1)
   (pattern-function-error (c) (type-of (pattern-error-cause c))))
 => DIVISION-BY-ZERO
 ```

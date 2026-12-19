@@ -8,5 +8,5 @@
 - [~] **Track: P2b-fixes**
   *Link: [./tracks/p2b_fixes_20261219/index.md](./tracks/p2b_fixes_20261219/index.md)*
 
-- [~] **Track: P2-names**
+- [x] **Track: P2-names**
   *Link: [./tracks/p2_names_20261219/index.md](./tracks/p2_names_20261219/index.md)*

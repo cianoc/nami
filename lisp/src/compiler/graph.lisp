@@ -47,6 +47,9 @@
 ;;;;                                    :fb-var node of EXPR's width, or of width W when EXPR
 ;;;;                                    is one channel) for the next sample. Every node
 ;;;;                                    reading VAR comes between VAR and this node
+;;;;   (id :delay kind in time max)     a delay line on each channel (delays.lisp): IN
+;;;;                                    delayed by TIME seconds, at most MAX; KIND (:n, :l or
+;;;;                                    :c) and MAX are literals
 ;;;;
 ;;;; A ugen call (defugen.lisp) is not a node: the ugen's IR template is
 ;;;; inlined, each state variable a fresh :fb-var. Templates have one more op,
@@ -172,7 +175,9 @@ Examples:
                 compile-integer-form)  ; types.lisp
          (ftype function state-array-p state-array-value) ; defugen.lisp
          (notinline state-array-p)
-         (ftype function compile-loop)) ; loops.lisp
+         (ftype function compile-loop) ; loops.lisp
+         (ftype function delay-kind-of compile-delay-call compile-delay-line
+                resolve-delay-maxima)) ; delays.lisp
 
 (defun narrow-value-p (graph value)
   "True when VALUE (a node id or a nested list of them) depends on an
@@ -645,8 +650,12 @@ of a LET body there)."
                       :form form :literals (literal-integers graph args))))
          ((integer-operator-p name)
           (compile-integer-form graph form name args))
+         ((and (find-ugen op) (delay-kind-of name))
+          (compile-delay-call graph form (find-ugen op)))
          ((find-ugen op)
           (compile-ugen-call graph form (find-ugen op)))
+         ((string= name "%DELAY-LINE")
+          (compile-delay-line graph form))
          ((and *internal-ops* (string= name "%INPUT"))
           (unless (and (= (length args) 1) (typep (first args) '(integer 0 1023)))
             (compile-error form "%INPUT takes one literal channel number, 0 to 1023."))
@@ -950,6 +959,8 @@ parameters a range, and INTERNAL allows the internal op (%INPUT k)."
         (compile-error body "The body needs at least one (OUT bus signal) form."))
       (dolist (form body)
         (incf num-outputs (compile-out graph form)))
+      ;; Delay lines take their maxima from the whole synthdef's ranges.
+      (resolve-delay-maxima graph)
       (when *single-floats*
         (warn 'single-float-literal :name name :values (reverse *single-floats*)))
       (values (coerce (graph-nodes graph) 'list) params num-outputs

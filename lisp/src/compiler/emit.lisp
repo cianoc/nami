@@ -12,7 +12,9 @@
 ;;;;            UPDATE run for every parameter, and the state of z1, fb and
 ;;;;            ugen state variables (0 unless the loop IR gives an initial
 ;;;;            value).
-;;;;   PREPARE  copies the image into the instance (RESET does the same).
+;;;;   PREPARE  copies the image into the instance (RESET does the same), and
+;;;;            clears the delay lines, which follow the State in the
+;;;;            instance (state_size adds them; see delays.lisp).
 ;;;;   START    writes the start arguments into s.p and runs UPDATE for each
 ;;;;            parameter whose value now differs, in bits, from its default.
 ;;;;
@@ -233,6 +235,8 @@ index i, with operands (FUNCALL REF operand-id channel)."
             ((eq op :fb) (list (format nil "~A := ~A" base (funcall ref (second operands) k))
                                (format nil "~A_prev = ~A" (channel-base lir (first operands) k) base)))
             ((loop-value-op-p op) (list (format nil "~A := ~A" base (loop-value-expression lir id k))))
+            ((eq op :delay) (delay-node-lines base (first operands) (funcall ref (second operands) k)
+                                              (funcall ref (third operands) k) (fourth operands)))
             (t (list (format nil "~A := ~A" base
                              (typed-expression lir id (mapcar (lambda (o) (funcall ref o k))
                                                               (node-operand-ids op operands))))))))))
@@ -249,6 +253,58 @@ channel)."
                         (typed-expression lir id (mapcar (lambda (o) (funcall ref o k))
                                                          (node-operand-ids op operands))
                                           :lanes 4)))))))
+
+;;; Delay lines (delays.lisp). Each channel's line is in the state after the
+;;; State struct, at sh.<base>_off samples, sh.<base>_len long (LOAD sets
+;;; both from the sample rate, as state_size does with $delay_len); its write
+;;; position is the state field <base>_pos. SEGMENT reads <base>_buf, _len
+;;; and _dmax (the line's longest delay, length - 1 - extra) before its
+;;; loops.
+
+(defun delay-node-lines (base kind in time max)
+  "The per-sample lines of the delay line BASE (a channel of a :delay node)
+of KIND, on the input expression IN and the time expression TIME, MAX
+seconds at most, in the order the reference computes them (delays.lisp)."
+  (let ((lines (list (format nil "~A_p := int(~A_pos)" base base)
+                     (format nil "~A_buf[~A_p] = ~A" base base in)
+                     (format nil "~A_t := ~A" base time)
+                     ;; NaN and negative times give 0.
+                     (format nil "~A_t = ~A_t if ~A_t > 0 else 0" base base base)
+                     (format nil "~A_t = ~A_t if ~A_t < ~A else ~A" base base base (odin-f64 max) (odin-f64 max))
+                     (format nil "~A_d := ~A_t * sr" base base)
+                     (format nil "~A_d = ~A_d if ~A_d < ~A_dmax else ~A_dmax" base base base base base)
+                     (format nil "~A_n := int(~A_d)" base base)
+                     (format nil "~A_r := ~A_p - ~A_n + (~A_len if ~A_p < ~A_n else 0)" base base base base base base))))
+    (flet ((back (name from j)
+             ;; The index J samples before index FROM.
+             (format nil "~A_~A := ~A_~A - ~D + (~A_len if ~A_~A < ~D else 0)"
+                     base name base from j base base from j)))
+      (append
+       lines
+       (ecase kind
+         (:n (list (format nil "~A := ~A_buf[~A_r]" base base base)))
+         (:l (list (format nil "~A_f := ~A_d - f64(~A_n)" base base base)
+                   (back "r1" "r" 1)
+                   (format nil "~A_a := ~A_buf[~A_r]" base base base)
+                   (format nil "~A := ~A_a + ~A_f * (~A_buf[~A_r1] - ~A_a)" base base base base base base)))
+         (:c (list (format nil "~A_f := ~A_d - f64(~A_n)" base base base)
+                   (format nil "~A_m := ~A_n - 1 if ~A_n > 0 else 0" base base base)
+                   (format nil "~A_r0 := ~A_p - ~A_m + (~A_len if ~A_p < ~A_m else 0)"
+                           base base base base base base)
+                   (back "r2" "r" 1)
+                   (back "r3" "r" 2)
+                   (format nil "~A_y0 := ~A_buf[~A_r0]" base base base)
+                   (format nil "~A_y1 := ~A_buf[~A_r]" base base base)
+                   (format nil "~A_y2 := ~A_buf[~A_r2]" base base base)
+                   (format nil "~A_y3 := ~A_buf[~A_r3]" base base base)
+                   (format nil "~A_c1 := 0.5 * (~A_y2 - ~A_y0)" base base base)
+                   (format nil "~A_c2 := ((~A_y0 - 2.5 * ~A_y1) + 2 * ~A_y2) - 0.5 * ~A_y3"
+                           base base base base base)
+                   (format nil "~A_c3 := 0.5 * (~A_y3 - ~A_y0) + 1.5 * (~A_y1 - ~A_y2)"
+                           base base base base base)
+                   (format nil "~A := ((~A_c3 * ~A_f + ~A_c2) * ~A_f + ~A_c1) * ~A_f + ~A_y1"
+                           base base base base base base base base))))
+       (list (format nil "~A_pos = i64(~A_p + 1 if ~A_p + 1 < ~A_len else 0)" base base base base))))))
 
 ;;; Runtime loops (loops.lisp; loop-ir.lisp). The node R that runs a loop
 ;;; is emitted, where its phase computes it (UPDATE or SEGMENT), as:
@@ -492,9 +548,10 @@ code. One group of 2 lanes for N = 2, of 4 for N = 3 or 4; above, groups of
 
 (defun simd-region-p (region)
   "True when REGION is emitted with SIMD across channels (never a region
-that runs a runtime loop: its loops are SIMD across iterations instead)."
+that runs a runtime loop: its loops are SIMD across iterations instead; nor
+one with a delay line, whose lines are scalar code)."
   (and *simd* (eq (region-kind region) :per-sample) (>= (getf region :width) 2)
-       (not (getf region :loop))))
+       (not (getf region :loop)) (not (getf region :delay))))
 
 (defun simd-node-p (lir region id)
   "True when node ID of the SIMD region REGION is computed in vectors: it
@@ -790,7 +847,9 @@ library."
                                  (t (channel-base lir id k)))))))
          (initial-values (loop-ir-state-initial-values lir))
          (shared-fields (loop-ir-shared-fields lir))
-         (state-fields (loop-ir-state-fields lir)))
+         (state-fields (loop-ir-state-fields lir))
+         ;; Delay lines (delays.lisp), ((base kind max) ...).
+         (delay-lines (loop-ir-delay-lines lir)))
     (labels ((out (control &rest args)
                (apply #'format stream (substitute-prefix control prefix) args))
              (reads-of (steps)
@@ -830,6 +889,11 @@ library."
       (out "// Synthdef ~A, block size ~D, hash ~A.~%" (odin-string-literal name) block-size hash)
       (out "$BLOCK_SIZE :: ~D~%$NUM_PARAMS :: ~D~%$NUM_IN :: ~D~%$NUM_OUT :: ~D~%~%"
            block-size num-params num-inputs num-outputs)
+      (when delay-lines
+        (out "$DELAY_MAX_SAMPLES :: ~D // the most samples a delay line holds (2^22, 32 MB)~%"
+             +max-delay-line-samples+)
+        (out "$DELAY_K :: ~D.0 // the oversampling factor of a delay line's length~%~%"
+             +delay-oversampling+))
 
       ;; Constants
       (dolist (c consts)
@@ -872,6 +936,10 @@ library."
       ;; harness (ah_state_equals_image) finds it at the start of shared.
       (out "}~%~%$Shared :: struct {~%	image: $State, // the initial state; first, at offset 0~%	sample_rate: f64,~%")
       (dolist (f shared-fields) (out "	~A: ~A,~%" f (element-odin-type (loop-ir-field-element lir f))))
+      (when delay-lines
+        ;; Each line's offset and length in samples, after the State.
+        (out "	delay_total: int, // the delay lines' samples, after the State~%")
+        (loop for (base) in delay-lines do (out "	~A_off: int,~%	~A_len: int,~%" base base)))
       (out "}~%~%")
 
       ;; Descriptor
@@ -898,7 +966,26 @@ library."
       (out "	reset         = $reset,~%")
       (out "}~%~%")
       ;; Lifecycle
-      (out "$state_size :: proc \"c\" (sample_rate: f64) -> int {return size_of($State)}~%")
+      (cond
+        (delay-lines
+         ;; The delay lines follow the State: 8 bytes a sample.
+         (out "// A delay line's length in samples at sample rate sr: ceil(max_seconds * sr * k) + 1 + extra,~%")
+         (out "// at most $DELAY_MAX_SAMPLES (see lisp/src/compiler/delays.lisp).~%")
+         (out "$delay_len :: proc \"contextless\" (max_seconds, sr: f64, extra: int) -> int {~%")
+         (out "	x := max_seconds * sr * $DELAY_K~%")
+         (out "	if !(x < f64($DELAY_MAX_SAMPLES)) {return $DELAY_MAX_SAMPLES}~%")
+         (out "	n := int(x) if x > 0 else 0~%")
+         (out "	if f64(n) < x {n += 1}~%")
+         (out "	return min(n + 1 + extra, $DELAY_MAX_SAMPLES)~%")
+         (out "}~%~%")
+         (out "$delay_total :: proc \"contextless\" (sr: f64) -> int {~%")
+         (out "	return ~{~A~^ + ~}~%"
+              (loop for (nil kind max) in delay-lines
+                    collect (format nil "~Adelay_len(~A, sr, ~D)" prefix (odin-f64 max) (delay-extra kind))))
+         (out "}~%~%")
+         (out "$state_size :: proc \"c\" (sample_rate: f64) -> int {return size_of($State) + 8 * $delay_total(sample_rate)}~%"))
+        (t
+         (out "$state_size :: proc \"c\" (sample_rate: f64) -> int {return size_of($State)}~%")))
       (out "$shared_size :: proc \"c\" (sample_rate: f64) -> int {return size_of($Shared)}~%~%")
 
       ;; LOAD: init values, once, into Shared; then the initial state image.
@@ -907,6 +994,13 @@ library."
       (out "	sh := (^$Shared)(shared)~%")
       (out "	sr := env.sample_rate~%")
       (out "	sh.sample_rate = sr~%")
+      (when delay-lines
+        (out "	delay_off := 0~%")
+        (loop for (base kind max) in delay-lines
+              do (out "	sh.~A_off = delay_off~%" base)
+                 (out "	sh.~A_len = $delay_len(~A, sr, ~D)~%" base (odin-f64 max) (delay-extra kind))
+                 (out "	delay_off += sh.~A_len~%" base))
+        (out "	sh.delay_total = delay_off~%"))
       (emit-constant-locals (sort (remove-duplicates (append (reads-of (loop-ir-load lir))
                                                              (mapcar #'second initial-values)))
                                   #'<)
@@ -931,8 +1025,18 @@ library."
       (out "	$update(&sh.image, sh, -1)~%")
       (out "}~%~%")
 
-      (out "$prepare :: proc \"c\" (state: rawptr, shared: rawptr) {~%	(^$State)(state)^ = (^$Shared)(shared).image~%}~%~%")
-      (out "$reset :: proc \"c\" (state: rawptr, shared: rawptr) {~%	(^$State)(state)^ = (^$Shared)(shared).image~%}~%~%")
+      (if delay-lines
+          ;; The image, then the delay lines cleared.
+          (dolist (proc '("prepare" "reset"))
+            (out "$~A :: proc \"c\" (state: rawptr, shared: rawptr) {~%" proc)
+            (out "	sh := (^$Shared)(shared)~%")
+            (out "	(^$State)(state)^ = sh.image~%")
+            (out "	lines := ([^]f64)(rawptr(uintptr(state) + uintptr(size_of($State))))~%")
+            (out "	for j in 0 ..< sh.delay_total {lines[j] = 0}~%")
+            (out "}~%~%"))
+          (progn
+            (out "$prepare :: proc \"c\" (state: rawptr, shared: rawptr) {~%	(^$State)(state)^ = (^$Shared)(shared).image~%}~%~%")
+            (out "$reset :: proc \"c\" (state: rawptr, shared: rawptr) {~%	(^$State)(state)^ = (^$Shared)(shared).image~%}~%~%")))
       ;; START: the state is the image (PREPARE or RESET ran first).
       (out "$start :: proc \"c\" (state: rawptr, shared: rawptr, args: ^abi.Start_Args) {~%")
       (cond
@@ -1018,6 +1122,12 @@ library."
                         (out "	n~D := ~A~%" i (param-state-ref node))
                         (dolist (f (node-channel-bases lir i)) (out "	~A := s.~A~%" f f))))
             (:sample))))
+      ;; Each delay line: its samples, length and longest delay.
+      (loop for (base kind) in delay-lines
+            do (out "	~A_buf := ([^]f64)(rawptr(uintptr(s) + uintptr(size_of($State) + 8 * sh.~A_off)))~%"
+                    base base)
+               (out "	~A_len := sh.~A_len~%" base base)
+               (out "	~A_dmax := f64(~A_len - ~D)~%" base base (1+ (delay-extra kind))))
       (let* ((regions (loop-ir-regions lir))
              ;; Each output channel as (channel node-id node-channel), the
              ;; node the one a phase computes (through :pack and :chan).

@@ -64,8 +64,9 @@
 ;;;; error, as is an array given to an input not declared so.
 ;;;;
 ;;;; A ugen's fingerprint, for the hash of the synthdefs that use it, is its
-;;;; name, :version, inputs and body forms; the ugens it calls are recorded in
-;;;; each such synthdef with their own fingerprints. Redefining a ugen with a
+;;;; name, :version, inputs and body forms, and its :output-range when it
+;;;; declares one (delay lines are sized from ranges); the ugens it calls are
+;;;; recorded in each such synthdef with their own fingerprints. Redefining a ugen with a
 ;;;; new fingerprint recompiles its dependents (propagate.lisp).
 ;;;;
 ;;;; Identical calls (the same ugen on the same values) are inlined once.
@@ -151,7 +152,7 @@ once."
                                ((:const :sample-rate) t)
                                ((:arg :param :param-elt :param-len :input :fb-var :z1 :fb
                                  :loop :loop-reduce :loop-collect :loop-do :loop-elt :loop-len
-                                 :loop-carry :loop-next :loop-final :param-at)
+                                 :loop-carry :loop-next :loop-final :param-at :delay)
                                 nil)
                                (:chan (walk (third node)))
                                (t (every #'walk (node-operand-ids (second node) (cddr node)))))))))))
@@ -409,12 +410,13 @@ that input wider."
 
 ;;; Calls
 
-(defun replay-template (template graph args width ugen)
+(defun replay-template (template graph args width ugen &optional delay-max)
   "Adds TEMPLATE's nodes, UGEN's, to GRAPH, input i being the flat value (nth
 i ARGS), each state variable a fresh node. WIDTH NIL: as they are; else
 every node that depends on an expanding input is WIDTH wide (TEMPLATE must
-be widenable, and each expanding argument 1 or WIDTH wide). Returns the
-value. Records for range analysis (ranges.lisp) that the state variables
+be widenable, and each expanding argument 1 or WIDTH wide). DELAY-MAX, a
+delay ugen's :MAX, is the maximum of a :delay node that has none
+(delays.lisp). Returns the value. Records for range analysis (ranges.lisp) that the state variables
 are UGEN's, and the declared output ranges of UGEN and of the ugens TEMPLATE
 calls."
   (let ((map (make-array (length (template-nodes template))))
@@ -457,6 +459,10 @@ calls."
                   ;; Literal operands (types.lisp) are kept.
                   (:convert (add-node graph op (list (first operands) (m (second operands)))))
                   (:wrap-bits (add-node graph op (list (m (first operands)) (second operands))))
+                  ;; A delay line (delays.lisp): a new one, its literals kept.
+                  (:delay (destructuring-bind (kind in time max) operands
+                            (add-node graph op (list kind (m in) (m time) (or max delay-max))
+                                      :intern nil)))
                   (t (add-node graph op (mapcar #'m operands)))))))
       (loop for (id lo hi call-args) in (template-declared template)
             do (setf (gethash (m id) (graph-declared graph)) (list lo hi (mapcar #'m call-args))))
@@ -466,9 +472,10 @@ calls."
           (setf (gethash value (graph-declared graph)) (list (first range) (second range) args)))
         value))))
 
-(defun inline-ugen (graph ugen form flat)
+(defun inline-ugen (graph ugen form flat &optional delay-max)
   "The value of a flat call of UGEN (FORM) on the flat values FLAT, one per
-input: the template inlined (see the file comment)."
+input: the template inlined (see the file comment); DELAY-MAX as for
+REPLAY-TEMPLATE."
   (let* ((input-expands (mapcar #'input-expands-p (ugen-inputs ugen)))
          ;; FLAT has the inputs' values, then the array inputs' lengths,
          ;; which do not expand.
@@ -494,12 +501,12 @@ input: the template inlined (see the file comment)."
     (dolist (name (cons (symbol-name (ugen-name ugen)) (template-ugens template)))
       (pushnew name *ugens-used* :test #'string=))
     (cond ((= width 1)
-           (replay-template template graph flat nil ugen))
+           (replay-template template graph flat nil ugen delay-max))
           ((template-widenable template)
            (let ((value (replay-template template graph
                                          (loop for a in flat for e in expands
                                                collect (if e (repack graph a width) a))
-                                         width ugen)))
+                                         width ugen delay-max)))
              ;; An output that depends on no expanding input is the same
              ;; on every channel.
              (if (= (graph-width graph value) 1)
@@ -515,7 +522,7 @@ input: the template inlined (see the file comment)."
                                             collect (if e
                                                         (value-channel graph a (mod k (graph-width graph a)))
                                                         a))
-                                      nil ugen)))))))
+                                      nil ugen delay-max)))))))
 
 (defun ugen-call-arguments (graph form ugen)
   "The values of FORM's arguments, a call of UGEN, one per input in
@@ -581,9 +588,10 @@ f64, padded with zeros to the input's :max."
                                     collect (const-node graph 0d0)))
                 :form form)))
 
-(defun compile-ugen-call (graph form ugen)
+(defun compile-ugen-call (graph form ugen &key delay-max)
   "The value of FORM, a call of UGEN (see the file comment). Inputs
-declared :EXPAND NIL get their whole value, which must be flat."
+declared :EXPAND NIL get their whole value, which must be flat. DELAY-MAX:
+the :MAX of a delay ugen's call (COMPILE-DELAY-CALL)."
   (let ((name (symbol-name (ugen-name ugen))))
     (when (member name *inlining* :test #'string=)
       (compile-error form "~A calls itself (in ~S); a ugen cannot be recursive." name form))
@@ -610,10 +618,12 @@ declared :EXPAND NIL get their whole value, which must be flat."
       (expand-call graph values expands
                    (lambda (flat)
                      ;; Identical calls are inlined once.
-                     (let ((key (list* :call name flat)))
+                     (let ((key (if delay-max
+                                    (list* :call name :max delay-max flat)
+                                    (list* :call name flat))))
                        (or (gethash key (graph-table graph))
                            (setf (gethash key (graph-table graph))
-                                 (inline-ugen graph ugen form flat)))))))))
+                                 (inline-ugen graph ugen form flat delay-max)))))))))
 
 ;;; Definition
 
@@ -793,8 +803,8 @@ form is evaluated (an error then is a SYNTH-COMPILE-ERROR naming the ugen)
 into an IR template, inlined at each call with fresh state; a multichannel
 call is one instance per channel.
 
-Redefining a ugen with a new fingerprint (name, :VERSION, inputs or body)
-under the profile setting :PROPAGATE :AUTO (the :LIVE profile) compiles
+Redefining a ugen with a new fingerprint (name, :VERSION, inputs, body or
+:OUTPUT-RANGE) under the profile setting :PROPAGATE :AUTO (the :LIVE profile) compiles
 again every ugen and synthdef that uses it, directly or through other ugens,
 and builds the synthdefs; only if all of them succeed does it replace them
 all, with the ugen, and load them again on each server where any is loaded.
@@ -820,7 +830,8 @@ OUTPUT-RANGE, (lo hi), declares that every output sample lies in [lo, hi]
 when every input is finite. Range analysis (SYNTHDEF-VALUE-RANGE,
 IR-RANGES) takes it as given for each call, instead of the range of the
 inlined body, which is unbounded when it reads a state variable; a call
-with an unbounded input is unbounded. It changes no emitted code. The
+with an unbounded input is unbounded. It changes emitted code only where a
+range sizes something, such as a delay line fed from the output. The
 built-in oscillators saw, sin-osc and pulse declare (-1 1). It is a promise
 about the output value, which is attached to the node holding it; identical
 nodes are shared, so a ugen that returns its input unchanged gives that

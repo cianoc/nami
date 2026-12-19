@@ -722,9 +722,13 @@ Integer arithmetic wraps on overflow. Division, `mod` or `rem` by a literal zero
 
 **Spec note:** integer SIMD currently uses the same lane count as f64, not twice the lanes for 32-bit types as claimed above. Division, remainder, conversions, shifts, comparisons and min/max run lane by lane through scalar helpers, so they are exact but not vectorised. Native integer vectors, with twice the lanes for 32-bit types, are expected in plan 3b2.
 
-**Delay lines** are sized automatically from range analysis (seconds × sample rate × oversampling factor, allocated at init). An unbounded delay time requires `:max`.
+**Delay lines** are sized automatically from range analysis (seconds × sample rate × oversampling factor, allocated at init). An unbounded delay time requires `:max`. A delay line holds at most 2^22 samples (32 MB). The compiler checks the maximum at 192 kHz and the oversampling factor, and refuses a `:max` that would exceed it; at higher rates the line is capped and the delay time clamped to fit.
 
 A delay time is unbounded when the compiler cannot know its range: read from a bus or a buffer (another synth or a file decides), a parameter declared without a range, a demand stream with no bounds, or arithmetic that can grow without limit (a division, an accumulator). The compile error names the source of the delay time and suggests either `:max` or a ranged parameter type. At runtime a delay time beyond its maximum is clamped and reported once.
+
+**Spec note:** a delay time beyond its maximum is clamped now, but not reported: reporting it ("reported once") waits for plan 3e's synth logging, the first channel from a synth to the client.
+
+**Spec note:** delay-line sizes use oversampling factor k = 1 until plan 4 brings oversampling.
 
 **Voice pools.** `(voices :max 64 :trigger trig ...)` runs a fixed-size pool of lightweight voices inside one synth: grains and internal polyphony without spawning synths. Voices can write to and read from a pool-wide shared signal (the sum of all voices' contributions from the previous sample), which gives sympathetic resonance, coupled oscillators and shared soundboards without a block of latency.
 

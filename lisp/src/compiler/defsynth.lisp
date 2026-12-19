@@ -90,7 +90,13 @@ consecutive channels from BUS. Signals are numbers, parameter names,
 ugen calls such as (SAW freq), (SIN-OSC freq), (PULSE freq width), (LPF in
 freq q), (HPF in freq q), (BPF in freq q) and (ONEPOLE in freq) (see
 ugen-library.lisp; inputs by position, then by keyword, as (LPF x :q 2), a
-missing one taking its default) or of ugens defined with DEFUGEN, (+ a b ...), (- a b ...), (- a) (a sign flip), (* a b ...), (/ a b) and (/ a)
+missing one taking its default) or of ugens defined with DEFUGEN; the
+delay lines (DELAY-N in time &key max), (DELAY-L ...) and (DELAY-C ...),
+none, linear and cubic (4-point Hermite) interpolation, TIME in seconds,
+each line sized when the synth is created from :MAX (a literal number of
+seconds) or else TIME's range: an unbounded TIME without :MAX is a compile
+error, as is a line above 2^22 samples (32 MB) at 192 kHz; at run time TIME
+is clamped to [0, max] (NaN gives 0); (+ a b ...), (- a b ...), (- a) (a sign flip), (* a b ...), (/ a b) and (/ a)
 (the reciprocal); (min a b), (max a b), (abs x), (floor x), (sqrt x), (sin x), (cos x),
 (tan x), (exp x), (log x); the comparisons (< a b), (<= a b), (> a b), (>= a b), (= a b)
 and (/= a b), giving 1 or 0; (if c a b), a where c is not 0 (NaN included) and b
@@ -179,7 +185,14 @@ Examples:
 (defsynth doc-chord ((freqs :type (array :max 4) :default #(220 330)))
   (out 0 (list (aref freqs 1) (length freqs))))
 (synthdef-num-outputs 'doc-chord)
-=> 2"
+=> 2
+(defsynth doc-echo ((time :type seconds :range (0 2)))
+  (out 0 (+ (saw 220) (* 1/2 (delay-l (saw 220) time)))))
+=> DOC-ECHO
+(handler-case (defsynth doc-unsized ((time 1/2)) (out 0 (delay-n (saw 220) time)))
+  (synth-compile-error (c)
+    (and (search \"parameter time has no range\" (synth-compile-error-message c)) t)))
+=> T"
   `(define-synthdef ',name ',params ',body))
 
 (defun synthdef-ir (name)

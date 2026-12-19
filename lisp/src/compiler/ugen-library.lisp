@@ -238,3 +238,29 @@ included)."
   (if (<= amp (exp (* -90d0 (/ (log 10d0) 20d0))))
       -90d0
       (* (/ 20d0 (log 10d0)) (log amp))))
+
+;;; Delay lines (delays.lisp): (delay-n in time &key max), delay-l and
+;;; delay-c. TIME is in seconds, clamped at run time to [0, max] (NaN 0); the
+;;; line is sized from :MAX or TIME's range. TIME's declared range, (0 1),
+;;; is the test wrapper's (its line, and the reference's, holds 1 s); a
+;;; call's line is sized from its own argument. Their output's range is
+;;; IN's with 0 (ranges.lisp).
+
+(defmacro define-delay-ugen (name kind description)
+  `(defugen ,name ((in) (time :range (0d0 1d0) :default 0d0 :units "s"))
+     :reference (lambda (sr) (make-delay-reference ,kind 1d0 sr))
+     :description ,description
+     (%delay-line ,kind in time)))
+
+(define-delay-ugen delay-n :n
+  "IN delayed by TIME seconds, rounded down to whole samples (no interpolation); a time of 0
+passes IN through. (delay-n in time :max seconds) sizes the line; without :MAX, TIME's range does.")
+
+(define-delay-ugen delay-l :l
+  "IN delayed by TIME seconds, linearly interpolated between samples; a time of 0 passes IN
+through. (delay-l in time :max seconds) sizes the line; without :MAX, TIME's range does.")
+
+(define-delay-ugen delay-c :c
+  "IN delayed by TIME seconds, with SuperCollider's 4-point Hermite (cubic) interpolation; a
+time of 0 passes IN through. (delay-c in time :max seconds) sizes the line; without :MAX, TIME's
+range does.")

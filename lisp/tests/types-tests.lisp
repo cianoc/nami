@@ -721,7 +721,9 @@ returns their names."
   "(name ir-digest source-digest-simd source-digest-scalar): SHA-256 of the
 printed IR and ugen fingerprints of synthdef NAME, as the hash input prints
 them, and of its emitted source with *COMPILER-VERSION* \"0.17.0\", with and
-without SIMD."
+without SIMD. The fingerprints are taken as they were recorded: without the
+(:output-range (lo hi)) that plan 3b Task 8 appended to those of ugens
+declaring one (UGEN-FINGERPRINT); nothing else changed in them."
   (flet ((source (simd)
            (let ((nami:*compiler-version* "0.17.0")
                  (nami:*simd* simd))
@@ -732,7 +734,8 @@ without SIMD."
              (let ((*print-readably* nil))
                (prin1-to-string
                 (list :ir (nami:synthdef-ir name)
-                      :ugens (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name)))))))
+                      :ugens (mapcar (lambda (fingerprint) (subseq fingerprint 0 3))
+                                     (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name))))))))
           (source t)
           (source nil))))
 

@@ -14,7 +14,7 @@
 ;;;; functions SBCL's TAN, SIN, ... call for a double, so references can match
 ;;;; bit for bit.
 
-(defparameter *compiler-version* "0.23.0"
+(defparameter *compiler-version* "0.24.0"
   "The version of the defsynth compiler, a string; part of every synthdef
 hash, so a new compiler rebuilds every synthdef.
 
@@ -104,7 +104,9 @@ digits becomes _, and a leading digit gets a s_ prefix."
             "AREF" "LENGTH" "CHANNELS" "PARAM-ELT" "PARAM-LEN"
             ;; Loops (loops.lisp) and their IR ops.
             "LOOP" "LOOP-REDUCE" "LOOP-COLLECT" "LOOP-DO" "LOOP-ELT" "LOOP-LEN" "LOOP-CARRY"
-            "LOOP-NEXT" "LOOP-FINAL" "PARAM-AT" "ARRAY-AT")
+            "LOOP-NEXT" "LOOP-FINAL" "PARAM-AT" "ARRAY-AT"
+            ;; Delay lines (delays.lisp) and their IR op.
+            "%DELAY-LINE" "DELAY")
           (mapcar #'first *expression-operators*))
   "Names a ugen cannot take (see DEFUGEN).")
 
@@ -227,10 +229,13 @@ element ...), so fingerprints compare with EQUAL."
 
 (defun ugen-fingerprint (ugen)
   "What identifies UGEN's code, for the content hash: its name, :VERSION,
-inputs and body forms, canonical (CANONICAL-FORMS); the ugens it calls have
-their own fingerprints."
-  (list (symbol-name (ugen-name ugen)) (ugen-version ugen)
-        (canonical-forms (list :inputs (ugen-inputs ugen) :body (ugen-body ugen)))))
+inputs and body forms, canonical (CANONICAL-FORMS), then (:output-range (lo
+hi)) when it declares one, as range analysis sizes delay lines from it
+(delays.lisp); the ugens it calls have their own fingerprints."
+  (list* (symbol-name (ugen-name ugen)) (ugen-version ugen)
+         (canonical-forms (list :inputs (ugen-inputs ugen) :body (ugen-body ugen)))
+         (and (ugen-output-range ugen)
+              (list (list :output-range (ugen-output-range ugen))))))
 
 (defun libm-functions-in (ir)
   "The names of the libm functions the nodes of IR call, in order of first use."

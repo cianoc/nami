@@ -55,6 +55,12 @@
 ;;;; computed exactly and take their type's limits when they can wrap; a
 ;;;; float converted to an integer type saturates (NaN 0), so it is within
 ;;;; the limits, and unbounded with its operand's source when the operand is.
+;;;; A delay line (delays.lisp) gives its input's range with 0 (the line
+;;;; starts at 0): exactly for delay-n, which copies samples; delay-l's
+;;;; interpolation stays within its two samples, delay-c's 4-point Hermite
+;;;; overshoots by at most an eighth of the width (its negative weights sum
+;;;; to at most 1/8), and both are widened by M 2^-46, M the larger
+;;;; magnitude, for rounding. TIME is clamped, so it does not matter.
 
 (define-symbol-macro +inf+ sb-ext:double-float-positive-infinity)
 (define-symbol-macro -inf+ sb-ext:double-float-negative-infinity)
@@ -290,6 +296,17 @@ toward zero, saturated at the limits, NaN 0."
         ((>= x (element-max element)) (element-max element))
         ((<= x (element-min element)) (element-min element))
         (t (values (truncate x)))))
+
+(defun delay-interpolation-bounds (kind lo hi)
+  "(values lo hi): the bounds of a :delay node of KIND (:l or :c) whose
+samples lie in [LO, HI] (finite doubles): widened by the Hermite's
+overshoot for :c, and by M 2^-46 for rounding (see the file comment),
+exactly, rounded outward."
+  (let* ((l (to-rational lo))
+         (h (to-rational hi))
+         (over (if (eq kind :c) (/ (- h l) 8) 0))
+         (slack (* (max (abs l) (abs h)) (expt 2 -46))))
+    (values (rational-down (- l over slack)) (rational-up (+ h over slack)))))
 
 (defun first-unbounded-source (ranges)
   (let ((r (find-if-not #'range-bounded-p ranges)))
@@ -546,6 +563,13 @@ NOTES (or NIL)."
                  (:chan (r (first operands)))
                  (:z1 (hull id (list (r (first operands)) (point-range 0d0))))
                  (:fb (r (second operands)))
+                 (:delay
+                  (let ((h (hull id (list (r (second operands)) (point-range 0d0)))))
+                    (if (or (eq (first operands) :n) (not (range-bounded-p h)))
+                        h
+                        (multiple-value-bind (lo hi)
+                            (delay-interpolation-bounds (first operands) (range-lo h) (range-hi h))
+                          (make-range lo hi)))))
                  (:fb-var
                   (let ((owner (and owners (gethash id owners)))
                         (element (element id)))

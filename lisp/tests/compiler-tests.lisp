@@ -2053,6 +2053,26 @@ the number of `odin build` runs."
         (true (nami::cached-library (nami:synthdef-hash 'prop-b 64)))
         (is equal '("INNER" "OUTER") (mapcar #'symbol-name (nami:synthdef-dependencies 'prop-a)))))))
 
+(define-test propagate-output-range
+  ;; A ugen's :output-range is part of its fingerprint (range analysis sizes
+  ;; delay lines from it): a redefinition changing only that rebuilds the
+  ;; synthdefs that use it, with a new hash, though their IR is the same.
+  (with-propagation-scratch (:ugens (ranged-half) :synthdefs (prop-ranged))
+    (with-scratch-synthdef-cache (cache)
+      (eval '(nami:defugen ranged-half ((x)) :output-range (-1 1) (* 0.5d0 x)))
+      (nami::define-synthdef 'prop-ranged '() '((out 0 (ranged-half (%input 0)))) :internal t)
+      (let ((ir (nami:synthdef-ir 'prop-ranged))
+            (a (nami:synthdef-hash 'prop-ranged 64)))
+        (nami:build-synthdef 'prop-ranged :block-size 64)
+        (multiple-value-bind (names runs)
+            (built-names (lambda ()
+                           (eval '(nami:defugen ranged-half ((x)) :output-range (-2 2) (* 0.5d0 x)))))
+          (is equal '("PROP-RANGED") (mapcar #'symbol-name names))
+          (is = 1 runs))
+        (is equal ir (nami:synthdef-ir 'prop-ranged))
+        (isnt string= a (nami:synthdef-hash 'prop-ranged 64))
+        (true (nami::cached-library (nami:synthdef-hash 'prop-ranged 64)))))))
+
 (define-test propagate-all-or-nothing
   (with-propagation-scratch (:ugens (inner outer) :synthdefs (prop2-a prop2-b))
     (with-scratch-synthdef-cache (cache)

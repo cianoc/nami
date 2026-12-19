@@ -23,6 +23,7 @@
                (:file "compiler/graph")
                (:file "compiler/types")
                (:file "compiler/defugen")
+               (:file "compiler/delays")
                (:file "compiler/ugen-library")
                (:file "compiler/params")
                (:file "compiler/defsynth")
@@ -114,7 +115,8 @@ generated from ugen metadata (run with one scratch synthdef cache)."
                (:file "contract-tests")
                (:file "types-tests")
                (:file "params-tests")
-               (:file "loops-tests"))
+               (:file "loops-tests")
+               (:file "delay-tests"))
   ;; Batched-build fallbacks are handled as in nami-engine/tests.
   :perform (test-op (o c)
              (let ((failed (uiop:symbol-call :nami-engine/test-run :run-named-suites

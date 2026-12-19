@@ -1392,7 +1392,13 @@ consecutive channels from BUS. Signals are numbers, parameter names,
 ugen calls such as (SAW freq), (SIN-OSC freq), (PULSE freq width), (LPF in
 freq q), (HPF in freq q), (BPF in freq q) and (ONEPOLE in freq) (see
 ugen-library.lisp; inputs by position, then by keyword, as (LPF x :q 2), a
-missing one taking its default) or of ugens defined with DEFUGEN, (+ a b ...), (- a b ...), (- a) (a sign flip), (* a b ...), (/ a b) and (/ a)
+missing one taking its default) or of ugens defined with DEFUGEN; the
+delay lines (DELAY-N in time &key max), (DELAY-L ...) and (DELAY-C ...),
+none, linear and cubic (4-point Hermite) interpolation, TIME in seconds,
+each line sized when the synth is created from :MAX (a literal number of
+seconds) or else TIME's range: an unbounded TIME without :MAX is a compile
+error, as is a line above 2^22 samples (32 MB) at 192 kHz; at run time TIME
+is clamped to [0, max] (NaN gives 0); (+ a b ...), (- a b ...), (- a) (a sign flip), (* a b ...), (/ a b) and (/ a)
 (the reciprocal); (min a b), (max a b), (abs x), (floor x), (sqrt x), (sin x), (cos x),
 (tan x), (exp x), (log x); the comparisons (< a b), (<= a b), (> a b), (>= a b), (= a b)
 and (/= a b), giving 1 or 0; (if c a b), a where c is not 0 (NaN included) and b
@@ -1484,6 +1490,13 @@ Examples:
   (out 0 (list (aref freqs 1) (length freqs))))
 (synthdef-num-outputs 'doc-chord)
 => 2
+(defsynth doc-echo ((time :type seconds :range (0 2)))
+  (out 0 (+ (saw 220) (* 1/2 (delay-l (saw 220) time)))))
+=> DOC-ECHO
+(handler-case (defsynth doc-unsized ((time 1/2)) (out 0 (delay-n (saw 220) time)))
+  (synth-compile-error (c)
+    (and (search "parameter time has no range" (synth-compile-error-message c)) t)))
+=> T
 ```
 
 ### defugen
@@ -1533,8 +1546,8 @@ form is evaluated (an error then is a SYNTH-COMPILE-ERROR naming the ugen)
 into an IR template, inlined at each call with fresh state; a multichannel
 call is one instance per channel.
 
-Redefining a ugen with a new fingerprint (name, :VERSION, inputs or body)
-under the profile setting :PROPAGATE :AUTO (the :LIVE profile) compiles
+Redefining a ugen with a new fingerprint (name, :VERSION, inputs, body or
+:OUTPUT-RANGE) under the profile setting :PROPAGATE :AUTO (the :LIVE profile) compiles
 again every ugen and synthdef that uses it, directly or through other ugens,
 and builds the synthdefs; only if all of them succeed does it replace them
 all, with the ugen, and load them again on each server where any is loaded.
@@ -1560,7 +1573,8 @@ OUTPUT-RANGE, (lo hi), declares that every output sample lies in [lo, hi]
 when every input is finite. Range analysis (SYNTHDEF-VALUE-RANGE,
 IR-RANGES) takes it as given for each call, instead of the range of the
 inlined body, which is unbounded when it reads a state variable; a call
-with an unbounded input is unbounded. It changes no emitted code. The
+with an unbounded input is unbounded. It changes emitted code only where a
+range sizes something, such as a delay line fed from the output. The
 built-in oscillators saw, sin-osc and pulse declare (-1 1). It is a promise
 about the output value, which is attached to the node holding it; identical
 nodes are shared, so a ugen that returns its input unchanged gives that

@@ -45,9 +45,10 @@ its operands alone (no state)."
            (not (eq op :sample-rate)))))
 
 (defun feedback-op-p (op)
-  "True for the IR ops with one sample of state of their own: :z1, :fb-var
-(an fb form's variable or a ugen's state variable) and :fb (graph.lisp)."
-  (member op '(:z1 :fb-var :fb)))
+  "True for the IR ops with state of their own: :z1, :fb-var (an fb form's
+variable or a ugen's state variable) and :fb (graph.lisp), one sample each,
+and :delay, a delay line (delays.lisp)."
+  (member op '(:z1 :fb-var :fb :delay)))
 
 (defun param-op-p (op)
   "True for the ops that read a parameter from the state: :param, and an
@@ -357,10 +358,23 @@ the nodes IDS reads, through :pack and :chan."
 
 (defun node-state-fields (lir id)
   "The state fields of the :sample node ID, on every channel: the previous
-value (prev) of a :z1 or :fb-var node, else none. (An :fb node's state is
-its variable's.)"
-  (when (member (second (loop-ir-node lir id)) '(:z1 :fb-var))
-    (channel-fields lir id '("prev"))))
+value (prev) of a :z1 or :fb-var node, the write position (pos, an i64) of
+a :delay node's line, else none. (An :fb node's state is its variable's; a
+line's samples follow the state, LOOP-IR-DELAY-LINES.)"
+  (case (second (loop-ir-node lir id))
+    ((:z1 :fb-var) (channel-fields lir id '("prev")))
+    (:delay (channel-fields lir id '("pos")))))
+
+(defun loop-ir-delay-lines (lir)
+  "The delay lines of LIR (delays.lisp), one per channel of each :delay node
+SEGMENT computes, in IR order: ((base kind max) ...), BASE the channel's
+name (n<id> or n<id>c<k>), KIND :n, :l or :c and MAX the maximum in
+seconds."
+  (loop for id in (loop-ir-segment lir)
+        for node = (loop-ir-node lir id)
+        when (eq (second node) :delay)
+          append (mapcar (lambda (base) (list base (third node) (sixth node)))
+                         (node-channel-bases lir id))))
 
 (defun loop-ir-update-steps (lir)
   (loop for (nil steps) in (loop-ir-update lir) append steps))
@@ -459,7 +473,11 @@ a list that is never read), the others in IR order."
                    (dolist (f fields)
                      (setf (gethash f (loop-ir-field-elements lir)) (loop-ir-element lir id)))))
             (dolist (id (loop-ir-segment lir))
-              (note id (node-state-fields lir id)))
+              (if (eq (second (loop-ir-node lir id)) :delay)
+                  ;; A line's write position.
+                  (dolist (f (node-state-fields lir id))
+                    (setf (gethash f (loop-ir-field-elements lir)) :i64))
+                  (note id (node-state-fields lir id))))
             (loop for (nil id) in (loop-ir-update-steps lir)
                   unless (result-less-p lir id)
                     do (note id (node-channel-bases lir id)))
@@ -528,7 +546,8 @@ that start at a value: (field init k length), every element."
 (defun find-regions (lir)
   "The regions of the loop IR LIR, ordered by their first node: each a plist
 (:kind k :nodes (id ...) :width w), nodes in IR order, w the widest node's
-width, then :loop t when the region runs a runtime loop."
+width, then :loop t when the region runs a runtime loop, and :delay t when
+it has a delay line."
   (let* ((segment (loop-ir-segment lir))
          (parent (make-hash-table)))
     (labels ((root (id)
@@ -553,6 +572,7 @@ width, then :loop t when the region runs a runtime loop."
         (loop for (nil . ids) in (sort groups #'< :key #'first)
               for nodes = (reverse ids)
               for loops = (some (lambda (id) (loop-run-op-p (second (loop-ir-node lir id)))) nodes)
+              for delays = (some (lambda (id) (eq (second (loop-ir-node lir id)) :delay)) nodes)
               ;; A runtime loop makes its region per-sample, without SIMD
               ;; across channels: :loop t.
               collect (list* :kind (if (or loops
@@ -562,7 +582,9 @@ width, then :loop t when the region runs a runtime loop."
                                        :vector)
                              :nodes nodes
                              :width (reduce #'max nodes :key (lambda (id) (loop-ir-width lir id)))
-                             (and loops (list :loop t))))))))
+                             (append (and loops (list :loop t))
+                                     ;; Its lines are scalar code, channel by channel.
+                                     (and delays (list :delay t)))))))))
 
 (defun region-kind (region) (getf region :kind))
 (defun region-nodes (region) (getf region :nodes))

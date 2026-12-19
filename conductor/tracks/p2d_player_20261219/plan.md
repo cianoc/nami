@@ -46,12 +46,12 @@ Approved by Cian on 2026-12-19. **Full tier**: fresh agent per task, per-task re
 
 ## Phase 3: Documentation, Verification & Gate
 
-- [ ] Task 6: Guides, docstrings, and reference docs
-  - [ ] Update `docs/guides/scales-and-pitch.md` (`:pitch-env` → `:timeline`).
-  - [ ] Add a "Playing with timelines, swing and cues" section (including ahead-of-time cue scheduling by beat position) to `docs/guides/timelines.md`, exercised by `nami-play/engine-tests:guide-examples`.
-  - [ ] Audit all new/changed docstrings and runnable examples; regenerate `docs/reference/*.md` (`lisp/patterns/test.sh docs`).
-  - [ ] Full macOS pass (`test.sh`, `test.sh engine`, `test.sh bench`, `test.sh docs`).
-  - [ ] Per-task review.
+- [x] Task 6: Guides, docstrings, and reference docs
+  - [x] Update `docs/guides/scales-and-pitch.md` (`:pitch-env` → `:timeline`).
+  - [x] Add a "Playing with timelines, swing and cues" section (including ahead-of-time cue scheduling by beat position) to `docs/guides/timelines.md`, exercised by `nami-play/engine-tests:guide-examples`.
+  - [x] Audit all new/changed docstrings and runnable examples; regenerate `docs/reference/*.md` (`lisp/patterns/test.sh docs`).
+  - [x] Full macOS pass (`test.sh`, `test.sh engine`, `test.sh bench`, `test.sh docs`).
+  - [x] Per-task review.
 
 - [ ] Task 7: Linux VM gate and PR prep
   - [ ] Run full `nami-linux` OrbStack VM check on a fresh clone of `patterns-p2d`.

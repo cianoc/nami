@@ -517,8 +517,9 @@ Examples:
 (defun resolve-swing (tl pos &key part pattern-swing player-swing (pass 0))
   "Resolve swing across the 4-level hierarchy at POS on TL:
 1. PATTERN-SWING, 2. PLAYER-SWING, 3. timeline PART entry, 4. timeline overall.
-Any level may be a rational amount, (:AMOUNT s :EVERY sub), or (:SCALE factor)
-scaling the level below it. Returns (values AMOUNT EVERY).
+Any level may be a rational amount in [0, 1), (:AMOUNT s [:EVERY sub]),
+(:SCALE factor [:EVERY sub]) scaling the level below it, or (:EVERY sub)
+replacing the subdivision only. Returns (values AMOUNT EVERY).
 
 Examples:
 (let ((tl (make-timeline)))

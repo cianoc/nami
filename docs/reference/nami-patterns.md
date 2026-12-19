@@ -796,6 +796,22 @@ Examples:
 => NIL
 ```
 
+### context-part
+
+`(instance)`
+
+The optional keyword part name bound to CTX for Level 3 timeline :SWING
+lane lookup, or NIL.
+
+Examples:
+
+```lisp
+(context-part (make-context))
+=> NIL
+(context-part (make-context :part :drums))
+=> :DRUMS
+```
+
 ### context-pass
 
 `(instance)`
@@ -842,6 +858,37 @@ Examples:
 => 7
 ```
 
+### context-swap-beats
+
+`(instance)`
+
+The exact rational beat position where a phrase starts playing (0 offline,
+the swap point live). Used by (land-on :sam ...).
+
+Examples:
+
+```lisp
+(context-swap-beats (make-context))
+=> 0
+(context-swap-beats (make-context :swap-beats 8))
+=> 8
+```
+
+### context-swing
+
+`(instance)`
+
+The player-level swing spec bound to CTX, or NIL.
+
+Examples:
+
+```lisp
+(context-swing (make-context))
+=> NIL
+(context-swing (make-context :swing 1/3))
+=> 1/3
+```
+
 ### context-timeline
 
 `(instance)`
@@ -859,7 +906,7 @@ Examples:
 
 ### context-with
 
-`(ctx &key (cycle (context-cycle ctx) cycle-p) (seed (context-seed ctx)) (pass (context-pass ctx)) (loop (context-loop ctx)) (salt (context-salt ctx)) (timeline (context-timeline ctx)))`
+`(ctx &key (cycle (context-cycle ctx) cycle-p) (seed (context-seed ctx)) (pass (context-pass ctx)) (loop (context-loop ctx)) (salt (context-salt ctx)) (timeline (context-timeline ctx)) (swing (context-swing ctx)) (part (context-part ctx)) (swap-beats (context-swap-beats ctx)))`
 
 Return a copy of CTX with the given slots changed. Slots not given keep
 their value in CTX; the new values are checked as by MAKE-CONTEXT.
@@ -985,10 +1032,11 @@ Examples:
 
 ### cues-in
 
-`(tl start end)`
+`(tl start end &key (pass 0))`
 
 Return a list of (BEATS . CUE) pairs for all :CUE entries on TL whose
-position in beats lies in [START, END). Never executes any action.
+position in beats lies in [START, END). PASS (default 0) is passed to
+:COMPUTED cue functions. Never executes any action.
 
 Examples:
 
@@ -1581,10 +1629,11 @@ Examples:
 
 `(target phrase &key (align :end))`
 
-Place finite PHRASE so that it lands on fixed TARGET, a (bar n [beat])
-position or exact rational (beats b). (bar ...) targets resolve at query time
-against the context's timeline (signalling PATTERN-ERROR if no timeline is
-present). :SAM is deferred to P2d.
+Place finite PHRASE so that it lands on TARGET: :SAM, a (bar n [beat])
+position, or an exact rational (beats b). (bar ...) and :SAM targets resolve at
+query time against the context's timeline (signalling PATTERN-ERROR if no
+timeline is present). With :SAM, lands on the first sam (bar beat 1) at or
+after (context-swap-beats ctx) + anchor.
 
 ALIGN is :END (default), landing the phrase's end (PHRASE-LENGTH) on TARGET,
 or :LAST-ONSET, landing the onset of the phrase's last discrete event on
@@ -1598,6 +1647,9 @@ Examples:
 => (13 14 15)
 (mapcar #'event-whole-start (query (land-on (beats 16) (then (phrase :a 1) (phrase :b 1) (phrase :c 1)) :align :last-onset) 12 18))
 => (14 15 16)
+(let ((ctx (make-context :timeline (make-timeline) :swap-beats 4)))
+  (mapcar #'event-whole-start (query (land-on :sam (then (phrase :a 1) (phrase :b 1) (phrase :c 1))) 4 12 ctx)))
+=> (5 6 7)
 ```
 
 ### lane
@@ -1696,14 +1748,17 @@ Examples:
 
 ### make-context
 
-`(&key (cycle 4 cycle-p) (seed 0) (pass 0) loop (salt 0) timeline)`
+`(&key (cycle 4 cycle-p) (seed 0) (pass 0) loop (salt 0) timeline swing part (swap-beats 0))`
 
 Return a query context. CYCLE is a positive rational number of beats, :BAR
 (default when TIMELINE is given), or :FREE; SEED an integer; PASS an integer
 >= 0; LOOP nil or a cons of rationals (start . end) with start < end; SALT an
-integer (default 0); and TIMELINE a TIMELINE or TIMELINE-SNAPSHOT (captured as
-an immutable snapshot). Defaults without TIMELINE are a 4-beat cycle, seed 0,
-pass 0, no loop, salt 0, and no timeline.
+integer (default 0); TIMELINE a TIMELINE or TIMELINE-SNAPSHOT (captured as
+an immutable snapshot); SWING an optional player-level swing spec; PART an
+optional keyword naming the part for timeline :SWING lookup; and SWAP-BEATS an
+exact rational beat position (default 0) where a phrase starts playing.
+Defaults without TIMELINE are a 4-beat cycle, seed 0, pass 0, no loop, salt 0,
+no timeline, no swing, no part, and swap-beats 0.
 
 Examples:
 
@@ -2674,8 +2729,9 @@ Examples:
 
 Resolve swing across the 4-level hierarchy at POS on TL:
 1. PATTERN-SWING, 2. PLAYER-SWING, 3. timeline PART entry, 4. timeline overall.
-Any level may be a rational amount, (:AMOUNT s :EVERY sub), or (:SCALE factor)
-scaling the level below it. Returns (values AMOUNT EVERY).
+Any level may be a rational amount in [0, 1), (:AMOUNT s [:EVERY sub]),
+(:SCALE factor [:EVERY sub]) scaling the level below it, or (:EVERY sub)
+replacing the subdivision only. Returns (values AMOUNT EVERY).
 
 Examples:
 
@@ -3780,10 +3836,12 @@ Examples:
 
 `(swing-spec p &key part)`
 
-Apply swing SWING-SPEC (resolved against the context's timeline when
-present, for optional PART) to P using SWING-WARP/SWING-UNWARP. When swing
-changes partway through a held event, each end of its whole is warped with the
-swing active at that end. A phrase keeps its length.
+Apply swing SWING-SPEC (resolved across the 4-level hierarchy against the
+context's timeline, optional PART / context-part, and context-swing) to P using
+SWING-WARP/SWING-UNWARP. Marks the returned pattern as already warped so outer
+context swing or nested WITH-SWING never double-warps it. When swing changes
+partway through a held event, each end of its whole is warped with the swing
+active at that end. A phrase keeps its length.
 
 Examples:
 

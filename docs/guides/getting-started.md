@@ -341,5 +341,9 @@ writes no file.
   rhythm, randomness and transformation, such as `euclid`, `every-n`, `rev`,
   `sometimes` and `off`, and the `!` operators.
 - [nami-syntax reference](../reference/nami-syntax.md): the readtable.
-- Events in this version carry numeric field values only (frequencies, not note
-  names), at a fixed tempo with a 4-beat cycle.
+- [Scales and pitch](scales-and-pitch.md): write tunes by scale degree and
+  chord tone in equal, just, or microtonal tunings.
+- [Timelines, meters, swing and lanes](timelines.md) and
+  [playing with timelines, swing and cues](playing-with-timelines.md):
+  meter changes, tempo ramps, loops, 4-level swing, `land-on :sam`, and live
+  cues.

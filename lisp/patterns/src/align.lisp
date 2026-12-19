@@ -78,7 +78,10 @@ Examples:
 (mapcar #'event-whole-start (query (land-on (beats 16) (then (phrase :a 1) (phrase :b 1) (phrase :c 1))) 12 18))
 => (13 14 15)
 (mapcar #'event-whole-start (query (land-on (beats 16) (then (phrase :a 1) (phrase :b 1) (phrase :c 1)) :align :last-onset) 12 18))
-=> (14 15 16)"
+=> (14 15 16)
+(let ((ctx (make-context :timeline (make-timeline) :swap-beats 4)))
+  (mapcar #'event-whole-start (query (land-on :sam (then (phrase :a 1) (phrase :b 1) (phrase :c 1))) 4 12 ctx)))
+=> (5 6 7)"
   (let ((target (check-land-on-target target))
         (len (phrase-length phrase)))
     (unless (member align '(:end :last-onset) :test #'eq)

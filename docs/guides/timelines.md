@@ -255,8 +255,9 @@ without colliding:
 Alignment operators place finite phrases relative to a target bar/beat or sam:
 
 - `land-on` places a phrase so its end (`:align :end`, default) or last discrete
-  event onset (`:align :last-onset`) lands on a fixed `(bar n [beat])` or
-  `(beats b)` target, dropping phrase length.
+  event onset (`:align :last-onset`) lands on `:sam` (the first bar beat 1 at or
+  after `context-swap-beats + anchor`), a fixed `(bar n [beat])`, or `(beats b)`
+  target, dropping phrase length.
 - `eduppu` offsets a pattern by a signed exact rational in `:beats` (default) or
   `:nadai` subdivisions (using the nadai active at the sam being offset from).
 - `tihai` repeats a phrase `pala` 3 times (default) with an exact rational `:gap`
@@ -274,3 +275,11 @@ Alignment operators place finite phrases relative to a target bar/beat or sam:
         (query (eduppu -1/2 (then (phrase :a 1) (phrase :b 1))) -1 3))
 => (-1/2 1/2)
 ```
+
+## Where to go next
+
+- [Playing with timelines, swing and cues](playing-with-timelines.md): live
+  playback and offline rendering with timelines, `:quant`, loops, tempo ramps,
+  4-level swing, `land-on :sam`, and live `:cue` handlers.
+- [nami-patterns reference](../reference/nami-patterns.md) and
+  [nami-play reference](../reference/nami-play.md).

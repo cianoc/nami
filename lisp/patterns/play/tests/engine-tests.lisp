@@ -401,8 +401,10 @@ note's end (half a beat after its onset) to the next onset."
 (define-test guide-examples
   :parent nami-play/engine-tests
   (let ((guide (repository-file "docs/guides/getting-started.md"))
+        (timelines-play-guide (repository-file "docs/guides/playing-with-timelines.md"))
         (readme (repository-file "lisp/patterns/README.md"))
-        (wav-symbol nil))
+        (wav-symbol nil)
+        (tp-wav-symbol nil))
     ;; the guide reads under the nami-syntax readtable; the system is not a
     ;; dependency of anything, so load it here
     (asdf:load-system :nami-syntax)
@@ -418,14 +420,24 @@ note's end (half a beat after its onset) to the next onset."
                     (uiop:symbol-call :nami-patterns/doc-tools :run-guide-examples guide
                                       :engine t :system "nami-play")))
               (is equal '()
+                  (let ((nami-play:*log* (nami-play:make-rate-limited-log
+                                          :stream (make-broadcast-stream))))
+                    (uiop:symbol-call :nami-patterns/doc-tools :run-guide-examples timelines-play-guide
+                                      :engine t :system "nami-play")))
+              (is equal '()
                   (uiop:symbol-call :nami-patterns/doc-tools :run-guide-examples readme
                                     :engine t)))
          (nami-play:shutdown-scheduler)
-         ;; The guide deletes its own WAV; this covers a run that failed first.
+         (nami-play:unregister-cue-handler :start-drop)
+         ;; The guides delete their own WAVs; this covers a run that failed first.
          (setf wav-symbol (and (find-package "TUTORIAL")
                                (find-symbol "*WAV*" "TUTORIAL")))
          (when (and wav-symbol (boundp wav-symbol))
-           (uiop:delete-file-if-exists (symbol-value wav-symbol))))))))
+           (uiop:delete-file-if-exists (symbol-value wav-symbol)))
+         (setf tp-wav-symbol (and (find-package "TIMELINES-PLAY-GUIDE")
+                                  (find-symbol "*WAV*" "TIMELINES-PLAY-GUIDE")))
+         (when (and tp-wav-symbol (boundp tp-wav-symbol))
+           (uiop:delete-file-if-exists (symbol-value tp-wav-symbol))))))))
 
 ;;; The measurement harness: it checks the keys of its results, and that it
 ;;; leaves nothing running. It asserts nothing on the numbers. The :null

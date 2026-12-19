@@ -1,0 +1,10 @@
+{
+  "track_id": "p2d_player_20261219",
+  "type": "feature",
+  "status": "in_progress",
+  "tier": "Full",
+  "branch": "patterns-p2d",
+  "created_at": "2026-12-19T13:10:00-05:00",
+  "updated_at": "2026-12-19T13:10:00-05:00",
+  "description": "P2d: player extended to timelines, lanes, 4-level swing, live loops, :quant, live :cue actions, and land-on :sam"
+}

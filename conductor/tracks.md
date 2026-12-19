@@ -13,3 +13,6 @@
 
 - [x] **Track: P2c — Alignment, Bracket Modifiers & Timeline Internals**
   *Link: [./tracks/p2c_alignment_20261219/index.md](./tracks/p2c_alignment_20261219/index.md)*
+
+- [~] **Track: P2d — Player: Timelines, Lanes, Swing, Loops & Cues**
+  *Link: [./tracks/p2d_player_20261219/index.md](./tracks/p2d_player_20261219/index.md)*

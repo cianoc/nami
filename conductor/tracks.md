@@ -11,5 +11,5 @@
 - [x] **Track: P2-names**
   *Link: [./tracks/p2_names_20261219/index.md](./tracks/p2_names_20261219/index.md)*
 
-- [~] **Track: P2c — Alignment, Bracket Modifiers & Timeline Internals**
+- [x] **Track: P2c — Alignment, Bracket Modifiers & Timeline Internals**
   *Link: [./tracks/p2c_alignment_20261219/index.md](./tracks/p2c_alignment_20261219/index.md)*

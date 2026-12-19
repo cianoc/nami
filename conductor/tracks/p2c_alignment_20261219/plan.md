@@ -18,4 +18,4 @@
 
 ## Phase 5: Carry-overs, Cleanups & Verification
 - [x] Task 7: Fix cross-bar `rotate`/`zoom` wholes via cycle-coordinate mapping so all pieces agree and only the first is an onset (covered by `check-query-properties`), run `check-query-properties` on `swing-by` and `with-swing` (including no `:every`), add integer `rotate` across meter change tests, rename internal `swap-beat` to `swap-beats` in `players.lisp`/`scheduler.lisp`, and change `"that beat"` to `"that point"` at `measure.lisp:228` — **per-task review after Task 7** (`c1d7508`)
-- [~] Task 8: Update `docs/guides/timelines.md`, regenerate `docs/reference/*.md`, run full macOS suites (`lisp/patterns/test.sh`, `lisp/patterns/test.sh engine`, `lisp/patterns/test.sh bench`), run `nami-linux` VM check on a fresh clone, push branch, and open PR with the Linux check's last lines
+- [x] Task 8: Update `docs/guides/timelines.md`, regenerate `docs/reference/*.md`, run full macOS suites (`lisp/patterns/test.sh`, `lisp/patterns/test.sh engine`, `lisp/patterns/test.sh bench`), run `nami-linux` VM check on a fresh clone, push branch, and open PR with the Linux check's last lines

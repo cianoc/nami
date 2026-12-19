@@ -53,6 +53,6 @@ Approved by Cian on 2026-12-19. **Full tier**: fresh agent per task, per-task re
   - [x] Full macOS pass (`test.sh`, `test.sh engine`, `test.sh bench`, `test.sh docs`).
   - [x] Per-task review.
 
-- [ ] Task 7: Linux VM gate and PR prep
-  - [ ] Run full `nami-linux` OrbStack VM check on a fresh clone of `patterns-p2d`.
-  - [ ] Note where `server-seed` (engine plan 3b2) plugs in; push branch and prepare PR description for Claude whole-branch review.
+- [x] Task 7: Linux VM gate and PR prep
+  - [x] Run full `nami-linux` OrbStack VM check on a fresh clone of `patterns-p2d`.
+  - [x] Note where `server-seed` (engine plan 3b2) plugs in; push branch and prepare PR description for Claude whole-branch review.

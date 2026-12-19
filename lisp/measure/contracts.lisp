@@ -291,14 +291,24 @@ default params, and every ranged parameter moved at sample EVENT-AT."
                   :events (loop for (param value) in (event-params ugen)
                                 collect (list event-at param value))))))
 
+(defun block-size-check-skip-reason (ugen)
+  "Why the block-size check skips UGEN, or NIL: a ugen whose output depends
+on the block size by design, through (local-feedback (y :block) ...)
+(spec, \"Contract tests for every ugen\")."
+  (and (nami::synthdef-block-size-dependent-p (nami:ugen-test-synthdef ugen))
+       "it uses (LOCAL-FEEDBACK (y :BLOCK) ...), whose delay is the block size by design"))
+
 (defun check-block-size (ugen seed)
-  (let* ((min (nami::ugen-min-block-size (nami::find-ugen ugen)))
-         (a (reference-run ugen seed 64))
-         (b (reference-run ugen seed min))
-         (i (first-difference a b)))
-    (record (null i) 3 ugen
-            "white-noise (seed ~D), params moved at sample 1000 to ~A: block 64 and block ~D ~:[are bit-identical~;~:*first differ at sample ~D (~F vs ~F)~]"
-            seed (format-params (reduce #'append (event-params ugen))) min i (and i (aref a i)) (and i (aref b i)))))
+  (let ((reason (block-size-check-skip-reason ugen)))
+    (if reason
+        (record-skip 3 ugen reason)
+        (let* ((min (nami::ugen-min-block-size (nami::find-ugen ugen)))
+               (a (reference-run ugen seed 64))
+               (b (reference-run ugen seed min))
+               (i (first-difference a b)))
+          (record (null i) 3 ugen
+                  "white-noise (seed ~D), params moved at sample 1000 to ~A: block 64 and block ~D ~:[are bit-identical~;~:*first differ at sample ~D (~F vs ~F)~]"
+                  seed (format-params (reduce #'append (event-params ugen))) min i (and i (aref a i)) (and i (aref b i)))))))
 
 (defun check-sample-rate (ugen)
   (let ((characteristic (nami::ugen-characteristic (nami::find-ugen ugen))))

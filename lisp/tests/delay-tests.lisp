@@ -273,3 +273,231 @@ built library (found by the descriptor's name, the hash)."
       (true (and (<= lo -1.5d0) (> lo -1.51d0) (>= hi 3.5d0) (< hi 3.51d0) (null source))))
     (is equal '(:input 0)
         (third (multiple-value-list (nami:synthdef-value-range 'delay-range '(delay-n (%input 0) tm)))))))
+
+;;; local-feedback (docs/spec.md, "Feedback"; plan 3b Task 9): (local-feedback
+;;; (y :delay d) body...) is body's value, y naming that value d samples
+;;; earlier (0 before the node has run d samples), per channel; (y :block)
+;;; delays by the block size the synthdef is built for, counted from the
+;;; node's own start sample. Its region runs in chunks of at most d samples,
+;;; vectorised across time within each chunk when nothing else in it has
+;;; state.
+
+(defun comb-reference (x d &key (start 0))
+  "X through v[n] = x[n] + 1/2 y[n], y[n] = v[n - D] (0 before the node's
+first sample at START), as the emitted (+ x (* 1/2 y)) computes it."
+  (let* ((n (length x))
+         (v (make-array n :element-type 'double-float :initial-element 0d0)))
+    (loop for i from start below n
+          for y = (if (>= (- i start) d) (aref v (- i d)) 0d0)
+          do (setf (aref v i) (+ (aref x i) (* 0.5d0 y))))
+    v))
+
+(defun define-comb (name option &key (input '(%input 0)) (body nil))
+  "Defines the internal synthdef NAME: (local-feedback (y . OPTION)
+BODY), BODY (+ INPUT (* 1/2 y)) by default."
+  (nami::define-synthdef name '()
+    `((out 0 (local-feedback (y ,@option) ,(or body `(+ ,input (* 1/2 y))))))
+    :internal t))
+
+(define-test local-feedback-delay
+  (at::with-scratch-synthdef-cache (cache)
+    (let* ((frames 1000)                ; not a multiple of 64 or 16: a shorter last call
+           (x (test-input-signal frames))
+           (x2 (map '(simple-array double-float (*)) (lambda (v) (* -3/4 v)) x)))
+      ;; The comb against its reference at block sizes 64, 16 and 1, SIMD
+      ;; and scalar; (samples 37) is 37.
+      (dolist (option '((:delay 37) (:delay (samples 37))))
+        (define-comb 'lfb-comb option)
+        (dolist (block-size '(64 16 1))
+          (dolist (simd '(t nil))
+            (let ((got (first (am:run-synthdef 'lfb-comb :frames frames :inputs (list x)
+                                                         :block-size block-size :simd simd))))
+              (false (first-mismatch got (comb-reference x 37))
+                     "~S block ~D ~:[scalar~;SIMD~]" option block-size simd)))))
+      ;; Its region has no other state: vectorised in chunks.
+      (is equal '((:chunked 1)) (mapcar (lambda (r) (list (getf r :kind) (getf r :width)))
+                                        (nami:synthdef-regions 'lfb-comb)))
+      ;; A node starting mid-block counts from its own start sample.
+      (dolist (simd '(t nil))
+        (let ((got (first (am:run-synthdef 'lfb-comb :frames frames :inputs (list x)
+                                                     :start-offset 10 :simd simd))))
+          (false (first-mismatch got (comb-reference x 37 :start 10)) "mid-block ~:[scalar~;SIMD~]" simd)))
+      ;; Delays below the SIMD width and above the block size.
+      (dolist (d '(2 3 5 100))
+        (define-comb 'lfb-comb-d `(:delay ,d))
+        (dolist (simd '(t nil))
+          (dolist (block-size '(64 16))
+            (false (first-mismatch (first (am:run-synthdef 'lfb-comb-d :frames frames :inputs (list x)
+                                                                       :block-size block-size :simd simd))
+                                   (comb-reference x d))
+                   "d ~D block ~D ~:[scalar~;SIMD~]" d block-size simd))))
+      ;; Width 2: each channel its own comb, SIMD equal to scalar.
+      (define-comb 'lfb-comb-2 '(:delay 37) :input '(list (%input 0) (%input 1)))
+      (let ((outs (loop for simd in '(t nil)
+                        collect (am:run-synthdef 'lfb-comb-2 :frames frames :inputs (list x x2) :simd simd))))
+        (dolist (o outs)
+          (is = 2 (length o))
+          (false (first-mismatch (first o) (comb-reference x 37)) "channel 0")
+          (false (first-mismatch (second o) (comb-reference x2 37)) "channel 1"))
+        (false (first-mismatch (first (first outs)) (first (second outs))))
+        (false (first-mismatch (second (first outs)) (second (second outs)))))
+      (is equal '((:chunked 2)) (mapcar (lambda (r) (list (getf r :kind) (getf r :width)))
+                                        (nami:synthdef-regions 'lfb-comb-2)))
+      ;; With other state in the loop (z1 of y), one sample at a time, still
+      ;; exact: v[n] = x[n] + 1/2 y[n - 1].
+      (define-comb 'lfb-comb-z1 '(:delay 5) :body '(+ (%input 0) (* 1/2 (z1 y))))
+      (is eq :per-sample (getf (first (nami:synthdef-regions 'lfb-comb-z1)) :kind))
+      (let ((want (let ((v (make-array frames :element-type 'double-float :initial-element 0d0)))
+                    (dotimes (i frames v)
+                      (setf (aref v i) (+ (aref x i) (* 0.5d0 (if (>= i 6) (aref v (- i 6)) 0d0))))))))
+        (dolist (simd '(t nil))
+          (dolist (block-size '(64 1))
+            (false (first-mismatch (first (am:run-synthdef 'lfb-comb-z1 :frames frames :inputs (list x)
+                                                                        :block-size block-size :simd simd))
+                                   want)
+                   "z1 block ~D ~:[scalar~;SIMD~]" block-size simd))))
+      ;; d = 1 is fb: the same IR and output as the body written with fb.
+      (define-comb 'lfb-comb-1 '(:delay 1))
+      (nami::define-synthdef 'lfb-fb '() '((out 0 (fb (y) (+ (%input 0) (* 1/2 y))))) :internal t)
+      (is equal (nami:synthdef-ir 'lfb-fb) (nami:synthdef-ir 'lfb-comb-1))
+      (false (first-mismatch (first (am:run-synthdef 'lfb-comb-1 :frames frames :inputs (list x)))
+                             (first (am:run-synthdef 'lfb-fb :frames frames :inputs (list x)))))
+      (false (first-mismatch (first (am:run-synthdef 'lfb-comb-1 :frames frames :inputs (list x)))
+                             (comb-reference x 1)))
+      ;; Nested: an outer comb of 37 around an inner one of 11.
+      (nami::define-synthdef 'lfb-nested '()
+        '((out 0 (local-feedback (a :delay 37)
+                  (local-feedback (b :delay 11) (+ (%input 0) (* 1/2 a) (* 1/4 b))))))
+        :internal t)
+      (let ((want (let ((v (make-array frames :element-type 'double-float :initial-element 0d0)))
+                    (dotimes (i frames v)
+                      (setf (aref v i) (+ (+ (aref x i) (* 0.5d0 (if (>= i 37) (aref v (- i 37)) 0d0)))
+                                          (* 0.25d0 (if (>= i 11) (aref v (- i 11)) 0d0))))))))
+        (dolist (simd '(t nil))
+          (false (first-mismatch (first (am:run-synthdef 'lfb-nested :frames frames :inputs (list x)
+                                                                      :simd simd))
+                                 want)
+                 "nested ~:[scalar~;SIMD~]" simd)))
+      ;; In a constant LOOP, one comb per iteration (a three-channel
+      ;; local-feedback), summed in order.
+      (nami::define-synthdef 'lfb-loop '()
+        '((out 0 (loop for i from 1 to 3 sum (local-feedback (y :delay 5) (+ (* i (%input 0)) (* 1/2 y))))))
+        :internal t)
+      (let ((want (let ((combs (loop for i from 1 to 3
+                                     collect (comb-reference (map '(simple-array double-float (*))
+                                                                  (lambda (v) (* (float i 1d0) v)) x)
+                                                             5))))
+                    (map '(simple-array double-float (*)) (lambda (a b c) (+ (+ a b) c))
+                         (first combs) (second combs) (third combs)))))
+        (dolist (simd '(t nil))
+          (false (first-mismatch (first (am:run-synthdef 'lfb-loop :frames frames :inputs (list x) :simd simd))
+                                 want)
+                 "constant loop ~:[scalar~;SIMD~]" simd)))
+      ;; A libm call in a chunked region: four lanes at a time, as the
+      ;; scalar code (sin of each lane).
+      (define-comb 'lfb-sin '(:delay 8) :body '(sin (+ (%input 0) (* 1/2 y))))
+      (is eq :chunked (getf (first (nami:synthdef-regions 'lfb-sin)) :kind))
+      (let ((want (let ((v (make-array frames :element-type 'double-float :initial-element 0d0)))
+                    (dotimes (i frames v)
+                      (setf (aref v i) (sin (+ (aref x i) (* 0.5d0 (if (>= i 8) (aref v (- i 8)) 0d0)))))))))
+        (dolist (simd '(t nil))
+          (false (first-mismatch (first (am:run-synthdef 'lfb-sin :frames frames :inputs (list x) :simd simd))
+                                 want)
+                 "sin ~:[scalar~;SIMD~]" simd)))
+      ;; A body that does not read y is its own value.
+      (define-comb 'lfb-unread '(:delay 4) :body '(%input 0))
+      (false (first-mismatch (first (am:run-synthdef 'lfb-unread :frames frames :inputs (list x))) x))
+      ;; Reset clears the lines: a reset instance renders what a fresh one does.
+      (let ((lib (am:open-synthdef-library (nami:build-synthdef 'lfb-comb :block-size 64) :block-size 64)))
+        (unwind-protect
+             (am:with-synthdef-instance (inst lib)
+               (am:start-synthdef-instance inst)
+               (let ((a (first (am:render-synthdef-instance inst :frames frames :inputs (list x)))))
+                 (am:reset-synthdef-instance inst)
+                 (am:start-synthdef-instance inst)
+                 (false (first-mismatch (first (am:render-synthdef-instance inst :frames frames
+                                                                                 :inputs (list x)))
+                                        a))))
+          (am:close-synthdef-library lib))))))
+
+(define-test local-feedback-block
+  (at::with-scratch-synthdef-cache (cache)
+    (let* ((frames 1000)
+           (x (test-input-signal frames))
+           (impulse (am:impulse frames)))
+      (define-comb 'lfb-block '(:block))
+      ;; The delay is the block size the synthdef is built for.
+      (dolist (block-size '(64 32))
+        (dolist (simd '(t nil))
+          (false (first-mismatch (first (am:run-synthdef 'lfb-block :frames frames :inputs (list x)
+                                                                    :block-size block-size :simd simd))
+                                 (comb-reference x block-size))
+                 "block ~D ~:[scalar~;SIMD~]" block-size simd))
+        (let ((got (first (am:run-synthdef 'lfb-block :frames frames :inputs (list impulse)
+                                                      :block-size block-size))))
+          (is equal (list 0 block-size (* 2 block-size))
+              (loop for i below (* 3 block-size) unless (zerop (aref got i)) collect i))))
+      ;; Counted from the node's own start sample, not the block grid: a
+      ;; node starting at sample 10 echoes its sample 10 at 74, then 138.
+      (let* ((late (let ((v (make-array frames :element-type 'double-float :initial-element 0d0)))
+                     (setf (aref v 10) 1d0)
+                     v))
+             (got (first (am:run-synthdef 'lfb-block :frames frames :inputs (list late)
+                                                     :start-offset 10 :block-size 64))))
+        (is equal '(10 74 138) (loop for i below 192 unless (zerop (aref got i)) collect i))
+        (false (first-mismatch got (comb-reference late 64 :start 10))))
+      ;; It depends on the block size; a fixed delay does not.
+      (true (nami::synthdef-block-size-dependent-p 'lfb-block))
+      (define-comb 'lfb-fixed '(:delay 64))
+      (false (nami::synthdef-block-size-dependent-p 'lfb-fixed))
+      ;; The contract tests' block-size check skips a ugen that uses it, and
+      ;; says why; a ugen with a fixed delay is checked, and passes.
+      (at::with-scratch-ugens (lfb-block-echo lfb-fixed-echo)
+        (eval '(nami:defugen lfb-block-echo ((x))
+                :description "Test only: an echo one block later."
+                (local-feedback (y :block) (+ x (* 1/2 y)))))
+        (eval '(nami:defugen lfb-fixed-echo ((x))
+                :description "Test only: an echo 37 samples later."
+                (local-feedback (y :delay 37) (+ x (* 1/2 y)))))
+        (let ((reason (am::block-size-check-skip-reason 'lfb-block-echo)))
+          (true (and reason (search "block size" reason) (search ":BLOCK" reason)) "~S" reason))
+        (false (am::block-size-check-skip-reason 'lfb-fixed-echo))
+        (let ((am:*block-size* 64)
+              (am:*sample-rate* 48000))
+          (am::check-block-size 'lfb-fixed-echo 1)
+          ;; Both widen with their input (widths 2, 3 and 4), SIMD equal
+          ;; to scalar and each lane to a one-channel run.
+          (am::check-simd 'lfb-fixed-echo 1)
+          (am::check-simd 'lfb-block-echo 1))))))
+
+(defun lfb-message (body &optional params)
+  (delay-message params `((out 0 ,body))))
+
+(define-test local-feedback-errors
+  ;; d is a literal positive integer, or (samples d) of one; :delay and
+  ;; :block exclude each other.
+  (dolist (option '((:delay 0) (:delay -3) (:delay 37.5) (:delay 37/2) (:delay n) (:delay (+ 30 7))
+                    (:delay (samples 0)) (:delay (samples n)) (:delay (seconds 1))
+                    (:delay 37 :block) (:block :delay 37) () (:delay) (:block 2) (:speed 3)
+                    (:delay 37 :delay 38)))
+    (let ((m (lfb-message `(local-feedback (y ,@option) (+ (%input 0) (* 1/2 y))) '((n 37)))))
+      (true (and m (search "LOCAL-FEEDBACK" m)) "~S: ~S" option m)))
+  (let ((m (lfb-message '(local-feedback (y :delay 0) (%input 0)))))
+    (true (and m (search "positive integer" m)) "~S" m))
+  (let ((m (lfb-message '(local-feedback (y :delay 37 :block) (%input 0)))))
+    (true (and m (search ":BLOCK" m) (search ":DELAY" m)) "~S" m))
+  ;; The variable is a symbol, and there is a body.
+  (true (lfb-message '(local-feedback (3 :delay 4) (%input 0))))
+  (true (lfb-message '(local-feedback (y :delay 4))))
+  (true (lfb-message '(local-feedback y (%input 0))))
+  ;; At most 2^22 samples, as a delay line.
+  (false (lfb-message `(local-feedback (y :delay ,(expt 2 22)) (+ (%input 0) y))))
+  (let ((m (lfb-message `(local-feedback (y :delay ,(1+ (expt 2 22))) (+ (%input 0) y)))))
+    (true (and m (search "4194304" m)) "~S" m))
+  ;; y is bound only inside the form.
+  (true (search "not bound" (lfb-message '(+ (local-feedback (y :delay 4) (+ (%input 0) y)) y))))
+  ;; Not inside a runtime loop's body (spec note).
+  (true (search "runtime LOOP"
+                (lfb-message '(loop for i below n :max 4
+                               sum (local-feedback (y :delay 3) (+ (* i (%input 0)) (* 1/2 y))))
+                             '((n 2))))))

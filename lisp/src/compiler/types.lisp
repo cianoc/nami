@@ -95,6 +95,8 @@ operands: all of them, but the element of :convert and the bit count of
     (:loop-carry (list (first operands) (second operands)))
     ;; Delay lines (delays.lisp): the kind and maximum are literals.
     (:delay (list (second operands) (third operands)))
+    ;; local-feedback's variable (delays.lisp): its width and delay are literals.
+    (:lfb-var '())
     (t operands)))
 
 (defun node-element (op operands element-of)
@@ -121,7 +123,7 @@ INIT's type; an fb form's variable, without init, is :f64."
       ((:loop-elt :loop-next :loop-final) (of (first operands)))
       (:param-at :f64)
       (:array-at (of (second operands)))
-      (:delay :f64)
+      ((:delay :lfb-var) :f64)
       (t (if operands (of (first operands)) :f64)))))
 
 (defun ir-integer-elements (types)

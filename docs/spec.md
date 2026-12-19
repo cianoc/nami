@@ -651,8 +651,8 @@ A ugen's external contract is its domain signature; inside, it may use any domai
 | Form | Delay | Compiles to | Depends on block size |
 | --- | --- | --- | --- |
 | `z1`, `(fb (y) ...)` | 1 sample | Per-sample region, created automatically | No |
-| `(local-feedback :delay (samples d))` | d samples | Vectorised in chunks of d (full blocks when d ≥ block) | No |
-| `(local-feedback :block)` | Current block size | Full blocks; lowest-latency block option | Yes, by explicit choice |
+| `(local-feedback (y :delay d) ...)`, d a literal or `(samples d)` | d samples | Vectorised in chunks of at most d samples | No |
+| `(local-feedback (y :block) ...)` | Current block size | Full blocks; lowest-latency block option | Yes, by explicit choice |
 
 In spectral sections the unit of time is a frame, not a sample, so the equivalent of z1 is the previous frame: (z1 spectrum), or a bin's value from the last frame, is legal and is how spectral delays, freezes, smearing and per-bin recursive filters are written. Feedback from a spectral section's audio output back into its own input has to pass through the inverse and forward transforms, so it needs an explicit delay at least as long as that round trip (the compiler computes the minimum and reports it). Illegal cycles are always a compile error with a clear explanation.
 
@@ -733,6 +733,8 @@ A delay time is unbounded when the compiler cannot know its range: read from a b
 **Spec note:** delay-line sizes use oversampling factor k = 1 until plan 4 brings oversampling.
 
 **Spec note:** A delay inside a runtime loop body is a compile error, lifted when first needed.
+
+**Spec note:** A `local-feedback` inside a runtime loop body is a compile error, lifted when first needed.
 
 **Voice pools.** `(voices :max 64 :trigger trig ...)` runs a fixed-size pool of lightweight voices inside one synth: grains and internal polyphony without spawning synths. Voices can write to and read from a pool-wide shared signal (the sum of all voices' contributions from the previous sample), which gives sympathetic resonance, coupled oscillators and shared soundboards without a block of latency.
 

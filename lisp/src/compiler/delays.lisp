@@ -213,3 +213,107 @@ none is in a runtime loop's body. Compile errors name the delay's form."
                                    +max-delay-line-samples+
                                    (rational-down (/ (- +max-delay-line-samples+ 1 extra) rate)))))
                 (setf (aref nodes id) (list id :delay kind in time max))))))))))
+
+;;;; local-feedback (spec, "Feedback"; plan 3b Task 9):
+;;;;
+;;;;   (local-feedback (y :delay d) body...)   d a literal positive integer
+;;;;                                           of samples, or (samples d)
+;;;;   (local-feedback (y :block) body...)     d the block size the synthdef
+;;;;                                           is built for
+;;;;
+;;;; is the value of the last BODY form, in which Y names that value d
+;;;; samples earlier, 0 before the node has run d samples, on each channel
+;;;; (as fb's variable, with the same width rule; Y is bound only inside the
+;;;; form). With d = 1 it is fb: the same IR. Otherwise Y is an :lfb-var
+;;;; node of the form's width and d (graph.lisp's list) and the value an
+;;;; :lfb node storing into it. Each channel keeps a line of exactly d
+;;;; samples (at most +MAX-DELAY-LINE-SAMPLES+), after the state with the
+;;;; delay lines, and one read and write position p per node, counted from
+;;;; the node's start sample: each sample, Y is line[p], the value is
+;;;; computed and stored into line[p], and p advances, wrapping at d. Lines
+;;;; start at 0 (PREPARE and RESET clear them).
+;;;;
+;;;; Spec, compiler stage 4: the region holding the form runs in chunks of
+;;;; at most min(d - p, the samples left) samples (for every local-feedback
+;;;; of the region at once), so that no sample of a chunk reads a value
+;;;; computed in the same chunk; within a chunk the region is vectorised
+;;;; across time (four samples at a time, then a scalar tail) when nothing
+;;;; else in it has state (a :chunked region, loop-ir.lisp), else computed
+;;;; one sample at a time. Every sample is the same operations in the same
+;;;; order either way, so the result does not depend on the chunking, the
+;;;; block size (but through :block's d) or SIMD.
+;;;;
+;;;; Spec note: local-feedback inside a runtime loop's body is a compile
+;;;; error, lifted when first needed (as for delay lines).
+
+(defun local-feedback-delay (form option)
+  "The delay of the local-feedback FORM from its variable's OPTION list
+(the list after the variable): an integer of 1 or more, or :BLOCK."
+  (flet ((bad (control &rest args)
+           (apply #'compile-error form
+                  (concatenate 'string control " Write (LOCAL-FEEDBACK (y :DELAY d) body...), d a ~
+                                                literal positive integer of samples or (SAMPLES d), ~
+                                                or (LOCAL-FEEDBACK (y :BLOCK) body...).")
+                  args)))
+    (cond ((equal option '(:block)) :block)
+          ((and (member :block option) (member :delay option))
+           (bad "LOCAL-FEEDBACK takes :DELAY or :BLOCK, not both."))
+          ((not (and (= (length option) 2) (eq (first option) :delay)))
+           (bad "LOCAL-FEEDBACK needs :DELAY d or :BLOCK after its variable, not ~S." option))
+          (t
+           (let* ((d (second option))
+                  (n (if (and (consp d) (symbolp (first d)) (string= (symbol-name (first d)) "SAMPLES")
+                              (proper-list-p d) (= (length d) 2))
+                         (second d)
+                         d)))
+             (unless (typep n '(integer 1))
+               (bad "The delay of LOCAL-FEEDBACK must be a literal positive integer of samples, ~
+                     not ~S." d))
+             (when (> n +max-delay-line-samples+)
+               (compile-error form "The delay of LOCAL-FEEDBACK, ~D samples, is above ~D (2^22, ~
+                                    32 MB), the most a line holds."
+                              n +max-delay-line-samples+))
+             n)))))
+
+(defun compile-local-feedback (graph form)
+  "The value of FORM, (local-feedback (y :delay d) body...) or
+(local-feedback (y :block) body...): see the comment above."
+  (unless (and (proper-list-p form) (>= (length form) 3)
+               (consp (second form)) (proper-list-p (second form)))
+    (compile-error form "LOCAL-FEEDBACK takes a variable with its delay and a body: ~
+                         (LOCAL-FEEDBACK (y :DELAY d) expr) or (LOCAL-FEEDBACK (y :BLOCK) expr)."))
+  (destructuring-bind (variable &rest option) (second form)
+    (unless (and (symbolp variable) variable (not (eq variable t)) (not (keywordp variable)))
+      (compile-error form "The variable of LOCAL-FEEDBACK must be a symbol, not ~S." variable))
+    (let ((d (local-feedback-delay form option)))
+      (if (eql d 1)
+          ;; One sample: fb.
+          (compile-feedback graph form "LOCAL-FEEDBACK" variable (cddr form) :fb
+                            (lambda (graph width) (add-node graph :fb-var (list width) :intern nil)))
+          (compile-feedback graph form "LOCAL-FEEDBACK" variable (cddr form) :lfb
+                            (lambda (graph width) (add-node graph :lfb-var (list width d) :intern nil)))))))
+
+(defun check-local-feedback (graph)
+  "Checks that no local-feedback of GRAPH (a synthdef's) is in a runtime
+loop's body (spec note). The compile error names its form."
+  (let ((nodes (graph-nodes graph)))
+    (when (find :lfb-var nodes :key #'second)
+      (let ((members (ir-loop-members nodes)))
+        (loop for node across nodes
+              for id = (first node)
+              when (and (eq (second node) :lfb-var) (aref members id))
+                do (let ((form (gethash id (graph-forms graph) node)))
+                     (compile-error form "A LOCAL-FEEDBACK inside a runtime LOOP's body (~S) is not ~
+                                          supported."
+                                    form)))))))
+
+(defun ir-block-size-dependent-p (ir)
+  "True when the graph IR IR depends on the block size by design: it has a
+(local-feedback (y :block) ...)."
+  (some (lambda (node) (and (eq (second node) :lfb-var) (eq (fourth node) :block))) ir))
+
+(defun synthdef-block-size-dependent-p (name)
+  "True when synthdef NAME's output depends on the block size it is built
+for by design: it uses (local-feedback (y :block) ...), directly or
+through a ugen. The contract tests' block-size check skips such a ugen."
+  (and (ir-block-size-dependent-p (synthdef-ir name)) t))

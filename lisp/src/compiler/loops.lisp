@@ -471,7 +471,7 @@ NIL) are flat."
                                  (some (lambda (o) (gethash o dependent)) (node-inputs node)))
                         (setf (gethash id dependent) t changed t))
                       ;; A state variable is the iterations' when its stored value is.
-                      (when (and (eq (second node) :fb) (gethash (fourth node) dependent)
+                      (when (and (member (second node) '(:fb :lfb)) (gethash (fourth node) dependent)
                                  (not (gethash (third node) dependent)))
                         (setf (gethash (third node) dependent) t changed t))))
     (and (every (lambda (v) (or (null v) (integerp v))) values)

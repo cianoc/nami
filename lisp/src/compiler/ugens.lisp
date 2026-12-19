@@ -14,7 +14,7 @@
 ;;;; functions SBCL's TAN, SIN, ... call for a double, so references can match
 ;;;; bit for bit.
 
-(defparameter *compiler-version* "0.24.0"
+(defparameter *compiler-version* "0.25.0"
   "The version of the defsynth compiler, a string; part of every synthdef
 hash, so a new compiler rebuilds every synthdef.
 
@@ -106,7 +106,9 @@ digits becomes _, and a leading digit gets a s_ prefix."
             "LOOP" "LOOP-REDUCE" "LOOP-COLLECT" "LOOP-DO" "LOOP-ELT" "LOOP-LEN" "LOOP-CARRY"
             "LOOP-NEXT" "LOOP-FINAL" "PARAM-AT" "ARRAY-AT"
             ;; Delay lines (delays.lisp) and their IR op.
-            "%DELAY-LINE" "DELAY")
+            "%DELAY-LINE" "DELAY"
+            ;; local-feedback (delays.lisp) and its IR ops.
+            "LOCAL-FEEDBACK" "LFB-VAR" "LFB")
           (mapcar #'first *expression-operators*))
   "Names a ugen cannot take (see DEFUGEN).")
 

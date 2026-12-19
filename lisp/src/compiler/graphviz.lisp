@@ -28,7 +28,8 @@ escaped, newlines as DOT's \\n."
               id op
               (cond ((member op '(:const :param :param-elt :param-len :input)) operands)
                     ((eq op :convert) (list (first operands)))
-                    ((eq op :wrap-bits) (list (second operands))))
+                    ((eq op :wrap-bits) (list (second operands)))
+                    ((eq op :lfb-var) (list (second operands))))
               width rate))))
 
 (defun dot-edges (node)

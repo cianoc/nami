@@ -47,8 +47,9 @@ its operands alone (no state)."
 (defun feedback-op-p (op)
   "True for the IR ops with state of their own: :z1, :fb-var (an fb form's
 variable or a ugen's state variable) and :fb (graph.lisp), one sample each,
-and :delay, a delay line (delays.lisp)."
-  (member op '(:z1 :fb-var :fb :delay)))
+:delay, a delay line, and :lfb-var and :lfb, a local-feedback's line of d
+samples (delays.lisp)."
+  (member op '(:z1 :fb-var :fb :delay :lfb-var :lfb)))
 
 (defun param-op-p (op)
   "True for the ops that read a parameter from the state: :param, and an
@@ -65,7 +66,7 @@ runtime loop (LOOP-RUN-OP-P) reads what its body reads from outside the
 loop (LOOP-OUTER-READS); a :loop-final node reads its loop."
   (destructuring-bind (op &rest operands) (rest node)
     (case op
-      ((:const :param :param-elt :param-len :input :sample-rate :fb-var) '())
+      ((:const :param :param-elt :param-len :input :sample-rate :fb-var :lfb-var) '())
       (:chan (list (first operands)))
       (:out (rest operands))
       ((:loop-reduce :loop-collect :loop-do) (loop-outer-reads node))
@@ -126,8 +127,8 @@ a runtime loop (its :loop or run node) inside another's body, else NIL."
                               (dolist (o (node-inputs node))
                                 (let ((l (aref members o)))
                                   (when l (join id l)))))
-                          ;; The state stored by a body's :fb is the body's.
-                          (when (eq op :fb)
+                          ;; The state stored by a body's :fb (or :lfb) is the body's.
+                          (when (member op '(:fb :lfb))
                             (let ((l (aref members (second operands))))
                               (when l (join (first operands) l)))))))
       (loop for node across nodes
@@ -174,7 +175,7 @@ that is live."
                           (mapc #'mark (node-inputs node))
                           (when (and (eq op :fb-var) (second operands))
                             (mark (second operands))))
-                        (when (and (eq op :fb) (aref live (first operands)))
+                        (when (and (member op '(:fb :lfb)) (aref live (first operands)))
                           (mark id)))))
     live))
 
@@ -342,7 +343,7 @@ the nodes IDS reads, through :pack and :chan."
     (resolved-reads
      lir
      ;; (An :fb node reads its variable: it stores its value there.)
-     (cond ((member (second node) '(:input :fb-var)) '())
+     (cond ((member (second node) '(:input :fb-var :lfb-var)) '())
            (t (node-inputs node))))))
 
 (defun loop-ir-output-reads (lir)
@@ -359,11 +360,14 @@ the nodes IDS reads, through :pack and :chan."
 (defun node-state-fields (lir id)
   "The state fields of the :sample node ID, on every channel: the previous
 value (prev) of a :z1 or :fb-var node, the write position (pos, an i64) of
-a :delay node's line, else none. (An :fb node's state is its variable's; a
-line's samples follow the state, LOOP-IR-DELAY-LINES.)"
+a :delay node's line, else none; and one for all channels, the position
+n<id>_pos (an i64) of an :lfb-var node's lines. (An :fb or :lfb node's
+state is its variable's; a line's samples follow the state,
+LOOP-IR-DELAY-LINES and LOOP-IR-FEEDBACK-LINES.)"
   (case (second (loop-ir-node lir id))
     ((:z1 :fb-var) (channel-fields lir id '("prev")))
-    (:delay (channel-fields lir id '("pos")))))
+    (:delay (channel-fields lir id '("pos")))
+    (:lfb-var (list (format nil "n~D_pos" id)))))
 
 (defun loop-ir-delay-lines (lir)
   "The delay lines of LIR (delays.lisp), one per channel of each :delay node
@@ -374,6 +378,17 @@ seconds."
         for node = (loop-ir-node lir id)
         when (eq (second node) :delay)
           append (mapcar (lambda (base) (list base (third node) (sixth node)))
+                         (node-channel-bases lir id))))
+
+(defun loop-ir-feedback-lines (lir)
+  "The lines of the local-feedback forms of LIR (delays.lisp), one per
+channel of each :lfb-var node SEGMENT computes, in IR order: ((base id d)
+...), BASE the channel's name, ID the node and D its delay in samples or
+:BLOCK (the block size)."
+  (loop for id in (loop-ir-segment lir)
+        for node = (loop-ir-node lir id)
+        when (eq (second node) :lfb-var)
+          append (mapcar (lambda (base) (list base id (fourth node)))
                          (node-channel-bases lir id))))
 
 (defun loop-ir-update-steps (lir)
@@ -473,7 +488,7 @@ a list that is never read), the others in IR order."
                    (dolist (f fields)
                      (setf (gethash f (loop-ir-field-elements lir)) (loop-ir-element lir id)))))
             (dolist (id (loop-ir-segment lir))
-              (if (eq (second (loop-ir-node lir id)) :delay)
+              (if (member (second (loop-ir-node lir id)) '(:delay :lfb-var))
                   ;; A line's write position.
                   (dolist (f (node-state-fields lir id))
                     (setf (gethash f (loop-ir-field-elements lir)) :i64))
@@ -541,13 +556,18 @@ that start at a value: (field init k length), every element."
 ;;; or :fb, which an inlined ugen's state is): its samples depend on the one
 ;;; before. Otherwise it is
 ;;; :vector (arithmetic, expression operators, libm calls and audio inputs
-;;; only), and can be computed several samples at a time.
+;;; only), and can be computed several samples at a time; or :chunked when
+;;; its only state is local-feedback lines (delays.lisp): it is computed in
+;;; chunks of at most d samples, several samples at a time within a chunk.
+;;; A region with local-feedback lines also has :chunks t, whatever its
+;;; kind: it runs in chunks (one sample at a time within them when
+;;; :per-sample).
 
 (defun find-regions (lir)
   "The regions of the loop IR LIR, ordered by their first node: each a plist
 (:kind k :nodes (id ...) :width w), nodes in IR order, w the widest node's
-width, then :loop t when the region runs a runtime loop, and :delay t when
-it has a delay line."
+width, then :loop t when the region runs a runtime loop, :delay t when it
+has a delay line, and :chunks t when it has a local-feedback line."
   (let* ((segment (loop-ir-segment lir))
          (parent (make-hash-table)))
     (labels ((root (id)
@@ -573,18 +593,23 @@ it has a delay line."
               for nodes = (reverse ids)
               for loops = (some (lambda (id) (loop-run-op-p (second (loop-ir-node lir id)))) nodes)
               for delays = (some (lambda (id) (eq (second (loop-ir-node lir id)) :delay)) nodes)
+              for chunks = (some (lambda (id) (eq (second (loop-ir-node lir id)) :lfb-var)) nodes)
+              for state = (some (lambda (id)
+                                  (let ((op (second (loop-ir-node lir id))))
+                                    (and (feedback-op-p op) (not (member op '(:lfb-var :lfb))))))
+                                nodes)
               ;; A runtime loop makes its region per-sample, without SIMD
               ;; across channels: :loop t.
-              collect (list* :kind (if (or loops
-                                           (some (lambda (id) (feedback-op-p (second (loop-ir-node lir id))))
-                                                 nodes))
-                                       :per-sample
-                                       :vector)
+              collect (list* :kind (cond ((or loops state) :per-sample)
+                                         (chunks :chunked)
+                                         (t :vector))
                              :nodes nodes
                              :width (reduce #'max nodes :key (lambda (id) (loop-ir-width lir id)))
                              (append (and loops (list :loop t))
                                      ;; Its lines are scalar code, channel by channel.
-                                     (and delays (list :delay t)))))))))
+                                     (and delays (list :delay t))
+                                     ;; It runs in chunks (emit.lisp).
+                                     (and chunks (list :chunks t)))))))))
 
 (defun region-kind (region) (getf region :kind))
 (defun region-nodes (region) (getf region :nodes))
@@ -593,10 +618,13 @@ it has a delay line."
   "The regions of synthdef NAME: a list of (:kind k :nodes (id ...) :width
 w), one per connected component of its :sample nodes (graph IR ids, in IR
 order), ordered by first node. K is :per-sample when the region holds a
-node with state (z1, fb or a ugen's state variable), else :vector; W is its widest node's
-width. Each region is emitted as one fused loop; a :vector region is
-vectorised across time (see *VECTORIZE-ACROSS-TIME*), and a :per-sample
-region of width 2 or more across its channels (see *SIMD*).
+node with state (z1, fb, a delay line or a ugen's state variable), :chunked
+when its only state is that of local-feedback forms, else :vector; W is its
+widest node's width. Each region is emitted as one fused loop; a :vector
+region is vectorised across time (see *VECTORIZE-ACROSS-TIME*), a :chunked
+one too, in chunks of at most the local-feedback's delay, and a :per-sample
+region of width 2 or more across its channels (see *SIMD*). A region with
+a local-feedback has :CHUNKS T beside the others.
 
 Examples:
 (defsynth doc-pair ((freq 220)) (out 0 (list (saw freq) (z1 (saw freq)))))
@@ -605,5 +633,9 @@ Examples:
 => ((:PER-SAMPLE 1))
 (defsynth doc-gain ((amp 1/2)) (out 0 (* amp 3)))
 (synthdef-regions 'doc-gain)
-=> NIL"
+=> NIL
+(defsynth doc-ringing ((x 1/4)) (out 0 (local-feedback (y :delay 37) (+ x (* 1/2 y)))))
+(mapcar (lambda (region) (list (getf region :kind) (getf region :chunks)))
+        (synthdef-regions 'doc-ringing))
+=> ((:CHUNKED T))"
   (loop-ir-regions (lower-to-loop-ir (synthdef-ir name))))

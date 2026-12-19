@@ -50,6 +50,14 @@
 ;;;;   (id :delay kind in time max)     a delay line on each channel (delays.lisp): IN
 ;;;;                                    delayed by TIME seconds, at most MAX; KIND (:n, :l or
 ;;;;                                    :c) and MAX are literals
+;;;;   (id :lfb-var w d)                the variable of a local-feedback form (delays.lisp), W
+;;;;                                    channels: the form's value D samples earlier (D a
+;;;;                                    literal integer of 2 or more, or :block, the block
+;;;;                                    size), 0 before the node has run that long (state: a
+;;;;                                    line of D samples per channel); never interned
+;;;;   (id :lfb var expr)               the value of EXPR, also stored into VAR (an :lfb-var
+;;;;                                    node) for D samples later; as :fb, every node reading
+;;;;                                    VAR comes between VAR and this node
 ;;;;
 ;;;; A ugen call (defugen.lisp) is not a node: the ugen's IR template is
 ;;;; inlined, each state variable a fresh :fb-var. Templates have one more op,
@@ -177,7 +185,7 @@ Examples:
          (notinline state-array-p)
          (ftype function compile-loop) ; loops.lisp
          (ftype function delay-kind-of compile-delay-call compile-delay-line
-                resolve-delay-maxima)) ; delays.lisp
+                resolve-delay-maxima compile-local-feedback check-local-feedback)) ; delays.lisp
 
 (defun narrow-value-p (graph value)
   "True when VALUE (a node id or a nested list of them) depends on an
@@ -193,7 +201,7 @@ change with that input's."
                                 (destructuring-bind (op &rest operands) (rest (graph-node graph id))
                                   (case op
                                     (:arg (member id *narrow-args*))
-                                    ((:const :sample-rate :param :param-elt :param-len :input :fb-var) nil)
+                                    ((:const :sample-rate :param :param-elt :param-len :input :fb-var :lfb-var) nil)
                                     (:chan (walk (first operands)))
                                     (t (some #'walk (node-operand-ids op operands)))))))))
                   (value (v) (if (consp v) (some #'value v) (walk v))))
@@ -257,7 +265,7 @@ operand id; NIL for :out."
   (case op
     ((:const :param :param-elt :param-len :input :sample-rate :chan) 1)
     (:pack (length operands))
-    (:fb-var (first operands))
+    ((:fb-var :lfb-var) (first operands))
     (:arg (second operands))
     (:out nil)
     ;; Loops (loops.lisp).
@@ -679,6 +687,8 @@ of a LET body there)."
           (apply-op graph :z1 (list (compile-expression graph (first args))) :form form))
          ((string= name "FB")
           (compile-fb graph form))
+         ((string= name "LOCAL-FEEDBACK")
+          (compile-local-feedback graph form))
          ((string= name "OUT")
           (compile-error form "OUT is only valid as a top-level form of the body."))
          (t
@@ -762,59 +772,71 @@ literal T or NIL. Every operation is a node, in the order given."
 value one sample earlier (0 at the first sample), on each channel. Y is
 bound only inside the form. The value must be flat; Y has its width, found
 by compiling the body on a copy of GRAPH: with Y one channel wide, then
-with Y as wide as that gives (see below)."
+with Y as wide as that gives (see COMPILE-FEEDBACK)."
   (unless (and (proper-list-p form) (>= (length form) 3)
                (proper-list-p (second form)) (= (length (second form)) 1))
     (compile-error form "FB takes a list of one variable and a body: (FB (y) expr)."))
-  (let ((variable (first (second form)))
-        (body (cddr form)))
+  (let ((variable (first (second form))))
     (unless (and (symbolp variable) variable (not (eq variable t)) (not (keywordp variable)))
       (compile-error form "The variable of FB must be a symbol, not ~S." variable))
-    (labels ((compile-body (graph width)
-               ;; (values var-id value) with Y bound to a new :fb-var of WIDTH.
-               (let ((var (add-node graph :fb-var (list width) :intern nil))
-                     (outer (graph-params graph))
-                     (value nil))
-                 (push (cons variable var) (graph-params graph))
-                 (unwind-protect
-                      (dolist (f body) (setf value (compile-expression graph f)))
-                   (setf (graph-params graph) outer))
-                 (when (consp value)
-                   (compile-error form "FB needs a flat value, not a nested one; pick one with CHAN."))
-                 ;; The variable is f64: an integer value is converted.
-                 (values var (convert-node graph value :f64)))))
-      (let ((width
-              (flet ((trial (width)
-                       ;; The value's width with Y WIDTH wide, on a copy of
-                       ;; GRAPH, or (values NIL error) if that is a compile error.
-                       (handler-case
-                           (let ((*single-floats* *single-floats*) ; warned once, by the real compile
-                                 (trial (copy-graph graph)))
-                             (graph-width trial (nth-value 1 (compile-body trial width))))
-                         (synth-compile-error (e) (values nil e)))))
-                ;; Y one channel wide gives the value's width, unless the
-                ;; body needs a wider Y (it picks Y's channel 1, say): then
-                ;; the narrowest width up to 64 that compiles to itself.
-                (multiple-value-bind (first error) (trial 1)
-                  (cond ((eql first 1) 1)
-                        ((and first (eql (trial first) first)) first)
-                        ((loop for w from 2 to 64 when (eql (trial w) w) return w))
-                        ;; None. An error that Y's width does not change
-                        ;; is the body's own: report it as it is.
-                        ((and error
-                              (let ((wide (nth-value 1 (trial 64))))
-                                (and wide (string= (synth-compile-error-message error)
-                                                   (synth-compile-error-message wide)))))
-                         (error error))
-                        (t (compile-error form "FB found no width for ~S from 1 to 64 channels at ~
-                                                which its body's value has that width~@[ (with ~S ~
-                                                one channel wide: ~A)~]."
-                                          variable (and error variable)
-                                          (and error (synth-compile-error-message error)))))))))
-        (multiple-value-bind (var value) (compile-body graph width)
-          (unless (= (graph-width graph value) width)
-            (compile-error form "The width of FB's value depends on the width of its variable."))
-          (add-node graph :fb (list var value)))))))
+    (compile-feedback graph form "FB" variable (cddr form) :fb
+                      (lambda (graph width) (add-node graph :fb-var (list width) :intern nil)))))
+
+(defun compile-feedback (graph form operator variable body store make-var)
+  "The value of the feedback form FORM, OPERATOR (a string) naming it in
+errors: the value of the last BODY form, stored into a variable by a STORE
+node (:fb, or :lfb for local-feedback), VARIABLE naming the variable in
+BODY. (FUNCALL MAKE-VAR graph width) adds the variable node, WIDTH channels
+wide, to GRAPH and returns its id. The value must be flat; the variable
+has its width, found by compiling the body on a copy of GRAPH: with the
+variable one channel wide, then with it as wide as that gives."
+  (labels ((compile-body (graph width)
+             ;; (values var-id value) with VARIABLE bound to a new variable of WIDTH.
+             (let ((var (funcall make-var graph width))
+                   (outer (graph-params graph))
+                   (value nil))
+               (push (cons variable var) (graph-params graph))
+               (unwind-protect
+                    (dolist (f body) (setf value (compile-expression graph f)))
+                 (setf (graph-params graph) outer))
+               (when (consp value)
+                 (compile-error form "~A needs a flat value, not a nested one; pick one with CHAN."
+                                operator))
+               ;; The variable is f64: an integer value is converted.
+               (values var (convert-node graph value :f64)))))
+    (let ((width
+            (flet ((trial (width)
+                     ;; The value's width with the variable WIDTH wide, on a
+                     ;; copy of GRAPH, or (values NIL error) if that is a
+                     ;; compile error.
+                     (handler-case
+                         (let ((*single-floats* *single-floats*) ; warned once, by the real compile
+                               (trial (copy-graph graph)))
+                           (graph-width trial (nth-value 1 (compile-body trial width))))
+                       (synth-compile-error (e) (values nil e)))))
+              ;; One channel wide gives the value's width, unless the body
+              ;; needs a wider variable (it picks its channel 1, say): then
+              ;; the narrowest width up to 64 that compiles to itself.
+              (multiple-value-bind (first error) (trial 1)
+                (cond ((eql first 1) 1)
+                      ((and first (eql (trial first) first)) first)
+                      ((loop for w from 2 to 64 when (eql (trial w) w) return w))
+                      ;; None. An error that the variable's width does not
+                      ;; change is the body's own: report it as it is.
+                      ((and error
+                            (let ((wide (nth-value 1 (trial 64))))
+                              (and wide (string= (synth-compile-error-message error)
+                                                 (synth-compile-error-message wide)))))
+                       (error error))
+                      (t (compile-error form "~A found no width for ~S from 1 to 64 channels at ~
+                                              which its body's value has that width~@[ (with ~S ~
+                                              one channel wide: ~A)~]."
+                                        operator variable (and error variable)
+                                        (and error (synth-compile-error-message error)))))))))
+      (multiple-value-bind (var value) (compile-body graph width)
+        (unless (= (graph-width graph value) width)
+          (compile-error form "The width of ~A's value depends on the width of its variable." operator))
+        (add-node graph store (list var value))))))
 
 (defun compile-let (graph form sequential &optional statement array-allowed)
   "Compiles (let ((name value) ...) body...), or let* when SEQUENTIAL; returns
@@ -961,6 +983,7 @@ parameters a range, and INTERNAL allows the internal op (%INPUT k)."
         (incf num-outputs (compile-out graph form)))
       ;; Delay lines take their maxima from the whole synthdef's ranges.
       (resolve-delay-maxima graph)
+      (check-local-feedback graph)
       (when *single-floats*
         (warn 'single-float-literal :name name :values (reverse *single-floats*)))
       (values (coerce (graph-nodes graph) 'list) params num-outputs

@@ -28,7 +28,10 @@
 ;;;; #simd[4]f64 loop (four samples of a channel at a time, every operation
 ;;;; the scalar code's, in its order, lane by lane; libm functions are called
 ;;;; on each lane), and a scalar epilogue; else one scalar loop like a
-;;;; :per-sample one.
+;;;; :per-sample one. A region with a local-feedback (delays.lisp) runs in
+;;;; chunks of at most d samples (EMIT-CHUNKED-REGION): a :chunked one four
+;;;; samples at a time within a chunk, then a scalar tail; any other one
+;;;; sample by sample. Its lines follow the State with the delay lines.
 ;;;;
 ;;;; A :per-sample region of width N >= 2 is, when *SIMD*, a loop over
 ;;;; samples in which each of its nodes of width N is computed across its
@@ -237,9 +240,19 @@ index i, with operands (FUNCALL REF operand-id channel)."
             ((loop-value-op-p op) (list (format nil "~A := ~A" base (loop-value-expression lir id k))))
             ((eq op :delay) (delay-node-lines base (first operands) (funcall ref (second operands) k)
                                               (funcall ref (third operands) k) (fourth operands)))
+            ;; local-feedback: the line's sample at the chunk's position,
+            ;; then this sample's value stored there (see EMIT-CHUNKED-REGION).
+            ((eq op :lfb-var) (list (format nil "~A := ~A" base (feedback-line-place lir id k))))
+            ((eq op :lfb) (list (format nil "~A := ~A" base (funcall ref (second operands) k))
+                                (format nil "~A = ~A" (feedback-line-place lir (first operands) k) base)))
             (t (list (format nil "~A := ~A" base
                              (typed-expression lir id (mapcar (lambda (o) (funcall ref o k))
                                                               (node-operand-ids op operands))))))))))
+
+(defun feedback-line-place (lir id k)
+  "The place of the current sample in the line of channel K of the :lfb-var
+node ID, in a chunk: <base>_buf[i + n<id>_q] (EMIT-CHUNKED-REGION)."
+  (format nil "~A_buf[i + n~D_q]" (channel-base lir id k) id))
 
 (defun vector-node-lines (lir id k ref)
   "The lines of channel K of the node ID of a :vector region on four
@@ -247,12 +260,23 @@ samples, from index i: f64x4 values, operands (FUNCALL REF operand-id
 channel)."
   (destructuring-bind (op &rest operands) (rest (loop-ir-node lir id))
     (let ((base (channel-base lir id k)))
-      (if (eq op :input)
-          (list (format nil "~A := intrinsics.unaligned_load((^f64x4)(&i~D[i]))" base (first operands)))
-          (list (format nil "~A := ~A" base
-                        (typed-expression lir id (mapcar (lambda (o) (funcall ref o k))
-                                                         (node-operand-ids op operands))
-                                          :lanes 4)))))))
+      (case op
+        (:input
+         (list (format nil "~A := intrinsics.unaligned_load((^f64x4)(&i~D[i]))" base (first operands))))
+        ;; local-feedback, in a chunk: four samples of the line, which no
+        ;; sample of the chunk wrote, then the four values stored there.
+        (:lfb-var
+         (list (format nil "~A := intrinsics.unaligned_load((^f64x4)(&~A))" base
+                       (feedback-line-place lir id k))))
+        (:lfb
+         (list (format nil "~A := ~A" base (funcall ref (second operands) k))
+               (format nil "intrinsics.unaligned_store((^f64x4)(&~A), ~A)"
+                       (feedback-line-place lir (first operands) k) base)))
+        (t
+         (list (format nil "~A := ~A" base
+                       (typed-expression lir id (mapcar (lambda (o) (funcall ref o k))
+                                                        (node-operand-ids op operands))
+                                         :lanes 4))))))))
 
 ;;; Delay lines (delays.lisp). Each channel's line is in the state after the
 ;;; State struct, at sh.<base>_off samples, sh.<base>_len long (LOAD sets
@@ -549,9 +573,10 @@ code. One group of 2 lanes for N = 2, of 4 for N = 3 or 4; above, groups of
 (defun simd-region-p (region)
   "True when REGION is emitted with SIMD across channels (never a region
 that runs a runtime loop: its loops are SIMD across iterations instead; nor
-one with a delay line, whose lines are scalar code)."
+one with a delay line, whose lines are scalar code; nor one with a
+local-feedback, which runs in chunks, EMIT-CHUNKED-REGION)."
   (and *simd* (eq (region-kind region) :per-sample) (>= (getf region :width) 2)
-       (not (getf region :loop)) (not (getf region :delay))))
+       (not (getf region :loop)) (not (getf region :delay)) (not (getf region :chunks))))
 
 (defun simd-node-p (lir region id)
   "True when node ID of the SIMD region REGION is computed in vectors: it
@@ -582,8 +607,8 @@ written $name in the templates of EMIT-SYNTHDEF-BODY."
 (defun vector-libm-functions (lir)
   "The libm functions the vectorised regions of the loop IR LIR call, on
 vectors of how many lanes: ((name lanes) ...), sorted (see
-MERGE-VECTOR-LIBM-FUNCTIONS). Four lanes in :vector regions when
-vectorising across time, the groups' lane counts in SIMD regions, and four
+MERGE-VECTOR-LIBM-FUNCTIONS). Four lanes in :vector and :chunked regions
+when vectorising across time, the groups' lane counts in SIMD regions, and four
 lanes in runtime loops run SIMD across iterations (LOOP-SIMD-P)."
   (merge-vector-libm-functions
    (cons
@@ -596,7 +621,7 @@ lanes in runtime loops run SIMD across iterations (LOOP-SIMD-P)."
          collect (flet ((libm (id)
                           (let ((f (libm-function-of-op (second (loop-ir-node lir id)))))
                             (and f (string-downcase (symbol-name f))))))
-                   (cond ((and (vectorize-across-time-p) (eq (region-kind region) :vector))
+                   (cond ((and (vectorize-across-time-p) (member (region-kind region) '(:vector :chunked)))
                           (loop for id in (region-nodes region)
                                 when (libm id) collect (list (libm id) 4)))
                          ((simd-region-p region)
@@ -849,7 +874,12 @@ library."
          (shared-fields (loop-ir-shared-fields lir))
          (state-fields (loop-ir-state-fields lir))
          ;; Delay lines (delays.lisp), ((base kind max) ...).
-         (delay-lines (loop-ir-delay-lines lir)))
+         (delay-lines (loop-ir-delay-lines lir))
+         ;; local-feedback lines (delays.lisp), ((base id length) ...), a
+         ;; :block one as long as the block.
+         (feedback-lines (loop for (base id d) in (loop-ir-feedback-lines lir)
+                               collect (list base id (if (eq d :block) block-size d))))
+         (lines (or delay-lines feedback-lines)))
     (labels ((out (control &rest args)
                (apply #'format stream (substitute-prefix control prefix) args))
              (reads-of (steps)
@@ -936,10 +966,12 @@ library."
       ;; harness (ah_state_equals_image) finds it at the start of shared.
       (out "}~%~%$Shared :: struct {~%	image: $State, // the initial state; first, at offset 0~%	sample_rate: f64,~%")
       (dolist (f shared-fields) (out "	~A: ~A,~%" f (element-odin-type (loop-ir-field-element lir f))))
-      (when delay-lines
-        ;; Each line's offset and length in samples, after the State.
+      (when lines
+        ;; Each line's offset and length in samples, after the State (a
+        ;; local-feedback line's length is a constant).
         (out "	delay_total: int, // the delay lines' samples, after the State~%")
-        (loop for (base) in delay-lines do (out "	~A_off: int,~%	~A_len: int,~%" base base)))
+        (loop for (base) in delay-lines do (out "	~A_off: int,~%	~A_len: int,~%" base base))
+        (loop for (base) in feedback-lines do (out "	~A_off: int,~%" base)))
       (out "}~%~%")
 
       ;; Descriptor
@@ -967,21 +999,25 @@ library."
       (out "}~%~%")
       ;; Lifecycle
       (cond
-        (delay-lines
+        (lines
          ;; The delay lines follow the State: 8 bytes a sample.
-         (out "// A delay line's length in samples at sample rate sr: ceil(max_seconds * sr * k) + 1 + extra,~%")
-         (out "// at most $DELAY_MAX_SAMPLES (see lisp/src/compiler/delays.lisp).~%")
-         (out "$delay_len :: proc \"contextless\" (max_seconds, sr: f64, extra: int) -> int {~%")
-         (out "	x := max_seconds * sr * $DELAY_K~%")
-         (out "	if !(x < f64($DELAY_MAX_SAMPLES)) {return $DELAY_MAX_SAMPLES}~%")
-         (out "	n := int(x) if x > 0 else 0~%")
-         (out "	if f64(n) < x {n += 1}~%")
-         (out "	return min(n + 1 + extra, $DELAY_MAX_SAMPLES)~%")
-         (out "}~%~%")
+         (when delay-lines
+           (out "// A delay line's length in samples at sample rate sr: ceil(max_seconds * sr * k) + 1 + extra,~%")
+           (out "// at most $DELAY_MAX_SAMPLES (see lisp/src/compiler/delays.lisp).~%")
+           (out "$delay_len :: proc \"contextless\" (max_seconds, sr: f64, extra: int) -> int {~%")
+           (out "	x := max_seconds * sr * $DELAY_K~%")
+           (out "	if !(x < f64($DELAY_MAX_SAMPLES)) {return $DELAY_MAX_SAMPLES}~%")
+           (out "	n := int(x) if x > 0 else 0~%")
+           (out "	if f64(n) < x {n += 1}~%")
+           (out "	return min(n + 1 + extra, $DELAY_MAX_SAMPLES)~%")
+           (out "}~%~%"))
          (out "$delay_total :: proc \"contextless\" (sr: f64) -> int {~%")
          (out "	return ~{~A~^ + ~}~%"
-              (loop for (nil kind max) in delay-lines
-                    collect (format nil "~Adelay_len(~A, sr, ~D)" prefix (odin-f64 max) (delay-extra kind))))
+              (append
+               (loop for (nil kind max) in delay-lines
+                     collect (format nil "~Adelay_len(~A, sr, ~D)" prefix (odin-f64 max) (delay-extra kind)))
+               ;; A local-feedback line: its delay in samples.
+               (loop for (nil nil length) in feedback-lines collect (format nil "~D" length))))
          (out "}~%~%")
          (out "$state_size :: proc \"c\" (sample_rate: f64) -> int {return size_of($State) + 8 * $delay_total(sample_rate)}~%"))
         (t
@@ -994,12 +1030,15 @@ library."
       (out "	sh := (^$Shared)(shared)~%")
       (out "	sr := env.sample_rate~%")
       (out "	sh.sample_rate = sr~%")
-      (when delay-lines
+      (when lines
         (out "	delay_off := 0~%")
         (loop for (base kind max) in delay-lines
               do (out "	sh.~A_off = delay_off~%" base)
                  (out "	sh.~A_len = $delay_len(~A, sr, ~D)~%" base (odin-f64 max) (delay-extra kind))
                  (out "	delay_off += sh.~A_len~%" base))
+        (loop for (base nil length) in feedback-lines
+              do (out "	sh.~A_off = delay_off~%" base)
+                 (out "	delay_off += ~D~%" length))
         (out "	sh.delay_total = delay_off~%"))
       (emit-constant-locals (sort (remove-duplicates (append (reads-of (loop-ir-load lir))
                                                              (mapcar #'second initial-values)))
@@ -1025,7 +1064,7 @@ library."
       (out "	$update(&sh.image, sh, -1)~%")
       (out "}~%~%")
 
-      (if delay-lines
+      (if lines
           ;; The image, then the delay lines cleared.
           (dolist (proc '("prepare" "reset"))
             (out "$~A :: proc \"c\" (state: rawptr, shared: rawptr) {~%" proc)
@@ -1128,6 +1167,10 @@ library."
                     base base)
                (out "	~A_len := sh.~A_len~%" base base)
                (out "	~A_dmax := f64(~A_len - ~D)~%" base base (1+ (delay-extra kind))))
+      ;; Each local-feedback line: its samples.
+      (loop for (base) in feedback-lines
+            do (out "	~A_buf := ([^]f64)(rawptr(uintptr(s) + uintptr(size_of($State) + 8 * sh.~A_off)))~%"
+                    base base))
       (let* ((regions (loop-ir-regions lir))
              ;; Each output channel as (channel node-id node-channel), the
              ;; node the one a phase computes (through :pack and :chan).
@@ -1157,10 +1200,66 @@ library."
                    (loop for (c id k) in (region-outputs region)
                          do (emit-lines stream (1+ indent)
                                         (list (format nil "o~D[i] = ~A" c (channel-base lir id k)))))
-                   (emit-lines stream indent (list "}"))))
+                   (emit-lines stream indent (list "}")))
+                 (emit-chunked-region (region state)
+                   ;; A region with local-feedback lines (delays.lisp), its
+                   ;; STATE fields loaded before and stored after. It runs
+                   ;; in chunks from i to e, e at most d - p samples on (d
+                   ;; and p each line's length and position), so that no
+                   ;; sample of a chunk reads a line's sample written in
+                   ;; it; line l's sample for i is <base>_buf[i + n<l>_q].
+                   ;; Within a chunk, a :chunked region runs four samples
+                   ;; at a time (when vectorising across time), then one at
+                   ;; a time; any other region one at a time.
+                   (let* ((vars (remove-if-not (lambda (id) (eq (second (loop-ir-node lir id)) :lfb-var))
+                                               (region-nodes region)))
+                          (vector (and (vectorize-across-time-p) (eq (region-kind region) :chunked)))
+                          (outer '())
+                          (vref (lambda (id k)
+                                  (multiple-value-bind (id k) (resolve-channel lir id k)
+                                    (let ((base (channel-base lir id k)))
+                                      (if (eq (aref rates id) :sample)
+                                          base
+                                          (progn (pushnew (cons base (loop-ir-element lir id)) outer
+                                                          :test #'equal)
+                                                 (format nil "b_~A" base)))))))
+                          (vector-lines
+                            (and vector
+                                 (append (loop for id in (region-nodes region)
+                                               append (loop for k below (loop-ir-width lir id)
+                                                            append (vector-node-lines lir id k vref)))
+                                         (loop for (c id k) in (region-outputs region)
+                                               collect (format nil "intrinsics.unaligned_store((^f64x4)(&o~D[i]), ~A)"
+                                                               c (channel-base lir id k))))))
+                          (length-of (lambda (id)
+                                       (third (find id feedback-lines :key #'second)))))
+                     (out "	{~%")
+                     (dolist (f state) (out "		~A := s.~A~%" f f))
+                     (loop for (base . element) in (reverse outer)
+                           do (out "		b_~A := ~A(~A)~%" base (vector-type element 4) base))
+                     (out "		i := from~%")
+                     (out "		for i < to {~%")
+                     (out "			e := to~%")
+                     (dolist (l vars)
+                       (out "			e = min(e, i + (~D - int(n~D_pos)))~%" (funcall length-of l) l))
+                     (dolist (l vars)
+                       (out "			n~D_q := int(n~D_pos) - i~%" l l))
+                     (when vector
+                       (out "			for ; i + 4 <= e; i += 4 {~%")
+                       (emit-lines stream 4 vector-lines)
+                       (out "			}~%"))
+                     (emit-scalar-loop region 3 "for ; i < e; i += 1 {")
+                     (dolist (l vars)
+                       (out "			n~D_pos = i64(i + n~D_q)~%" l l)
+                       (out "			if n~D_pos == ~D {n~D_pos = 0}~%" l (funcall length-of l) l))
+                     (out "		}~%")
+                     (dolist (f state) (out "		s.~A = ~A~%" f f))
+                     (out "	}~%"))))
           (dolist (region regions)
             (let ((state (loop for id in (region-nodes region) append (node-state-fields lir id))))
               (cond
+                ((getf region :chunks)
+                 (emit-chunked-region region state))
                 ((simd-region-p region)
                  (emit-simd-region stream lir region (region-outputs region) local))
                 ((and (vectorize-across-time-p) (eq (region-kind region) :vector))

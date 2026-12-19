@@ -129,11 +129,11 @@ the value stored into it."
                  (destructuring-bind (id op &rest operands) node
                    (when (case op
                            (:arg (nth (first operands) expands))
-                           ((:const :sample-rate :fb-var) nil)
+                           ((:const :sample-rate :fb-var :lfb-var) nil)
                            (:chan (aref dependent (first operands)))
                            (t (some (lambda (o) (aref dependent o)) (node-operand-ids op operands))))
                      (mark id))
-                   (when (and (member op '(:fb :loop-next)) (aref dependent (second operands)))
+                   (when (and (member op '(:fb :lfb :loop-next)) (aref dependent (second operands)))
                      (mark (first operands)))))))
     dependent))
 
@@ -152,7 +152,7 @@ once."
                                ((:const :sample-rate) t)
                                ((:arg :param :param-elt :param-len :input :fb-var :z1 :fb
                                  :loop :loop-reduce :loop-collect :loop-do :loop-elt :loop-len
-                                 :loop-carry :loop-next :loop-final :param-at :delay)
+                                 :loop-carry :loop-next :loop-final :param-at :delay :lfb-var :lfb)
                                 nil)
                                (:chan (walk (third node)))
                                (t (every #'walk (node-operand-ids (second node) (cddr node)))))))))))
@@ -436,6 +436,12 @@ calls."
                                                 :intern nil)))
                              (setf (gethash var (graph-owners graph)) (ugen-name ugen))
                              var))
+                  ;; local-feedback's variable (delays.lisp): a new one, its
+                  ;; delay kept.
+                  (:lfb-var (add-node graph :lfb-var
+                                      (list (if (and width (aref dependent id)) width (first operands))
+                                            (second operands))
+                                      :intern nil))
                   (:chan (value-channel graph (m (first operands)) (second operands)))
                   ;; Runtime loops (loops.lisp): literal operands are kept,
                   ;; and every loop, carry and run node is a new one.

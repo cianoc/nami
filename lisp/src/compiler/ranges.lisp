@@ -562,7 +562,7 @@ NOTES (or NIL)."
                  (:pack (hull id (mapcar #'r operands)))
                  (:chan (r (first operands)))
                  (:z1 (hull id (list (r (first operands)) (point-range 0d0))))
-                 (:fb (r (second operands)))
+                 ((:fb :lfb) (r (second operands)))
                  (:delay
                   (let ((h (hull id (list (r (second operands)) (point-range 0d0)))))
                     (if (or (eq (first operands) :n) (not (range-bounded-p h)))
@@ -570,7 +570,7 @@ NOTES (or NIL)."
                         (multiple-value-bind (lo hi)
                             (delay-interpolation-bounds (first operands) (range-lo h) (range-hi h))
                           (make-range lo hi)))))
-                 (:fb-var
+                 ((:fb-var :lfb-var)
                   (let ((owner (and owners (gethash id owners)))
                         (element (element id)))
                     (unbounded (if owner (list :state owner) (list :feedback (form-of id)))

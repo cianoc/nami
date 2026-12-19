@@ -1232,10 +1232,13 @@ Examples:
 The regions of synthdef NAME: a list of (:kind k :nodes (id ...) :width
 w), one per connected component of its :sample nodes (graph IR ids, in IR
 order), ordered by first node. K is :per-sample when the region holds a
-node with state (z1, fb or a ugen's state variable), else :vector; W is its widest node's
-width. Each region is emitted as one fused loop; a :vector region is
-vectorised across time (see *VECTORIZE-ACROSS-TIME*), and a :per-sample
-region of width 2 or more across its channels (see *SIMD*).
+node with state (z1, fb, a delay line or a ugen's state variable), :chunked
+when its only state is that of local-feedback forms, else :vector; W is its
+widest node's width. Each region is emitted as one fused loop; a :vector
+region is vectorised across time (see *VECTORIZE-ACROSS-TIME*), a :chunked
+one too, in chunks of at most the local-feedback's delay, and a :per-sample
+region of width 2 or more across its channels (see *SIMD*). A region with
+a local-feedback has :CHUNKS T beside the others.
 
 Examples:
 
@@ -1247,6 +1250,10 @@ Examples:
 (defsynth doc-gain ((amp 1/2)) (out 0 (* amp 3)))
 (synthdef-regions 'doc-gain)
 => NIL
+(defsynth doc-ringing ((x 1/4)) (out 0 (local-feedback (y :delay 37) (+ x (* 1/2 y)))))
+(mapcar (lambda (region) (list (getf region :kind) (getf region :chunks)))
+        (synthdef-regions 'doc-ringing))
+=> ((:CHUNKED T))
 ```
 
 ### synthdef-value-range
@@ -1434,6 +1441,18 @@ that value one sample earlier (0 at the first sample; y is bound only
 inside the form). Both keep their state per channel and make the code
 around them run one sample at a time (see SYNTHDEF-REGIONS).
 
+Feedback of d samples: (local-feedback (y :delay d) expr) is expr's value,
+in which y names that value d samples earlier (0 before the node has run d
+samples), D a literal positive integer of samples or (samples d); with d
+= 1 it is fb. (local-feedback (y :block) expr) delays by the block size
+the synthdef is built for, so its output depends on the block size by
+design. Both count from the node's own start sample and keep their state
+per channel, as fb's variable (y is bound only inside the form, and has the
+value's width). The code around them runs in chunks of at most d samples,
+vectorised within each chunk when nothing else in it has state (see
+SYNTHDEF-REGIONS). A local-feedback inside a runtime LOOP's body is a
+compile error.
+
 Multichannel expansion follows SuperCollider: (list a b ...) of
 one-channel signals is a signal of that many channels; a list holding a
 wider signal is nested. A call with a multichannel argument is computed on
@@ -1496,6 +1515,16 @@ Examples:
 (handler-case (defsynth doc-unsized ((time 1/2)) (out 0 (delay-n (saw 220) time)))
   (synth-compile-error (c)
     (and (search "parameter time has no range" (synth-compile-error-message c)) t)))
+=> T
+(defsynth doc-comb ((freq 220) (feedback 1/2))
+  (out 0 (local-feedback (y :delay 37) (+ (saw freq) (* feedback y)))))
+=> DOC-COMB
+(defsynth doc-block-echo ((freq 220))
+  (out 0 (local-feedback (y :block) (+ (sin-osc freq) (* 1/4 y)))))
+=> DOC-BLOCK-ECHO
+(handler-case (defsynth doc-no-delay () (out 0 (local-feedback (y :delay 0) (saw 220))))
+  (synth-compile-error (c)
+    (and (search "positive integer" (synth-compile-error-message c)) t)))
 => T
 ```
 

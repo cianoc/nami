@@ -249,7 +249,9 @@ included)."
 (defmacro define-delay-ugen (name kind description)
   `(defugen ,name ((in) (time :range (0d0 1d0) :default 0d0 :units "s"))
      :reference (lambda (sr) (make-delay-reference ,kind 1d0 sr))
-     :description ,description
+     :description ,(concatenate 'string description "
+TIME's declared range, 0 to 1 s, is for the contract tests' wrapper, not a limit: a call's
+line is sized from its own TIME or :MAX, up to 2^22 samples at 192 kHz.")
      (%delay-line ,kind in time)))
 
 (define-delay-ugen delay-n :n
@@ -262,5 +264,7 @@ through. (delay-l in time :max seconds) sizes the line; without :MAX, TIME's ran
 
 (define-delay-ugen delay-c :c
   "IN delayed by TIME seconds, with SuperCollider's 4-point Hermite (cubic) interpolation; a
-time of 0 passes IN through. (delay-c in time :max seconds) sizes the line; without :MAX, TIME's
-range does.")
+time of 0 passes IN through. Below one sample of delay the newest sample stands in for the
+not-yet-written one after it (SuperCollider's DelayC reads the line's oldest sample there),
+so the output follows the input exactly at 0. (delay-c in time :max seconds) sizes the line;
+without :MAX, TIME's range does.")

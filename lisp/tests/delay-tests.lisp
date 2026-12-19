@@ -46,10 +46,19 @@ built library (found by the descriptor's name, the hash)."
                                                             :pointer)))
              (cffi:with-foreign-object (count :int64)
                (let ((table (cffi:foreign-funcall-pointer descriptors () :pointer count :pointer)))
-                 ;; Synth_Desc: struct_size u32, abi_version u32, name, hash
-                 ;; [32]u8, cpu_features u64, state_size (offset 56).
+                 ;; Synth_Desc (engine/abi/abi.odin): struct_size u32,
+                 ;; abi_version u32, name (offset 8), hash [32]u8,
+                 ;; cpu_features u64, state_size (offset 56). No accessor
+                 ;; exists on the Lisp side, so the layout is checked first:
+                 ;; the ABI version these offsets are for, and a size that
+                 ;; reaches past state_size.
                  (loop for i below (cffi:mem-ref count :int64)
                        for desc = (cffi:mem-aref table :pointer i)
+                       do (assert (= 4 nami::+synth-abi-version+ (cffi:mem-ref desc :uint32 4)) ()
+                                  "Synth_Desc ABI version ~D: update DELAY-STATE-SIZE's offsets."
+                                  (cffi:mem-ref desc :uint32 4))
+                          (assert (>= (cffi:mem-ref desc :uint32 0) 64) ()
+                                  "Synth_Desc struct_size ~D is below 64." (cffi:mem-ref desc :uint32 0))
                        when (string= hash (cffi:foreign-string-to-lisp (cffi:mem-ref desc :pointer 8)))
                          return (cffi:foreign-funcall-pointer (cffi:mem-ref desc :pointer 56) ()
                                                               :double (coerce sample-rate 'double-float)
@@ -179,7 +188,21 @@ built library (found by the descriptor's name, the hash)."
                                                          :args (list :tm time) :sample-rate 384000))))
           (is = (1- (expt 2 22)) (position 1d0 got) "time ~A" time)
           (false (first-mismatch got (delay-reference-run :n fits 384000 impulse (constantly time)))
-                 "time ~A" time))))))
+                 "time ~A" time)))
+      ;; delay-l and delay-c the same: their longest delay at the cap is
+      ;; 2^22 - 2 and 2^22 - 4 samples (a whole number, so no fraction).
+      (dolist (kind '(:l :c))
+        (let ((fits (delay-largest-max kind))
+              (name (if (eq kind :l) 'delay-cap-l 'delay-cap-c)))
+          (define-delay name kind '((tm 1)) :max fits)
+          (is = (delay-state-size name 192000) (delay-state-size name 384000) "~A" kind)
+          (dolist (time (list fits 1d300))
+            (let ((got (first (am:run-synthdef name :frames frames :inputs (list impulse)
+                                                    :args (list :tm time) :sample-rate 384000))))
+              (is = (- (expt 2 22) 1 (delay-extra kind)) (position 1d0 got) "~A time ~A" kind time)
+              (false (first-mismatch got (delay-reference-run kind fits 384000 impulse
+                                                              (constantly time)))
+                     "~A time ~A" kind time))))))))
 
 ;;; A time beyond its maximum, negative or NaN is clamped to [0, max] (NaN
 ;;; 0): delayed by the maximum, undelayed and undelayed, bit-equal to the

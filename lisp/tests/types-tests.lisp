@@ -717,6 +717,19 @@ returns their names."
                 collect (nami:ugen-test-synthdef u)
                 collect (nami:ugen-test-synthdef u :width 3))))
 
+(defun f64-pin-fingerprint (fingerprint)
+  "FINGERPRINT (UGEN-FINGERPRINT) as the pins recorded it: its name, version
+and canonical forms. The rest must be NIL or exactly ((:output-range (lo
+hi))), the ugen's declared output range; anything else is an error, so
+nothing else is dropped from the pinned digest."
+  (destructuring-bind (name version forms &rest tail) fingerprint
+    (let* ((ugen (nami::find-ugen (intern name :nami)))
+           (range (and ugen (nami::ugen-output-range ugen))))
+      (unless (or (null tail) (and range (equal tail `((:output-range ,range)))))
+        (error "Fingerprint of ~A has an unexpected tail ~S (only its :output-range ~S may ~
+                follow the recorded elements)." name tail range))
+      (list name version forms))))
+
 (defun f64-pin (name)
   "(name ir-digest source-digest-simd source-digest-scalar): SHA-256 of the
 printed IR and ugen fingerprints of synthdef NAME, as the hash input prints
@@ -734,7 +747,11 @@ declaring one (UGEN-FINGERPRINT); nothing else changed in them."
              (let ((*print-readably* nil))
                (prin1-to-string
                 (list :ir (nami:synthdef-ir name)
-                      :ugens (mapcar (lambda (fingerprint) (subseq fingerprint 0 3))
+                      ;; Fingerprints gained (:output-range (lo hi)) in plan 3b
+                      ;; Task 8 (compiler 0.24.0); the emitted source did not
+                      ;; change. The recorded IR digests predate it, so it is
+                      ;; dropped here, and only it (F64-PIN-FINGERPRINT).
+                      :ugens (mapcar #'f64-pin-fingerprint
                                      (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name))))))))
           (source t)
           (source nil))))

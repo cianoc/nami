@@ -215,3 +215,116 @@
             (k9 (mapcar #'event-value (query p 0 4 (make-context :seed 0 :salt 9)))))
         (false (equal s0 s9))
         (false (equal s0 k9))))))
+
+(define-test entries-and-loops-stored-as-written
+  :parent nami-patterns/tests
+  ;; Lane entries written as (bar n) track later :meter changes; beat-written entries stay fixed.
+  (let ((tl (make-timeline :meter '(4 4) :tempo 120)))
+    (timeline-set tl :section (bar 1) :a)
+    (timeline-set tl :section (bar 3) :b)       ; initially beat 8
+    (timeline-set tl :marker 8 :at-beat-8)      ; explicitly beat 8
+    (timeline-set tl :tempo (bar 3) 90)         ; initially beat 8
+    (timeline-set tl :cue (bar 3) (make-cue :c1 :go))
+    (set-loop tl 2)                             ; bars 1..2 -> initially (0 . 8)
+    (is eql :b (lane-at tl :section 8))
+    (is eql 90 (tempo-at tl 8))
+    (is equal '(0 . 8) (timeline-loop tl))
+    ;; Change bar 2 from 4/4 to 3/4 -> bar 3 moves from beat 8 to beat 7!
+    (timeline-set tl :meter (bar 2) (meter '(3 4)))
+    (is eql 7 (bar->beats tl (bar 3)))
+    (is eql :b (lane-at tl :section (bar 3)))
+    (is eql :b (lane-at tl :section 7))
+    (is eql :a (lane-at tl :section 13/2))
+    ;; Beat-written entry stayed at beat 8 (now bar 3 beat 2)
+    (is eql nil (lane-at tl :marker 7 :default nil))
+    (is eql :at-beat-8 (lane-at tl :marker 8))
+    ;; Tempo entry at (bar 3) moved to beat 7
+    (is eql 120 (tempo-at tl 13/2))
+    (is eql 90 (tempo-at tl 7))
+    ;; Cue at (bar 3) moved to beat 7
+    (is equal '(7) (mapcar #'car (cues-in tl 6 8)))
+    ;; Loop (bars 1..2) updated from (0 . 8) to (0 . 7)
+    (is equal '(0 . 7) (timeline-loop tl))
+    ;; Explicit bar-range loop also tracks meter changes
+    (set-loop tl (bar 2) (bar 4))               ; bar 2 = 4, bar 4 = 10
+    (is equal '(4 . 10) (timeline-loop tl))
+    (timeline-set tl :meter (bar 2) (meter '(5 4))) ; bar 2 = 4, bar 4 = 14
+    (is equal '(4 . 14) (timeline-loop tl))
+    ;; Beat-written loop stays fixed across meter changes
+    (set-loop tl 2 6)
+    (timeline-set tl :meter (bar 2) (meter '(3 4)))
+    (is equal '(2 . 6) (timeline-loop tl))))
+
+(define-test derived-timeline-merges-parent-changes-and-resolves-as-written
+  :parent nami-patterns/tests
+  ;; Parent :meter and :tempo changes made AFTER child sets local :meter/:tempo reach child.
+  (let* ((p (make-timeline :name :p :meter '(4 4) :tempo 120))
+         (c (derive-timeline p :name :c :ratio 3/2)))
+    ;; Child sets local meter at bar 4 (5/4) and local tempo at bar 4 (100),
+    ;; plus an as-written :section at (bar 5) and a 4-bar loop.
+    (timeline-set c :meter (bar 4) (meter '(5 4)))
+    (timeline-set c :tempo (bar 4) 100)
+    (timeline-set c :section (bar 5) :bridge)
+    (set-loop c 4)
+    ;; Initially: bars 1..3 inherit parent 4/4 scaled by 3/2 = 6 beats each; bar 4 = 5 beats.
+    ;; Bar 4 starts at 18, bar 5 starts at 23.
+    (is eql 18 (bar->beats c (bar 4)))
+    (is eql 23 (bar->beats c (bar 5)))
+    (is eql :bridge (lane-at c :section (bar 5)))
+    (is eql :bridge (lane-at c :section 23))
+    (is eql 100 (tempo-at c 18))
+    (is equal '(0 . 23) (timeline-loop c))
+    ;; Now parent changes meter at bar 2 to 3/4 (3 * 3/2 = 9/2 beats on child)
+    ;; and tempo at beat 4 to 80 (child beat 6, bpm 120)!
+    (timeline-set p :meter (bar 2) (meter '(3 4)))
+    (timeline-set p :tempo 4 80)
+    ;; Child's merged meter map: bar 1 = 6, bar 2 = 9/2, bar 3 = 9/2, bar 4 = 5 (child local!).
+    ;; Bar 4 starts at 6 + 9/2 + 9/2 = 15; bar 5 starts at 15 + 5 = 20!
+    (is eql 15 (bar->beats c (bar 4)))
+    (is eql 20 (bar->beats c (bar 5)))
+    ;; Child's as-written (bar 5) :section resolved against the merged meter map -> beat 20!
+    (is eql :bridge (lane-at c :section (bar 5)))
+    (is eql :bridge (lane-at c :section 20))
+    (is eql nil (lane-at c :section 19 :default nil))
+    ;; Child's as-written (bar 4) :tempo resolved against the merged meter map -> beat 15!
+    ;; Parent's later tempo change at parent beat 4 (= child beat 6, bpm 120) also reached child!
+    (is eql 180 (tempo-at c 0))
+    (is eql 120 (tempo-at c 6))
+    (is eql 100 (tempo-at c 15))
+    ;; Child's 4-bar loop updated to (0 . 20)
+    (is equal '(0 . 20) (timeline-loop c))
+    ;; Removing child's local :meter at bar 4 lets parent's 3/4 re-emerge at bar 4!
+    (timeline-remove c :meter (bar 4))
+    (is eql 39/2 (bar->beats c (bar 5)))
+    (is eql :bridge (lane-at c :section 39/2))))
+
+(define-test task5-review-edge-cases
+  :parent nami-patterns/tests
+  ;; 1. Derived tempo ramp: parent's trailing :ramp survives when child adds a later local tempo.
+  (let* ((p (make-timeline :name :p :tempo 120))
+         (c (derive-timeline p :name :c :ratio 1)))
+    (timeline-set p :tempo 0 120 :kind :ramp :curve :linear)
+    (timeline-set c :tempo 8 180)
+    (is eql 150 (tempo-at c 4)))
+  ;; 2. timeline-remove after a meter change shrinks a bar past a stored (bar n beat) entry.
+  (let ((tl (make-timeline :meter '(4 4))))
+    (timeline-set tl :section (bar 2 4) :late)
+    (timeline-set tl :meter (bar 2) (meter '(3 4)))
+    (timeline-remove tl :section (bar 2 4))
+    (is eql :none (lane-at tl :section (bar 2 1) :default :none)))
+  ;; 3. timeline-clear on :tempo retains the active beat-0 entry written as (bar 1).
+  (let ((tl (make-timeline :tempo 120)))
+    (timeline-set tl :tempo (bar 1) 140)
+    (timeline-set tl :tempo (bar 3) 90)
+    (timeline-clear tl :tempo)
+    (is eql 140 (tempo-at tl 0))
+    (is eql 140 (tempo-at tl (bar 3))))
+  ;; 4. Deduplicated resolved beats: ramp targets the newer entry when meter change causes collision.
+  (let ((tl (make-timeline :meter '(4 4))))
+    (timeline-set tl :x 0 0 :kind :ramp :curve :linear)
+    (timeline-set tl :x 3 10)
+    (timeline-set tl :x (bar 2) 20)
+    ;; Change bar 1 to 3/4 -> (bar 2) moves to beat 3, shadowing the older beat-3 entry (10).
+    (timeline-set tl :meter (bar 1) (meter '(3 4)))
+    (is eql 10 (lane-at tl :x 3/2))
+    (is eql 20 (lane-at tl :x 3))))

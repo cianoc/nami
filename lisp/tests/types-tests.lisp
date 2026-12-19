@@ -717,26 +717,11 @@ returns their names."
                 collect (nami:ugen-test-synthdef u)
                 collect (nami:ugen-test-synthdef u :width 3))))
 
-(defun f64-pin-fingerprint (fingerprint)
-  "FINGERPRINT (UGEN-FINGERPRINT) as the pins recorded it: its name, version
-and canonical forms. The rest must be NIL or exactly ((:output-range (lo
-hi))), the ugen's declared output range; anything else is an error, so
-nothing else is dropped from the pinned digest."
-  (destructuring-bind (name version forms &rest tail) fingerprint
-    (let* ((ugen (nami::find-ugen (intern name :nami)))
-           (range (and ugen (nami::ugen-output-range ugen))))
-      (unless (or (null tail) (and range (equal tail `((:output-range ,range)))))
-        (error "Fingerprint of ~A has an unexpected tail ~S (only its :output-range ~S may ~
-                follow the recorded elements)." name tail range))
-      (list name version forms))))
-
 (defun f64-pin (name)
   "(name ir-digest source-digest-simd source-digest-scalar): SHA-256 of the
 printed IR and ugen fingerprints of synthdef NAME, as the hash input prints
 them, and of its emitted source with *COMPILER-VERSION* \"0.17.0\", with and
-without SIMD. The fingerprints are taken as they were recorded: without the
-(:output-range (lo hi)) that plan 3b Task 8 appended to those of ugens
-declaring one (UGEN-FINGERPRINT); nothing else changed in them."
+without SIMD."
   (flet ((source (simd)
            (let ((nami:*compiler-version* "0.17.0")
                  (nami:*simd* simd))
@@ -747,23 +732,18 @@ declaring one (UGEN-FINGERPRINT); nothing else changed in them."
              (let ((*print-readably* nil))
                (prin1-to-string
                 (list :ir (nami:synthdef-ir name)
-                      ;; Fingerprints gained (:output-range (lo hi)) in plan 3b
-                      ;; Task 8 (compiler 0.24.0); the emitted source did not
-                      ;; change. The recorded IR digests predate it, so it is
-                      ;; dropped here, and only it (F64-PIN-FINGERPRINT).
-                      :ugens (mapcar #'f64-pin-fingerprint
-                                     (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name))))))))
+                      :ugens (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name)))))))
           (source t)
           (source nil))))
 
 (defparameter *f64-pins*
-  '(("TEST-TONE" "973186a8a1e7c2cf00af0197b8e9da09a67260e16b4b0ef006de749e3073b260"
+  '(("TEST-TONE" "86968d95440172a4590c058eeb9088d0db31a29b3ec35b0d85db7874ca812100"
      "dc80aa0519d1091fe860a58e49ec153b9c382485c23b60d9a1d4513b5d38c580"
      "dc80aa0519d1091fe860a58e49ec153b9c382485c23b60d9a1d4513b5d38c580")
     ("PIN-FB-STEREO" "dde25adad787b903d8b43dad6d8856b013957f6201cbccb4c0b2b63a5e42c6e2"
      "f7450c10f861962d5425a564032a8a0a1f5c8c531270cd28ff70500c0ed8faf1"
      "158f687b4ca52d64f94cca5fbad2b6a3380eee22a50cccf0b6a32c7e35be374a")
-    ("PIN-SPLAY" "1856409ce664d8d933974a0d2069c970e3d02147476783f308965a47f45edd18"
+    ("PIN-SPLAY" "3c3534853f1d0a60f5f5e7bb5bb59c1efd00a120ff7f3ed87fec91c6dcec2762"
      "40eb2be66f2803ec0a4e2b8e02b714bc6c0f2246a5c1fa9152815c08b1c2c77e"
      "8fe38fe0e4b592ad99e0c137c86b257b73d911baa59da1b831dc25f9d983aaa5")
     ("PIN-VECTOR" "248949557624113beba8c52a45c6685326e91e88db8449ad70d19c78c0450e9d"
@@ -772,22 +752,22 @@ declaring one (UGEN-FINGERPRINT); nothing else changed in them."
     ("PIN-WIDE" "3b10ece9c9a7bd2912469fea1aea3fba0e659c5b0ad037d3ccaf50d9ad32cd40"
      "dc83eb884f40b1717282d1ee5fa55c0cb9effee4f0ba556c0ca14e60aaa7a17a"
      "828d7ff131e14998bd374c7f82d2971e6382feb4aeef842526461d7a34d84484")
-    ("UGEN-TEST/SAW" "b89d9912893f3f19e9c47e831453553e143dd00527d809a71e8b80f4bfd882c9"
+    ("UGEN-TEST/SAW" "9d1b392959320400031b5e2984c4b7c99791e1085fdb1c75827fc2877eae9eae"
      "6befd5c2660eda5826d4f6e0a4361c9dfd6ac219ddda5f2f7e9bc053037d1966"
      "6befd5c2660eda5826d4f6e0a4361c9dfd6ac219ddda5f2f7e9bc053037d1966")
-    ("UGEN-TEST/SAW/3" "000b2eb272c8a59b9e7c96515271d1bbc56dc8b618788b6d14ee2708ed55562b"
+    ("UGEN-TEST/SAW/3" "1cc6ad93c73a0c5c50a821e6439b2742cf7dbdc8faa54295af337281f7df179c"
      "854c89563ed1bb054178e1788901553a702700576dc55e42d07f074cf95cde8e"
      "9a0e6cb2cf0c565a66d9d24f7ab0450d32112f435fb275f534475a1e54114d7f")
-    ("UGEN-TEST/SIN-OSC" "cf8b4be9ed9f7a33ee4918dfa5c87536ef71b29c638d5a990d1a45f30e267c0d"
+    ("UGEN-TEST/SIN-OSC" "30a589ee24e952e78153a4aa0857196fb315c6e500b08f8811dfdb029f96d4f8"
      "9fe66cd20eede1a2490373d4ccb25740bccb6e43b6df2b6c436521d2496ade33"
      "9fe66cd20eede1a2490373d4ccb25740bccb6e43b6df2b6c436521d2496ade33")
-    ("UGEN-TEST/SIN-OSC/3" "63ebdbde073dbc5fb6e6a04ad3ee2a61b58c1106c2b3ca2c42fba27e32ffdca7"
+    ("UGEN-TEST/SIN-OSC/3" "31f8c1405f9fe6d40073fce482a8b594096442fee94276da5d8ee8ad9fabad5c"
      "229470bf5ab350bb2c207e46420e5a1a6b8f2d1c60501801adbb37186ed012c7"
      "0f04b1941ba45498903581287ab1405e8baa569af0ebb9a236e00f8e8111bb45")
-    ("UGEN-TEST/PULSE" "9082d1b8aef4459330d2805da0544e94469f65a123243ae1be1e4c54330eadbe"
+    ("UGEN-TEST/PULSE" "ecac4467c34f0345fb3bc1ccb3b4d1f1479f097b444a4ed17119e5add7f4f544"
      "6653f2ded35c0fe9de8c1e09e778ded036599ba71b080de8f69267412d0047de"
      "6653f2ded35c0fe9de8c1e09e778ded036599ba71b080de8f69267412d0047de")
-    ("UGEN-TEST/PULSE/3" "3099aaed244a0d84fc909f9d0dffdc73588a86dae5afdde4b1e704b7c8e7c8ee"
+    ("UGEN-TEST/PULSE/3" "c4827d6ffd4b84a45c59623c800cccb1749b13c6d9699a4a26372182c30430de"
      "808149a21d6d6162b6abed3cc8597f02f2ff5277bbf72fc15b6b3175b9e6bd70"
      "8e23d9572eb3862f1f127e7324652a6e3deffcf3c54151f3700f8e7c488ef40e")
     ("UGEN-TEST/LPF" "6496a33bbdd9cde202ead568beb20f239d00ed00918f674f406b7798f9e4d7f1"
@@ -819,7 +799,11 @@ compiler 0.17.0 (before numeric types). The source digests were recorded
 again for protocol v6 (plan 3b, Task 5), whose EVENT_PARAM payload moved a
 parameter event's value after a count: only PROCESS's reading of a
 parameter event changed (F64-PINS-TRANSITION maps those lines back and
-checks the old digests); the IR digests are the ones recorded first.")
+checks the old digests). The IR digests are the ones recorded first, except
+those of the 8 synthdefs using saw, sin-osc or pulse, recorded again in plan
+3b Task 8 (compiler 0.24.0) with the user's approval: those ugens'
+fingerprints gained their :output-range; the emitted source was compared
+byte for byte with the one before and is identical.")
 
 (define-test f64-unchanged
   (at::with-scratch-synthdef-cache (cache)

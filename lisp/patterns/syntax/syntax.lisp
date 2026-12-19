@@ -1,4 +1,4 @@
-;;;; The NAMI-SYNTAX:SYNTAX readtable: [ ], { }, #{ }, _ and #f( ).
+;;;; The NAMI-SYNTAX:SYNTAX readtable: [ ], { }, #{ }, _, #f( ), and brace modifiers.
 ;;;;
 ;;;; The standard readtable is never modified: SYNTAX is a copy of it with
 ;;;; these macro characters added. The reader macros find nami-patterns symbols
@@ -6,6 +6,11 @@
 ;;;; nami-patterns.
 
 (in-package #:nami-syntax)
+
+(defvar *brace-close-sentinel* nil
+  "Bound to a unique cons inside READ-BRACE-ELEMENTS so a closing } reached
+after a 0-value reader macro (such as #+(or) or #|...|#) ends the brace list
+cleanly, while an unmatched } elsewhere still signals READER-ERROR.")
 
 (defun reader-fail (stream control &rest args)
   (error 'sb-int:simple-reader-error
@@ -23,18 +28,233 @@ is not loaded."
 
 (defun read-bracket (stream char)
   (declare (ignore char))
-  (cons 'cl:list (read-delimited-list #\] stream t)))
+  (let ((*brace-close-sentinel* nil))
+    (cons 'cl:list (read-delimited-list #\] stream t))))
 
-(defun read-brace-elements (stream)
-  "The elements up to the closing brace, each top-level symbol named _ replaced
-by nami-patterns:silence. A _ nested in a sub-form is left alone."
-  (mapcar (lambda (x)
-            (if (and (symbolp x)
-                     (not (keywordp x))
-                     (string= (symbol-name x) "_"))
-                (nami-symbol "SILENCE" stream)
-                x))
-          (read-delimited-list #\} stream t)))
+;;; Modifier parsing inside { } and #{ }
+
+(defun whitespace-char-p (ch)
+  (member ch '(#\Space #\Tab #\Newline #\Return #\Page #\Linefeed) :test #'eql))
+
+(defun modifier-delimiter-p (ch)
+  (or (null ch)
+      (whitespace-char-p ch)
+      (find ch "()[]{};\"`',")))
+
+(defun modifier-start-char-p (ch)
+  (and ch (find ch "*/@?!(")))
+
+(defun parse-unsigned-integer (string start end)
+  (when (< start end)
+    (let ((val 0))
+      (loop for i from start below end
+            for d = (digit-char-p (char string i))
+            unless d do (return-from parse-unsigned-integer nil)
+            do (setf val (+ (* val 10) d)))
+      val)))
+
+(defun parse-unsigned-rational (string start end)
+  "Parse an unsigned integer or a/b rational in STRING[START..END), or NIL."
+  (when (< start end)
+    (let ((slash (position #\/ string :start start :end end)))
+      (if slash
+          (let ((num (parse-unsigned-integer string start slash))
+                (den (parse-unsigned-integer string (1+ slash) end)))
+            (when (and num den)
+              (if (zerop den) :zero-denominator (/ num den))))
+          (parse-unsigned-integer string start end)))))
+
+(defun scan-digits-back (string pos)
+  "Return the start index of the run of ASCII digits ending at POS."
+  (loop while (and (> pos 0) (digit-char-p (char string (1- pos))))
+        do (decf pos))
+  pos)
+
+(defun split-modifier-suffix (string stream &key allow-empty-base)
+  "Split STRING into (values BASE-STRING MODIFIERS) where MODIFIERS is a list
+of (kind arg) pairs in left-to-right order. When ALLOW-EMPTY-BASE is true,
+STRING must consist entirely of modifiers (otherwise signals READER-ERROR)."
+  (let ((end (length string))
+        (mods '()))
+    (loop
+      (when (zerop end) (return))
+      (cond
+        ;; Bare ? (degrade-by 1/2)
+        ((eql (char string (1- end)) #\?)
+         (when (and (not allow-empty-base) (= end 1))
+           (return))
+         (push (list :degrade 1/2) mods)
+         (decf end))
+        ;; Ends with a digit: try rational a/b first, then integer b.
+        ((digit-char-p (char string (1- end)))
+         (let* ((d2-start (scan-digits-back string end))
+                (op-pos nil)
+                (arg-start nil))
+           ;; Check for rational a/b preceded by an operator char (*, /, @, ?)
+           (when (and (> d2-start 1)
+                      (eql (char string (1- d2-start)) #\/)
+                      (digit-char-p (char string (- d2-start 2))))
+             (let ((d1-start (scan-digits-back string (1- d2-start))))
+               (when (and (> d1-start (if allow-empty-base 0 1))
+                          (find (char string (1- d1-start)) "*/@?!"))
+                 (setf op-pos (1- d1-start)
+                       arg-start d1-start))))
+           ;; Otherwise check for single integer preceded by an operator char
+           (unless op-pos
+             (when (and (> d2-start (if allow-empty-base 0 1))
+                        (find (char string (1- d2-start)) "*/@?!"))
+               (setf op-pos (1- d2-start)
+                     arg-start d2-start)))
+           (unless op-pos
+             (return))
+           (let* ((op (char string op-pos))
+                  (val (parse-unsigned-rational string arg-start end)))
+             (when (or (null val) (eq val :zero-denominator))
+               (reader-fail stream "Invalid modifier ~S in ~S."
+                            (subseq string op-pos end) string))
+             (ecase op
+               (#\*
+                (unless (plusp val)
+                  (reader-fail stream "Modifier * requires a positive rational, got ~A." val))
+                (push (list :fast val) mods))
+               (#\/
+                (unless (plusp val)
+                  (reader-fail stream "Modifier / requires a positive rational, got ~A." val))
+                (push (list :slow val) mods))
+               (#\@
+                (unless (plusp val)
+                  (reader-fail stream "Modifier @ requires a positive rational, got ~A." val))
+                (push (list :weight val) mods))
+               (#\?
+                (unless (and (<= 0 val) (<= val 1))
+                  (reader-fail stream "Modifier ? requires a rational in [0, 1], got ~A." val))
+                (push (list :degrade val) mods))
+               (#\!
+                (unless (and (integerp val) (plusp val))
+                  (reader-fail stream "Modifier ! requires a positive integer, got ~A." val))
+                (push (list :repeat val) mods)))
+             (setf end op-pos))))
+        (t (return))))
+    (when (and allow-empty-base (> end 0))
+      (reader-fail stream "Malformed modifier suffix ~S." string))
+    (values (subseq string 0 end) mods)))
+
+(defun parse-base-atom (base-str sym stream)
+  "Turn BASE-STR (from splitting symbol SYM) back into a number, SILENCE, or
+symbol in SYM's package."
+  (let ((pkg (symbol-package sym)))
+    (cond
+      ;; Non-keyword "_" -> silence
+      ((and (not (keywordp sym)) (string= base-str "_"))
+       (nami-symbol "SILENCE" stream))
+      ;; Numeric literal (integer or rational, optionally signed) when not a keyword
+      ((and (not (keywordp sym))
+            (let ((start (if (and (> (length base-str) 1)
+                                  (find (char base-str 0) "+-"))
+                             1 0)))
+              (let ((v (parse-unsigned-rational base-str start (length base-str))))
+                (and v (not (eq v :zero-denominator))
+                     (if (eql (char base-str 0) #\-) (- v) v))))))
+      ;; Otherwise intern in SYM's original package
+      (pkg (intern base-str pkg))
+      (t (make-symbol base-str)))))
+
+(defun read-contiguous-token (stream)
+  "Read characters from STREAM until whitespace or a delimiter."
+  (with-output-to-string (out)
+    (loop for ch = (peek-char nil stream nil nil t)
+          until (modifier-delimiter-p ch)
+          do (write-char (read-char stream t nil t) out))))
+
+(defun read-attached-modifiers (stream)
+  "Read zero or more modifiers immediately attached (no whitespace) to the
+preceding element on STREAM: (k n [r]) Euclid lists and/or */@?! suffixes."
+  (let ((mods '()))
+    (loop for ch = (peek-char nil stream nil nil t)
+          while (modifier-start-char-p ch)
+          do (if (eql ch #\()
+                 (let ((form (let ((*brace-close-sentinel* nil))
+                               (read-preserving-whitespace stream t nil t))))
+                   (unless (and (consp form)
+                                (null (cdr (last form)))
+                                (<= 2 (length form) 3))
+                     (reader-fail stream "Euclid modifier expects (k n) or (k n r), got ~S." form))
+                   (push (list :euclid form) mods))
+                 (let ((tok (read-contiguous-token stream)))
+                   (multiple-value-bind (base parsed)
+                       (split-modifier-suffix tok stream :allow-empty-base t)
+                     (declare (ignore base))
+                     (dolist (m parsed)
+                       (push m mods))))))
+    (nreverse mods)))
+
+(defun apply-element-modifiers (form mods operator stream)
+  "Apply MODS (left-to-right) to FORM. Returns (values wrapped-form repeat weight)."
+  (let ((cur form)
+        (repeat 1)
+        (weight nil))
+    (dolist (m mods)
+      (destructuring-bind (kind arg) m
+        (ecase kind
+          (:fast
+           (setf cur (list (nami-symbol "FAST" stream) arg cur)))
+          (:slow
+           (setf cur (list (nami-symbol "SLOW" stream) arg cur)))
+          (:degrade
+           (setf cur (list (nami-symbol "DEGRADE-BY" stream) arg cur)))
+          (:euclid
+           (destructuring-bind (k n &optional (r 0 r-p)) arg
+             (let ((euc (if r-p
+                            (list (nami-symbol "EUCLID" stream) k n :rotate r)
+                            (list (nami-symbol "EUCLID" stream) k n))))
+               (setf cur (list (nami-symbol "COMBINE" stream)
+                               '(cl:lambda (a b) (cl:declare (cl:ignore a)) b)
+                               euc cur :structure :left)))))
+          (:repeat
+           (setf repeat (* repeat arg)))
+          (:weight
+           (when (string= operator "CAT")
+             (reader-fail stream "@ weight modifier is not allowed inside #{ } (cat)."))
+           (when weight
+             (reader-fail stream "Element cannot have more than one @ weight modifier."))
+           (setf weight arg)))))
+    (values cur repeat weight)))
+
+(defun read-brace-elements (stream operator)
+  "Read elements up to the closing brace }, applying top-level _ -> silence and
+any attached modifiers. Returns a list of (form . weight-or-nil) entries."
+  (let ((*brace-close-sentinel* (cons :brace-close nil))
+        (entries '()))
+    (loop
+      (let ((ch (peek-char t stream t nil t)))
+        (cond
+          ((eql ch #\})
+           (read-char stream t nil t)
+           (return (nreverse entries)))
+          ((eql ch #\;)
+           (read-line stream nil nil))
+          (t
+           (let ((obj (read-preserving-whitespace stream t nil t)))
+             (when (eq obj *brace-close-sentinel*)
+               (return (nreverse entries)))
+             (let ((base obj)
+                   (mods '()))
+               (when (symbolp obj)
+                 (multiple-value-bind (base-str sym-mods)
+                     (split-modifier-suffix (symbol-name obj) stream :allow-empty-base nil)
+                   (cond
+                     (sym-mods
+                      (setf base (parse-base-atom base-str obj stream)
+                            mods sym-mods))
+                     ((and (not (keywordp obj)) (string= (symbol-name obj) "_"))
+                      (setf base (nami-symbol "SILENCE" stream))))))
+               (let ((extra (read-attached-modifiers stream)))
+                 (when extra
+                   (setf mods (append mods extra))))
+               (multiple-value-bind (form repeat weight)
+                   (apply-element-modifiers base mods operator stream)
+                 (dotimes (i repeat)
+                   (push (cons form weight) entries)))))))))))
 
 (defun read-brace-form (stream operator)
   "The form for braces whose head is the nami-patterns symbol OPERATOR. Under
@@ -44,10 +264,17 @@ skipped, and nil is returned, with no symbol looked up."
     (read-delimited-list #\} stream t)
     (return-from read-brace-form nil))
   (let* ((head (nami-symbol operator stream))
-         (elements (read-brace-elements stream)))
-    (if elements
-        (cons head elements)
-        (nami-symbol "SILENCE" stream))))
+         (entries (read-brace-elements stream operator)))
+    (cond
+      ((null entries)
+       (nami-symbol "SILENCE" stream))
+      ((some #'cdr entries)
+       (cons (nami-symbol "TIMECAT" stream)
+             (loop for (form . w) in entries
+                   collect (or w 1)
+                   collect form)))
+      (t
+       (cons head (mapcar #'car entries))))))
 
 (defun read-brace (stream char)
   (declare (ignore char))
@@ -86,12 +313,15 @@ skipped, and nil is returned."
   (unless (eql (peek-char nil stream t nil t) #\()
     (reader-fail stream "#f must be followed by a list, as in #f(:freq 440)."))
   (let* ((head (nami-symbol "FIELDS" stream))
-         (items (read stream t nil t)))
+         (items (let ((*brace-close-sentinel* nil))
+                  (read-preserving-whitespace stream t nil t))))
     (unless (null (cdr (last items)))
       (reader-fail stream "#f needs a proper list of keys and values, not ~S." items))
     (cons head (quote-instrument items))))
 
 (defun read-closer (stream char)
+  (when (and (eql char #\}) *brace-close-sentinel*)
+    (return-from read-closer *brace-close-sentinel*))
   (reader-fail stream "Unmatched close character ~S." char))
 
 (named-readtables:defreadtable syntax
@@ -104,15 +334,25 @@ skipped, and nil is returned."
   (:dispatch-macro-char #\# #\f 'read-hash-f))
 
 (setf (documentation 'syntax 'cl:readtable)
-      "The nami-syntax readtable: the standard one plus brackets, braces and a
-silence. Use it with (named-readtables:in-readtable nami-syntax:syntax); load
-nami-patterns first, because the reader finds its symbols at read time.
+      "The nami-syntax readtable: the standard one plus brackets, braces,
+silence, #f( ), and brace modifiers. Use it with
+(named-readtables:in-readtable nami-syntax:syntax); load nami-patterns first,
+because the reader finds its symbols at read time.
 
 [a b c] reads as (list a b c): a list, which plays as a chord.
 {a b c} reads as (nami-patterns:seq a b c), and #{a b c} as
 (nami-patterns:cat a b c). A _ that is a top-level element of { } or #{ } reads
 as nami-patterns:silence; a _ inside a nested form such as (f _) is left alone,
 and a nested { } is read by the same rule. {} and #{} read as silence.
+
+Inside { } and #{ }, modifiers attach with no whitespace to atoms and compound
+forms: *r is fast, /r is slow (1/2 stays a rational literal; write {1}/2 to
+slow a bare integer), ? or ?p is degrade-by (default 1/2), (k n) or (k n r)
+with no whitespace before ( is Euclid, !n repeats the element n times, and @w
+weights the element in timecat inside { } (unweighted siblings default to 1;
+@w inside #{ } signals a reader-error). Pattern modifiers (*, /, ?, (k n [r]))
+chain left-to-right, followed by !n and @w.
+
 #f(:freq 440 :amp 0.2) reads as (nami-patterns:fields :freq 440 :amp 0.2), and
 the values are evaluated as usual, except that a symbol other than a keyword
 given as the value of :instrument is quoted: #f(:instrument tone) reads as
@@ -133,6 +373,12 @@ Examples:
 => 3
 (length (nami-patterns:query {} 0 4))
 => 0
+(mapcar #'nami-patterns:event-value (nami-patterns:query {:a*2 :b} 0 4))
+=> (:A :A :B)
+(mapcar #'nami-patterns:event-part-end (nami-patterns:query {:a@3 :b} 0 4))
+=> (3 4)
+(mapcar #'nami-patterns:event-whole-start (nami-patterns:query {:bd(3 8)} 0 4))
+=> (0 3/2 3)
 #f(:freq (* 2 220) :amp 1/4)
 => #<FIELDS :FREQ 440 :AMP 1/4>
 (nami-patterns:field #f(:instrument tone) :instrument)

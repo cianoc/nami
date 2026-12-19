@@ -190,3 +190,78 @@
   (is equal '()
       (uiop:symbol-call :nami-patterns/doc-tools :undocumented-exports
                         "NAMI-SYNTAX")))
+
+(define-test modifiers-basic
+  :parent nami-syntax/tests
+  ;; * (fast)
+  (is equal `(,(np "SEQ") (,(np "FAST") 2 :bd) :sn) (rd "{:bd*2 :sn}"))
+  (is equal `(,(np "SEQ") (,(np "FAST") 3/2 :bd)) (rd "{:bd*3/2}"))
+  ;; / (slow)
+  (is equal `(,(np "SEQ") (,(np "SLOW") 2 :a)) (rd "{:a/2}"))
+  (is equal `(,(np "SEQ") (,(np "SLOW") 3/2 :a)) (rd "{:a/3/2}"))
+  ;; 1/2 stays a rational literal, NOT (slow 2 1)
+  (is equal `(,(np "SEQ") 1/2 3/4) (rd "{1/2 3/4}"))
+  ;; {1}/2 slows a bare integer
+  (is equal `(,(np "SEQ") (,(np "SLOW") 2 (,(np "SEQ") 1))) (rd "{{1}/2}"))
+  ;; ? (degrade-by 1/2) and ?p
+  (is equal `(,(np "SEQ") (,(np "DEGRADE-BY") 1/2 :hh)) (rd "{:hh?}"))
+  (is equal `(,(np "SEQ") (,(np "DEGRADE-BY") 1/4 :hh)) (rd "{:hh?1/4}"))
+  ;; !n (repeat)
+  (is equal `(,(np "SEQ") :a :a :a :b) (rd "{:a!3 :b}"))
+  (is equal `(,(np "CAT") :a :a :b) (rd "#{:a!2 :b}"))
+  ;; @w (timecat weight)
+  (is equal `(,(np "TIMECAT") 3 :sn 1 :bd) (rd "{:sn@3 :bd}"))
+  (is equal `(,(np "TIMECAT") 1 :bd 3/2 :sn) (rd "{:bd :sn@3/2}"))
+  ;; _ with modifiers
+  (is equal `(,(np "TIMECAT") 3 ,(np "SILENCE") 1 :bd) (rd "{_@3 :bd}"))
+  (is equal `(,(np "SEQ") ,(np "SILENCE") ,(np "SILENCE") :bd) (rd "{_!2 :bd}")))
+
+(define-test modifiers-euclid-and-compound
+  :parent nami-syntax/tests
+  ;; (k n) and (k n r) without whitespace
+  (let ((p (eval (rd "{:bd(3 8)}"))))
+    (is equal '(:bd :bd :bd) (events-of p 0 4))
+    (is equal '(0 3/2 3)
+        (mapcar #'nami-patterns:event-whole-start (nami-patterns:query p 0 4))))
+  (let ((p (eval (rd "{:bd(3 8 2)}"))))
+    (is equal '(1/2 2 3)
+        (mapcar #'nami-patterns:event-whole-start (nami-patterns:query p 0 4))))
+  ;; With whitespace, (3 8) is a separate element, NOT Euclid!
+  (is equal `(,(np "SEQ") :bd (3 8)) (rd "{:bd (3 8)}"))
+  ;; Compound forms with modifiers
+  (is equal `(,(np "SEQ") (,(np "FAST") 2 (,(np "SEQ") :a :b))) (rd "{{:a :b}*2}"))
+  (is equal `(,(np "SEQ") (,(np "DEGRADE-BY") 1/2 (cl:list 60 64))) (rd "{[60 64]?}"))
+  (is equal `(,(np "SEQ") (,(np "FAST") 2 (,(np "FIELDS") :freq 440))) (rd "{#f(:freq 440)*2}"))
+  ;; Euclid on a sub-pattern
+  (let ((p (eval (rd "{{:a :b}(3 8)}"))))
+    (is = 3 (length (events-of p 0 4))))
+  ;; Numbers and variables with modifiers
+  (is equal `(,(np "SEQ") (,(np "FAST") 2 60) (,(np "FAST") 2 ,(intern "KICK" "CL-USER")))
+      (rd "{60*2 kick*2}")))
+
+(define-test modifiers-chaining-and-safety
+  :parent nami-syntax/tests
+  ;; Left-to-right chaining for pattern modifiers, then !n, then @w
+  (is equal `(,(np "SEQ") (,(np "DEGRADE-BY") 1/2 (,(np "FAST") 2 :bd)))
+      (rd "{:bd*2?}"))
+  (is equal `(,(np "SEQ") (,(np "FAST") 2 (,(np "DEGRADE-BY") 1/4 :bd)))
+      (rd "{:bd?1/4*2}"))
+  (is equal `(,(np "TIMECAT") 3 (,(np "FAST") 2 :bd) 3 (,(np "FAST") 2 :bd) 1 :sn)
+      (rd "{:bd*2!2@3 :sn}"))
+  ;; Lisp token safety: *foo*, set!, !>, foo/bar stay untouched
+  (is equal `(,(np "SEQ") ,(intern "*FOO*" "CL-USER") ,(intern "SET!" "CL-USER") ,(intern "FOO/BAR" "CL-USER"))
+      (rd "{*foo* set! foo/bar}"))
+  ;; @w inside #{ } signals reader-error
+  (fail (rd "#{:a@2 :b}") 'reader-error)
+  ;; Invalid modifier arguments signal reader-error
+  (fail (rd "{:a*0}") 'reader-error)
+  (fail (rd "{:a/0}") 'reader-error)
+  (fail (rd "{:a!0}") 'reader-error)
+  (fail (rd "{:a@0}") 'reader-error)
+  (fail (rd "{:a?2}") 'reader-error)
+  (fail (rd "{:a(3)}") 'reader-error)
+  (fail (rd "{:a(1 2 3 4)}") 'reader-error)
+  (fail (rd "{:a@2@3}") 'reader-error)
+  ;; *read-suppress* skips modifiers cleanly without signalling
+  (is eql 7 (rd "#+(or) {:bd*2 :sn@3 :hh? :bd(3 8)} 7"))
+  (is eql 7 (rd "#+(or) #{:a@2} 7")))

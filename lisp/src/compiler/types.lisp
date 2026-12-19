@@ -118,7 +118,7 @@ INIT's type; an fb form's variable, without init, is :f64."
       (:loop-do :f64)
       ((:loop-elt :loop-next :loop-final) (of (first operands)))
       (:param-at :f64)
-      (:select (of (second operands)))
+      (:array-at (of (second operands)))
       (t (if operands (of (first operands)) :f64)))))
 
 (defun ir-integer-elements (types)

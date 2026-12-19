@@ -9,7 +9,7 @@
 ;;;;         for x across array     x = each element, up to the current length
 ;;;;         ...                    several FOR clauses run in parallel and
 ;;;;                                stop at the shortest
-;;;;         [:max m]               M a literal positive integer
+;;;;         [:max m]               M a literal positive integer, at most 4096
 ;;;;         [when test]            only the iterations where TEST is not 0
 ;;;;         sum expr | maximize expr | minimize expr | collect expr | do form ...)
 ;;;;
@@ -77,8 +77,9 @@ optionally :MAX m, a literal positive integer; then optionally WHEN test; then o
 MAXIMIZE expr, MINIMIZE expr, COLLECT expr or DO form ...."
   "The subset of LOOP the synth language takes, for compile errors.")
 
-(defconstant +max-ranged-loop-count+ 4096
-  "The largest maximum a runtime count's range gives a LOOP; above, :MAX is needed.")
+(defconstant +max-loop-count+ 4096
+  "The largest maximum of a LOOP: the most a literal :MAX gives, and the most a
+runtime count's range gives (above that, :MAX is needed).")
 
 ;;; Parsing
 
@@ -145,7 +146,10 @@ is not in it."
         (pop tokens)
         (setf max (next ":MAX's value"))
         (unless (typep max '(integer 1))
-          (loop-syntax-error form ":MAX takes a literal positive integer, not ~S." max)))
+          (loop-syntax-error form ":MAX takes a literal positive integer, not ~S." max))
+        (when (> max +max-loop-count+)
+          (compile-error form ":MAX ~D in ~A is above ~D, the most a LOOP's maximum can be."
+                         max (let ((*print-pretty* nil)) (prin1-to-string form)) +max-loop-count+)))
       (when (and tokens (loop-word-p (first tokens) "WHEN"))
         (pop tokens)
         (setf test (next "WHEN's test")))
@@ -173,14 +177,16 @@ is not in it."
 ;;; FOR clauses
 
 (defstruct (loop-clause (:constructor make-loop-clause (var source constant count bound
-                                                        constant-value loop-value)))
+                                                        constant-value loop-value
+                                                        &optional span)))
   (var nil :read-only t)                ; the symbol
   (source nil :read-only t)             ; the clause as written, for errors
   (constant nil :read-only t)           ; a constant count (an integer), or NIL
   (count nil :read-only t)              ; a runtime count (an i64 node), or NIL
   (bound nil :read-only t)              ; what a runtime count cannot exceed (an array's max), or NIL
   (constant-value nil :read-only t)     ; (lambda (graph k)): the variable at iteration K
-  (loop-value nil :read-only t))        ; (lambda (graph loop)): the variable in a runtime loop
+  (loop-value nil :read-only t)         ; (lambda (graph loop)): the variable in a runtime loop
+  (span nil :read-only t))              ; FROM's (a b inclusive) nodes, whose ranges bound its count
 
 (defun loop-i64-constant (graph form n)
   (integer-literal-node graph form n :i64))
@@ -226,6 +232,24 @@ parameter's from the state (:param-at), else one of its element nodes
         (convert-node graph (add-node graph :param-at (list param index)) (array-value-element array))
         (add-node graph :array-at (list* index elements)))))
 
+(defun from-count (graph form a b inclusive)
+  "The i64 node of the count of FOR v FROM A BELOW B (TO B when INCLUSIVE),
+A and B i64 nodes: B - A (+ 1), 0 when that is not positive, and the i64
+maximum when it does not fit (the wrapped difference would be negative),
+so a count beyond the loop's maximum never wraps to a negative one."
+  (let* ((zero (loop-i64-constant graph form 0))
+         (top (loop-i64-constant graph form (element-max :i64)))
+         (d (add-node graph :- (list b a)))
+         (sat (flet ((if-negative (x then else)
+                       (apply-op graph :if (list (apply-op graph :< (list x zero) :form form) then else)
+                                 :form form)))
+                (if inclusive
+                    (let ((d1 (add-node graph :+ (list d (loop-i64-constant graph form 1)))))
+                      (if-negative d top (if-negative d1 top d1)))
+                    (if-negative d top d)))))
+    (apply-op graph :if (list (apply-op graph (if inclusive :>= :>) (list b a) :form form) sat zero)
+              :form form)))
+
 (defun compile-loop-clause (graph form clause)
   "The LOOP-CLAUSE of CLAUSE, a parsed FOR clause; compiles its count, start
 and array, with the bindings outside the loop."
@@ -245,17 +269,15 @@ and array, with the bindings outside the loop."
                (let* ((extra (if (eq end-kind :to) 1 0))
                       (constant (and a-literal b-literal (max 0 (+ (- b-literal a-literal) extra))))
                       (count (and end-kind (not constant)
-                                  (let ((d (add-node graph :- (list b a))))
-                                    (if (eq end-kind :to)
-                                        (add-node graph :+ (list d (loop-i64-constant graph form 1)))
-                                        d)))))
+                                  (from-count graph form a b (eq end-kind :to)))))
                  (make-loop-clause var source constant count nil
                                    (lambda (graph k)
                                      (if a-literal
                                          (loop-i64-constant graph form (+ a-literal k))
                                          (add-node graph :+ (list a (loop-i64-constant graph form k)))))
                                    (lambda (graph l)
-                                     (if (eql a-literal 0) l (add-node graph :+ (list a l))))))))))
+                                     (if (eql a-literal 0) l (add-node graph :+ (list a l))))
+                                   (and count (list a b (eq end-kind :to)))))))))
         (:across
          (let* ((array (compile-array graph (first args) "ACROSS"))
                 (length (array-value-literal-length array)))
@@ -329,11 +351,22 @@ none."
              (unless ranges
                (setf ranges (compute-ranges (coerce (graph-nodes graph) 'list) nil
                                             (graph-range-notes graph))))
-             (let ((r (aref ranges (loop-clause-count c))))
-               (if (range-unbounded-source r)
-                   (setf problem (or problem (list :unbounded c (range-unbounded-source r))))
-                   (let ((hi (floor (rational (range-hi r)))))
-                     (if (> hi +max-ranged-loop-count+)
+             (let* ((span (loop-clause-span c))
+                    (rs (if span
+                            (list (aref ranges (first span)) (aref ranges (second span)))
+                            (list (aref ranges (loop-clause-count c)))))
+                    (unbounded (some #'range-unbounded-source rs)))
+               (if unbounded
+                   (setf problem (or problem (list :unbounded c unbounded)))
+                   ;; FROM's count is B - A (+ 1): at most B's top minus
+                   ;; A's bottom (the count's own range includes its
+                   ;; saturation, FROM-COUNT).
+                   (let ((hi (if span
+                                 (+ (- (floor (rational (range-hi (second rs))))
+                                       (ceiling (rational (range-lo (first rs)))))
+                                    (if (third span) 1 0))
+                                 (floor (rational (range-hi (first rs)))))))
+                     (if (> hi +max-loop-count+)
                          (setf problem (or problem (list :large c hi)))
                          (push (max 0 hi) bounds))))))))
        (cond
@@ -348,7 +381,7 @@ none."
                                gives a LOOP. Give the loop a maximum with :MAX, as in (LOOP FOR I ~
                                BELOW N :MAX 32 SUM ...)."
                          (loop-clause-source (second problem)) (third problem)
-                         +max-ranged-loop-count+)))))))
+                         +max-loop-count+)))))))
 
 ;;; Constant counts
 
@@ -494,16 +527,20 @@ comment)."
                            CHAN." what))
     v))
 
-(defun runtime-loop-outer (graph form l)
-  "What the body of the runtime loop L reads from outside it; a compile
-error when L is inside another runtime loop's body."
+(defun runtime-loop-outer (graph form l &rest values)
+  "What the runtime loop L reads from outside it: what its body reads, and
+those of VALUES (its term and WHEN test, or NIL) that do not depend on its
+iterations (loop-invariant); a compile error when L is inside another
+runtime loop's body."
   (let ((nodes (graph-nodes graph)))
     (multiple-value-bind (members conflict) (ir-loop-members nodes)
       (when conflict
         (compile-error form "A runtime LOOP inside another runtime LOOP's body (its count or its ~
                              body depends on the outer loop's iterations) is not supported; give ~
                              the inner loop a constant count."))
-      (loop-body-outer-reads members l nodes))))
+      (sort (union (loop-body-outer-reads members l nodes)
+                   (remove-if (lambda (v) (or (null v) (eql (aref members v) l))) values))
+            #'<))))
 
 (defun compile-runtime-loop (graph form spec clauses count max statement)
   "The value of a LOOP whose count, the i64 node COUNT, is known at run
@@ -529,12 +566,12 @@ time, MAX its maximum (see the file comment)."
                 (unless (= (graph-width graph term) 1)
                   (compile-error form "COLLECT collects one channel per iteration, not ~D."
                                  (graph-width graph term)))
-                (let ((r (add-node graph :loop-collect (list* l term test (runtime-loop-outer graph form l))
+                (let ((r (add-node graph :loop-collect (list* l term test (runtime-loop-outer graph form l term test))
                                    :intern nil)))
                   (make-array-value (loop for k below max collect (add-node graph :loop-elt (list r k)))
                                     (add-node graph :loop-len (list r)) max (graph-element graph term) nil)))
               (add-node graph :loop-reduce (list* (ecase kind (:sum :+) (:maximize :max) (:minimize :min))
-                                                  l term test (runtime-loop-outer graph form l))
+                                                  l term test (runtime-loop-outer graph form l term test))
                         :intern nil))))))
 
 (defun compile-runtime-do (graph form spec l bindings statement)

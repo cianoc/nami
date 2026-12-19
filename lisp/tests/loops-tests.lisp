@@ -171,7 +171,10 @@ NaN 0, then clamped to [0, MAX]."
                   (ratio (/ at32 at4)))
              (format t "~&loop-cost-scales: nharm 32 ~,2F ns/sample, nharm 4 ~,2F ns/sample, ratio ~,2F~%"
                      at32 at4 ratio)
-             (true (plusp ratio))))
+             (true (plusp ratio))
+             (if (at::ci-p)
+                 (format t "~&loop-cost-scales: ratio ~,2F (not asserted on CI)~%" ratio)
+                 (true (> ratio 4) "nharm 32 / nharm 4 cost ratio ~,2F, not above 4" ratio))))
       (remhash "LOOP-HARM" nami::*ugens*))))
 
 ;;; COLLECT gives an array of the maximum's elements and the count as its
@@ -237,6 +240,29 @@ NaN 0, then clamped to [0, MAX]."
                                     (setf (aref buf pos) x)
                                     (setf pos (mod (+ pos 1) 4))
                                     y)))
+           ;; A runtime DO setting state-array elements: element i grows
+           ;; by x for each i below the (clamped) count.
+           (nami::register-ugen 'loop-rbank '(x n)
+                                '((state (buf #(0 0 0 0)))
+                                  (loop for i below n :max 4 do (setf (aref buf i) (+ (aref buf i) x)))
+                                  (mix (channels buf))))
+           (nami::define-synthdef 'loop-rb2 '((x 1/2) (n 3))
+             '((out 0 (loop-rbank x n))))
+           (flet ((ref (frames count-at)
+                    ;; BUF after each sample, mixed left to right.
+                    (let ((buf (make-array 4 :initial-element 0d0))
+                          (out (make-array frames)))
+                      (dotimes (s frames out)
+                        (dotimes (i (funcall count-at s))
+                          (setf (aref buf i) (+ (aref buf i) 0.5d0)))
+                        (setf (aref out s) (+ (+ (+ (aref buf 0) (aref buf 1)) (aref buf 2)) (aref buf 3)))))))
+             (dolist (simd '(t nil))
+               (is equalp (ref 8 (constantly 3)) (first (am:run-synthdef 'loop-rb2 :frames 8 :simd simd)))
+               (is equalp (ref 8 (lambda (s) (if (< s 4) 4 1)))
+                   (first (am:run-synthdef 'loop-rb2 :frames 8 :simd simd :args '(:n 20)
+                                                     :events '((4 :n 1)))))
+               (is equalp (ref 8 (constantly 0))
+                   (first (am:run-synthdef 'loop-rb2 :frames 8 :simd simd :args (list :n (loop-nan)))))))
            (nami::define-synthdef 'loop-ds '((x 1/2) (n 3))
              '((out 0 (list (loop-acc x n) (loop-bank x) (loop-ring (+ x 0))))))
            (dolist (simd '(t nil))
@@ -250,15 +276,71 @@ NaN 0, then clamped to [0, MAX]."
              (let ((acc (first (am:run-synthdef 'loop-ds :frames 4 :simd simd :args '(:n 20)
                                                           :events '((2 :n -1))))))
                (is equalp #(4d0 8d0 8d0 8d0) acc))))
-      (dolist (u '("LOOP-ACC" "LOOP-BANK" "LOOP-RING"))
+      (dolist (u '("LOOP-ACC" "LOOP-BANK" "LOOP-RING" "LOOP-RBANK"))
         (remhash u nami::*ugens*)))))
+
+;;; Loop-invariant terms and WHEN tests of runtime loops: a constant, a
+;;; parameter changed by an event, an audio-rate value.
+
+(define-test loop-invariant-term
+  (at::with-scratch-synthdef-cache (cache)
+    (nami::define-synthdef 'loop-inv '((f 1) (g 440) (n 3))
+      '((out 0 (let ((c (loop for i below n :max 8 collect f)))
+                 (list (loop for i below n :max 8 sum f)
+                       (loop for i below n :max 8 sum 1)
+                       (loop for i below n :max 8 when (> f 1.5) sum (f64 i))
+                       (length c) (aref c 0)
+                       (aref (loop for i below n :max 8 when (> f 1.5) collect (f64 i)) 1)
+                       (loop for i below n :max 8 sum (sin-osc g))
+                       (loop for i below n :max 8 when (> (sin-osc g) 0) sum 1))))))
+    (let* ((frames 200)
+           (osc (ref-sin-osc))
+           (sines (let ((v (make-array frames)))
+                    (dotimes (s frames v) (setf (aref v s) (funcall osc 440d0)))))
+           (osc2 (ref-sin-osc))
+           (sines2 (let ((v (make-array frames)))
+                     (dotimes (s frames v) (setf (aref v s) (funcall osc2 440d0)))))
+           (want-sum (map 'vector (lambda (y) (+ (+ y y) y)) sines))
+           (want-when (map 'vector (lambda (y) (if (> y 0) 3d0 0d0)) sines2)))
+      (dolist (simd '(t nil))
+        (let ((outs (am:run-synthdef 'loop-inv :frames frames :simd simd :events '((100 :f 2)))))
+          ;; f is 1 before sample 100, 2 from it on.
+          (is equal '(3d0 3d0 0d0 3d0 1d0 0d0) (mapcar (lambda (v) (aref v 99)) (subseq outs 0 6)))
+          (is equal '(6d0 3d0 3d0 3d0 2d0 1d0) (mapcar (lambda (v) (aref v 150)) (subseq outs 0 6)))
+          (is equalp want-sum (nth 6 outs))
+          (is equalp want-when (nth 7 outs)))))))
+
+;;; A FROM count beyond the i64 range saturates instead of wrapping to a
+;;; negative count: it runs the maximum.
+
+(define-test loop-from-count-saturates
+  (at::with-scratch-synthdef-cache (cache)
+    (nami::define-synthdef 'loop-fc '((m 0) (n 3))
+      '((out 0 (list (loop for i from 0 to n :max 8 sum 1)
+                     (loop for i from -1 below n :max 8 sum 1)
+                     (loop for i from m below n :max 8 sum 1)
+                     (loop for i from m to n :max 8 sum 1)))))
+    (let ((inf sb-ext:double-float-positive-infinity)
+          (-inf sb-ext:double-float-negative-infinity))
+      (dolist (simd '(t nil))
+        (flet ((run (m n) (mapcar (lambda (v) (aref v 0))
+                                  (am:run-synthdef 'loop-fc :frames 1 :simd simd :args (list :m m :n n)))))
+          (is equal '(4d0 4d0 3d0 4d0) (run 0d0 3d0))
+          (is equal '(8d0 8d0 8d0 8d0) (run 0d0 inf))
+          (is equal '(8d0 8d0 8d0 8d0) (run 0d0 1d19))
+          (is equal '(8d0 8d0 8d0 8d0) (run -inf inf))
+          (is equal '(8d0 8d0 8d0 8d0) (run -1d19 1d19))
+          (is equal '(0d0 0d0 0d0 0d0) (run 0d0 -inf))
+          (is equal '(0d0 0d0 0d0 0d0) (run 0d0 -1d19))
+          (is equal '(0d0 0d0 0d0 0d0) (run inf -inf))
+          (is equal '(1d0 1d0 0d0 1d0) (run 0d0 0d0)))))))
 
 ;;; Compile errors: a runtime count with no maximum, and anything outside the
 ;;; subset.
 
 (define-test loop-errors
   (let ((m (loop-compile-message '((n 4)) '((out 0 (loop for i below n sum i))))))
-    (true (and m (search "n" m) (search ":MAX" m)) "~S" m))
+    (true (and m (search "parameter n has no range" m) (search ":MAX" m)) "~S" m))
   (let ((m (loop-compile-message '((n :range (0 100000))) '((out 0 (loop for i below n sum 1))))))
     (true (and m (search ":MAX" m) (search "4096" m)) "~S" m))
   (dolist (body '((loop for i below 4 while (< i 2) sum i)
@@ -271,6 +353,12 @@ NaN 0, then clamped to [0, MAX]."
                   (loop for i below 4 :max 0 sum i)))
     (let ((m (loop-compile-message '((x 1)) `((out 0 ,body)))))
       (true (and m (search "SUM" m) (search "COLLECT" m) (search "ACROSS" m)) "~S: ~S" body m)))
+  ;; A literal :MAX is at most 4096.
+  (true (null (loop-compile-message '((n 4)) '((out 0 (loop for i below n :max 4096 sum 1)))))
+        "a :MAX of 4096 compiles")
+  (let ((m (loop-compile-message '((n 4)) '((out 0 (loop for i below n :max 4097 sum 1))))))
+    (true (and m (search ":MAX 4097" m) (search "(LOOP FOR I BELOW N :MAX 4097 SUM 1)" m) (search "4096" m))
+          "~S" m))
   ;; A runtime loop in a runtime loop's body.
   (let ((m (loop-compile-message '((n 4))
                                  '((out 0 (loop for i below n :max 4

@@ -780,8 +780,14 @@ body's top level (or in the body of a LET or LET* there, but not in an
 argument, an IF branch or a binding's value), after which later forms of
 the same sample see the new value, and so does the next sample (EXPR must
 have the variable's type: an integer literal takes it, and an integer given
-to an f64 variable is converted). The value of the last form is the ugen's
-output. Its inputs are f64. A ugen may call the ugens defined before it,
+to an f64 variable is converted). A state array, (var #(init ...)) (with
+:type as for a variable; the inits are literal numbers), is a variable per
+element, read as an array of their current values (AREF, LENGTH,
+CHANNELS) and set an element at a time with (setf (aref var i) expr), I
+clamped to the array's indices like AREF's; a literal I sets one element,
+any other sets the element it selects. SETF of state is also allowed in
+the forms of a LOOP's DO (docs/spec.md, Arrays and loops). The value of
+the last form is the ugen's output. Its inputs are f64. A ugen may call the ugens defined before it,
 but not itself. The body is compiled when the DEFUGEN
 form is evaluated (an error then is a SYNTH-COMPILE-ERROR naming the ugen)
 into an IR template, inlined at each call with fresh state; a multichannel
@@ -843,6 +849,14 @@ Examples:
 => DOC-LFSR
 (defugen doc-sum ((xs :type (array :max 8))) (mix (channels xs)))
 => DOC-SUM
+(defugen doc-delay4 (x)
+  :description \"X four samples late: a state array as a ring buffer.\"
+  (state (buf #(0 0 0 0)) (pos 0 :type i64))
+  (let ((y (aref buf pos)))
+    (setf (aref buf pos) x)
+    (setf pos (mod (+ pos 1) 4))
+    y))
+=> DOC-DELAY4
 (defugen doc-phase ((rate :range (0 1) :default 1/100))
   :output-range (0 1)
   (state (phase 0))

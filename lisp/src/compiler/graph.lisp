@@ -256,7 +256,7 @@ operand id; NIL for :out."
     (:arg (second operands))
     (:out nil)
     ;; Loops (loops.lisp).
-    ((:loop :loop-collect :loop-do :loop-elt :loop-len :param-at :select) 1)
+    ((:loop :loop-collect :loop-do :loop-elt :loop-len :param-at :array-at) 1)
     (:loop-reduce (funcall width-of (third operands)))
     (:loop-carry (third operands))
     ((:loop-next :loop-final) (funcall width-of (first operands)))

@@ -467,6 +467,10 @@ elements of a nested value summed left to right, expanding."
 (defun proper-list-p (x)
   (handler-case (list-length x) (error () nil)))
 
+(defun valid-variable-p (x)
+  "True when X can name a variable: a symbol other than NIL, T or a keyword."
+  (and (symbolp x) x (not (eq x t)) (not (keywordp x))))
+
 ;;; Arrays (spec, "Arrays"). An array is one value of up to MAX elements
 ;;; and a current length: a vector literal #(400 800 1200) (MAX its length,
 ;;; every element a constant), an array parameter (params.lisp), or a ugen
@@ -595,7 +599,7 @@ of a LET body there)."
      (add-node graph :const (list (literal-double form form))))
     ((and (vectorp form) (not (stringp form)))
      (literal-array graph form))
-    ((and (symbolp form) form (not (eq form t)) (not (keywordp form)))
+    ((valid-variable-p form)
      (let ((p (assoc form (graph-params graph))))
        (cond ((and p (state-array-p (cdr p))) (state-array-value graph (cdr p)))
              (p (binding-value (cdr p)))
@@ -786,7 +790,7 @@ with Y as wide as that gives (see COMPILE-FEEDBACK)."
                (proper-list-p (second form)) (= (length (second form)) 1))
     (compile-error form "FB takes a list of one variable and a body: (FB (y) expr)."))
   (let ((variable (first (second form))))
-    (unless (and (symbolp variable) variable (not (eq variable t)) (not (keywordp variable)))
+    (unless (valid-variable-p variable)
       (compile-error form "The variable of FB must be a symbol, not ~S." variable))
     (compile-feedback graph form "FB" variable (cddr form) :fb
                       (lambda (graph width) (add-node graph :fb-var (list width) :intern nil)))))
@@ -863,8 +867,7 @@ be an array; the last body form's may be one when ARRAY-ALLOWED."
           (bound '()))
       (dolist (binding (second form))
         (unless (and (consp binding) (proper-list-p binding) (= (length binding) 2)
-                     (symbolp (first binding)) (first binding)
-                     (not (eq (first binding) t)) (not (keywordp (first binding))))
+                     (valid-variable-p (first binding)))
           (compile-error form "A ~A binding must be (name value), not ~S." operator binding))
         (when (and (not sequential) (member (first binding) bound))
           (compile-error form "~S is bound twice in one ~A." (first binding) operator))

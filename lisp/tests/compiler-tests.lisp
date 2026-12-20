@@ -2288,6 +2288,92 @@ the number of `odin build` runs."
             (nami::define-synthdef 'ptr-d '((level :type ptr-level)) '((out 0 level)))
             (is equal '(0d0 3d0) (getf (first (nami:synthdef-param-info 'ptr-d)) :range))))))))
 
+;;; 3b2 Task 4 (A, B1, B3, B5): a parameter type's failed propagation is a
+;;; PARAM-TYPE-PROPAGATION-ERROR, a PROPAGATION-ERROR like
+;;; UGEN-PROPAGATION-ERROR, with a failure per synthdef.
+
+(defun param-type-propagation-error-of (thunk)
+  (handler-case (progn (funcall thunk) nil)
+    (nami::param-type-propagation-error (e) e)))
+
+(define-test param-type-propagation-error-typed
+  (dolist (name '("PROPAGATION-ERROR" "PROPAGATION-ERROR-FAILURES"
+                  "PARAM-TYPE-PROPAGATION-ERROR" "PARAM-TYPE-PROPAGATION-ERROR-TYPE"
+                  "PROPAGATION-LOAD-FAILED-KIND"))
+    (is eq :external (nth-value 1 (find-symbol name :nami)) "~A is not exported" name))
+  (true (subtypep 'nami:ugen-propagation-error 'nami::propagation-error))
+  (true (subtypep 'nami::param-type-propagation-error 'nami::propagation-error))
+  (with-propagation-scratch (:synthdefs (ptt-a ptt-b))
+    (with-param-type-scratch (ptt-level)
+      (with-scratch-synthdef-cache (cache)
+        (let ((nami:*profile-overrides* '(:propagate :auto)))
+          (eval '(nami:defparam-type ptt-level :range (0 1) :default 1/2))
+          (nami::define-synthdef 'ptt-a '((level :type ptt-level)) '((out 0 level)))
+          (nami::define-synthdef 'ptt-b '((level :type ptt-level :range (0 4))) '((out 0 level)))
+          ;; A :bool takes no range, and PTT-B declares one: a compile failure.
+          (let ((c (param-type-propagation-error-of
+                    (lambda () (eval '(nami:defparam-type ptt-level :base :bool))))))
+            (true c "no param-type-propagation-error")
+            (when c
+              (is eq 'ptt-level (nami::param-type-propagation-error-type c))
+              (let ((failures (nami::propagation-error-failures c)))
+                (is equal '(ptt-b) (mapcar (lambda (f) (getf f :name)) failures))
+                (let ((f (first failures)))
+                  (is eq :synthdef (getf f :kind))
+                  (is equal '((level :type ptt-level :range (0 4))) (getf f :forms))
+                  (true (typep (getf f :error) 'nami:synth-compile-error))))
+              ;; B1: the report formats the forms on one line, whatever the
+              ;; printer settings when it is printed.
+              (let ((m (let ((*print-pretty* t) (*print-right-margin* 20) (*print-miser-width* nil))
+                         (princ-to-string c))))
+                (true (search "synthdef PTT-B, at (LEVEL :TYPE PTT-LEVEL :RANGE (0 4)):" m) "~A" m))))
+          (is eq :f64 (getf (nami:find-param-type 'ptt-level) :base)))))))
+
+(define-test param-type-propagation-build-failure
+  ;; B5: a dependent whose Odin build fails. The error names it with its
+  ;; build error and its parameter specs, and nothing changes. B3: the
+  ;; rejected definition gives no single-float warning.
+  (with-propagation-scratch (:synthdefs (ptb-a ptb-b))
+    (with-param-type-scratch (ptb-level)
+      (with-scratch-synthdef-cache (cache)
+        (let ((nami:*profile-overrides* '(:propagate :auto)))
+          (eval '(nami:defparam-type ptb-level :range (0 1) :default 1/2))
+          (nami::define-synthdef 'ptb-a '((level :type ptb-level)) '((out 0 level)))
+          (nami::define-synthdef 'ptb-b '((level 1/2)) '((out 0 level)))
+          (let* ((a (nami:synthdef-hash 'ptb-a 64))
+                 (warnings '())
+                 (c (let ((nami::*synthdef-source-hook*
+                            (lambda (name)
+                              (and (eq name 'ptb-a)
+                                   (format nil "ptb_probe := ptb_no_such_identifier~%")))))
+                      (handler-bind ((nami:single-float-literal
+                                       (lambda (w) (push w warnings) (muffle-warning w))))
+                        (param-type-propagation-error-of
+                         (lambda () (eval '(nami:defparam-type ptb-level :range (0 2.5f0)
+                                                                         :default 1/2))))))))
+            (true c "no param-type-propagation-error")
+            (when c
+              (let ((failures (nami::propagation-error-failures c)))
+                (is equal '(ptb-a) (mapcar (lambda (f) (getf f :name)) failures))
+                (let ((f (first failures)))
+                  (is eq :synthdef (getf f :kind))
+                  (is equal '((level :type ptb-level)) (getf f :forms))
+                  (true (typep (getf f :error) 'nami:synth-build-error))
+                  (when (typep (getf f :error) 'nami:synth-build-error)
+                    (true (search "ptb_no_such_identifier"
+                                  (nami:synth-build-error-output (getf f :error))))))))
+            (is equal '() warnings "a rejected definition warned: ~A" warnings)
+            (is equal '(0d0 1d0) (getf (nami:find-param-type 'ptb-level) :range))
+            (is equal '(0d0 1d0) (getf (first (nami:synthdef-param-info 'ptb-a)) :range))
+            (is string= a (nami:synthdef-hash 'ptb-a 64)))
+          ;; The same definition accepted: the warning comes, once.
+          (let ((warnings '()))
+            (handler-bind ((nami:single-float-literal
+                             (lambda (w) (push w warnings) (muffle-warning w))))
+              (eval '(nami:defparam-type ptb-level :range (0 2.5f0) :default 1/2)))
+            (is = 1 (length warnings))
+            (is equal '(0d0 2.5d0) (getf (first (nami:synthdef-param-info 'ptb-a)) :range))))))))
+
 ;;; A ugen redefined with a different number of inputs after a parameter
 ;;; type uses it as its :convert (3b2 Task 3, [24]): the error names the
 ;;; parameter type and the ugen.
@@ -2449,3 +2535,29 @@ node lines from there up to the cluster's closing `  }` line, in order."
             (true (search "<svg" out))))
         (skip "dot is not installed (looked for /opt/homebrew/bin/dot and /usr/bin/dot)"
           (true nil)))))
+
+(define-test ugen-documentation
+  ;; :description is the ugen's documentation, of the documentation type
+  ;; NAMI:UGEN (spec note S7); NIL without one, and a redefinition without
+  ;; one clears it. SETF sets it.
+  (is eq :external (nth-value 1 (find-symbol "UGEN" :nami)))
+  (with-scratch-ugens (doc-x doc-y)
+    (eval '(nami:defugen doc-x (x) :description "Doubles." (* 2 x)))
+    (is equal "Doubles." (documentation 'doc-x 'nami::ugen))
+    (is equal "Doubles." (getf (nami:ugen-metadata 'doc-x) :description))
+    (eval '(nami:defugen doc-y (x) (* 3 x)))
+    (is eq nil (documentation 'doc-y 'nami::ugen))
+    (eval '(nami:defugen doc-x (x) (* 2 x)))
+    (is eq nil (documentation 'doc-x 'nami::ugen))
+    (is equal "Doubles again." (setf (documentation 'doc-x 'nami::ugen) "Doubles again."))
+    (is equal "Doubles again." (documentation 'doc-x 'nami::ugen))
+    (is equal "Doubles again." (getf (nami:ugen-metadata 'doc-x) :description))
+    (is eq nil (setf (documentation 'doc-x 'nami::ugen) nil))
+    (is eq nil (documentation 'doc-x 'nami::ugen))
+    ;; Not a ugen: NIL, and setting it is an error; a non-string is an error.
+    (is eq nil (documentation 'no-such-ugen-here 'nami::ugen))
+    (fail (setf (documentation 'no-such-ugen-here 'nami::ugen) "x"))
+    (fail (setf (documentation 'doc-x 'nami::ugen) 42))
+    ;; The ugen's documentation is its own: a function of the same name
+    ;; keeps its docstring.
+    (is eq nil (documentation 'doc-x 'function))))

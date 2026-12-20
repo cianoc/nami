@@ -1353,12 +1353,20 @@ replaces the old one. When it changes the type, under the profile setting
 :PROPAGATE :AUTO, every synthdef that uses the type is compiled again from
 its source, built and loaded where it is loaded, as a ugen's redefinition
 propagates (see PROPAGATE-UGEN): all or nothing, so if any of them fails the
-old definition stays, nothing changes, and the error names each failing
-synthdef with its error. Under :EXPLICIT (the :INSTALLATION profile) the new
-definition is for synthdefs defined after it; the others keep the old one
-until they are redefined. Single floats in DEFAULT or RANGE give the style
-warning SINGLE-FLOAT-LITERAL once the definition is valid. The names buffer
-and bus are reserved for plan 3c. Signals an error for an invalid argument.
+old definition stays and nothing changes. Under :EXPLICIT (the
+:INSTALLATION profile) the new definition is for synthdefs defined after
+it; the others keep the old one until they are redefined. If the change
+fails, the error is a PARAM-TYPE-PROPAGATION-ERROR naming each failing
+synthdef with its error; if a server's LOAD of the new synthdefs fails,
+the warning PROPAGATION-LOAD-FAILED (of kind :PARAM-TYPE). Single floats in DEFAULT or
+RANGE give the style warning SINGLE-FLOAT-LITERAL once the definition is
+valid and installed. DEFAULT and RANGE are literals, so a single float in
+them converts through its printed form, as a DEFSYNTH literal does
+(docs/spec.md, "Float literals"): a default of 3.0e10 is 3.0d10. A value
+sent at run time (PLAY, SET-PARAM) is not a literal: a single float of
+magnitude 2^24 or more converts exactly there, so 3.0e10 is sent as
+30000001024d0, the number it holds. The names buffer and bus are reserved
+for plan 3c. Signals an error for an invalid argument.
 Returns NAME.
 
 The built-in types: freq (20 to 20000, :exp, "Hz", default 440), db (-90
@@ -1603,6 +1611,9 @@ does the rest. The :PROPAGATE setting used is that of *SERVER*'s profile
 the new synthdefs on every live server where any of them is loaded, whatever
 that server's profile. Definitions are serialised: concurrent DEFUGEN and
 DEFSYNTH forms run one at a time.
+
+DESCRIPTION is the ugen's documentation, (DOCUMENTATION name 'UGEN) (see
+UGEN): a redefinition without it clears it.
 
 Metadata, for the test framework (nami-engine/measure): DESCRIPTION; VERSION,
 part of the hash of every synthdef using the ugen; LATENCY in samples;
@@ -1858,6 +1869,39 @@ Examples:
 => 1
 ```
 
+### param-type-propagation-error-type
+
+`(condition)`
+
+Returns the name (a symbol) of the parameter type whose change
+failed, from the PARAM-TYPE-PROPAGATION-ERROR C.
+
+Examples:
+
+```lisp
+(param-type-propagation-error-type
+ (make-condition 'param-type-propagation-error :param-type 'doc-level :failures '()))
+=> DOC-LEVEL
+```
+
+### propagation-error-failures
+
+`(condition)`
+
+Returns the failures of the PROPAGATION-ERROR C: a plist per failure
+with :KIND (:UGEN or :SYNTHDEF), :NAME (a symbol), :FORMS (the forms
+naming the changed definition: call sites for a ugen, parameter specs for
+a parameter type) and :ERROR (the SYNTH-COMPILE-ERROR or
+SYNTH-BUILD-ERROR); ugens first, then synthdefs, each sorted by name.
+
+Examples:
+
+```lisp
+(propagation-error-failures
+ (make-condition 'param-type-propagation-error :param-type 'doc-level :failures '()))
+=> NIL
+```
+
 ### propagation-load-failed-failures
 
 `(condition)`
@@ -1873,12 +1917,29 @@ Examples:
 => NIL
 ```
 
+### propagation-load-failed-kind
+
+`(condition)`
+
+Returns :UGEN or :PARAM-TYPE, the kind of definition whose change
+was installed, from the PROPAGATION-LOAD-FAILED C (:UGEN unless given).
+
+Examples:
+
+```lisp
+(propagation-load-failed-kind
+ (make-condition 'propagation-load-failed :ugen 'doc-level :kind :param-type
+                                          :failures '()))
+=> :PARAM-TYPE
+```
+
 ### propagation-load-failed-ugen
 
 `(condition)`
 
-Returns the name (a symbol) of the ugen whose change was installed,
-from the PROPAGATION-LOAD-FAILED C.
+Returns the name (a symbol) of the ugen or parameter type whose
+change was installed (see PROPAGATION-LOAD-FAILED-KIND), from the
+PROPAGATION-LOAD-FAILED C.
 
 Examples:
 
@@ -2519,8 +2580,9 @@ sent as the integer 200 is, unchanged. An :enum takes a member keyword, a
 :bool T or NIL, and an f64 a real that fits in a double-float (10^400 is
 refused); an f64 outside its range is sent as it is. An array parameter
 takes a vector of at most its :max reals (#(400 800), whole numbers for an
-integer element type); a number, a list or a longer vector is refused, as
-is a vector given to any other parameter. PARAM-TYPE-ERROR-PARAM is the
+integer element type, each fitting in a double-float); a number, a list
+or a longer vector is refused, as is a vector given to any other
+parameter. PARAM-TYPE-ERROR-PARAM is the
 parameter name given, -SYNTHDEF the synthdef's name, -VALUE the value and
 -EXPECTED the kind: :f64, :int, :bool, (:enum key ...), or for an array
 (:array :max n), with :element e after it for an integer element type E.
@@ -2546,17 +2608,63 @@ Examples (engine):
 (quit)
 ```
 
+### param-type-propagation-error
+
+Signalled when a parameter type's change (DEFPARAM-TYPE
+under :PROPAGATE :AUTO) breaks a synthdef that uses it, when the synthdef
+is compiled again or built; a PROPAGATION-ERROR. Nothing was changed: the
+old type and synthdefs stay. PARAM-TYPE-PROPAGATION-ERROR-TYPE is the type,
+and PROPAGATION-ERROR-FAILURES lists each failure, a plist: :KIND :SYNTHDEF,
+:NAME (a symbol), :FORMS (its parameter specs of that type, as written) and
+:ERROR (the SYNTH-COMPILE-ERROR or SYNTH-BUILD-ERROR), sorted by name.
+
+Examples:
+
+```lisp
+(defparam-type doc-level :range (0 1))
+(defsynth doc-ranged ((level :type doc-level :range (0 4))) (out 0 level))
+(handler-case (defparam-type doc-level :base :bool)
+  (param-type-propagation-error (c)
+    (list (param-type-propagation-error-type c)
+          (getf (first (propagation-error-failures c)) :forms))))
+=> (DOC-LEVEL ((LEVEL :TYPE DOC-LEVEL :RANGE (0 4))))
+```
+
+### propagation-error
+
+The parent of the errors a failed propagation signals:
+UGEN-PROPAGATION-ERROR, when a ugen's change (DEFUGEN under :PROPAGATE
+:AUTO, or PROPAGATE-UGEN) breaks a ugen or synthdef that uses it, and
+PARAM-TYPE-PROPAGATION-ERROR, when a parameter type's change (DEFPARAM-TYPE
+under :PROPAGATE :AUTO) breaks a synthdef that uses it. Nothing was changed:
+the old definitions stay. PROPAGATION-ERROR-FAILURES lists each failure.
+A failed LOAD after a change was installed is the warning
+PROPAGATION-LOAD-FAILED instead.
+
+Examples:
+
+```lisp
+(defparam-type doc-level :range (0 1))
+(defsynth doc-ranged ((level :type doc-level :range (0 4))) (out 0 level))
+(handler-case (defparam-type doc-level :base :bool)
+  (propagation-error (c)
+    (mapcar (lambda (f) (getf f :name)) (propagation-error-failures c))))
+=> (DOC-RANGED)
+```
+
 ### propagation-load-failed
 
-Signalled (with WARN) by DEFUGEN or PROPAGATE-UGEN when a
-ugen's change was installed (the ugens and synthdefs switched) but one or
+Signalled (with WARN) by DEFUGEN, PROPAGATE-UGEN or
+DEFPARAM-TYPE when a ugen's or parameter type's change was installed (the
+definitions and synthdefs switched) but one or
 more servers' LOAD of the new synthdefs failed (rejected, timed out or
 unreachable). The other servers were loaded. Such a server forgot the names' bindings, so its next PLAY of
 any of them tries the LOAD again, and if that fails too signals an error
 (SYNTHDEF-LOAD-REFUSED for a rejection, else the timeout or connection
 error) and starts no node: never the old version.
-PROPAGATION-LOAD-FAILED-UGEN and PROPAGATION-LOAD-FAILED-FAILURES read the
-ugen and the failures.
+PROPAGATION-LOAD-FAILED-UGEN, PROPAGATION-LOAD-FAILED-KIND and
+PROPAGATION-LOAD-FAILED-FAILURES read the changed definition's name, its
+kind (:UGEN or :PARAM-TYPE) and the failures.
 
 Examples:
 
@@ -2660,8 +2768,8 @@ Examples:
 ### ugen-propagation-error
 
 Signalled when a ugen's change (DEFUGEN under :PROPAGATE
-:AUTO, or PROPAGATE-UGEN) breaks a ugen or synthdef that uses it. Nothing
-was changed. UGEN-PROPAGATION-ERROR-UGEN is the changed ugen and
+:AUTO, or PROPAGATE-UGEN) breaks a ugen or synthdef that uses it; a
+PROPAGATION-ERROR. Nothing was changed. UGEN-PROPAGATION-ERROR-UGEN is the changed ugen and
 UGEN-PROPAGATION-ERROR-FAILURES lists each failure.
 
 Examples:
@@ -2749,6 +2857,35 @@ Examples (engine):
 (typep (boot :driver :null) 'server)
 => T
 (quit)
+```
+
+### ugen
+
+A ugen defined by DEFUGEN. NAMI:UGEN is also a documentation type: (DOCUMENTATION
+name 'UGEN) is the :DESCRIPTION of the ugen NAME names (matched by name, as in
+DEFSYNTH bodies), or NIL when it has none or NAME names no ugen; a ugen is not
+a Lisp function, and a function of the same name keeps its own docstring.
+Redefining a ugen replaces its documentation with the new definition's
+:DESCRIPTION. (SETF (DOCUMENTATION name 'UGEN) string-or-nil) sets it for
+the ugen as defined now, and returns the new value; it is an error when NAME
+names no ugen. The documentation is metadata: it does not change the ugen's
+code or content hash.
+
+Examples:
+
+```lisp
+(documentation 'saw 'ugen)
+=> "Naive (aliasing) sawtooth from -1 to 1, rising."
+(defugen doc-thrice (x) :description "Triples X." (* 3 x))
+=> DOC-THRICE
+(documentation 'doc-thrice 'ugen)
+=> "Triples X."
+(setf (documentation 'doc-thrice 'ugen) "Thrice X.")
+=> "Thrice X."
+(getf (ugen-metadata 'doc-thrice) :description)
+=> "Thrice X."
+(documentation 'no-such-ugen 'ugen)
+=> NIL
 ```
 
 ---

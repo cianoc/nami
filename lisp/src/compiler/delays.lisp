@@ -175,6 +175,9 @@ max); MAX, a literal positive number of seconds, sizes its line."
 its own, else the upper bound of its time's range; checks every line
 against +MAX-DELAY-LINE-SAMPLES+ at +DELAY-CHECK-SAMPLE-RATE+, and that
 none is in a runtime loop's body. Compile errors name the delay's form."
+  ;; ranges.lisp, compiled after this file, proclaims these two inline: a
+  ;; call compiled here before that would make it warn.
+  (declare (notinline range-hi range-unbounded-source))
   (let* ((nodes (graph-nodes graph))
          (delays (loop for node across nodes when (eq (second node) :delay) collect node))
          (ranges nil))
@@ -283,7 +286,7 @@ none is in a runtime loop's body. Compile errors name the delay's form."
     (compile-error form "LOCAL-FEEDBACK takes a variable with its delay and a body: ~
                          (LOCAL-FEEDBACK (y :DELAY d) expr) or (LOCAL-FEEDBACK (y :BLOCK) expr)."))
   (destructuring-bind (variable &rest option) (second form)
-    (unless (and (symbolp variable) variable (not (eq variable t)) (not (keywordp variable)))
+    (unless (valid-variable-p variable)
       (compile-error form "The variable of LOCAL-FEEDBACK must be a symbol, not ~S." variable))
     (let ((d (local-feedback-delay form option)))
       (if (eql d 1)

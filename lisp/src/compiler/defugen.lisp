@@ -164,9 +164,6 @@ once."
 (defun state-form-p (form)
   (and (consp form) (symbolp (car form)) (string= (symbol-name (car form)) "STATE")))
 
-(defun valid-variable-p (x)
-  (and (symbolp x) x (not (eq x t)) (not (keywordp x))))
-
 (defun compile-state-form (graph form ugen)
   "Adds the state variables of FORM, (state (var init [:type type]) ...), to
 GRAPH and binds them; returns their STATE-BINDINGs in order."
@@ -858,6 +855,9 @@ does the rest. The :PROPAGATE setting used is that of *SERVER*'s profile
 the new synthdefs on every live server where any of them is loaded, whatever
 that server's profile. Definitions are serialised: concurrent DEFUGEN and
 DEFSYNTH forms run one at a time.
+
+DESCRIPTION is the ugen's documentation, (DOCUMENTATION name 'UGEN) (see
+UGEN): a redefinition without it clears it.
 
 Metadata, for the test framework (nami-engine/measure): DESCRIPTION; VERSION,
 part of the hash of every synthdef using the ugen; LATENCY in samples;

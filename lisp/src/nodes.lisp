@@ -14,7 +14,9 @@
 ;;;; - NIL means as soon as possible (time -1 on the wire).
 ;;;;
 ;;;; Parameter values are converted to double-float like DEFSYNTH literals:
-;;;; single floats through their printed form, so 0.707 is sent as 0.707d0.
+;;;; single floats through their printed form, so 0.707 is sent as 0.707d0,
+;;;; except a single float of magnitude 2^24 or more, converted exactly (see
+;;;; PARAM-DOUBLE).
 ;;;; Typed parameters (params.lisp) are checked by kind first: an :int takes
 ;;;; a whole number (an integer, or a float with no fractional part that
 ;;;; fits in an i64), a :bool T or NIL (sent as 1 or 0), an :enum a member (sent as
@@ -137,8 +139,9 @@ sent as the integer 200 is, unchanged. An :enum takes a member keyword, a
 :bool T or NIL, and an f64 a real that fits in a double-float (10^400 is
 refused); an f64 outside its range is sent as it is. An array parameter
 takes a vector of at most its :max reals (#(400 800), whole numbers for an
-integer element type); a number, a list or a longer vector is refused, as
-is a vector given to any other parameter. PARAM-TYPE-ERROR-PARAM is the
+integer element type, each fitting in a double-float); a number, a list
+or a longer vector is refused, as is a vector given to any other
+parameter. PARAM-TYPE-ERROR-PARAM is the
 parameter name given, -SYNTHDEF the synthdef's name, -VALUE the value and
 -EXPECTED the kind: :f64, :int, :bool, (:enum key ...), or for an array
 (:array :max n), with :element e after it for an integer element type E.
@@ -404,7 +407,11 @@ the double range. A single float of magnitude 2^24 or more, always a whole
 number, is converted exactly, as (coerce (rational x) 'double-float): its
 printed form names a different number (3.0e10 is 30000001024). Other reals
 convert as REAL-TO-DOUBLE converts them (smaller single floats through their
-printed form, so 440.1 is 440.1d0)."
+printed form, so 440.1 is 440.1d0). This is the run-time conversion only:
+a default or range bound written in a DEFPARAM-TYPE or DEFSYNTH is a
+literal, and converts through its printed form whatever its size (spec,
+\"Float literals\"), so a default of 3.0e10 is 3.0d10 while 3.0e10 sent at
+run time is 30000001024d0."
   (if (and (typep x 'single-float)
            (not (sb-ext:float-infinity-p x))
            (not (sb-ext:float-nan-p x))
@@ -438,14 +445,14 @@ otherwise."
       (when (eq kind :array)
         (unless (and (vectorp value) (not (stringp value))
                      (<= (length value) (getf info :max))
-                     (every (if (eq (getf info :element) :f64) #'realp #'whole-number-p) value))
+                     ;; An f64 element beyond the double range is refused,
+                     ;; as an f64 parameter's value is.
+                     (every (if (eq (getf info :element) :f64)
+                                (lambda (x) (and (realp x) (param-double x)))
+                                #'whole-number-p)
+                            value))
           (refuse))
-        (return-from param-value
-          (map 'simple-vector
-               (lambda (x)
-                 (or (param-double x)
-                     (error "The value ~S of parameter ~S does not fit in a double-float." x param)))
-               value)))
+        (return-from param-value (map 'simple-vector #'param-double value)))
       (when (and (vectorp value) (not (stringp value)))
         (refuse))
       (ecase kind

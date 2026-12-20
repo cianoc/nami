@@ -34,7 +34,29 @@
 
 (declaim (ftype function propagation-block-sizes reload-propagated-synthdefs)) ; nodes.lisp
 
-(define-condition ugen-propagation-error (error)
+(define-condition propagation-error (error)
+  ((failures :initarg :failures :initform '() :reader propagation-error-failures
+             :documentation "A plist per failure: :KIND (:UGEN or :SYNTHDEF),
+:NAME (a symbol), :FORMS (the forms naming the changed definition) and
+:ERROR (the SYNTH-COMPILE-ERROR or SYNTH-BUILD-ERROR)."))
+  (:documentation "The parent of the errors a failed propagation signals:
+UGEN-PROPAGATION-ERROR, when a ugen's change (DEFUGEN under :PROPAGATE
+:AUTO, or PROPAGATE-UGEN) breaks a ugen or synthdef that uses it, and
+PARAM-TYPE-PROPAGATION-ERROR, when a parameter type's change (DEFPARAM-TYPE
+under :PROPAGATE :AUTO) breaks a synthdef that uses it. Nothing was changed:
+the old definitions stay. PROPAGATION-ERROR-FAILURES lists each failure.
+A failed LOAD after a change was installed is the warning
+PROPAGATION-LOAD-FAILED instead.
+
+Examples:
+(defparam-type doc-level :range (0 1))
+(defsynth doc-ranged ((level :type doc-level :range (0 4))) (out 0 level))
+(handler-case (defparam-type doc-level :base :bool)
+  (propagation-error (c)
+    (mapcar (lambda (f) (getf f :name)) (propagation-error-failures c))))
+=> (DOC-RANGED)"))
+
+(define-condition ugen-propagation-error (propagation-error)
   ((ugen :initarg :ugen :reader ugen-propagation-error-ugen
          :documentation "The name (a symbol) of the ugen whose change failed.")
    (failures :initarg :failures :reader ugen-propagation-error-failures
@@ -43,8 +65,8 @@
 a ugen that calls it, in order) and :ERROR (the SYNTH-COMPILE-ERROR or
 SYNTH-BUILD-ERROR). Ugens first, then synthdefs, each sorted by name."))
   (:documentation "Signalled when a ugen's change (DEFUGEN under :PROPAGATE
-:AUTO, or PROPAGATE-UGEN) breaks a ugen or synthdef that uses it. Nothing
-was changed. UGEN-PROPAGATION-ERROR-UGEN is the changed ugen and
+:AUTO, or PROPAGATE-UGEN) breaks a ugen or synthdef that uses it; a
+PROPAGATION-ERROR. Nothing was changed. UGEN-PROPAGATION-ERROR-UGEN is the changed ugen and
 UGEN-PROPAGATION-ERROR-FAILURES lists each failure.
 
 Examples:
@@ -56,7 +78,8 @@ Examples:
 (getf (ugen-metadata 'doc-twice) :inputs)
 => ((X :RANGE NIL :DEFAULT NIL :UNITS NIL :EXPAND T))")
   (:report (lambda (c s)
-             (let ((failures (ugen-propagation-error-failures c)))
+             (let ((failures (ugen-propagation-error-failures c))
+                   (*print-pretty* nil))  ; each form on one line
                (format s "Changing ugen ~S breaks ~D dependent~:P, so nothing was changed (the ~
 old definitions stay):" (ugen-propagation-error-ugen c) (length failures))
                (dolist (f failures)
@@ -64,29 +87,65 @@ old definitions stay):" (ugen-propagation-error-ugen c) (length failures))
                    (format s "~%~%~(~A~) ~S, at ~{~S~^, ~}:~%~A"
                            (getf f :kind) (getf f :name) (getf f :forms) (getf f :error))))))))
 
+(define-condition param-type-propagation-error (propagation-error)
+  ((param-type :initarg :param-type :reader param-type-propagation-error-type
+               :documentation "The name (a symbol) of the parameter type whose change failed."))
+  (:documentation "Signalled when a parameter type's change (DEFPARAM-TYPE
+under :PROPAGATE :AUTO) breaks a synthdef that uses it, when the synthdef
+is compiled again or built; a PROPAGATION-ERROR. Nothing was changed: the
+old type and synthdefs stay. PARAM-TYPE-PROPAGATION-ERROR-TYPE is the type,
+and PROPAGATION-ERROR-FAILURES lists each failure, a plist: :KIND :SYNTHDEF,
+:NAME (a symbol), :FORMS (its parameter specs of that type, as written) and
+:ERROR (the SYNTH-COMPILE-ERROR or SYNTH-BUILD-ERROR), sorted by name.
+
+Examples:
+(defparam-type doc-level :range (0 1))
+(defsynth doc-ranged ((level :type doc-level :range (0 4))) (out 0 level))
+(handler-case (defparam-type doc-level :base :bool)
+  (param-type-propagation-error (c)
+    (list (param-type-propagation-error-type c)
+          (getf (first (propagation-error-failures c)) :forms))))
+=> (DOC-LEVEL ((LEVEL :TYPE DOC-LEVEL :RANGE (0 4))))")
+  (:report (lambda (c s)
+             (let ((failures (propagation-error-failures c))
+                   (*print-pretty* nil))  ; each form on one line
+               (format s "defparam-type ~S: the change breaks ~D synthdef~:P that use~:[s~;~] it, so ~
+nothing was changed (the old definition stays):"
+                       (param-type-propagation-error-type c) (length failures) (rest failures))
+               (dolist (f failures)
+                 (let ((*package* (or (symbol-package (getf f :name)) *package*)))
+                   (format s "~%~%synthdef ~S, at ~{~S~^, ~}:~%~A"
+                           (getf f :name) (getf f :forms) (getf f :error))))))))
+
 (define-condition propagation-load-failed (warning)
   ((ugen :initarg :ugen :reader propagation-load-failed-ugen
-         :documentation "The name (a symbol) of the ugen whose change was installed.")
+         :documentation "The name (a symbol) of the ugen or parameter type whose
+change was installed.")
+   (kind :initarg :kind :initform :ugen :reader propagation-load-failed-kind
+         :documentation ":UGEN or :PARAM-TYPE, what PROPAGATION-LOAD-FAILED-UGEN names.")
    (failures :initarg :failures :reader propagation-load-failed-failures
              :documentation "(server . error) for each server whose LOAD failed
 (rejected, timed out or unreachable), in the order they were tried."))
-  (:documentation "Signalled (with WARN) by DEFUGEN or PROPAGATE-UGEN when a
-ugen's change was installed (the ugens and synthdefs switched) but one or
+  (:documentation "Signalled (with WARN) by DEFUGEN, PROPAGATE-UGEN or
+DEFPARAM-TYPE when a ugen's or parameter type's change was installed (the
+definitions and synthdefs switched) but one or
 more servers' LOAD of the new synthdefs failed (rejected, timed out or
 unreachable). The other servers were loaded. Such a server forgot the names' bindings, so its next PLAY of
 any of them tries the LOAD again, and if that fails too signals an error
 (SYNTHDEF-LOAD-REFUSED for a rejection, else the timeout or connection
 error) and starts no node: never the old version.
-PROPAGATION-LOAD-FAILED-UGEN and PROPAGATION-LOAD-FAILED-FAILURES read the
-ugen and the failures.
+PROPAGATION-LOAD-FAILED-UGEN, PROPAGATION-LOAD-FAILED-KIND and
+PROPAGATION-LOAD-FAILED-FAILURES read the changed definition's name, its
+kind (:UGEN or :PARAM-TYPE) and the failures.
 
 Examples:
 (typep (make-condition 'propagation-load-failed :ugen 'doc-twice :failures '())
        'warning)
 => T")
   (:report (lambda (c s)
-             (format s "The change to ugen ~S is installed, but the LOAD of its dependents failed on ~
+             (format s "The change to ~A ~S is installed, but the LOAD of its dependents failed on ~
 ~D server~:P (rejected, timed out or unreachable):~{~%~%~A~}"
+                     (if (eq (propagation-load-failed-kind c) :param-type) "parameter type" "ugen")
                      (propagation-load-failed-ugen c)
                      (length (propagation-load-failed-failures c))
                      (mapcar (lambda (f) (format nil "~A: ~A" (car f) (cdr f)))
@@ -116,13 +175,42 @@ Examples:
             (ugen-propagation-error-failures c))))
 => ((:SYNTHDEF DOC-TWICE-TONE ((DOC-TWICE (SIN-OSC FREQ)))))"
       (documentation 'propagation-load-failed-ugen 'function)
-      "Returns the name (a symbol) of the ugen whose change was installed,
-from the PROPAGATION-LOAD-FAILED C.
+      "Returns the name (a symbol) of the ugen or parameter type whose
+change was installed (see PROPAGATION-LOAD-FAILED-KIND), from the
+PROPAGATION-LOAD-FAILED C.
 
 Examples:
 (propagation-load-failed-ugen
  (make-condition 'propagation-load-failed :ugen 'doc-twice :failures '()))
 => DOC-TWICE"
+      (documentation 'propagation-load-failed-kind 'function)
+      "Returns :UGEN or :PARAM-TYPE, the kind of definition whose change
+was installed, from the PROPAGATION-LOAD-FAILED C (:UGEN unless given).
+
+Examples:
+(propagation-load-failed-kind
+ (make-condition 'propagation-load-failed :ugen 'doc-level :kind :param-type
+                                          :failures '()))
+=> :PARAM-TYPE"
+      (documentation 'propagation-error-failures 'function)
+      "Returns the failures of the PROPAGATION-ERROR C: a plist per failure
+with :KIND (:UGEN or :SYNTHDEF), :NAME (a symbol), :FORMS (the forms
+naming the changed definition: call sites for a ugen, parameter specs for
+a parameter type) and :ERROR (the SYNTH-COMPILE-ERROR or
+SYNTH-BUILD-ERROR); ugens first, then synthdefs, each sorted by name.
+
+Examples:
+(propagation-error-failures
+ (make-condition 'param-type-propagation-error :param-type 'doc-level :failures '()))
+=> NIL"
+      (documentation 'param-type-propagation-error-type 'function)
+      "Returns the name (a symbol) of the parameter type whose change
+failed, from the PARAM-TYPE-PROPAGATION-ERROR C.
+
+Examples:
+(param-type-propagation-error-type
+ (make-condition 'param-type-propagation-error :param-type 'doc-level :failures '()))
+=> DOC-LEVEL"
       (documentation 'propagation-load-failed-failures 'function)
       "Returns (server . error) for each server whose LOAD failed, in the
 order they were tried, from the PROPAGATION-LOAD-FAILED C.
@@ -265,8 +353,9 @@ fails. The caller holds *DEFINITION-LOCK*."
 ;;; synthdef that declares a parameter of the type is compiled again from
 ;;; its source with the new type staged in a copy of *PARAM-TYPES*, built,
 ;;; and switched only if every one succeeds; test wrappers that use it are
-;;; dropped. A failure is a plain error from DEFPARAM-TYPE naming each
-;;; failing synthdef, and a failed LOAD a plain warning naming the servers.
+;;; dropped. A failure is a PARAM-TYPE-PROPAGATION-ERROR naming each failing
+;;; synthdef, and a failed LOAD the warning PROPAGATION-LOAD-FAILED (of kind
+;;; :PARAM-TYPE) naming the servers.
 
 (defun param-type-forms (synthdef name)
   "The parameter specs of SYNTHDEF's source whose :type is the parameter
@@ -280,8 +369,8 @@ type named NAME (a string)."
 (defun propagate-param-type-change (type)
   "Makes TYPE (a PARAM-TYPE, checked) the definition of its name, with every
 synthdef that uses it compiled again, built and loaded where it is loaded,
-all or nothing (see above). Signals an error, changing nothing, if any
-fails. The caller holds *DEFINITION-LOCK*."
+all or nothing (see above). Signals PARAM-TYPE-PROPAGATION-ERROR, changing
+nothing, if any fails. The caller holds *DEFINITION-LOCK*."
   (let* ((name (symbol-name (param-type-name type)))
          (users (loop for d being the hash-values of *synthdefs*
                       when (find-if (lambda (p)
@@ -297,8 +386,7 @@ fails. The caller holds *DEFINITION-LOCK*."
           do (setf (gethash k staged) v))
     (setf (gethash name staged) type)
     (flet ((fail (kind symbol forms error)
-             (declare (ignore kind))
-             (push (list symbol forms error) failures))
+             (push (list :kind kind :name symbol :forms forms :error error) failures))
            (forms-of (d)
              (param-type-forms d name)))
       (multiple-value-bind (compiled failed)
@@ -308,20 +396,14 @@ fails. The caller holds *DEFINITION-LOCK*."
         (when (and compiled (not failed))
           (setf failed (build-staged-synthdefs compiled dependents #'forms-of #'fail)))
         (when failed
-          (let ((*print-pretty* nil))
-            (error "defparam-type ~S: the change breaks ~D synthdef~:P that use~:[s~;~] it, so ~
-                    nothing was changed (the old definition stays):~{~{~%~%synthdef ~S, at ~
-                    ~{~S~^, ~}:~%~A~}~}"
-                   (param-type-name type) (length failures) (rest failures)
-                   (by-name failures #'first))))
+          (error 'param-type-propagation-error
+                 :param-type (param-type-name type)
+                 :failures (by-name failures (lambda (f) (getf f :name)))))
         (setf (gethash name *param-types*) type)
         (let ((load-failures (install-staged-synthdefs compiled wrappers)))
           (when load-failures
-            (warn "defparam-type ~S: the change is installed, but the LOAD of the synthdefs ~
-                   that use it failed on ~D server~:P (rejected, timed out or ~
-                   unreachable):~{~%~%~A~}"
-                  (param-type-name type) (length load-failures)
-                  (mapcar (lambda (f) (format nil "~A: ~A" (car f) (cdr f))) load-failures))))
+            (warn 'propagation-load-failed :ugen (param-type-name type) :kind :param-type
+                                           :failures load-failures)))
         (param-type-name type)))))
 
 (defun propagate-ugen (name)

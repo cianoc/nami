@@ -626,6 +626,39 @@ or NIL."
     (is eql most-positive-double-float
         (second (nami::encode-args p1 (list :freq (rational most-positive-double-float)))))))
 
+;;; 3b2 Task 4 (B2): an array element beyond the double range is a
+;;; PARAM-TYPE-ERROR naming the parameter, as an f64 parameter's value is.
+(define-test param-array-element-overflow
+  (nami::define-synthdef 'param-arr-big '((xs :type (array :max 4))) '((out 0 (length xs))))
+  (let ((d (nami::find-synthdef 'param-arr-big)))
+    (dolist (bad (list (expt 10 400) (- (expt 10 400))))
+      (let ((c (param-type-error-of (lambda () (nami::encode-args d (list :xs (vector 1 bad)))))))
+        (true c "an element ~:[-~;~]10^400 gave no param-type-error" (plusp bad))
+        (when c
+          (is eq :xs (nami:param-type-error-param c))
+          (is eq 'param-arr-big (nami:param-type-error-synthdef c))
+          (is equalp (vector 1 bad) (nami:param-type-error-value c))
+          (is equal '(:array :max 4) (nami:param-type-error-expected c)))))
+    ;; The largest double is still taken.
+    (is equalp (vector 1d0 most-positive-double-float)
+        (second (nami::encode-args d (list :xs (vector 1 (rational most-positive-double-float))))))))
+
+;;; 3b2 Task 4 (B1): DEFPARAM-TYPE's errors print on one line whatever the
+;;; printer settings are when they are printed.
+(define-test param-type-error-one-line
+  (dolist (form '((nami:defparam-type ptl-bad :range (2 1))
+                  (nami:defparam-type ptl-bad :base (:enum :a-very-long-member-name :another-long-member-name :a)
+                                              :default :not-a-member-of-this-enumeration)
+                  (nami:defparam-type ptl-bad :units (not a string at all but a long list of symbols))))
+    (let ((c (handler-case (progn (eval form) nil) (error (e) e))))
+      (true c "~S gave no error" form)
+      (when c
+        (let ((m (let ((*print-pretty* t) (*print-right-margin* 10) (*print-miser-width* nil))
+                   (princ-to-string c))))
+          (true (search "PTL-BAD" m) "~A" m)
+          (false (find #\Newline m) "~S printed across lines:~%~A" form m)))))
+  (remhash "PTL-BAD" nami::*param-types*))
+
 (define-test param-type-warnings
   ;; [26] The single-float warning of DEFPARAM-TYPE names a parameter type
   ;; (and DEFUGEN's a ugen); [27] it comes after the definition is checked,

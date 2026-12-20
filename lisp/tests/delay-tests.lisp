@@ -538,7 +538,7 @@ BODY), BODY (+ INPUT (* 1/2 y)) by default."
                      "channel 0 SIMD vs scalar, block ~D" block-size)
               (false (first-mismatch (second (first outs)) (second (second outs)))
                      "channel 1 SIMD vs scalar, block ~D" block-size)))))
-      ;; Local feedback through a delay-n of 17 samples (0.37 ms at 48 kHz),
+      ;; Local feedback through a delay-n of 17.76 samples (0.37 ms at 48 kHz),
       ;; one region: v[n] = x[n] + 1/2 delay-n(y)[n], y[n] = v[n - 5], at
       ;; block sizes 64 and 1, SIMD and scalar.
       (nami::define-synthdef 'lfb-delay-n '((tm :range (0 1/1000)))

@@ -81,6 +81,7 @@
    ;; Ugens (compiler/ugens.lisp, compiler/defugen.lisp) and their test
    ;; wrappers (compiler/wrap.lisp)
    #:defugen
+   #:ugen
    #:ugen-metadata
    ;; Propagation (compiler/propagate.lisp)
    #:synthdef-dependencies
@@ -110,15 +111,20 @@
    #:synth-compile-error-form
    #:synth-compile-error-message
    #:single-float-literal
+   #:propagation-error
+   #:propagation-error-failures
    #:ugen-propagation-error
    #:ugen-propagation-error-ugen
    #:ugen-propagation-error-failures
+   #:param-type-propagation-error
+   #:param-type-propagation-error-type
    #:propagation-load-failed
    #:synthdef-load-refused
    #:synthdef-load-refused-server
    #:synthdef-load-refused-synthdef
    #:synthdef-load-refused-cause
    #:propagation-load-failed-ugen
+   #:propagation-load-failed-kind
    #:propagation-load-failed-failures
    #:synth-build-error
    #:synth-build-error-name

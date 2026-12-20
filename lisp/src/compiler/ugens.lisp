@@ -115,6 +115,29 @@ digits becomes _, and a leading digit gets a s_ prefix."
 ;;; The registry
 
 (defstruct (ugen (:constructor %make-ugen))
+  "A ugen defined by DEFUGEN. NAMI:UGEN is also a documentation type: (DOCUMENTATION
+name 'UGEN) is the :DESCRIPTION of the ugen NAME names (matched by name, as in
+DEFSYNTH bodies), or NIL when it has none or NAME names no ugen; a ugen is not
+a Lisp function, and a function of the same name keeps its own docstring.
+Redefining a ugen replaces its documentation with the new definition's
+:DESCRIPTION. (SETF (DOCUMENTATION name 'UGEN) string-or-nil) sets it for
+the ugen as defined now, and returns the new value; it is an error when NAME
+names no ugen. The documentation is metadata: it does not change the ugen's
+code or content hash.
+
+Examples:
+(documentation 'saw 'ugen)
+=> \"Naive (aliasing) sawtooth from -1 to 1, rising.\"
+(defugen doc-thrice (x) :description \"Triples X.\" (* 3 x))
+=> DOC-THRICE
+(documentation 'doc-thrice 'ugen)
+=> \"Triples X.\"
+(setf (documentation 'doc-thrice 'ugen) \"Thrice X.\")
+=> \"Thrice X.\"
+(getf (ugen-metadata 'doc-thrice) :description)
+=> \"Thrice X.\"
+(documentation 'no-such-ugen 'ugen)
+=> NIL"
   (name nil :type symbol :read-only t)
   (inputs '() :read-only t)                  ; ((name :range r :default d :units u :expand e) ...)
   (state '() :read-only t)                   ; the names of the body's state variables
@@ -124,7 +147,7 @@ digits becomes _, and a leading digit gets a s_ prefix."
   (min-block-size 1 :read-only t)
   (characteristic nil :read-only t)
   (max-output 1d6 :read-only t)
-  (description nil :read-only t)
+  (description nil)                          ; (documentation name 'ugen); not in the fingerprint
   (version 1 :read-only t)
   (output-range nil :read-only t)            ; NIL or (lo hi) in doubles, the declared output range
   ;; Compiled IR templates (defugen.lisp) by the widths of the inputs that
@@ -169,6 +192,19 @@ synthdefs, or it waits for the LOAD it is holding up.")
   "The ugen named by SYMBOL's name, or NIL."
   (and (symbolp symbol) symbol
        (values (gethash (symbol-name symbol) *ugens*))))
+
+(defmethod documentation ((name symbol) (doc-type (eql 'ugen)))
+  (let ((u (find-ugen name)))
+    (and u (ugen-description u))))
+
+(defmethod (setf documentation) (new-value (name symbol) (doc-type (eql 'ugen)))
+  (unless (or (null new-value) (stringp new-value))
+    (error "The documentation of ugen ~S must be a string or NIL, not ~S." name new-value))
+  (bt2:with-recursive-lock-held (*definition-lock*)
+    (let ((u (find-ugen name)))
+      (unless u
+        (error "~S names no ugen, so it has no ugen documentation to set." name))
+      (setf (ugen-description u) new-value))))
 
 (defun input-name (input) (first input))
 (defun input-range (input) (getf (rest input) :range))

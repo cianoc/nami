@@ -241,13 +241,15 @@ whether a redefinition changes it."
                                       description convert)
   "Checks and registers the parameter type NAME; the function behind
 DEFPARAM-TYPE. Single floats in DEFAULT or RANGE warn (SINGLE-FLOAT-LITERAL)
-once the definition is valid. A changed definition under :PROPAGATE :AUTO
-compiles again and builds every synthdef that uses NAME, all or nothing
-(PROPAGATE-PARAM-TYPE-CHANGE). Returns NAME."
+once the definition is valid and installed. A changed definition under
+:PROPAGATE :AUTO compiles again and builds every synthdef that uses NAME,
+all or nothing (PROPAGATE-PARAM-TYPE-CHANGE). Returns NAME."
   (flet ((fail (control &rest args)
-           (let ((*print-pretty* nil))  ; a value prints on one line
-             (error "defparam-type ~S: ~?" name control args))))
-    (unless (and (symbolp name) name (not (keywordp name)) (not (eq name t)))
+           ;; The message is formatted now, with the pretty printer off, so
+           ;; a value prints on one line however the error is printed later.
+           (error "~A" (let ((*print-pretty* nil))
+                         (format nil "defparam-type ~S: ~?" name control args)))))
+    (unless (valid-variable-p name)
       (error "defparam-type: the name must be a symbol, not ~S." name))
     (let ((later (later-param-type name)))
       (when later
@@ -264,18 +266,19 @@ compiles again and builds every synthdef that uses NAME, all or nothing
                      :curve curve :units units :description description
                      :default (normalize-param-default default default-p kind members range #'fail)
                      :convert (convert-ugen-name convert #'fail))))
-          ;; Valid: now the warning, if any.
-          (let ((singles (single-float-values (and default-p default) range-given)))
-            (when singles
-              (warn 'single-float-literal :name name :kind "Parameter type" :values singles)))
           (bt2:with-recursive-lock-held (*definition-lock*)
             (let ((old (gethash (symbol-name name) *param-types*)))
               (if (and old
                        (not (equal (param-type-fields old) (param-type-fields type)))
                        (eq (profile-setting :propagate) :auto))
-                  ;; Installs TYPE only if every synthdef using it compiles and builds.
+                  ;; Installs TYPE only if every synthdef using it compiles
+                  ;; and builds; else signals, and nothing below runs.
                   (propagate-param-type-change type)
                   (setf (gethash (symbol-name name) *param-types*) type))))
+          ;; Valid and installed: now the warning, if any.
+          (let ((singles (single-float-values (and default-p default) range-given)))
+            (when singles
+              (warn 'single-float-literal :name name :kind "Parameter type" :values singles)))
           name)))))
 
 (defmacro defparam-type (name &key (base :f64) range curve units (default nil default-p)
@@ -297,12 +300,20 @@ replaces the old one. When it changes the type, under the profile setting
 :PROPAGATE :AUTO, every synthdef that uses the type is compiled again from
 its source, built and loaded where it is loaded, as a ugen's redefinition
 propagates (see PROPAGATE-UGEN): all or nothing, so if any of them fails the
-old definition stays, nothing changes, and the error names each failing
-synthdef with its error. Under :EXPLICIT (the :INSTALLATION profile) the new
-definition is for synthdefs defined after it; the others keep the old one
-until they are redefined. Single floats in DEFAULT or RANGE give the style
-warning SINGLE-FLOAT-LITERAL once the definition is valid. The names buffer
-and bus are reserved for plan 3c. Signals an error for an invalid argument.
+old definition stays and nothing changes. Under :EXPLICIT (the
+:INSTALLATION profile) the new definition is for synthdefs defined after
+it; the others keep the old one until they are redefined. If the change
+fails, the error is a PARAM-TYPE-PROPAGATION-ERROR naming each failing
+synthdef with its error; if a server's LOAD of the new synthdefs fails,
+the warning PROPAGATION-LOAD-FAILED (of kind :PARAM-TYPE). Single floats in DEFAULT or
+RANGE give the style warning SINGLE-FLOAT-LITERAL once the definition is
+valid and installed. DEFAULT and RANGE are literals, so a single float in
+them converts through its printed form, as a DEFSYNTH literal does
+(docs/spec.md, \"Float literals\"): a default of 3.0e10 is 3.0d10. A value
+sent at run time (PLAY, SET-PARAM) is not a literal: a single float of
+magnitude 2^24 or more converts exactly there, so 3.0e10 is sent as
+30000001024d0, the number it holds. The names buffer and bus are reserved
+for plan 3c. Signals an error for an invalid argument.
 Returns NAME.
 
 The built-in types: freq (20 to 20000, :exp, \"Hz\", default 440), db (-90
@@ -388,8 +399,7 @@ curve units description), checked, as (symbol default-double info), INFO
 a plist (:kind :type :default :range :curve :units :description :members
 :convert): the default as written (an integer, T or NIL, or a member for
 the other kinds), the range in doubles, :convert a ugen's symbol or NIL."
-  (unless (and (consp p) (proper-list-p p) (symbolp (first p)) (first p)
-               (not (eq (first p) t)) (not (keywordp (first p))))
+  (unless (and (consp p) (proper-list-p p) (valid-variable-p (first p)))
     (compile-error p "A parameter must be (name default) or (name &key type default range ~
                       curve units description), not ~S." p))
   (let ((name (first p)))

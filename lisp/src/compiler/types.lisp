@@ -9,10 +9,12 @@
 ;;;; Integer semantics, in scalar and SIMD code alike:
 ;;;;
 ;;;;   + - * neg abs     wrap on overflow (two's complement for signed types)
-;;;;   /                 truncates toward zero; a divisor of 0 gives 0, and
-;;;;                     for a signed type MIN / -1 wraps to MIN
+;;;;   /                 truncates toward zero; a divisor that is 0 at run time
+;;;;                     gives 0 (a literal 0 is a compile error, as for f64),
+;;;;                     and for a signed type MIN / -1 wraps to MIN
 ;;;;   mod, rem          mod has the sign of the divisor (as CL's MOD), rem
-;;;;                     that of the dividend; by 0, and MIN by -1, they give 0
+;;;;                     that of the dividend; by 0 at run time (a literal 0 is
+;;;;                     a compile error), and MIN by -1, they give 0
 ;;;;   ash x n           left for n > 0, right for n < 0 (arithmetic for a
 ;;;;                     signed type, logical for an unsigned one); a shift of
 ;;;;                     the type's width or more gives 0, or -1 for a negative
@@ -21,15 +23,17 @@
 ;;;;                     for a signed type; x itself when N >= the width
 ;;;;   (i32 x) ...       from f64: truncation toward zero, saturated at the
 ;;;;                     type's limits, NaN 0; from another integer type: its
-;;;;                     low bits (wrapping); to f64: the nearest f64
+;;;;                     low bits (wrapping); to f64: the nearest f64, ties
+;;;;                     to even
 ;;;;
 ;;;; The emitted code never divides by 0 or, for a signed type, by -1 (where
 ;;;; x86 traps on MIN / -1), never shifts by the width or more, and never
 ;;;; converts an out-of-range float or a NaN to an integer (undefined in
 ;;;; LLVM): the helpers EMIT-INTEGER-HELPERS writes test those cases first.
 ;;;;
-;;;; Combining (D2): an integer literal takes the type of the integer operand
-;;;; it meets, and is a compile error if it does not fit; an integer and a
+;;;; Combining (D2, spec "Numeric types"): an integer literal, or a variable
+;;;; bound to one by LET or LET*, takes the type of the integer operand it
+;;;; meets, and is a compile error if it does not fit; an integer and a
 ;;;; float combine as floats (the integer converted to f64); two different
 ;;;; integer types combine only through an explicit conversion. Comparisons
 ;;;; give f64 1 or 0, comparing integers of one type as integers and an

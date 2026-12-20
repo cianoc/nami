@@ -651,6 +651,48 @@
       (remhash '|| nami::*synthdefs*)
       (uiop:delete-directory-tree cache :validate t :if-does-not-exist :ignore))))
 
+(define-test param-type-propagate-load-rejected
+  ;; 3b2 Task 4 (A, B5): a parameter type's change whose LOAD a server
+  ;; rejects is installed, and the warning PROPAGATION-LOAD-FAILED, of kind
+  ;; :PARAM-TYPE, names the type and that server. The rejection is provoked
+  ;; as in PROPAGATE-LOAD-REJECTED.
+  (let* ((cache (merge-pathnames (format nil "build/test-lisp-param-type-load-~D/"
+                                         (cffi:foreign-funcall "getpid" :int))
+                                 (nami:repository-root)))
+         (nami:*synthdef-cache-directory* cache))
+    (unwind-protect
+         (progn
+           (eval '(nami:defparam-type ptl-level :range (0 1) :default 1/2))
+           (nami:defsynth ptl-good ((level :type ptl-level)) (out 0 level))
+           (nami::define-synthdef '|| '((level :type ptl-level)) '((out 0 level)))
+           (with-null-server (good)
+             (nami:play 'ptl-good :server good)
+             (with-null-server (bad)
+               (setf (gethash "" (nami::server-def-hashes bad)) "not-a-hash")
+               (let ((warnings '()))
+                 (handler-bind ((nami:propagation-load-failed
+                                  (lambda (w) (push w warnings) (muffle-warning w))))
+                   (eval '(nami:defparam-type ptl-level :range (0 2) :default 1/2)))
+                 (is = 1 (length warnings))
+                 (let ((w (first warnings)))
+                   (when w
+                     (is eq 'ptl-level (nami:propagation-load-failed-ugen w))
+                     (is eq :param-type (nami:propagation-load-failed-kind w))
+                     (let ((failures (nami:propagation-load-failed-failures w)))
+                       (is equal (list bad) (mapcar #'car failures))
+                       (true (typep (cdr (first failures)) 'nami:engine-error)))
+                     (let ((m (princ-to-string w)))
+                       (true (search "parameter type PTL-LEVEL is installed" m) "~A" m))))
+                 ;; Installed, and the good server has the new library.
+                 (is equal '(0d0 2d0) (getf (nami:find-param-type 'ptl-level) :range))
+                 (is equal '(0d0 2d0) (getf (first (nami:synthdef-param-info 'ptl-good)) :range))
+                 (is string= (nami:synthdef-hash 'ptl-good (nami:server-block-size good))
+                     (gethash "ptl-good" (nami::server-def-hashes good)))))))
+      (remhash "PTL-LEVEL" nami::*param-types*)
+      (remhash 'ptl-good nami::*synthdefs*)
+      (remhash '|| nami::*synthdefs*)
+      (uiop:delete-directory-tree cache :validate t :if-does-not-exist :ignore))))
+
 (define-test propagate-load-retried
   ;; A transient failure: the propagation's LOAD fails on the server (a
   ;; test-only hook fails it once in the client), the change is installed,

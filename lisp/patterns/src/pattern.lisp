@@ -98,7 +98,9 @@ FN calls EMIT, (lambda (ws we ps pe value)), once per event, with the whole
 (WS, WE; nil and nil for a continuous event), the part (PS, PE), which lies
 inside [START, END), and the value. A function as a value signals
 FIELDS-ERROR. META is a plist, readable with PATTERN-META. The pattern is
-unordered, so DO-EVENTS buffers and sorts its events.
+unordered, so DO-EVENTS buffers and sorts its events. Events emitted from a
+custom query function lose the WITH-SWING mark, so wrap the result in
+WITH-SWING rather than emitting swung events by hand.
 
 Examples:
 (query (make-pattern

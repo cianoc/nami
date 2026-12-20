@@ -200,7 +200,7 @@ The engine's sample counter is the only source of time; seconds, beats and host 
 (at (next (beats 1/4)) (play 'pad))        ; the next 16th
 ```
 
-**Clocks** are engine objects, not ugens, so synths, Lisp, Link and quantised swaps all share one beat. A clock has a tempo, a beat position, a quantum (bar length in beats), a meter, and a source:
+**Clocks** are engine objects, not ugens, so synths, Lisp, Link and quantised swaps all share one beat. A clock has a tempo, a position in beats, a quantum (bar length in beats), a meter, and a source:
 
 | Source | Meaning |
 | --- | --- |
@@ -230,7 +230,7 @@ Clock sources implement a small C-ABI clock-source interface, so Link, MIDI cloc
 
 Conversions of future times use the current tempo map and return its version; a later tempo change sends a notification so you can recompute.
 
-**Time inside synths:** `(sample-time)`, `(session-seconds)`, `(node-elapsed :bars :clock :main)`, `(beat-position :main)`, `(beat-phase :main 4)`, `(tempo :main)` and `(beats->samples 1/4 :clock :main)` are ordinary values in the language. Elapsed time (in synths and in Lisp) is available as seconds, samples (int64 plus fraction, so sub-sample starts are exact), beats or bars on any clock. Beats and bars are measured as a difference of positions on the clock, so they follow tempo and meter changes rather than assuming a fixed tempo; bar positions, from (bar-position :main), are fractional (bar 1 starts at 1.0, so 2.5 is halfway through bar 2). Buffers with a length in beats can play tempo-synced, `(play-buf b :sync :main)`, by rate (repitching) or through the time-stretcher (keeping pitch).
+**Time inside synths:** `(sample-time)`, `(session-seconds)`, `(node-elapsed :bars :clock :main)`, `(clock-beats :main)`, `(beat-phase :main 4)`, `(tempo :main)` and `(beats->samples 1/4 :clock :main)` are ordinary values in the language. Elapsed time (in synths and in Lisp) is available as seconds, samples (int64 plus fraction, so sub-sample starts are exact), beats or bars on any clock. Beats and bars are measured as a difference of positions on the clock, so they follow tempo and meter changes rather than assuming a fixed tempo; bar positions, from (bar-position :main), are fractional (bar 1 starts at 1.0, so 2.5 is halfway through bar 2). Buffers with a length in beats can play tempo-synced, `(play-buf b :sync :main)`, by rate (repitching) or through the time-stretcher (keeping pitch).
 
 **External sync** (VJ software, other machines): Ableton Link where the other side supports it; MIDI clock output (24 ppqn) generated sample-accurately from any clock and latency-compensated per device; and optional OSC beat messages (`/beat`, `/bar`, at a chosen subdivision) sent ahead and timestamped with the NTP time at which the beat reaches the speakers.
 
@@ -238,12 +238,12 @@ Conversions of future times use the current tempo map and return its version; a 
 
 - `(set-tempo-map :main points :from T)` atomically replaces the map from T onward, all points at once, applied at a block boundary.
 - Segments are `:step`, `:linear` or `:exponential`; all have closed-form integrals, so beat ↔ sample conversion is exact both ways. Other curves are sent as many linear segments.
-- If T has already passed when the map arrives, the whole map starts from its first point at the current beat position, shifted later by how late it was, and a late notification is sent; no part of the curve is skipped. Maps whose points are pinned to absolute beat positions (:anchor :absolute) keep those positions instead and skip the part already passed. Either way tempo may jump, beats never do.
+- If T has already passed when the map arrives, the whole map starts from its first point at the current position in beats, shifted later by how late it was, and a late notification is sent; no part of the curve is skipped. Maps whose points are pinned to absolute positions in beats (:anchor :absolute) keep those positions instead and skip the part already passed. Either way tempo may jump, beats never do.
 - Synths cannot change tempo. Only clients and clock sources can.
 
 **Beat-scheduled events stay in beats** inside the engine and are converted to a sample offset only in the block where they fall, so tempo changes, ramps and Link adjustments after scheduling are always honoured. Note durations given in beats follow tempo changes too: (play 'pad :dur (beats 2)) schedules the node's release event at start beat + 2 on its clock, held in beats like any other beat event, so the release lands on the right beat whatever the tempo does in between (if the transport stops or jumps, the remaining time switches to seconds; see Transport). (note-duration) is an init-time estimate in seconds at the tempo when the note starts; envelopes that must stretch with later tempo changes use :fit :beats, which drives them from the clock's beat position instead.
 
-**Where future events wait.** The control thread keeps every event further ahead than a short horizon (default 4 blocks before it must be rendered, counting pre-roll; adjustable) in its own time-ordered queue and forwards it to the RT thread as it comes within the horizon; beat events keep their beat positions when forwarded. The RT thread's queue therefore holds only a few blocks of events, however far ahead clients schedule and however large a score is.
+**Where future events wait.** The control thread keeps every event further ahead than a short horizon (default 4 blocks before it must be rendered, counting pre-roll; adjustable) in its own time-ordered queue and forwards it to the RT thread as it comes within the horizon; beat events keep their positions in beats when forwarded. The RT thread's queue therefore holds only a few blocks of events, however far ahead clients schedule and however large a score is.
 
 **Quantum and meter.** Quantum is bar length in beats (Link's notion, used for phase alignment). Meter adds the denominator and grouping (6/8 vs 3/4) for `bar-trig`, accents and subdivision defaults. Meter changes go in a meter map that takes effect at bar boundaries. Each clock has its own quantum and meter, so polymeter is two clocks at the same tempo with different bar lengths, e.g. (make-clock :seven :from :main :ratio 1 :quantum 7) beside a 4-beat :main. Every form that takes bars, beats or :quant (bars, beats, bar-trig, beat-trig, quantised swaps and starts) accepts :clock.
 
@@ -266,7 +266,7 @@ Changes to bar length (quantum or meter) always take effect on a bar boundary, s
 Transport is deliberately simple. A live engine rarely needs it, so it covers stopping, playing and jumping to a position, costs one flag per clock when unused, and changes nothing that isn't driven by beats.
 
 - **Per clock.** Each independent clock has its own transport: `(stop :main)`, `(play :main)`, `(locate :main (bars 32))`, which can be scheduled and quantised like other clock changes. Derived clocks follow their parent, so a polymeter clock stops with `:main`.
-- **Numbering.** Bars are numbered from 1, as in notation and DAWs. Absolute beat positions start at 0, so bar 1 starts at beat 0.
+- **Numbering.** Bars are numbered from 1, as in notation and DAWs, and so is `beat`, the beat within a bar. Positions on a clock are counted in `beats` from 0, so bar 1 starts at 0 beats.
 - **Stop.** Beats and bars stop advancing. Beat-scheduled events wait and fire when play resumes and reaches them. Anything driven by beats (`beat-phase`, `bar-trig`, demand streams paced by beats) holds still. Everything timed in seconds or samples carries on: sounds keep playing, and stopping them is up to the user, through `transport-playing`. Nodes already sounding keep their shape: their `:fit :beats` envelopes, like their releases (below), continue in seconds at the tempo when the transport stopped, so no note freezes halfway through its envelope.
 - **Locate.** The position jumps to the target, and tempo, quantum and meter are taken from the maps at that position, so scheduled tempo and meter changes are respected. The control thread re-sorts the beat events it holds and flushes the RT thread's few blocks of events; nothing else changes.
 - **Skipped events.** On a forward jump, events between the old and new positions follow the `:skipped` option of `locate`:

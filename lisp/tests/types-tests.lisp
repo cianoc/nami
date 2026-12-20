@@ -248,9 +248,11 @@ channels). Returns the number of outputs per op, in order."
           (let* ((fa (aref (first inputs) f))
                  (fb (aref (second inputs) f))
                  (fs (aref (third inputs) f))
-                 (a (sb-int:with-float-traps-masked (:invalid :inexact) (ref-from-f64 type fa)))
-                 (b (sb-int:with-float-traps-masked (:invalid :inexact) (ref-from-f64 type fb)))
-                 (n (sb-int:with-float-traps-masked (:invalid :inexact) (ref-from-f64 (int-type 'i32) fs)))
+                 ;; REF-FROM-F64 tests NaN first, and comparing an infinity
+                 ;; with an integer does not trap: no masking needed.
+                 (a (ref-from-f64 type fa))
+                 (b (ref-from-f64 type fb))
+                 (n (ref-from-f64 (int-type 'i32) fs))
                  (values (int-op-expected type op (funcall (third op) a b n type fa fb))))
             (unless channels
               (setf channels (loop repeat (length values)

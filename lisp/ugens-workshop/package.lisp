@@ -10,4 +10,14 @@
    ;; Helper functions (helpers.lisp).
    #:measure-null-test #:reference-mismatch
    ;; The example ugen (example.lisp).
-   #:workshop-lowpass))
+   #:workshop-lowpass
+   ;; Authoring macros (family.lisp).
+   #:define-ugen-family
+   ;; Building-block ugens (building-blocks.lisp).
+   #:polyblep #:polyblamp #:hermite4 #:lagrange-interp #:tanh-fast
+   #:hadamard-4 #:hadamard-8 #:householder-4 #:householder-8
+   #:phase-advance #:tpt-1pole #:allpass-1 #:thiran-1
+   #:env-follow-ar-peak #:env-follow-ar-rms #:adaa-1
+   ;; Measurement helpers (measurements.lisp).
+   #:measure-filter-sweep #:measure-gain-reduction #:measure-attack-release
+   #:measure-rt60))

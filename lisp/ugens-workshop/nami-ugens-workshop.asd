@@ -9,6 +9,9 @@
   :serial t
   :components ((:file "package")
                (:file "helpers")
+               (:file "family")
+               (:file "building-blocks")
+               (:file "measurements")
                (:file "example"))
   :in-order-to ((test-op (test-op "nami-ugens-workshop/tests"))))
 

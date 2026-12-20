@@ -1094,3 +1094,125 @@
               (dolist (k (fields-keys v))
                 (true (member k '(:s :amp) :test #'eq)
                       "~A: unexpected field key ~S in event value" label k)))))))))
+
+(define-test pflatmap-inner-outer-swung-chord-arpeggio
+  :parent nami-patterns/tests
+  ;; Reviewer repro: outer (with-swing 0 (seq :cmaj :gmaj)) fed into pflatmap/join :inner
+  ;; under outer player swing (:amount 1/2 :every 1). Each inner note inherits the outer
+  ;; swung mark so it plays straight at 0, 1/4, 1/2, 3/4 with the chord in force there.
+  (flet ((sigs (p s e ctx)
+           (mapcar (lambda (ev)
+                     (list (event-whole-start ev) (event-whole-end ev)
+                           (event-part-start ev) (event-part-end ev)
+                           (tuple-values (event-value ev))))
+                   (query p s e ctx))))
+    (let* ((ctx-outer (make-context :cycle 1 :swing '(:amount 1/2 :every 1)))
+           (chords (with-swing 0 (seq :cmaj :gmaj)))
+           (arp-pf (pflatmap chords (lambda (c) (seq (list c 0) (list c 1) (list c 2) (list c 3)))))
+           (arp-join (join (pmap (lambda (c) (seq (list c 0) (list c 1) (list c 2) (list c 3))) chords)))
+           (expected '((0 1/4 0 1/4 (:cmaj 0))
+                       (1/4 1/2 1/4 1/2 (:cmaj 1))
+                       (1/2 3/4 1/2 3/4 (:gmaj 2))
+                       (3/4 1 3/4 1 (:gmaj 3)))))
+      (is equal expected (sigs arp-pf 0 1 ctx-outer))
+      (is equal expected (sigs arp-join 0 1 ctx-outer))
+      (check-query-properties :pflatmap-inner-chord-arp arp-pf ctx-outer 0 1 '(1/4 1/3 1/2 2/3 3/4))
+      (check-query-properties :join-inner-chord-arp arp-join ctx-outer 0 1 '(1/4 1/3 1/2 2/3 3/4)))))
+
+(define-test swing-pass-b-skip-flag-and-equivalence
+  :parent nami-patterns/tests
+  (let* ((plain (seq :a :b))
+         (plain-f (seq (fields :n 1) (fields :n 2)))
+         (plain-ph (phrase plain 4))
+         (tl (make-timeline :meter '(4 4)))
+         (gr (make-groove 1/2 '(0 1/16)))
+         (sw (with-swing '(:amount 1/3 :every 1) plain))
+         (sw-f (with-swing '(:amount 1/3 :every 1) plain-f))
+         (sw-ph (phrase sw 4)))
+    ;; Plain combinators without with-swing/with-timeline/pflatmap/join have may-contain-swing = NIL
+    (dolist (p (list (per-cycle :a) silence plain
+                     (cat :a :b) (timecat 1 :a 2 :b) (stack plain (per-cycle :c))
+                     (fast 2 plain) (slow 2 plain) (shift 1/4 plain)
+                     (rotate 1/4 plain) (rotate-each 2 plain)
+                     (zoom 0 1/2 plain) (linger 1/2 plain)
+                     (rev plain) (palindrome plain) (ratchet 2 plain)
+                     (pmap #'identity plain) (pfilter #'keywordp plain) (pfilter-onsets plain)
+                     (!> plain-f (fields :amp 1)) (>! (fields :amp 1) plain-f) (!>! plain-f (fields :amp 1))
+                     (combine #'list plain (per-cycle 1) :structure :left)
+                     (every-n 2 #'rev plain) (when-cycle #'oddp #'rev plain) (whenmod 2 1 #'rev plain)
+                     (within 0 1/2 #'rev plain) (chunk 2 #'rev plain)
+                     (off 1/4 #'identity plain) (superimpose #'rev plain)
+                     (degrade-by 1/2 plain) (some-cycles-by 1/2 #'rev plain)
+                     (with-cycle 2 plain) (repeat-each-pass plain)
+                     (apply-groove gr plain) plain-ph (loop-phrase plain-ph)
+                     (expand-tuples (per-cycle '(1 2)))
+                     (land-on (beats 8) plain-ph) (eduppu 1/4 plain-ph)
+                     (counter plain) (walk plain) (swing-by 1/3 2 plain)))
+      (false (nami-patterns::pattern-may-contain-swing p)))
+
+    ;; Leaf sources of swing have may-contain-swing = T
+    (true (nami-patterns::pattern-may-contain-swing sw))
+    (true (nami-patterns::pattern-may-contain-swing (with-timeline tl plain)))
+    (true (nami-patterns::pattern-may-contain-swing (pflatmap plain (lambda (x) (per-cycle x)) :mode :inner)))
+    (true (nami-patterns::pattern-may-contain-swing (pflatmap plain (lambda (x) (per-cycle x)) :mode :outer)))
+    (true (nami-patterns::pattern-may-contain-swing (pflatmap plain (lambda (x) (per-cycle x)) :mode :mix)))
+    (true (nami-patterns::pattern-may-contain-swing (pflatmap plain (lambda (x) (per-cycle x)) :mode :squeeze)))
+    (true (nami-patterns::pattern-may-contain-swing (join (per-cycle plain))))
+
+    ;; Combinators wrapping a pattern with may-contain-swing = T propagate T
+    (dolist (p (list (seq sw :c) (cat sw :c) (timecat 1 sw 2 :c) (stack sw :c)
+                     (fast 2 sw) (slow 2 sw) (shift 1/4 sw)
+                     (rotate 1/4 sw) (rotate-each 2 sw)
+                     (zoom 0 1/2 sw) (linger 1/2 sw)
+                     (rev sw) (palindrome sw) (ratchet 2 sw)
+                     (pmap #'identity sw) (pfilter #'keywordp sw) (pfilter-onsets sw)
+                     (!> sw-f (fields :amp 1)) (!> plain-f sw-f)
+                     (>! (fields :amp 1) sw-f) (!>! sw-f (fields :amp 1))
+                     (every-n 2 #'rev sw) (every-n 2 (lambda (q) (with-swing 0 q)) plain)
+                     (when-cycle #'oddp #'rev sw) (whenmod 2 1 #'rev sw)
+                     (within 0 1/2 #'rev sw) (chunk 2 #'rev sw) (chunk 2 #'rev sw :over 2)
+                     (off 1/4 #'identity sw) (superimpose #'rev sw)
+                     (degrade-by 1/2 sw) (some-cycles-by 1/2 #'rev sw)
+                     (with-cycle 2 sw) (repeat-each-pass sw)
+                     (apply-groove gr sw) sw-ph (loop-phrase sw-ph)
+                     (expand-tuples (with-swing 0 (per-cycle '(1 2))))
+                     (land-on (beats 8) sw-ph) (eduppu 1/4 sw-ph)
+                     (counter sw) (walk sw) (swing-by 1/3 2 sw)))
+      (true (nami-patterns::pattern-may-contain-swing p)))
+
+    ;; Equivalence: query results with *force-swing-pass-b* = NIL vs T are identical
+    (let ((tl-mc (make-timeline :meter '(4 4))))
+      (timeline-set tl-mc :meter (bar 2) (meter '(7 8)))
+      (timeline-set tl-mc :swing (bar 1) '(:default (:amount 1/3 :every 1)
+                                           :hats (:amount 1/2 :every 1/2)))
+      (timeline-set tl-mc :swing (bar 2) '(:default (:amount 1/4 :every 1/2)
+                                           :hats (:amount 1/3 :every 1/2)))
+      (flet ((sigs (p s e ctx)
+               (mapcar (lambda (ev)
+                         (list (event-whole-start ev) (event-whole-end ev)
+                               (event-part-start ev) (event-part-end ev)
+                               (event-value ev)))
+                       (query p s e ctx))))
+        (let ((cases
+                (list
+                 (list :plain-player (seq :a :b :c :d) 0 4 (make-context :cycle 4 :swing '(:amount 1/3 :every 1)))
+                 (list :stack-player (stack (fast 2 (seq :a :b)) (shift 1/4 (seq :c :d))) 0 2
+                       (make-context :cycle 1 :swing '(:amount 1/2 :every 1)))
+                 (list :meter-change (seq :a :b :c :d :e :f :g) 0 15/2 (make-context :timeline tl-mc))
+                 (list :meter-change-part (fast 2 (seq :h1 :h2 :h3 :h4)) 0 15/2
+                       (make-context :timeline tl-mc :part :hats :swing '(:scale 1/2)))
+                 (list :phrase-clip (then (phrase :a 1/2) (phrase :b 1/2) (phrase :c 1/2)) 0 2
+                       (make-context :cycle 4 :swing '(:amount 1/3 :every 1)))
+                 (list :mixed-stack (stack sw (seq :c :d)) 0 1
+                       (make-context :cycle 1 :swing '(:amount 1/2 :every 1)))
+                 (list :with-tl (with-timeline tl-mc (seq :a :b :c :d)) 0 15/2
+                       (make-context :swing '(:scale 1/2)))
+                 (list :pflatmap-inner (pflatmap (cat :a :b) (lambda (k) (seq k :x))) 0 2
+                       (make-context :cycle 1 :swing '(:amount 1/3 :every 1))))))
+          (dolist (c cases)
+            (destructuring-bind (label pat s e ctx) c
+              (let ((with-skip (let ((nami-patterns::*force-swing-pass-b* nil))
+                                 (sigs pat s e ctx)))
+                    (with-pass-b (let ((nami-patterns::*force-swing-pass-b* t))
+                                   (sigs pat s e ctx))))
+                (is equal with-pass-b with-skip "~A: Pass B skip must match forced Pass B" label)))))))))

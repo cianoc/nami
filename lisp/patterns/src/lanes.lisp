@@ -669,12 +669,17 @@ dropping already-marked (*EMIT-SWUNG* = T) events."
                                (run-piece eff-amt s-sub cs ce pos piece-end)
                                (setf pos piece-end))))))))))))
 
+(defvar *force-swing-pass-b* nil
+  "When true, APPLY-CONTEXT-SWING always runs Pass B even when
+PATTERN-MAY-CONTAIN-SWING is nil (for testing equivalence).")
+
 (defun apply-context-swing (p start end ctx emit &optional pattern-swing part mark-swung)
   "Query P over [START, END) in CTX with two-pass swing at the top:
 Pass A warps unmarked events once on the outer grid (bar-aligned, partial tail
 straight) and applies phrase-end clipping [0, length) to Pass A events only.
 Pass B queries P over the real span [START, END) and keeps only already-marked
-(*EMIT-SWUNG* = T) events unwarped and unclipped."
+(*EMIT-SWUNG* = T) events unwarped and unclipped (skipped when P cannot contain
+WITH-SWING, WITH-TIMELINE, PFLATMAP, or JOIN)."
   (let ((*in-context-swing* t)
         (len (pattern-length p)))
     ;; Pass A: unmarked events warped on outer grid (clipped to phrase length if any)
@@ -694,12 +699,13 @@ Pass B queries P over the real span [START, END) and keeps only already-marked
               (query-swung p qs qe ctx #'emit-a pattern-swing part)))
           (query-swung p start end ctx #'emit-a pattern-swing part)))
     ;; Pass B: already-marked events over real [start, end), unwarped, unclipped
-    (flet ((emit-b (ws we ps pe v)
-             (when *emit-swung*
-               (let ((*emit-swung* t))
-                 (funcall emit ws we ps pe v)))))
-      (declare (dynamic-extent #'emit-b))
-      (%query p start end ctx #'emit-b))))
+    (when (or *force-swing-pass-b* (pattern-may-contain-swing p))
+      (flet ((emit-b (ws we ps pe v)
+               (when *emit-swung*
+                 (let ((*emit-swung* t))
+                   (funcall emit ws we ps pe v)))))
+        (declare (dynamic-extent #'emit-b))
+        (%query p start end ctx #'emit-b)))))
 
 (defun with-swing (swing-spec p &key part)
   "Apply swing SWING-SPEC (resolved across the 4-level hierarchy against the
@@ -724,7 +730,7 @@ Examples:
      (%make-pattern
       (lambda (start end ctx emit)
         (apply-context-swing p start end ctx emit swing-spec part t))
-      (preserve-meta p nil) nil (pattern-has-land-on-sam p))
+      (preserve-meta p nil) nil (pattern-has-land-on-sam p) t)
      p)))
 
 ;;; Suggested standard lanes
@@ -1006,7 +1012,8 @@ Examples:
                                           (ce (min end npe)))
                                       (when (< cs ce)
                                         (funcall emit nws nwe cs ce nv)))))))))))))
-      (preserve-meta p nil) nil (pattern-has-land-on-sam p))
+      (preserve-meta p nil) nil (pattern-has-land-on-sam p)
+      (pattern-may-contain-swing p))
      p)))
 
 ;;; Cues (pure data only)
@@ -1182,7 +1189,7 @@ Examples:
            (t
             (%query p start end nctx emit)))))
      (preserve-meta p) nil
-     (pattern-has-land-on-sam p))))
+     (pattern-has-land-on-sam p) t)))
 
 (defun lane (name &key (default nil default-p))
   "Return a continuous pattern reading lane NAME from the query context's

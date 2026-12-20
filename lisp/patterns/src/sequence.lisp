@@ -54,7 +54,8 @@ own cycle n, mapped linearly onto the slot."
          (map-cycles #'on-cycle ctx start end)))
      nil
      (every #'pattern-ordered children)
-     (any-land-on-sam-p children))))
+     (any-land-on-sam-p children)
+     (any-may-contain-swing-p children))))
 
 (defun seq (&rest ps)
   "Return the patterns PS in equal slots of each cycle. Child i of k plays its
@@ -151,7 +152,8 @@ Examples:
                  ctx start end))
               nil
               (every #'pattern-ordered children)
-              (any-land-on-sam-p children))))))
+              (any-land-on-sam-p children)
+              (any-may-contain-swing-p children))))))
 
 (defun stack (&rest ps)
   "Return all of the patterns PS at once. Events whose parts start together
@@ -172,7 +174,8 @@ Examples:
             (dolist (c children)
               (%query c start end ctx emit)))
           nil nil
-          (any-land-on-sam-p children))))))
+          (any-land-on-sam-p children)
+          (any-may-contain-swing-p children))))))
 
 ;;; Phrases
 
@@ -303,4 +306,5 @@ Examples:
                                      (and ws (back ws)) (and we (back we))
                                      (back ps) (back pe) v))))))
      nil (pattern-ordered phrase)
-     (pattern-has-land-on-sam phrase))))
+     (pattern-has-land-on-sam phrase)
+     (pattern-may-contain-swing phrase))))

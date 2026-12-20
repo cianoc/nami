@@ -250,7 +250,8 @@ midpoint of the event's whole (its part, if continuous)."
                                             salt csalt))
                       (funcall emit ws we ps pe v))))))
       (preserve-meta p) (pattern-ordered p)
-      (pattern-has-land-on-sam p))
+      (pattern-has-land-on-sam p)
+      (pattern-may-contain-swing p))
      repeat-each-pass)))
 
 (defun degrade-by (x p &key (salt 0) repeat-each-pass)
@@ -373,7 +374,8 @@ Examples:
                       s e ctx emit))
             ctx start end)))
        nil (and (pattern-ordered p) (pattern-ordered q))
-       (or (pattern-has-land-on-sam p) (pattern-has-land-on-sam q)))
+       (or (pattern-has-land-on-sam p) (pattern-has-land-on-sam q))
+       (or (pattern-may-contain-swing p) (pattern-may-contain-swing q)))
       p)
      repeat-each-pass)))
 

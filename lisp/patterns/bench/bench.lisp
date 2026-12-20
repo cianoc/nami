@@ -4,7 +4,9 @@
 
 (defpackage #:nami-patterns/bench
   (:use #:cl #:nami-patterns)
-  (:export #:reference-loop #:measure #:measure-timeline #:measure-pitches #:+pitch-byte-limit+ #:run))
+  (:export #:reference-loop #:measure #:measure-timeline
+           #:measure-swing #:measure-swing-mixed
+           #:measure-pitches #:+pitch-byte-limit+ #:run))
 
 (in-package #:nami-patterns/bench)
 
@@ -130,10 +132,51 @@ Returns (values events bytes bytes-per-event)."
              (bytes (- (sb-ext:get-bytes-consed) before)))
         (values events bytes (if (plusp events) (/ bytes events) 0))))))
 
+(defun measure-swing (&key (bars 256) (window 1/8))
+  "Warm up, then query REFERENCE-LOOP (no WITH-SWING, exercising the Pass B
+skip) under player swing (:amount 1/3 :every 1) over BARS bars in WINDOW-beat
+windows. Returns (values events bytes bytes-per-event elapsed-ms)."
+  (let ((pattern (reference-loop))
+        (ctx (make-context :swing '(:amount 1/3 :every 1))))
+    (query-windows pattern ctx 0 +warmup-bars+ window)
+    (sb-ext:gc :full t)
+    (let* ((t0 (get-internal-real-time))
+           (before (sb-ext:get-bytes-consed))
+           (events (query-windows pattern ctx +warmup-bars+ bars window))
+           (bytes (- (sb-ext:get-bytes-consed) before))
+           (elapsed-ms (* 1000.0d0 (/ (- (get-internal-real-time) t0)
+                                      internal-time-units-per-second))))
+      (values events bytes (if (plusp events) (/ bytes events) 0) elapsed-ms))))
+
+(defun measure-swing-mixed (&key (bars 256) (window 1/8))
+  "Warm up, then query a mixed stack (half wrapped in WITH-SWING (:scale 1/2),
+half unswung, exercising both Pass A and Pass B) under player swing
+(:amount 1/3 :every 1) over BARS bars in WINDOW-beat windows. Returns
+(values events bytes bytes-per-event elapsed-ms)."
+  (let ((pattern
+          (stack
+           (with-swing '(:scale 1/2)
+             (stack
+              (!> (as-field :s (steps "x-x_ |x--x")) (fields :amp 1/2))
+              (degrade-by 1/4 (as-field :s (euclid 5 16)))))
+           (!> (as-field :note (seq 60 62 64 67))
+               (as-field :amp (segment 4 (range 1/4 1 saw))))
+           (as-field :note (walk (fast 8 :x) :max-step 2 :low 48 :high 72))))
+        (ctx (make-context :swing '(:amount 1/3 :every 1))))
+    (query-windows pattern ctx 0 +warmup-bars+ window)
+    (sb-ext:gc :full t)
+    (let* ((t0 (get-internal-real-time))
+           (before (sb-ext:get-bytes-consed))
+           (events (query-windows pattern ctx +warmup-bars+ bars window))
+           (bytes (- (sb-ext:get-bytes-consed) before))
+           (elapsed-ms (* 1000.0d0 (/ (- (get-internal-real-time) t0)
+                                      internal-time-units-per-second))))
+      (values events bytes (if (plusp events) (/ bytes events) 0) elapsed-ms))))
+
 (defun run ()
   "Print one line for window 1/8 and one for window 1, then timeline bench,
-then one per kind of pitch. Signals an error when a pitch conses more than
-+PITCH-BYTE-LIMIT+ bytes."
+swing benches, then one per kind of pitch. Signals an error when a pitch conses
+more than +PITCH-BYTE-LIMIT+ bytes."
   (dolist (window '(1/8 1))
     (multiple-value-bind (events bytes per-event) (measure :window window)
       (format t "nami-patterns bench: ~D events, ~D bytes, ~,1F bytes/event (window ~A beats)~%"
@@ -141,6 +184,12 @@ then one per kind of pitch. Signals an error when a pitch conses more than
   (multiple-value-bind (events bytes per-event) (measure-timeline)
     (format t "nami-patterns timeline bench: ~D events, ~D bytes, ~,1F bytes/event (window 1/8 beats)~%"
             events bytes (float per-event)))
+  (multiple-value-bind (events bytes per-event elapsed-ms) (measure-swing)
+    (format t "nami-patterns swing bench (no with-swing): ~D events, ~D bytes, ~,1F bytes/event, ~,1F ms (window 1/8 beats)~%"
+            events bytes (float per-event) elapsed-ms))
+  (multiple-value-bind (events bytes per-event elapsed-ms) (measure-swing-mixed)
+    (format t "nami-patterns swing bench (mixed tree): ~D events, ~D bytes, ~,1F bytes/event, ~,1F ms (window 1/8 beats)~%"
+            events bytes (float per-event) elapsed-ms))
   (let ((over '()))
     (loop for (label bytes) in (measure-pitches)
           do (format t "nami-scales bench: ~,1F bytes/pitch (~A; limit ~D)~%"

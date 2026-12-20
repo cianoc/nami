@@ -38,7 +38,8 @@ roles swapped. The result keeps A's phrase length."
        (declare (dynamic-extent #'on-a))
        (%query a start end ctx #'on-a)))
    (preserve-meta a) nil
-   (or (pattern-has-land-on-sam a) (pattern-has-land-on-sam b))))
+   (or (pattern-has-land-on-sam a) (pattern-has-land-on-sam b))
+   (or (pattern-may-contain-swing a) (pattern-may-contain-swing b))))
 
 (defun combine-both (fn a b)
   "Tidal's appBoth: the whole is the intersection of the wholes (the other
@@ -73,7 +74,8 @@ side's whole when one is continuous), the part the intersection of the parts."
          (let ((*emit-swung* nil))
            (%query a start end ctx #'on-a)))))
    nil nil
-   (or (pattern-has-land-on-sam a) (pattern-has-land-on-sam b))))
+   (or (pattern-has-land-on-sam a) (pattern-has-land-on-sam b))
+   (or (pattern-may-contain-swing a) (pattern-may-contain-swing b))))
 
 (defun combine (fn a b &key (structure :both))
   "Return a pattern of the events of A and B joined by (FN va vb), the
@@ -619,7 +621,8 @@ Examples:
                      (expand-value v (lambda (x) (funcall emit ws we ps pe x)))
                      (funcall emit ws we ps pe v)))))
      (preserve-meta p) (pattern-ordered p)
-     (pattern-has-land-on-sam p))))
+     (pattern-has-land-on-sam p)
+     (pattern-may-contain-swing p))))
 
 ;;; Fields helpers
 

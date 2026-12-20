@@ -23,9 +23,14 @@ outer event's part, and its events are kept as they are."
      (%query outer start end ctx
              (lambda (ows owe ops ope ov)
                (declare (ignore ows owe))
-               (let ((*emit-swung* nil))
-                 (%query (to-pattern (funcall fn ov)) ops ope ctx emit)))))
-   nil nil (or (pattern-has-land-on-sam outer) extra-sam)))
+               (let ((outer-swung *emit-swung*))
+                 (flet ((on-inner (iws iwe ips ipe iv)
+                          (let ((*emit-swung* (or outer-swung *emit-swung*)))
+                            (funcall emit iws iwe ips ipe iv))))
+                   (declare (dynamic-extent #'on-inner))
+                   (let ((*emit-swung* nil))
+                     (%query (to-pattern (funcall fn ov)) ops ope ctx #'on-inner)))))))
+   nil nil (or (pattern-has-land-on-sam outer) extra-sam) t))
 
 (defun pflatmap-outer (outer fn &optional extra-sam)
   "Wholes from the outer events: each inner pattern is sampled where its
@@ -54,7 +59,7 @@ so a signal gives its value at the start, not over the whole."
                    (let ((*emit-swung* nil))
                      (%query inner at (or owe ope) ctx #'on-disc)
                      (%query inner at at ctx #'on-cont)))))))
-   nil nil (or (pattern-has-land-on-sam outer) extra-sam)))
+   nil nil (or (pattern-has-land-on-sam outer) extra-sam) t))
 
 (defun pflatmap-mix (outer fn &optional extra-sam)
   "Tidal's unwrap: the whole is the intersection of the outer and inner
@@ -72,7 +77,7 @@ wholes (continuous when either is), the part the intersection of the parts."
                                (when (or (null ws) (< ws we))
                                  (let ((*emit-swung* (or outer-swung *emit-swung*)))
                                    (funcall emit ws we ips ipe iv)))))))))))
-   nil nil (or (pattern-has-land-on-sam outer) extra-sam)))
+   nil nil (or (pattern-has-land-on-sam outer) extra-sam) t))
 
 (defun squeeze-query-inner (ows owe ops ope inner ctx emit outer-swung)
   (let* ((from (or ows ops))
@@ -104,7 +109,7 @@ to the outer whole."
              (lambda (ows owe ops ope ov)
                (squeeze-query-inner ows owe ops ope (to-pattern (funcall fn ov))
                                     ctx emit *emit-swung*))))
-   nil nil (or (pattern-has-land-on-sam outer) extra-sam)))
+   nil nil (or (pattern-has-land-on-sam outer) extra-sam) t))
 
 (defun pflatmap (p fn &key (mode :inner))
   "The events of P with each value v replaced by the events of the pattern

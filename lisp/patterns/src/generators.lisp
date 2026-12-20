@@ -660,7 +660,8 @@ Examples:
                (decf (unfolding-depth u))))))
        ;; The events are the structure's, so a phrase keeps its length.
        (preserve-meta structure) nil
-       (pattern-has-land-on-sam structure)))))
+       (pattern-has-land-on-sam structure)
+       (pattern-may-contain-swing structure)))))
 
 (defun counter (structure &key (from 0) (by 1) (region-start 0) (salt 0)
                             repeat-each-pass)

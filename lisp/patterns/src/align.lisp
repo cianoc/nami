@@ -112,7 +112,8 @@ Examples:
                                 (+ ps delta) (+ pe delta) v))))))
        meta
        (pattern-ordered phrase)
-       (or (eq target :sam) (pattern-has-land-on-sam phrase))))))
+       (or (eq target :sam) (pattern-has-land-on-sam phrase))
+       (pattern-may-contain-swing phrase)))))
 
 (defun eduppu (offset pattern &key (unit :beats))
   "Offset PATTERN relative to sam by OFFSET, a signed exact rational (positive
@@ -212,7 +213,8 @@ Examples:
                                    (+ ps delta) (+ pe delta) v)))))))
          new-meta
          (and (not endless-nadai-p) (pattern-ordered p))
-         (pattern-has-land-on-sam p)))))
+         (pattern-has-land-on-sam p)
+         (pattern-may-contain-swing p)))))
 
 (defun tihai (pala &key (gap 0 gap-p) (repeats 3) total-length target (align :last-onset))
   "Build a tihai by repeating finite phrase PALA REPEATS times (default 3) with

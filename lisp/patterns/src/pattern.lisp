@@ -22,19 +22,22 @@
 ;;; streams such a pattern without sorting, so a false claim gives wrongly
 ;;; ordered events. A combinator that merges several inputs or reorders time
 ;;; must pass nil unless it can prove the order.
-(defstruct (pattern (:constructor %make-pattern (fn meta ordered &optional has-land-on-sam))
+(defstruct (pattern (:constructor %make-pattern (fn meta ordered &optional has-land-on-sam may-contain-swing))
                     (:copier nil)
                     (:predicate pattern-p))
-  "A pattern: query function FN, META plist, ORDERED flag, and HAS-LAND-ON-SAM
-flag (true when the pattern tree contains (land-on :sam ...)).
-Construct with %make-pattern (fn meta ordered &optional has-land-on-sam):
+  "A pattern: query function FN, META plist, ORDERED flag, HAS-LAND-ON-SAM
+flag (true when the pattern tree contains (land-on :sam ...)), and
+MAY-CONTAIN-SWING flag (true when the pattern tree may contain WITH-SWING,
+WITH-TIMELINE, PFLATMAP, or JOIN).
+Construct with %make-pattern (fn meta ordered &optional has-land-on-sam may-contain-swing):
 ordered must be true only if FN always emits in query order (part start, then
 whole start); combinators that merge inputs or reorder time pass nil unless they
 can prove the order."
   (fn nil :type function :read-only t)
   (meta nil :type list :read-only t)
   (ordered nil :read-only t)
-  (has-land-on-sam nil :read-only t))
+  (has-land-on-sam nil :read-only t)
+  (may-contain-swing nil :read-only t))
 
 (defvar *emit-swung* nil
   "Bound to T while emitting an event that has already been swung (or explicitly
@@ -53,6 +56,15 @@ apply a second top-level context swing.")
 (defun any-land-on-sam-p (patterns)
   "Return true when any pattern in PATTERNS (a sequence) has HAS-LAND-ON-SAM."
   (and (some #'pattern-has-land-on-sam patterns) t))
+
+(defun pattern-may-contain-swing-p (p)
+  "Return true when P is a pattern whose tree may contain WITH-SWING,
+WITH-TIMELINE, PFLATMAP, or JOIN."
+  (and (pattern-p p) (not (null (pattern-may-contain-swing p)))))
+
+(defun any-may-contain-swing-p (patterns)
+  "Return true when any pattern in PATTERNS (a sequence) has MAY-CONTAIN-SWING."
+  (and (some #'pattern-may-contain-swing patterns) t))
 
 (setf (documentation 'pattern-p 'function)
       "Return true when the argument is a pattern.
@@ -155,13 +167,15 @@ pattern."
                             ps pe v))))))
    (list :length length)
    (pattern-ordered p)
-   (pattern-has-land-on-sam p)))
+   (pattern-has-land-on-sam p)
+   (pattern-may-contain-swing p)))
 
 (defun drop-length (p)
   "P without a phrase length: P itself when it has none."
   (if (pattern-length p)
       (%make-pattern (pattern-fn p) nil (pattern-ordered p)
-                     (pattern-has-land-on-sam p))
+                     (pattern-has-land-on-sam p)
+                     (pattern-may-contain-swing p))
       p))
 
 (defun keep-length (result source)
@@ -281,7 +295,8 @@ Examples:
          (declare (dynamic-extent #'on-ev))
          (%query p start end ctx #'on-ev)))
      (preserve-meta p) (pattern-ordered p)
-     (pattern-has-land-on-sam p))))
+     (pattern-has-land-on-sam p)
+     (pattern-may-contain-swing p))))
 
 (defun pfilter (pred p)
   "Return the events of P whose value satisfies the predicate PRED. P is made
@@ -298,7 +313,8 @@ Examples:
                  (when (funcall pred v)
                    (funcall emit ws we ps pe v)))))
      (preserve-meta p) (pattern-ordered p)
-     (pattern-has-land-on-sam p))))
+     (pattern-has-land-on-sam p)
+     (pattern-may-contain-swing p))))
 
 (defun pfilter-onsets (p)
   "Return the events of P that are onsets: they have a whole that starts where
@@ -318,7 +334,8 @@ Examples:
                  (when (and ws (= ws ps))
                    (funcall emit ws we ps pe v)))))
      (preserve-meta p) (pattern-ordered p)
-     (pattern-has-land-on-sam p))))
+     (pattern-has-land-on-sam p)
+     (pattern-may-contain-swing p))))
 
 ;;; Time combinators. These are the rational-only versions; join.lisp
 ;;; defines the public fast, slow and shift, which also take patterns.
@@ -343,7 +360,8 @@ silence. A phrase's length is divided by FACTOR."
               (let ((length (pattern-length p)))
                 (length-meta (and length (/ length factor))))
               (pattern-ordered p)
-              (pattern-has-land-on-sam p))))))
+              (pattern-has-land-on-sam p)
+              (pattern-may-contain-swing p))))))
 
 (defun %slow (factor p)
   "P slowed down by FACTOR about 0 beats. FACTOR is a rational >= 0; 0 gives
@@ -376,7 +394,8 @@ when no length remains the result is silence."
                       ;; Moved later, the events stay inside the new length.
                       (and (plusp amount) (length-meta new-length))
                       (pattern-ordered p)
-                      (pattern-has-land-on-sam p))))
+                      (pattern-has-land-on-sam p)
+                      (pattern-may-contain-swing p))))
                (if (and new-length (minusp amount))
                    (clip-to-length shifted new-length)
                    shifted))))))
@@ -404,7 +423,8 @@ Examples:
      (lambda (start end ctx emit)
        (%query p start end (context-with ctx :cycle cycle) emit))
      (preserve-meta p) (pattern-ordered p)
-     (pattern-has-land-on-sam p))))
+     (pattern-has-land-on-sam p)
+     (pattern-may-contain-swing p))))
 
 (defun repeat-each-pass (p)
   "Return P queried with pass 0, so every pass repeats the first. P is made a
@@ -423,7 +443,8 @@ Examples:
                (if (zerop (context-pass ctx)) ctx (context-with ctx :pass 0))
                emit))
      (preserve-meta p) (pattern-ordered p)
-     (pattern-has-land-on-sam p))))
+     (pattern-has-land-on-sam p)
+     (pattern-may-contain-swing p))))
 
 ;;; Querying
 

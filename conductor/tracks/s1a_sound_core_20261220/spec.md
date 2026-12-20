@@ -15,6 +15,7 @@ Approved by Cian on 2026-12-20. **Medium tier** (written plan, direct implementa
 
 - New ASDF system `nami-sound` (and `nami-sound/tests`, `nami-sound/engine-tests`) in `lisp/sound/nami-sound.asd`, licence `GPL-3.0-or-later`.
 - Never edits engine files; read-only use of `nami` and `nami-engine/measure`.
+- **Zero symbol clashes:** `nami-sound` exports must not clash with `cl`, `nami`, `nami-patterns`, `nami-play`, or `nami-scales`. Task 1 includes a package-conflict test defining a package that `:use`s `cl`, `nami`, `nami-patterns`, and `nami-sound` together (plus programmatic conflict checks against `nami-play` and `nami-scales`).
 - Offline error rules: signal typed conditions (`sound-error`, `native-library-not-found`, `unsupported-format`, `invalid-region`, `clipping-warning`, etc.) with useful restarts (`use-value`, `use-library-path`, `write-wav`, `continue`, etc.).
 - Lazy CFFI loader for `libsndfile` (never touches dynamic loader at ASDF load time; `:dont-save` / image save-hook):
   1. `*libsndfile-path*` override if set.
@@ -36,11 +37,12 @@ Approved by Cian on 2026-12-20. **Medium tier** (written plan, direct implementa
 - Four declared operation kinds:
   1. **Local** (gain, fades, pan, channel ops, stream processes): pull only the requested frame range.
   2. **Analyse-then-local** (peak/RMS normalisation, DC removal): one cached analysis pass, then piecewise pull.
-  3. **Remapping** (reverse, trim, cut, paste, splice, join, repeat, loop, zigzag, iterate): map output ranges to known input ranges piecewise.
+  3. **Remapping** (`sound-reverse`, `trim`, `cut`, `paste`, `insert`, `splice`, `join-sounds`, `repeat`, `sound-loop`, `zigzag`, `iterate`): declare a **position map** mapping output ranges to known input ranges piecewise (and serving as the single source of truth for both audio pulling and region tracking).
   4. **Whole-buffer**: compute whole result once on first request and cache it under the budget.
 - Internal processing is `double-float` (`f64`); storage is `single-float` (`f32`) by default, `f64` when requested (`:format :f64`).
-- LRU cache with adjustable MB budget (`*cache-budget-mb*`, default `256` MB); analyses (kind 2) are retained per version while cached sample chunks/buffers evict LRU.
-- `sound-future` for long operations: background thread via `bordeaux-threads`, with `await-sound`, `future-progress`, and `cancel-future`. Do **not** export a second `await` (avoids clashing with `nami:await`).
+- Thread-safe LRU cache with adjustable MB budget (`*cache-budget-mb*`, default `256` MB); analyses (kind 2) are retained per version while cached sample chunks/buffers evict LRU.
+- `sound-future` for long operations: background thread via `bordeaux-threads`, with `await-sound`, `future-progress`, and `cancel-future`. Concurrent evaluation and mid-run cancellation must leave the cache consistent. Do **not** export a second `await` (avoids clashing with `nami:await`).
+- Property tests: pulling any span gives the exact slice of the whole result across random operation chains and random spans; results are identical across chunk sizes and with a tiny cache budget that forces eviction.
 
 ## 5. File I/O (`libsndfile`) & TPDF Dither
 
@@ -55,15 +57,15 @@ Approved by Cian on 2026-12-20. **Medium tier** (written plan, direct implementa
 
 - Selections: `(start end)` span in seconds or `(nami:samples n)` + optional channel list.
 - Regions: named spans stored with the sound (hand-created, silence-based, onset-based, file markers, Audacity label import/export).
-- Marks (single positions) and labels (named marks or regions with text).
-- Regions follow edits where defined (e.g., cut before shifts, cut through shortens, insert shifts/splits, reverse mirrors).
+- Marks (single positions) and labels (named marks or regions with text), accessed via `sound-regions`, `sound-marks`, `sound-labels`.
+- Regions follow edits through the **position map** produced by remapping operations (one source of truth): Task 5 builds the propagation rule and tests it on simple remaps; Task 6 tests every editing operation plus a property test verifying that regions after a random chain of edits match where the samples went.
 - Every operation accepts `:region` (span or region name) and splices the result back with a raised-cosine edge crossfade (`10 ms` default; `:crossfade 0` disables).
 
 ## 7. Editing, Channels, Basic Levels & Envelopes
 
-- **Editing:** `trim`, `cut`, `copy`, `paste`, `insert`, `splice`, `join` (with crossfades), `mix`/`overlay` at offset, `repeat`, `loop`, `reverse`, `zigzag`, `iterate`.
-- **Channels:** `split-channels`, `merge-channels`, `remix` (matrix), `pan`, mono/stereo conversion.
-- **Basic levels & silence:** `gain`, peak & RMS normalisation, fades with curve shapes, silence detection, trimming and truncation.
+- **Editing:** `trim`, `cut`, `copy`, `paste`, `insert`, `splice`, `join-sounds` (with crossfades), `mix`/`overlay` at offset, `repeat`, `sound-loop`, `sound-reverse`, `zigzag`, `iterate`.
+- **Channels:** `split-channels`, `merge-channels`, `remix` (matrix), `pan`, `to-mono`, `to-stereo`.
+- **Basic levels & silence:** `gain`, `normalize-peak`, `normalize-rms`, `fade-in`, `fade-out`, `fade` (with curve shapes), `make-silence`, `detect-silence`, `trim-silence`, `truncate-silence`.
 - **Envelopes:** plain `(levels times curves)` breakpoint struct; `extract-envelope` (choice of follower: peak/RMS/AR), `impose-envelope`, `warp-envelope` (scale, invert, exaggerate, smooth).
 
 ## 8. Analysis, Stream Processes & Auditioning

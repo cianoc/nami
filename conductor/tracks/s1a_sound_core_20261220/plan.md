@@ -6,7 +6,7 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
 
 - [ ] Task 1: Spec/roadmap updates, system scaffolding, conditions & `libsndfile` loader
   - [ ] Update `docs/superpowers/specs/2026-12-05-sound-design.md` (macOS `afplay`-only auditioning + write-a-WAV restart elsewhere; `(beats n)` arrives with engine plan 5; S1a/S1b split), `docs/roadmap-patterns.md`, and `roadmap.md` (re-date client rows after S1b).
-  - [ ] Write failing Parachute tests for condition hierarchy & restarts, and lazy `libsndfile` discovery/error handling.
+  - [ ] Write failing Parachute tests for condition hierarchy & restarts, lazy `libsndfile` discovery/error handling, and a package-conflict test defining a package using `cl`, `nami`, `nami-patterns`, and `nami-sound` together with no conflicts (plus checking against `nami-play` and `nami-scales`).
   - [ ] Create `lisp/sound/nami-sound.asd`, `package.lisp`, `conditions.lisp`, `ffi-sndfile.lisp`, `lisp/sound/test.sh`, and `.github/workflows/sound.yml`.
   - [ ] Verify `lisp/sound/test.sh`.
 
@@ -15,11 +15,13 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
   - [ ] Implement `time.lisp`, `version.lisp`, `registry.lisp`.
   - [ ] Verify `lisp/sound/test.sh`.
 
-- [ ] Task 3: Pull-based lazy evaluator, LRU cache & `sound-future`
-  - [ ] Write failing tests for all 4 operation kinds (local, analyse-then-local, remapping, whole-buffer), piecewise pull verification (editing the end of a long sound does not recompute the start), f64 processing with f32/f64 storage, LRU cache eviction under `*cache-budget-mb*` (default 256 MB), and `sound-future` (`await-sound`, `future-progress`, `cancel-future`).
+- [ ] Task 3: Pull-based lazy evaluator, position maps, thread-safe LRU cache & `sound-future`
+  - [ ] Write failing tests for all 4 operation kinds (local, analyse-then-local, remapping with explicit position maps, whole-buffer), piecewise pull verification (editing the end of a long sound does not recompute the start), f64 processing with f32/f64 storage, LRU cache eviction under `*cache-budget-mb*` (default 256 MB), and `sound-future` (`await-sound`, `future-progress`, `cancel-future`).
+  - [ ] Write property tests: pulling any span gives the exact slice of the whole result across random operation chains and random spans; results are identical across chunk sizes and with a tiny cache budget forcing eviction.
+  - [ ] Write thread-safety tests: concurrent cache/evaluator access under `sound-future`, and mid-run cancellation leaving the cache consistent.
   - [ ] Implement `cache.lisp`, `futures.lisp`, `eval.lisp`.
   - [ ] Verify `lisp/sound/test.sh`.
-  - [ ] **Per-task review** (lazy evaluator, cache eviction, and concurrency/cancellation).
+  - [ ] **Per-task review** (lazy evaluator, position maps, cache eviction, and thread safety / cancellation consistency).
 
 ## Phase 2: I/O, Regions, Editing, Channels & Envelopes
 
@@ -30,16 +32,17 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
   - [ ] Verify `lisp/sound/test.sh`.
 
 - [ ] Task 5: Selections, regions, marks, labels & region-scoped splicing
-  - [ ] Write failing tests for selections, hand-created and silence-based regions, file-marker import, Audacity label import/export, marks & labels, region tracking across edits (cut, insert, trim, reverse), and `:region` splicing with 10 ms raised-cosine crossfade (`:crossfade 0` disables).
+  - [ ] Write failing tests for selections, hand-created and silence-based regions, file-marker import, Audacity label import/export, marks & labels (`sound-regions`, `sound-marks`, `sound-labels`), position-map-driven region tracking on simple remaps (shift, slice, reverse, concatenate), and `:region` splicing with 10 ms raised-cosine crossfade (`:crossfade 0` disables).
   - [ ] Implement `regions.lisp`, `splice.lisp`.
   - [ ] Verify `lisp/sound/test.sh`.
-  - [ ] **Per-task review** (region tracking across edits and edge-case boundary math).
+  - [ ] **Per-task review** (position-map region tracking and edge-case boundary math).
 
 - [ ] Task 6: Editing & channel operations
-  - [ ] Write failing tests for `trim`, `cut`, `copy`, `paste`, `insert`, `splice`, `join` (with crossfades), `mix`/`overlay`, `repeat`, `loop`, `reverse`, `zigzag`, `iterate`, and `split-channels`, `merge-channels`, `remix`, `pan`, mono/stereo conversion.
+  - [ ] Write failing tests for `trim`, `cut`, `copy`, `paste`, `insert`, `splice`, `join-sounds` (with crossfades), `mix`/`overlay`, `repeat`, `sound-loop`, `sound-reverse`, `zigzag`, `iterate`, and `split-channels`, `merge-channels`, `remix`, `pan`, `to-mono`, `to-stereo`.
+  - [ ] Add a "regions follow this edit" test for every editing operation, plus a property test verifying that regions after a random chain of edits match where the samples actually went.
   - [ ] Implement `edit.lisp`, `channels.lisp`.
   - [ ] Verify `lisp/sound/test.sh`.
-  - [ ] **Listening check (wait for Cian):** provide exact SBCL command exercising splice/join crossfade, reverse, pan, `zigzag`/`iterate`, and region-scoped edit; wait for Cian's confirmation before Task 7.
+  - [ ] **Listening check (wait for Cian):** provide exact SBCL command exercising splice/join crossfade, `sound-reverse`, `pan`, `zigzag`/`iterate`, and region-scoped edit; wait for Cian's confirmation before Task 7.
 
 - [ ] Task 7: Basic levels, fades, silence & envelopes
   - [ ] Write failing tests for `gain`, peak & RMS normalisation, fades with curve shapes, silence detection/trimming/truncation, breakpoint envelope struct `(levels times curves)`, `extract-envelope` (peak/RMS/AR), `impose-envelope`, and `warp-envelope` (scale, invert, exaggerate, smooth).
@@ -58,7 +61,7 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
   - [ ] Write failing tests for `apply-synth` (latency alignment via `synthdef-info-latency`, `:tail`, `:region`), `render-sound` (via `nami:render-offline`), and `audition` (stubbed `afplay` command on macOS, condition + `write-wav` restart on non-macOS, `:region`, `:loop`, no audio played in tests).
   - [ ] Implement `stream.lisp`, `audition.lisp`.
   - [ ] Verify `lisp/sound/test.sh` and `lisp/sound/test.sh engine`.
-  - [ ] **Listening check (wait for Cian):** provide exact SBCL command exercising imposed envelope, `apply-synth` filter + tail, and `audition`; wait for Cian's confirmation before Task 10.
+  - [ ] **Listening check (wait for Cian):** provide exact SBCL command exercising fades, peak/RMS normalisation, imposed envelope, `apply-synth` filter + tail, and `audition`; wait for Cian's confirmation before Task 10.
 
 - [ ] Task 10: Documentation, guide, Linux VM check & PR prep
   - [ ] Audit docstrings and runnable examples for every exported symbol; generate `docs/reference/nami-sound.md` (`lisp/sound/test.sh docs`).

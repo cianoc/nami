@@ -168,4 +168,9 @@
    #:envelope-at
    #:extract-envelope
    #:impose-envelope
-   #:warp-envelope))
+   #:warp-envelope
+   ;; Analysis (analysis.lisp)
+   #:stat
+   #:peak-overview
+   #:onset-detect
+   #:regions-from-onsets))

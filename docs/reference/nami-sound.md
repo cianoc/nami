@@ -987,6 +987,25 @@ Examples:
 => #(1.0d0 1.0d0 1.0d0 1.0d0)
 ```
 
+### onset-detect
+
+`(sound &key (fft-size 1024) (hop 256) (window :hann) (threshold 1.5d0) (min-gap 0.05d0) (flux-floor 0.01d0) (min-relative 0.05d0) (local-window 8) region)`
+
+Detects note/transient onsets in SOUND (or REGION) using half-wave rectified
+spectral flux computed with the engine's own FFT and window functions through
+the harness (NAMI-ENGINE/MEASURE:FFT-REAL and WINDOW). Returns a list of exact
+integer onset frame positions.
+
+Examples (engine):
+
+```lisp
+(let* ((sr 48000)
+       (arr (make-array 24000 :element-type 'double-float :initial-element 0.0d0)))
+  (loop for i from 4800 below 6000 do (setf (aref arr i) (* 0.8d0 (sin (* 0.1d0 i)))))
+  (plusp (length (onset-detect (make-sound-from-arrays arr :sample-rate sr :format :f64)))))
+=> T
+```
+
 ### overlay
 
 `(base other &key (at 0) (gain 1.0d0))`
@@ -1037,6 +1056,24 @@ Examples:
       (b (make-sound-from-arrays #(8.0d0 9.0d0) :format :f64)))
   (aref (sound-samples (paste a b (nami:samples 1))) 0))
 => #(1.0d0 8.0d0 9.0d0 4.0d0)
+```
+
+### peak-overview
+
+`(sound &key (bins 512) levels region)`
+
+Computes min/max peak overviews of SOUND (or REGION) for waveform display.
+When LEVELS is NIL, returns a single overview plist (:BINS :FRAMES :FRAMES-PER-BIN
+:MIN :MAX) with BINS buckets. When LEVELS is a list of bin counts (e.g. '(64 256 1024)),
+returns a list of overviews at each zoom level.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0d0 1.0d0 -0.5d0 0.25d0) :format :f64))
+       (ov (peak-overview s :bins 2)))
+  (list (getf ov :bins) (aref (aref (getf ov :max) 0) 0) (aref (aref (getf ov :min) 0) 1)))
+=> (2 1.0d0 -0.5d0)
 ```
 
 ### read-sound
@@ -1153,6 +1190,23 @@ Examples:
        (s2 (regions-from-markers s)))
   (mark-position (first (sound-marks s2))))
 => 20
+```
+
+### regions-from-onsets
+
+`(sound &key (fft-size 1024) (hop 256) (window :hann) (threshold 1.5d0) (min-gap 0.05d0) (flux-floor 0.01d0) (min-relative 0.05d0) (prefix "onset-"))`
+
+Runs ONSET-DETECT on SOUND and returns a new SOUND version with a mark at
+each detected onset and regions spanning consecutive onsets.
+
+Examples (engine):
+
+```lisp
+(let* ((sr 48000)
+       (arr (make-array 24000 :element-type 'double-float :initial-element 0.0d0)))
+  (loop for i from 4800 below 6000 do (setf (aref arr i) (* 0.8d0 (sin (* 0.1d0 i)))))
+  (plusp (length (sound-regions (regions-from-onsets (make-sound-from-arrays arr :sample-rate sr :format :f64))))))
+=> T
 ```
 
 ### regions-from-silence
@@ -1714,6 +1768,25 @@ Examples:
 (let ((st (make-sound-from-arrays (list #(1.0d0 2.0d0) #(3.0d0 4.0d0)) :format :f64)))
   (mapcar (lambda (s) (aref (sound-samples s) 0)) (split-channels st)))
 => (#(1.0d0 2.0d0) #(3.0d0 4.0d0))
+```
+
+### stat
+
+`(sound &key region (clip-threshold 1.0d0) (max-clip-positions 1000))`
+
+Computes SoX-style statistics for SOUND (or REGION) in a chunked pass.
+Returns a property list containing:
+:FRAMES, :DURATION, :RATE, :CHANNELS, :PEAK, :PEAK-DB, :MIN, :MAX, :RMS,
+:RMS-DB, :DC-OFFSET, :CREST-FACTOR, :CREST-DB, :CLIPPING-COUNT,
+:CLIPPING-POSITIONS, and :PER-CHANNEL.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.5d0 -0.5d0) :format :f64))
+       (st (stat s)))
+  (list (getf st :peak) (getf st :rms) (getf st :dc-offset) (getf st :clipping-count)))
+=> (0.5d0 0.5d0 0.0d0 0)
 ```
 
 ### time->frames

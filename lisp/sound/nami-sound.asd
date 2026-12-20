@@ -5,7 +5,7 @@
   :description "Nami sound: offline audio editing, envelopes, analysis, and mastering."
   :version "0.1.0"
   :license "GPL-3.0-or-later"
-  :depends-on ("nami-engine" "cffi" "bordeaux-threads" "uiop")
+  :depends-on ("nami-engine" "nami-engine/measure" "cffi" "bordeaux-threads" "uiop")
   :pathname "src/"
   :serial t
   :components ((:file "package")
@@ -24,7 +24,8 @@
                (:file "edit")
                (:file "channels")
                (:file "levels")
-               (:file "envelopes"))
+               (:file "envelopes")
+               (:file "analysis"))
   :in-order-to ((test-op (test-op "nami-sound/tests"))))
 
 (defsystem "nami-sound/tests"
@@ -42,6 +43,7 @@
                (:file "regions-tests")
                (:file "edit-tests")
                (:file "levels-envelopes-tests")
+               (:file "analysis-tests")
                (:file "doc-tests"))
   :perform (test-op (o c)
              (let ((report (uiop:symbol-call :parachute :test :nami-sound/tests)))

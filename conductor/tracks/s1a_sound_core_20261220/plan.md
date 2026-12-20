@@ -51,13 +51,13 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
 
 ## Phase 3: Analysis, Stream Processes, Audition & Gate
 
-- [~] Task 8: Analysis (`stat`, peak overviews & spectral-flux onsets)
-  - [ ] Write failing tests for `stat` (peak, RMS, DC offset, crest factor, clipping count/locations), multi-zoom peak overviews, and spectral-flux `onset-detect` via `nami-engine/measure:fft-real` and `window`.
-  - [ ] Measure `stat` and `onset-detect` accuracy on synthetic non-bin-centred sine/DC and click-train signals; propose final assertion bounds to Cian before committing them.
-  - [ ] Implement `analysis.lisp`.
-  - [ ] Verify `lisp/sound/test.sh` and `lisp/sound/test.sh engine`.
+- [x] Task 8: Analysis (`stat`, peak overviews & spectral-flux onsets)
+  - [x] Write failing tests for `stat` (peak, RMS, DC offset, crest factor, clipping count/locations), multi-zoom peak overviews, and spectral-flux `onset-detect` via `nami-engine/measure:fft-real` and `window`.
+  - [~] Measure `stat` and `onset-detect` accuracy on synthetic non-bin-centred sine/DC and click-train signals (measured: `stat` err ≤ 4.66e-15, `onset-detect` 4/4 within 192 frames; pending Cian's approval before adding assertions).
+  - [x] Implement `analysis.lisp`.
+  - [x] Verify `lisp/sound/test.sh` and `lisp/sound/test.sh engine`.
 
-- [ ] Task 9: Stream processes (`apply-synth`, `render-sound`) & auditioning (`afplay` / restart)
+- [~] Task 9: Stream processes (`apply-synth`, `render-sound`) & auditioning (`afplay` / restart)
   - [ ] Write failing tests for `apply-synth` (latency alignment via `synthdef-info-latency`, `:tail`, `:region`), `render-sound` (via `nami:render-offline`), and `audition` (stubbed `afplay` command on macOS, condition + `write-wav` restart on non-macOS, `:region`, `:loop`, no audio played in tests).
   - [ ] Implement `stream.lisp`, `audition.lisp`.
   - [ ] Verify `lisp/sound/test.sh` and `lisp/sound/test.sh engine`.

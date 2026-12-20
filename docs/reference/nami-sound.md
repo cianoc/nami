@@ -171,6 +171,38 @@ Examples:
 => 0.0d0
 ```
 
+### copy
+
+`(sound region-spec)`
+
+Extracts REGION-SPEC (a span, SELECTION, REGION, or region name) from SOUND
+as a new SOUND version.
+
+Examples:
+
+```lisp
+(let* ((s (add-region (make-sound-from-arrays #(1.0d0 2.0d0 3.0d0 4.0d0) :format :f64)
+                      :mid (nami:samples 1) (nami:samples 3))))
+  (aref (sound-samples (copy s :mid)) 0))
+=> #(2.0d0 3.0d0)
+```
+
+### cut
+
+`(sound start end)`
+
+Returns a new SOUND with the span [START, END) removed from SOUND.
+Regions before START stay fixed, regions spanning [START, END) shorten, and
+regions after END shift earlier.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(10.0d0 20.0d0 30.0d0 40.0d0) :format :f64)))
+  (aref (sound-samples (cut s (nami:samples 1) (nami:samples 3))) 0))
+=> #(10.0d0 40.0d0)
+```
+
 ### dither
 
 `(sound &key (method :tpdf) (bits 16) (seed 20261220))`
@@ -387,6 +419,56 @@ Examples:
 => "verse"
 ```
 
+### insert
+
+`(sound other at)`
+
+Inserts SOUND OTHER into SOUND at time or sample position AT, shifting
+everything at or after AT later by (SOUND-FRAMES OTHER).
+
+Examples:
+
+```lisp
+(let ((a (make-sound-from-arrays #(1.0d0 2.0d0) :format :f64))
+      (b (make-sound-from-arrays #(9.0d0) :format :f64)))
+  (aref (sound-samples (insert a b (nami:samples 1))) 0))
+=> #(1.0d0 9.0d0 2.0d0)
+```
+
+### iterate
+
+`(sound count &key (delay nil) (gain-decay 1.0d0) (jitter 0) (seed 20261220))`
+
+CDP-style iterate: repeats SOUND COUNT times with onset spacing DELAY
+(seconds or NAMI:SAMPLES; defaults to SOUND's length), per-iteration linear
+amplitude multiplier GAIN-DECAY (default 1.0), and optional deterministic
+onset JITTER (max random shift in seconds or NAMI:SAMPLES).
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(1.0d0 1.0d0) :format :f64)))
+  (aref (sound-samples (iterate s 3 :gain-decay 0.5d0)) 0))
+=> #(1.0d0 1.0d0 0.5d0 0.5d0 0.25d0 0.25d0)
+```
+
+### join-sounds
+
+`(sounds &key (crossfade 0))`
+
+Concatenates a non-empty list of compatible SOUNDS in order. When CROSSFADE
+is 0 (default), joins cleanly via a single position map; when positive, uses
+overlapping raised-cosine crossfades of CROSSFADE seconds.
+
+Examples:
+
+```lisp
+(let ((a (make-sound-from-arrays #(1.0d0 2.0d0) :format :f64))
+      (b (make-sound-from-arrays #(3.0d0 4.0d0) :format :f64)))
+  (aref (sound-samples (join-sounds (list a b))) 0))
+=> #(1.0d0 2.0d0 3.0d0 4.0d0)
+```
+
 ### label-end
 
 `(instance)`
@@ -479,6 +561,20 @@ Examples:
 ```lisp
 (stringp (load-sndfile-library))
 => T
+```
+
+### loop-sound
+
+`(sound duration)`
+
+Loops SOUND to exact DURATION (seconds or NAMI:SAMPLES) via a position map.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(1.0d0 2.0d0 3.0d0) :format :f64)))
+  (aref (sound-samples (loop-sound s (nami:samples 5))) 0))
+=> #(1.0d0 2.0d0 3.0d0 1.0d0 2.0d0)
 ```
 
 ### make-label
@@ -601,6 +697,91 @@ Examples:
 ```lisp
 (mark-text (make-mark :hit 10 :text "kick"))
 => "kick"
+```
+
+### merge-channels
+
+`(sounds)`
+
+Combines a non-empty list of SOUNDS (with equal sample rate and frame count)
+into a single multi-channel SOUND by stacking their channels in order.
+
+Examples:
+
+```lisp
+(let ((l (make-sound-from-arrays #(1.0d0 2.0d0) :format :f64))
+      (r (make-sound-from-arrays #(3.0d0 4.0d0) :format :f64)))
+  (sound-channels (merge-channels (list l r))))
+=> 2
+```
+
+### mix
+
+`(sounds &key gains)`
+
+Mixes a non-empty list of compatible SOUNDS by summing their samples (length
+is the maximum of the inputs). Optional GAINS is a list of linear scale factors
+(one per sound, default 1.0).
+
+Examples:
+
+```lisp
+(let ((a (make-sound-from-arrays #(0.25d0 0.5d0) :format :f64))
+      (b (make-sound-from-arrays #(0.5d0 -0.25d0) :format :f64)))
+  (aref (sound-samples (mix (list a b))) 0))
+=> #(0.75d0 0.25d0)
+```
+
+### overlay
+
+`(base other &key (at 0) (gain 1.0d0))`
+
+Overlays OTHER (scaled by linear GAIN, default 1.0) onto BASE starting at
+time or sample offset AT, extending the output length if needed.
+
+Examples:
+
+```lisp
+(let ((a (make-sound-from-arrays #(1.0d0 1.0d0 1.0d0) :format :f64))
+      (b (make-sound-from-arrays #(0.5d0 0.5d0) :format :f64)))
+  (aref (sound-samples (overlay a b :at (nami:samples 1))) 0))
+=> #(1.0d0 1.5d0 1.5d0)
+```
+
+### pan
+
+`(sound position &key region (crossfade *default-crossfade*))`
+
+Equal-power panning of SOUND to stereo. POSITION is a real in [-1, 1]
+(-1 hard left, 0 centre, +1 hard right). For mono input, outputs stereo; for
+stereo input, applies equal-power balance; for >2 channels, downmixes to stereo
+first. Supports :REGION when input is already stereo.
+
+Examples:
+
+```lisp
+(let* ((m (make-sound-from-arrays #(1.0d0 1.0d0) :format :f64))
+       (left (pan m -1.0d0)))
+  (list (sound-channels left) (round (aref (aref (sound-samples left) 0) 0))
+        (round (aref (aref (sound-samples left) 1) 0))))
+=> (2 1 0)
+```
+
+### paste
+
+`(sound other at &key (crossfade 0))`
+
+Pastes OTHER over SOUND starting at AT (overwriting frames [AT, AT+M) and
+extending SOUND if AT+M exceeds its length). Optional CROSSFADE (seconds or
+NAMI:SAMPLES, default 0) crossfades at the paste edges.
+
+Examples:
+
+```lisp
+(let ((a (make-sound-from-arrays #(1.0d0 2.0d0 3.0d0 4.0d0) :format :f64))
+      (b (make-sound-from-arrays #(8.0d0 9.0d0) :format :f64)))
+  (aref (sound-samples (paste a b (nami:samples 1))) 0))
+=> #(1.0d0 8.0d0 9.0d0 4.0d0)
 ```
 
 ### read-sound
@@ -758,6 +939,22 @@ Examples:
 => T
 ```
 
+### remix
+
+`(sound matrix)`
+
+Remixes SOUND's channels through MATRIX (a non-empty list of output-channel
+rows, each a list of linear weights of length (SOUND-CHANNELS SOUND)).
+
+Examples:
+
+```lisp
+(let* ((st (make-sound-from-arrays (list #(1.0d0 0.0d0) #(0.0d0 1.0d0)) :format :f64))
+       (swapped (remix st '((0 1) (1 0)))))
+  (aref (sound-samples swapped) 0))
+=> #(0.0d0 1.0d0)
+```
+
 ### remove-change-hook
 
 `(fn)`
@@ -837,6 +1034,20 @@ Examples:
 => T
 ```
 
+### repeat
+
+`(sound count)`
+
+Repeats SOUND COUNT times (a non-negative integer) via a position map.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(1.0d0 2.0d0) :format :f64)))
+  (aref (sound-samples (repeat s 3)) 0))
+=> #(1.0d0 2.0d0 1.0d0 2.0d0 1.0d0 2.0d0)
+```
+
 ### resolve-region
 
 `(sound region-spec)`
@@ -855,6 +1066,21 @@ Examples:
 (let ((s (make-sound-from-arrays (make-array 48000 :initial-element 0.0) :sample-rate 48000)))
   (multiple-value-list (resolve-region s '(0 1/2))))
 => (0 24000 NIL)
+```
+
+### reverse-sound
+
+`(sound &key region (crossfade *default-crossfade*))`
+
+Reverses SOUND (or REGION when supplied, spliced with CROSSFADE) via a
+reversed position map.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(1.0d0 2.0d0 3.0d0) :format :f64)))
+  (aref (sound-samples (reverse-sound s)) 0))
+=> #(3.0d0 2.0d0 1.0d0)
 ```
 
 ### selection-channels
@@ -1204,6 +1430,37 @@ Examples:
 => (T NIL)
 ```
 
+### splice
+
+`(a b &key (crossfade *default-crossfade*))`
+
+Joins sounds A and B with an overlapping raised-cosine crossfade of
+CROSSFADE seconds (or NAMI:SAMPLES; default *DEFAULT-CROSSFADE* = 10 ms).
+Total length is (+ (SOUND-FRAMES A) (SOUND-FRAMES B) (- xf)).
+
+Examples:
+
+```lisp
+(let ((a (make-sound-from-arrays #(1.0d0 1.0d0) :format :f64))
+      (b (make-sound-from-arrays #(2.0d0 2.0d0) :format :f64)))
+  (aref (sound-samples (splice a b :crossfade 0)) 0))
+=> #(1.0d0 1.0d0 2.0d0 2.0d0)
+```
+
+### split-channels
+
+`(sound)`
+
+Splits SOUND into a list of mono SOUNDs, one per channel, evaluated lazily.
+
+Examples:
+
+```lisp
+(let ((st (make-sound-from-arrays (list #(1.0d0 2.0d0) #(3.0d0 4.0d0)) :format :f64)))
+  (mapcar (lambda (s) (aref (sound-samples s) 0)) (split-channels st)))
+=> (#(1.0d0 2.0d0) #(3.0d0 4.0d0))
+```
+
 ### time->frames
 
 `(time sample-rate &key (allow-negative nil))`
@@ -1220,6 +1477,52 @@ Examples:
 => 24000
 (time->frames (nami:samples 123) 48000)
 => 123
+```
+
+### to-mono
+
+`(sound &key (method :average))`
+
+Converts SOUND to a 1-channel mono SOUND. METHOD may be :AVERAGE (default,
+equal-weight mean of channels), :SUM, :LEFT (channel 0), or :RIGHT (channel 1).
+
+Examples:
+
+```lisp
+(let ((st (make-sound-from-arrays (list #(1.0d0 0.0d0) #(0.0d0 1.0d0)) :format :f64)))
+  (aref (sound-samples (to-mono st)) 0))
+=> #(0.5d0 0.5d0)
+```
+
+### to-stereo
+
+`(sound)`
+
+Converts SOUND to a 2-channel stereo SOUND: duplicates mono to both channels,
+returns stereo unchanged, or folds >2 channels evenly into left/right.
+
+Examples:
+
+```lisp
+(let ((m (make-sound-from-arrays #(0.5d0 -0.5d0) :format :f64)))
+  (sound-channels (to-stereo m)))
+=> 2
+```
+
+### trim
+
+`(sound start end)`
+
+Returns a new SOUND containing only the span [START, END) of SOUND.
+START and END may be seconds or (NAMI:SAMPLES n). Regions, marks, and labels
+follow through the position map.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(10.0d0 20.0d0 30.0d0 40.0d0) :format :f64)))
+  (aref (sound-samples (trim s (nami:samples 1) (nami:samples 3))) 0))
+=> #(20.0d0 30.0d0)
 ```
 
 ### undo
@@ -1306,6 +1609,23 @@ Examples:
   (restart-case (error 'sound-error :message "no player")
     (write-wav-file (p) p)))
 => "/tmp/out.wav"
+```
+
+### zigzag
+
+`(sound times &key (crossfade 0))`
+
+CDP-style zigzag extension: walks through SOUND along the list of time
+positions TIMES (seconds or NAMI:SAMPLES, at least 2 points), reading forward
+when T_i < T_{i+1} and reversed when T_i > T_{i+1}. Optional CROSSFADE blends
+the turning points.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(0.0d0 1.0d0 2.0d0 3.0d0) :format :f64)))
+  (aref (sound-samples (zigzag s (list (nami:samples 0) (nami:samples 3) (nami:samples 1)))) 0))
+=> #(0.0d0 1.0d0 2.0d0 2.0d0 1.0d0)
 ```
 
 ## Macros

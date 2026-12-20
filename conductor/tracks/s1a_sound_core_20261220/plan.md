@@ -38,10 +38,10 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
   - [x] **Per-task review** (position-map region tracking and edge-case boundary math).
 
 - [~] Task 6: Editing & channel operations
-  - [ ] Write failing tests for `trim`, `cut`, `copy`, `paste`, `insert`, `splice`, `join-sounds` (with crossfades), `mix`/`overlay`, `repeat`, `loop-sound`, `reverse-sound`, `zigzag`, `iterate`, and `split-channels`, `merge-channels`, `remix`, `pan`, `to-mono`, `to-stereo`.
-  - [ ] Add a "regions follow this edit" test for every editing operation, plus a property test verifying that regions after a random chain of edits match where the samples actually went.
-  - [ ] Implement `edit.lisp`, `channels.lisp`.
-  - [ ] Verify `lisp/sound/test.sh`.
+  - [x] Write failing tests for `trim`, `cut`, `copy`, `paste`, `insert`, `splice`, `join-sounds` (with crossfades), `mix`/`overlay`, `repeat`, `loop-sound`, `reverse-sound`, `zigzag`, `iterate`, and `split-channels`, `merge-channels`, `remix`, `pan`, `to-mono`, `to-stereo`.
+  - [x] Add a "regions follow this edit" test for every editing operation, plus a property test verifying that regions after a random chain of edits match where the samples actually went.
+  - [x] Implement `edit.lisp`, `channels.lisp`.
+  - [x] Verify `lisp/sound/test.sh`.
   - [ ] **Listening check (wait for Cian):** provide exact SBCL command exercising splice/join crossfade, `reverse-sound`, `pan`, `zigzag`/`iterate`, and region-scoped edit; wait for Cian's confirmation before Task 7.
 
 - [ ] Task 7: Basic levels, fades, silence & envelopes

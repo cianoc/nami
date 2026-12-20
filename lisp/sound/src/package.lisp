@@ -123,4 +123,26 @@
    #:import-audacity-labels
    #:export-audacity-labels
    #:*default-crossfade*
-   #:apply-to-region))
+   #:apply-to-region
+   ;; Editing operations (edit.lisp)
+   #:trim
+   #:cut
+   #:copy
+   #:insert
+   #:paste
+   #:splice
+   #:join-sounds
+   #:mix
+   #:overlay
+   #:repeat
+   #:loop-sound
+   #:reverse-sound
+   #:zigzag
+   #:iterate
+   ;; Channel operations (channels.lisp)
+   #:split-channels
+   #:merge-channels
+   #:remix
+   #:pan
+   #:to-mono
+   #:to-stereo))

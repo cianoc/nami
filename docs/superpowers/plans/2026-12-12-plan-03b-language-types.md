@@ -387,6 +387,22 @@ Added 2026-12-15 at the user's request, as Part A's last task. It is numbered 9a
 - [ ] **Step 2: Run.** Expected: FAIL. **Step 3: Implement.** **Step 4: Run** `make test`. Expected: PASS. **Step 5: Commit** `feat(measure): intermodulation and zipper noise`.
 - [ ] **Step 6: Extend `docs/guides/writing-ugens.md`** with the new measurements, run on the guide's own ugens: `sweep-alias-energy` (Task 15), `intermodulation`, and `zipper-noise` on the lowpass's `freq`, each with how to read it. The guide test still passes.
 
+### Task 16b: Contract checks for `:reference` and `:output-range`
+
+Added 2026-12-20 at the user's request (decided on the Task 9a draft). Today the contract tests check neither, and the writing-ugens guide shows a hand-written reference test instead.
+
+**Spec change (approved by the user, 2026-12-20; lands with this task's code),** appended to the spec's "Contract tests for every ugen" paragraph:
+> When a ugen declares a :reference, its compiled output equals the reference bit for bit on white noise at default parameters, with every parameter moved mid-run. When it declares an :output-range, every output sample over the drawn parameters lies within it.
+
+**Files:**
+- Modify: `lisp/measure/contracts.lisp`, `docs/spec.md`, `docs/guides/writing-ugens.md`
+- Test: `lisp/tests/contract-tests.lisp`
+
+- [ ] **Step 1: Write failing tests:** a ugen whose `:reference` differs from its body in one sample fails the reference check and names the first differing sample; one whose output leaves its `:output-range` fails the range check and names the sample and value; the guide's lowpass and every library ugen with a `:reference` or `:output-range` pass both.
+- [ ] **Step 2: Run.** Expected: FAIL. **Step 3: Implement** both checks in `define-contract-tests`, with their skip reasons when the ugen declares neither. **Step 4: Run** `make test`. Expected: PASS.
+- [ ] **Exactness:** the reference check is bit-equal. If the Linux check shows `exp` or another maths function in compiled code differing from the Lisp reference, stop and tell the user before choosing any tolerance.
+- [ ] **Step 5:** Replace the guide's hand-written reference test with the contract check. The guide test still passes. **Step 6: Commit** `feat(measure): contract checks for :reference and :output-range`.
+
 ### End of plan 3b2: roadmap, review and PR
 
 - [ ] Record in `docs/roadmap.md`, in this PR, any feature moved between plans. Update the README if a version changed.

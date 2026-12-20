@@ -85,7 +85,7 @@ declared directly or through a parameter type such as `freq`:
 
 ```lisp
 (defsynth lowpass-voice ((cutoff :type freq))
-  (out 0 (my-lowpass (saw 110) cutoff)))
+  (out 0 (* 1/4 (my-lowpass (saw 110) cutoff))))
 => LOWPASS-VOICE
 ```
 
@@ -385,8 +385,8 @@ by truncation and clamped: 2.5 stages run 2, a count above 8 runs 8, and a
 negative or NaN count runs none. Memory follows the maximum, CPU the count.
 `:expand nil` makes `stages` one value shared by every channel of a
 multichannel call, since a loop's count is one channel. Without it, a call
-that gives `stages` several channels would need a different count per
-channel, which is a compile error naming the input:
+that gives `stages` more than one channel is a compile error naming the
+input, even when the channels agree:
 
 ```lisp
 (defugen my-counter (n) (loop for i below n :max 8 sum 1))

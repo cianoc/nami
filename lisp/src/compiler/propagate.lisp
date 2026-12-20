@@ -156,6 +156,54 @@ a symbol named by one of NAMES (strings)."
 (defun by-name (items key)
   (sort (copy-list items) #'string< :key (lambda (x) (symbol-name (funcall key x)))))
 
+(defun compile-staged-synthdefs (dependents forms-of fail)
+  "Each of DEPENDENTS (synthdefs) compiled again from its stored source with
+the registries bound now, single-float warnings muffled (they warned at
+their definitions). FAIL is called with (kind name forms error) for each
+that fails, FORMS-OF giving the forms of a dependent to name. Returns the
+new synthdefs, in the order of DEPENDENTS, and whether any failed."
+  (let ((compiled '())
+        (failed nil))
+    (handler-bind ((single-float-literal #'muffle-warning))
+      (dolist (d dependents)
+        (destructuring-bind (params body &key param-ranges internal) (%synthdef-source d)
+          (handler-case
+              (push (compile-synthdef (%synthdef-name d) params body
+                                      :param-ranges param-ranges :internal internal)
+                    compiled)
+            (synth-compile-error (e)
+              (setf failed t)
+              (funcall fail :synthdef (%synthdef-name d) (funcall forms-of d) e))))))
+    (values (nreverse compiled) failed)))
+
+(defun build-staged-synthdefs (compiled dependents forms-of fail)
+  "Builds (and caches) the synthdefs COMPILED, compiled again from
+DEPENDENTS, for each of PROPAGATION-BLOCK-SIZES, with the registries as
+they are (the old definitions: nothing has switched yet). FAIL and
+FORMS-OF as for COMPILE-STAGED-SYNTHDEFS, once per failing synthdef.
+Returns true when any failed."
+  (let ((build-failed '()))
+    (dolist (block-size (propagation-block-sizes compiled))
+      (handler-case (build-synthdefs compiled :block-size block-size)
+        (synth-build-errors (e)
+          (dolist (f (synth-build-errors-failures e))
+            (let ((name (synth-build-error-name f)))
+              (unless (member name build-failed)
+                (push name build-failed)
+                (let ((d (find name dependents :key #'%synthdef-name)))
+                  (funcall fail :synthdef name (and d (funcall forms-of d)) f))))))))
+    (and build-failed t)))
+
+(defun install-staged-synthdefs (compiled wrappers)
+  "Puts the synthdefs COMPILED (by STAGE-SYNTHDEFS) in the registry, drops
+the test wrappers WRAPPERS, and loads COMPILED on each server where any of
+them is loaded. Returns the LOAD failures, (server . error) each."
+  (dolist (d compiled)
+    (setf (gethash (%synthdef-name d) *synthdefs*) d))
+  (dolist (w wrappers)
+    (remhash (%synthdef-name w) *synthdefs*))
+  (and compiled (reload-propagated-synthdefs compiled)))
+
 (defun propagate-change (ugen)
   "Makes UGEN (compiled, see COMPILE-UGEN-CHECKED) the definition of its
 name, with every ugen and synthdef that uses it compiled again and every
@@ -176,10 +224,11 @@ fails. The caller holds *DEFINITION-LOCK*."
          (dependents (by-name (remove-if #'%synthdef-test-wrapper users) #'%synthdef-name))
          (wrappers (remove-if-not #'%synthdef-test-wrapper users))
          (staged (make-hash-table :test 'equal))
-         (failures '())
-         (compiled '()))
+         (failures '()))
     (flet ((fail (kind symbol forms error)
-             (push (list :kind kind :name symbol :forms forms :error error) failures)))
+             (push (list :kind kind :name symbol :forms forms :error error) failures))
+           (forms-of (d)
+             (call-sites (second (%synthdef-source d)) changed)))
       (bt2:with-lock-held (*ugens-lock*)
         (loop for k being the hash-keys of *ugens* using (hash-value v)
               do (setf (gethash k staged) v)))
@@ -187,49 +236,93 @@ fails. The caller holds *DEFINITION-LOCK*."
         (setf (gethash (symbol-name (ugen-name u)) staged) u))
       ;; Compiled again with the new ugen. Single-float literals warned at
       ;; their definitions.
-      (let ((*ugens* staged))
-        (handler-bind ((single-float-literal #'muffle-warning))
-          (dolist (u dependent-ugens)
-            (handler-case (compile-ugen-checked u)
-              (synth-compile-error (e)
-                (fail :ugen (ugen-name u) (call-sites (ugen-body u) changed) e))))
-          (dolist (d dependents)
-            (destructuring-bind (params body &key param-ranges internal) (%synthdef-source d)
-              (handler-case
-                  (push (compile-synthdef (%synthdef-name d) params body
-                                          :param-ranges param-ranges :internal internal)
-                        compiled)
-                (synth-compile-error (e)
-                  (fail :synthdef (%synthdef-name d) (call-sites body changed) e)))))))
-      (setf compiled (nreverse compiled))
-      ;; Built (and cached) before anything changes.
-      (when (and compiled (null failures))
-        (dolist (block-size (propagation-block-sizes compiled))
-          (handler-case (build-synthdefs compiled :block-size block-size)
-            (synth-build-errors (e)
-              (dolist (f (synth-build-errors-failures e))
-                (let ((d (find (synth-build-error-name f) compiled :key #'%synthdef-name)))
-                  (unless (find (synth-build-error-name f) failures
-                                :key (lambda (x) (getf x :name)))
-                    (fail :synthdef (synth-build-error-name f)
-                          (and d (call-sites (second (%synthdef-source d)) changed)) f))))))))
-      (when failures
-        (error 'ugen-propagation-error
-               :ugen (ugen-name ugen)
-               :failures (append (by-name (remove :synthdef failures :key #'second)
-                                          (lambda (f) (getf f :name)))
-                                 (by-name (remove :ugen failures :key #'second)
-                                          (lambda (f) (getf f :name))))))
-      ;; Every one compiled and built: switch them all.
-      (install-ugens (cons ugen dependent-ugens))
-      (dolist (d compiled)
-        (setf (gethash (%synthdef-name d) *synthdefs*) d))
-      (dolist (w wrappers)
-        (remhash (%synthdef-name w) *synthdefs*))
-      (let ((load-failures (and compiled (reload-propagated-synthdefs compiled))))
-        (when load-failures
-          (warn 'propagation-load-failed :ugen (ugen-name ugen) :failures load-failures)))
-      (ugen-name ugen))))
+      (multiple-value-bind (compiled failed)
+          (let ((*ugens* staged))
+            (handler-bind ((single-float-literal #'muffle-warning))
+              (dolist (u dependent-ugens)
+                (handler-case (compile-ugen-checked u)
+                  (synth-compile-error (e)
+                    (fail :ugen (ugen-name u) (call-sites (ugen-body u) changed) e)))))
+            (compile-staged-synthdefs dependents #'forms-of #'fail))
+        ;; Built (and cached) before anything changes.
+        (when (and compiled (not failed) (null failures))
+          (setf failed (build-staged-synthdefs compiled dependents #'forms-of #'fail)))
+        (when (or failed failures)
+          (error 'ugen-propagation-error
+                 :ugen (ugen-name ugen)
+                 :failures (append (by-name (remove :synthdef failures :key #'second)
+                                            (lambda (f) (getf f :name)))
+                                   (by-name (remove :ugen failures :key #'second)
+                                            (lambda (f) (getf f :name))))))
+        ;; Every one compiled and built: switch them all.
+        (install-ugens (cons ugen dependent-ugens))
+        (let ((load-failures (install-staged-synthdefs compiled wrappers)))
+          (when load-failures
+            (warn 'propagation-load-failed :ugen (ugen-name ugen) :failures load-failures)))
+        (ugen-name ugen)))))
+
+;;; Parameter types (DEFPARAM-TYPE, params.lisp) propagate the same way: a
+;;; synthdef that declares a parameter of the type is compiled again from
+;;; its source with the new type staged in a copy of *PARAM-TYPES*, built,
+;;; and switched only if every one succeeds; test wrappers that use it are
+;;; dropped. A failure is a plain error from DEFPARAM-TYPE naming each
+;;; failing synthdef, and a failed LOAD a plain warning naming the servers.
+
+(defun param-type-forms (synthdef name)
+  "The parameter specs of SYNTHDEF's source whose :type is the parameter
+type named NAME (a string)."
+  (loop for p in (first (%synthdef-source synthdef))
+        when (and (consp p) (proper-list-p p) (evenp (length (rest p)))
+                  (let ((type (getf (rest p) :type)))
+                    (and type (symbolp type) (string= (symbol-name type) name))))
+          collect p))
+
+(defun propagate-param-type-change (type)
+  "Makes TYPE (a PARAM-TYPE, checked) the definition of its name, with every
+synthdef that uses it compiled again, built and loaded where it is loaded,
+all or nothing (see above). Signals an error, changing nothing, if any
+fails. The caller holds *DEFINITION-LOCK*."
+  (let* ((name (symbol-name (param-type-name type)))
+         (users (loop for d being the hash-values of *synthdefs*
+                      when (find-if (lambda (p)
+                                      (let ((type (getf (third p) :type)))
+                                        (and type (string= (symbol-name type) name))))
+                                    (%synthdef-params d))
+                        collect d))
+         (dependents (by-name (remove-if #'%synthdef-test-wrapper users) #'%synthdef-name))
+         (wrappers (remove-if-not #'%synthdef-test-wrapper users))
+         (staged (make-hash-table :test 'equal))
+         (failures '()))
+    (loop for k being the hash-keys of *param-types* using (hash-value v)
+          do (setf (gethash k staged) v))
+    (setf (gethash name staged) type)
+    (flet ((fail (kind symbol forms error)
+             (declare (ignore kind))
+             (push (list symbol forms error) failures))
+           (forms-of (d)
+             (param-type-forms d name)))
+      (multiple-value-bind (compiled failed)
+          (let ((*param-types* staged))
+            (compile-staged-synthdefs dependents #'forms-of #'fail))
+        ;; Built (and cached) before anything changes.
+        (when (and compiled (not failed))
+          (setf failed (build-staged-synthdefs compiled dependents #'forms-of #'fail)))
+        (when failed
+          (let ((*print-pretty* nil))
+            (error "defparam-type ~S: the change breaks ~D synthdef~:P that use~:[s~;~] it, so ~
+                    nothing was changed (the old definition stays):~{~{~%~%synthdef ~S, at ~
+                    ~{~S~^, ~}:~%~A~}~}"
+                   (param-type-name type) (length failures) (rest failures)
+                   (by-name failures #'first))))
+        (setf (gethash name *param-types*) type)
+        (let ((load-failures (install-staged-synthdefs compiled wrappers)))
+          (when load-failures
+            (warn "defparam-type ~S: the change is installed, but the LOAD of the synthdefs ~
+                   that use it failed on ~D server~:P (rejected, timed out or ~
+                   unreachable):~{~%~%~A~}"
+                  (param-type-name type) (length load-failures)
+                  (mapcar (lambda (f) (format nil "~A: ~A" (car f) (cdr f))) load-failures))))
+        (param-type-name type)))))
 
 (defun propagate-ugen (name)
   "Compiles again every ugen and synthdef that uses ugen NAME (a symbol,

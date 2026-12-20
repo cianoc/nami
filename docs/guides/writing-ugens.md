@@ -594,7 +594,7 @@ each scheduled at its own time:
 (defparameter *lowpass* (play 'lowpass-voice :args '(:cutoff 200)))
 (let ((start (+ (now) 1/2)))
   (loop for i from 0 to 40
-        do (set-param *lowpass* :cutoff (* 200 (expt 2 (/ i 8))) :at (+ start (/ i 10)))))
+        do (set-param *lowpass* :cutoff (* 200 (expt 2d0 (/ i 8))) :at (+ start (/ i 10)))))
 ```
 
 The saw brightens as the cutoff rises, but even at 200 Hz it never sounds
@@ -612,7 +612,7 @@ Then play `comb-voice` and sweep `time` from 1 ms to 20 ms, inside its
 (defparameter *comb-node* (play 'comb-voice :args '(:time 1/1000 :g 7/10)))
 (let ((start (+ (now) 1/2)))
   (loop for i from 0 to 40
-        do (set-param *comb-node* :time (* 1/1000 (expt 20 (/ i 40))) :at (+ start (/ i 10)))))
+        do (set-param *comb-node* :time (* 1/1000 (expt 20d0 (/ i 40))) :at (+ start (/ i 10)))))
 ```
 
 The comb adds a pitch of its own, at the rate its loop repeats, 1/(time +

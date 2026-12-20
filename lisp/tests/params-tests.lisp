@@ -586,3 +586,111 @@ or NIL."
       (let ((node (nami:play 'param-p1)))
         (true (param-type-error-of (lambda () (nami:set-param node :freq #(1 2)))))
         (nami:free node)))))
+
+;;; The 3b review's error edges (3b2 Task 3).
+
+(define-test single-float-big-whole
+  ;; [28] A single float of 2^24 or more is whole, and is sent exactly, as
+  ;; (coerce (rational x) 'double-float), not through its printed form
+  ;; (3.0e10 is 30000001024 as a single float).
+  (define-param-p1)
+  (let ((p1 (nami::find-synthdef 'param-p1)))
+    (dolist (x '(1.6777216e7 3.0e10))
+      (true (typep x 'single-float) "~S is not read as a single float" x)
+      (is eql (coerce (rational x) 'double-float) (second (nami::encode-args p1 (list :freq x)))
+          "~S to an f64" x)
+      (is eql (coerce (rational (- x)) 'double-float) (second (nami::encode-args p1 (list :freq (- x))))
+          "~S to an f64" (- x))
+      ;; An :int parameter takes it as the whole number it is.
+      (is eql (coerce (rational x) 'double-float) (second (nami::encode-args p1 (list :n x)))
+          "~S to an :int" x))
+    (is eql 30000001024d0 (second (nami::encode-args p1 (list :freq 3.0e10))))
+    ;; Below 2^24 a single float still goes through its printed form.
+    (is eql 440.1d0 (second (nami::encode-args p1 (list :freq 440.1f0))))))
+
+(define-test param-overflow
+  ;; [29] A value beyond the double range sent to an f64 parameter is a
+  ;; PARAM-TYPE-ERROR naming the parameter; the largest double is taken.
+  (define-param-p1)
+  (let ((p1 (nami::find-synthdef 'param-p1)))
+    (dolist (bad (list (expt 10 400) (- (expt 10 400))))
+      (let ((c (param-type-error-of (lambda () (nami::encode-args p1 (list :freq bad))))))
+        (true c "~:[-~;~]10^400 gave no param-type-error" (plusp bad))
+        (when c
+          (is eq :freq (nami:param-type-error-param c))
+          (is eq 'param-p1 (nami:param-type-error-synthdef c))
+          (is = bad (nami:param-type-error-value c))
+          (is eq :f64 (nami:param-type-error-expected c))
+          (let ((m (princ-to-string c)))
+            (true (and (search ":FREQ" m) (search "double" m)) "~A" m)))))
+    (is eql most-positive-double-float
+        (second (nami::encode-args p1 (list :freq (rational most-positive-double-float)))))))
+
+(define-test param-type-warnings
+  ;; [26] The single-float warning of DEFPARAM-TYPE names a parameter type
+  ;; (and DEFUGEN's a ugen); [27] it comes after the definition is checked,
+  ;; so an invalid definition gives its error and no warning.
+  (flet ((warnings (thunk)
+           (let ((texts '()))
+             (handler-bind ((nami:single-float-literal
+                              (lambda (c)
+                                (push (princ-to-string c) texts)
+                                (muffle-warning c))))
+               (let ((err (handler-case (progn (funcall thunk) nil)
+                            (error (e) e))))
+                 (values (reverse texts) err))))))
+    (unwind-protect
+         (progn
+           (multiple-value-bind (texts err)
+               (warnings (lambda () (nami::register-param-type 'param-warn-type :range '(0 2)
+                                                                                :default 0.75f0)))
+             (false err)
+             (is = 1 (length texts))
+             (true (eql 0 (search "Parameter type PARAM-WARN-TYPE:" (first texts))) "~S" texts))
+           (dolist (args '((:range (0.5f0 0.25f0))
+                           (:base :int :default 0.5f0)
+                           (:base :bool :range (0.5f0 1))
+                           (:range (0 1) :default 0.5f0 :curve :log)))
+             (multiple-value-bind (texts err)
+                 (warnings (lambda () (apply #'nami::register-param-type 'param-warn-bad args)))
+               (true err "~S was accepted" args)
+               (is equal '() texts "~S warned before its error" args)))
+           (is eq nil (nami:find-param-type 'param-warn-bad))
+           (multiple-value-bind (texts err)
+               (warnings (lambda () (nami::register-ugen 'param-warn-ugen '(x) '((* 0.5f0 x)))))
+             (false err)
+             (true (and texts (eql 0 (search "Ugen PARAM-WARN-UGEN:" (first texts)))) "~S" texts))
+           (multiple-value-bind (texts err)
+               (warnings (lambda () (nami::define-synthdef 'param-warn-synth '() '((out 0 0.5f0)))))
+             (false err)
+             (true (and texts (eql 0 (search "Synthdef PARAM-WARN-SYNTH:" (first texts)))) "~S" texts)))
+      (remhash "PARAM-WARN-TYPE" nami::*param-types*)
+      (remhash "PARAM-WARN-BAD" nami::*param-types*)
+      (remhash "PARAM-WARN-UGEN" nami::*ugens*)
+      (remhash 'param-warn-synth nami::*synthdefs*))))
+
+(define-test param-type-error-report
+  ;; [30] The report is one line, whatever the value and the printer
+  ;; settings.
+  (define-param-p1)
+  (define-param-kinds)
+  (define-param-array)
+  (let ((p1 (nami::find-synthdef 'param-p1))
+        (kinds (nami::find-synthdef 'param-kinds))
+        (ap (nami::find-synthdef 'ap))
+        (long (loop for i below 60 collect (* i 1000003))))
+    (dolist (case (list (list kinds (list :n 60.5d0))
+                        (list kinds (list :n long))
+                        (list kinds (list :wave :triangle-wave-with-a-long-name))
+                        (list kinds (list :gate long))
+                        (list p1 (list :freq long))
+                        (list p1 (list :freq (coerce long 'vector)))
+                        (list ap (list :freqs long))
+                        (list ap (list :freqs (coerce long 'vector)))))
+      (let ((c (param-type-error-of (lambda () (nami::encode-args (first case) (second case))))))
+        (true c "~S accepted" (second case))
+        (when c
+          (dolist (pretty '(nil t))
+            (let ((m (let ((*print-pretty* pretty) (*print-right-margin* 40))
+                       (princ-to-string c))))
+              (false (find #\Newline m) "~:[~;pretty: ~]~S" pretty m))))))))

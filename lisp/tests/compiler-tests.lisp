@@ -550,7 +550,8 @@ string) of UGEN's metadata."
     (true c "no synth-compile-error")
     (when c
       (is equal '(/ 1 0) (nami:synth-compile-error-form c))
-      (true (search "by zero" (nami:synth-compile-error-message c)) "~S does not say division by zero"
+      (true (eql 0 (search "Division by zero in " (nami:synth-compile-error-message c)))
+            "~S does not say division by zero"
             (nami:synth-compile-error-message c))
       (true (search "(/ 1 0)" (princ-to-string c)) "~S does not name the form"
             (princ-to-string c))))
@@ -2211,6 +2212,117 @@ the number of `odin build` runs."
                (is = 4 (length (ir-ops (nami:synthdef-ir (nami:ugen-test-synthdef 'inner :width 2))
                                        :input))))
           (dolist (w wrappers) (remhash w nami::*synthdefs*)))))))
+
+;;; Redefining a parameter type (3b2 Task 3, [21]) propagates as a ugen's
+;;; redefinition does: under :propagate :auto every synthdef that uses the
+;;; type is compiled again from its source and built, all or nothing.
+
+(defmacro with-param-type-scratch ((&rest names) &body body)
+  `(unwind-protect (progn ,@body)
+     (dolist (name ',names) (remhash (symbol-name name) nami::*param-types*))))
+
+(define-test param-type-redefinition
+  (with-propagation-scratch (:synthdefs (ptr-a ptr-b ptr-c ptr-d))
+    (with-param-type-scratch (ptr-level)
+      (with-scratch-synthdef-cache (cache)
+        (let ((nami:*profile-overrides* '(:propagate :auto)))
+          (eval '(nami:defparam-type ptr-level :range (0 1) :default 1/2 :units "x"))
+          (nami::define-synthdef 'ptr-a '((level :type ptr-level)) '((out 0 level)))
+          (nami::define-synthdef 'ptr-b '((level :type ptr-level :range (0 4))) '((out 0 level)))
+          (nami::define-synthdef 'ptr-c '((level 1/2)) '((out 0 level)))
+          (nami:build-synthdef 'ptr-a :block-size 64)
+          (nami:build-synthdef 'ptr-b :block-size 64)
+          (let ((a (nami:synthdef-hash 'ptr-a 64))
+                (b (nami:synthdef-hash 'ptr-b 64))
+                (c (nami:synthdef-hash 'ptr-c 64)))
+            ;; The same definition again: nothing is compiled or built.
+            (let ((before (nami::find-synthdef 'ptr-a)))
+              (multiple-value-bind (names runs)
+                  (built-names (lambda ()
+                                 (eval '(nami:defparam-type ptr-level :range (0 1) :default 1/2
+                                                                       :units "x"))))
+                (is equal '() names)
+                (is = 0 runs))
+              (is eq before (nami::find-synthdef 'ptr-a)))
+            ;; A new range and units: A takes both and is rebuilt; B keeps its
+            ;; own range, takes the units and is compiled again, but its
+            ;; code (and hash) is the same, so its cached library is used;
+            ;; C does not use the type.
+            (multiple-value-bind (names runs)
+                (built-names (lambda ()
+                               (eval '(nami:defparam-type ptr-level :range (0 2) :default 1/2
+                                                                     :units "y"))))
+              (is equal '("PTR-A") (mapcar #'symbol-name names) "built ~S" names)
+              (is = 1 runs))
+            (is equal '(0d0 2d0) (getf (first (nami:synthdef-param-info 'ptr-a)) :range))
+            (is equal "y" (getf (first (nami:synthdef-param-info 'ptr-a)) :units))
+            (is equal '(0d0 4d0) (getf (first (nami:synthdef-param-info 'ptr-b)) :range))
+            (is equal "y" (getf (first (nami:synthdef-param-info 'ptr-b)) :units))
+            (isnt string= a (nami:synthdef-hash 'ptr-a 64))
+            (true (nami::cached-library (nami:synthdef-hash 'ptr-a 64)))
+            (is string= b (nami:synthdef-hash 'ptr-b 64))
+            (is string= c (nami:synthdef-hash 'ptr-c 64))
+            ;; A change that breaks a dependent (a :bool takes no range, and
+            ;; B declares one): an error naming it, and nothing changes.
+            (let ((a (nami:synthdef-hash 'ptr-a 64))
+                  (builds (nami::odin-build-count))
+                  (m (handler-case (progn (eval '(nami:defparam-type ptr-level :base :bool)) nil)
+                       (error (e) (princ-to-string e)))))
+              (true (and m (search "PTR-LEVEL" m) (search "PTR-B" m) (search "range" m)) "~S" m)
+              (false (and m (search "PTR-A" m)) "~S names PTR-A, which compiles" m)
+              (is = builds (nami::odin-build-count))
+              (is equal '(0d0 2d0) (getf (nami:find-param-type 'ptr-level) :range))
+              (is eq :f64 (getf (nami:find-param-type 'ptr-level) :base))
+              (is string= a (nami:synthdef-hash 'ptr-a 64))
+              (is equal '(0d0 2d0) (getf (first (nami:synthdef-param-info 'ptr-a)) :range))))
+          ;; Under :propagate :explicit the type changes for synthdefs
+          ;; defined after it; existing ones keep the old one.
+          (let ((nami:*profile-overrides* '(:propagate :explicit)))
+            (multiple-value-bind (names runs)
+                (built-names (lambda ()
+                               (eval '(nami:defparam-type ptr-level :range (0 3) :default 1/2))))
+              (is equal '() names)
+              (is = 0 runs))
+            (is equal '(0d0 3d0) (getf (nami:find-param-type 'ptr-level) :range))
+            (is equal '(0d0 2d0) (getf (first (nami:synthdef-param-info 'ptr-a)) :range))
+            (nami::define-synthdef 'ptr-d '((level :type ptr-level)) '((out 0 level)))
+            (is equal '(0d0 3d0) (getf (first (nami:synthdef-param-info 'ptr-d)) :range))))))))
+
+;;; A ugen redefined with a different number of inputs after a parameter
+;;; type uses it as its :convert (3b2 Task 3, [24]): the error names the
+;;; parameter type and the ugen.
+
+(define-test param-type-convert-arity-change
+  (with-propagation-scratch (:synthdefs (pta-a pta-b))
+    (with-param-type-scratch (pta-gain)
+      (with-scratch-ugens (pta-conv)
+        (with-scratch-synthdef-cache (cache)
+          (let ((nami:*profile-overrides* '(:propagate :auto)))
+            (eval '(nami:defugen pta-conv ((x)) (* 2d0 x)))
+            (eval '(nami:defparam-type pta-gain :convert pta-conv))
+            (nami::define-synthdef 'pta-a '((g :type pta-gain)) '((out 0 g)))
+            ;; Under :auto, the propagation fails at PTA-A and names both.
+            (let ((c (handler-case (progn (eval '(nami:defugen pta-conv ((x) (y)) (* x y))) nil)
+                       (nami:ugen-propagation-error (e) e))))
+              (true c "no ugen-propagation-error")
+              (when c
+                (let ((f (first (nami:ugen-propagation-error-failures c))))
+                  (is eq 'pta-a (getf f :name))
+                  (true (typep (getf f :error) 'nami:synth-compile-error))
+                  (when (typep (getf f :error) 'nami:synth-compile-error)
+                    (let ((m (nami:synth-compile-error-message (getf f :error))))
+                      (true (and (search "PTA-GAIN" m) (search "PTA-CONV" m) (search "2 inputs" m))
+                            "~S" m))))))
+            (is = 1 (length (getf (nami:ugen-metadata 'pta-conv) :inputs))))
+          ;; Under :explicit the new ugen is installed; a synthdef using the
+          ;; type then is a compile error naming both.
+          (let ((nami:*profile-overrides* '(:propagate :explicit)))
+            (eval '(nami:defugen pta-conv ((x) (y)) (* x y)))
+            (let ((m (handler-case (progn (nami::define-synthdef 'pta-b '((g :type pta-gain)) '((out 0 g)))
+                                          nil)
+                       (nami:synth-compile-error (e) (nami:synth-compile-error-message e)))))
+              (true (and m (search "PTA-GAIN" m) (search "PTA-CONV" m) (search "2 inputs" m))
+                    "~S" m))))))))
 
 ;;; Graphviz export (compiler/graphviz.lisp).
 

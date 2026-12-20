@@ -559,7 +559,8 @@ REPLAY-TEMPLATE."
                                             collect (if e
                                                         (value-channel graph a (mod k (graph-width graph a)))
                                                         a))
-                                      nil ugen delay-max)))))))
+                                      nil ugen delay-max))
+                       :form form)))))
 
 (defun ugen-call-arguments (graph form ugen)
   "The values of FORM's arguments, a call of UGEN, one per input in
@@ -660,7 +661,8 @@ the :MAX of a delay ugen's call (COMPILE-DELAY-CALL)."
                                     (list* :call name flat))))
                        (or (gethash key (graph-table graph))
                            (setf (gethash key (graph-table graph))
-                                 (inline-ugen graph ugen form flat delay-max)))))))))
+                                 (inline-ugen graph ugen form flat delay-max)))))
+                   :form form))))
 
 ;;; Definition
 
@@ -763,7 +765,7 @@ the function behind DEFUGEN. Returns NAME."
         ;; Single-float literals warn once, now.
         (let ((single-floats (compile-ugen-checked ugen)))
           (when single-floats
-            (warn 'single-float-literal :name name :values single-floats)))
+            (warn 'single-float-literal :name name :kind "Ugen" :values single-floats)))
         (let ((old (gethash (symbol-name name) *ugens*)))
           (if (and old
                    (not (equal (ugen-fingerprint old) (ugen-fingerprint ugen)))

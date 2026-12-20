@@ -145,12 +145,18 @@ Another width of that input may compile."))
 
 (define-condition single-float-literal (style-warning)
   ((name :initarg :name :reader single-float-literal-name)
-   (values :initarg :values :reader single-float-literal-values))
+   (values :initarg :values :reader single-float-literal-values)
+   ;; What NAME names, for the report: "Synthdef", "Ugen" or "Parameter type".
+   (kind :initarg :kind :initform "Synthdef" :reader single-float-literal-kind))
   (:documentation "A style warning signalled by DEFSYNTH and DEFUGEN for a body
 holding single-float literals, such as 0.5 read with the default
-*READ-DEFAULT-FLOAT-FORMAT*. Each is converted to a double-float through its
+*READ-DEFAULT-FLOAT-FORMAT*, and by DEFSYNTH and DEFPARAM-TYPE for a
+parameter's default or range holding them (DEFPARAM-TYPE warns only once the
+definition is valid). Each is converted to a double-float through its
 printed form, so 0.707 becomes 0.707d0. Write 0.5d0 or 1/2, or bind
-*READ-DEFAULT-FLOAT-FORMAT* to DOUBLE-FLOAT, to avoid it.
+*READ-DEFAULT-FLOAT-FORMAT* to DOUBLE-FLOAT, to avoid it. The report begins
+with what is being defined: \"Synthdef NAME:\", \"Ugen NAME:\" or
+\"Parameter type NAME:\".
 
 Examples:
 (handler-bind ((single-float-literal #'muffle-warning))
@@ -159,10 +165,11 @@ Examples:
 => ((0 :CONST 0.5d0) (1 :OUT 0 0))")
   (:report (lambda (c s)
              (let ((values (single-float-literal-values c)))
-               (format s "Synthdef ~S: single-float literal~P ~{~S~^, ~} converted to ~
+               (format s "~A ~S: single-float literal~P ~{~S~^, ~} converted to ~
                           double-float through ~:[its~;their~] printed form. To read ~
                           literals as doubles, (setf ~S '~S)."
-                       (single-float-literal-name c) (length values) values (rest values)
+                       (single-float-literal-kind c) (single-float-literal-name c)
+                       (length values) values (rest values)
                        '*read-default-float-format* 'double-float)))))
 
 (defvar *graph-name*)                   ; the synthdef (or ugen) being compiled, for errors
@@ -370,15 +377,15 @@ width 1 or WIDTH, else a :pack of WIDTH of its channels, wrapping."
         (add-node graph :pack (loop for k below width
                                     collect (value-channel graph id (mod k w)))))))
 
-(defun expand-call (graph args expands build)
+(defun expand-call (graph args expands build &key form)
   "SuperCollider's multichannel expansion of a call on the values ARGS:
 BUILD (a function of a list of values, flat where the argument expands)
 called once when no expanding argument is nested; else once per element,
 recursively, every expanding argument that is nested or flat and wider than
 1 being taken as the list of its elements (a flat value's channels), the
 shorter wrapping, and width-1 arguments used by every call. Returns the
-value (LIST-VALUE of the results when it expanded). EXPANDS gives, per
-argument, whether it expands."
+value (LIST-VALUE of the results when it expanded, its errors naming FORM).
+EXPANDS gives, per argument, whether it expands."
   (if (loop for a in args for e in expands thereis (and e (consp a)))
       (flet ((elements (a e)
                ;; The elements of argument A, or NIL when every call uses it whole.
@@ -392,7 +399,8 @@ argument, whether it expands."
                                                  (loop for a in args
                                                        for l in lists
                                                        collect (if l (nth (mod i (length l)) l) a))
-                                                 expands build)))))
+                                                 expands build :form form))
+                      :form form)))
       (funcall build args)))
 
 (defun flat-call (graph op args expands)
@@ -415,7 +423,8 @@ NIL; compile errors name FORM. An f64 divisor channel that is the constant
   (let ((expands (make-list (length args) :initial-element t))
         (literals (or literals (make-list (length args)))))
     (expand-call graph args expands
-                 (lambda (flat) (typed-flat-call graph form op flat literals)))))
+                 (lambda (flat) (typed-flat-call graph form op flat literals))
+                 :form form)))
 
 (defun fold-op (graph form op values literals)
   "VALUES combined left to right by the binary op OP: (op (op v0 v1) v2)

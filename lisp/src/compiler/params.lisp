@@ -228,21 +228,32 @@ the bare symbol), checked: a defined ugen of one input. NIL for NIL."
                    convert (ugen-name ugen) (length (ugen-inputs ugen))))
         (ugen-name ugen)))))
 
+(declaim (ftype function propagate-param-type-change)) ; propagate.lisp
+
+(defun param-type-fields (type)
+  "The fields of the PARAM-TYPE TYPE as a list, compared with EQUAL to tell
+whether a redefinition changes it."
+  (list (param-type-base type) (param-type-range type) (param-type-curve type)
+        (param-type-units type) (param-type-default type) (param-type-description type)
+        (param-type-convert type)))
+
 (defun register-param-type (name &key (base :f64) range curve units (default nil default-p)
                                       description convert)
   "Checks and registers the parameter type NAME; the function behind
-DEFPARAM-TYPE. Returns NAME."
+DEFPARAM-TYPE. Single floats in DEFAULT or RANGE warn (SINGLE-FLOAT-LITERAL)
+once the definition is valid. A changed definition under :PROPAGATE :AUTO
+compiles again and builds every synthdef that uses NAME, all or nothing
+(PROPAGATE-PARAM-TYPE-CHANGE). Returns NAME."
   (flet ((fail (control &rest args)
-           (error "defparam-type ~S: ~?" name control args)))
+           (let ((*print-pretty* nil))  ; a value prints on one line
+             (error "defparam-type ~S: ~?" name control args))))
     (unless (and (symbolp name) name (not (keywordp name)) (not (eq name t)))
       (error "defparam-type: the name must be a symbol, not ~S." name))
     (let ((later (later-param-type name)))
       (when later
         (fail "~(~A~) parameters arrive with plan ~A." (car later) (cdr later))))
-    (let ((singles (single-float-values (and default-p default) range)))
-      (when singles
-        (warn 'single-float-literal :name name :values singles)))
-    (let ((kind (base-kind base)))
+    (let ((kind (base-kind base))
+          (range-given range))          ; RANGE as written, for the warning
       (unless kind
         (fail ":base must be :f64, :int, :bool or (:enum key ...), not ~S." base))
       (let* ((members (and (eq kind :enum) (check-enum-members base #'fail)))
@@ -253,7 +264,18 @@ DEFPARAM-TYPE. Returns NAME."
                      :curve curve :units units :description description
                      :default (normalize-param-default default default-p kind members range #'fail)
                      :convert (convert-ugen-name convert #'fail))))
-          (setf (gethash (symbol-name name) *param-types*) type)
+          ;; Valid: now the warning, if any.
+          (let ((singles (single-float-values (and default-p default) range-given)))
+            (when singles
+              (warn 'single-float-literal :name name :kind "Parameter type" :values singles)))
+          (bt2:with-recursive-lock-held (*definition-lock*)
+            (let ((old (gethash (symbol-name name) *param-types*)))
+              (if (and old
+                       (not (equal (param-type-fields old) (param-type-fields type)))
+                       (eq (profile-setting :propagate) :auto))
+                  ;; Installs TYPE only if every synthdef using it compiles and builds.
+                  (propagate-param-type-change type)
+                  (setf (gethash (symbol-name name) *param-types*) type))))
           name)))))
 
 (defmacro defparam-type (name &key (base :f64) range curve units (default nil default-p)
@@ -270,9 +292,17 @@ without a default, and without a type to take one from, its default.
 CONVERT designates a ugen of one input, as 'db->amp or #'db->amp: a
 parameter of this type is that ugen applied to the value sent, inlined at
 the parameter, so it runs when the parameter changes rather than every
-sample. Types are matched by name, from any package; a new definition
-replaces the old one for synthdefs defined after it. The names buffer and
-bus are reserved for plan 3c. Signals an error for an invalid argument.
+sample. Types are matched by name, from any package. A new definition
+replaces the old one. When it changes the type, under the profile setting
+:PROPAGATE :AUTO, every synthdef that uses the type is compiled again from
+its source, built and loaded where it is loaded, as a ugen's redefinition
+propagates (see PROPAGATE-UGEN): all or nothing, so if any of them fails the
+old definition stays, nothing changes, and the error names each failing
+synthdef with its error. Under :EXPLICIT (the :INSTALLATION profile) the new
+definition is for synthdefs defined after it; the others keep the old one
+until they are redefined. Single floats in DEFAULT or RANGE give the style
+warning SINGLE-FLOAT-LITERAL once the definition is valid. The names buffer
+and bus are reserved for plan 3c. Signals an error for an invalid argument.
 Returns NAME.
 
 The built-in types: freq (20 to 20000, :exp, \"Hz\", default 440), db (-90
@@ -289,7 +319,11 @@ Examples:
 (synthdef-params 'doc-filter)
 => ((\"cutoff\" 1000.0d0))
 (defparam-type doc-shape :base (:enum :sine :saw :square) :default :saw)
-=> DOC-SHAPE"
+=> DOC-SHAPE
+(defparam-type doc-cutoff :range (20 10000) :curve :exp :units \"Hz\" :default 1000)
+=> DOC-CUTOFF
+(getf (first (synthdef-param-info 'doc-filter)) :range)
+=> (20.0d0 10000.0d0)"
   `(register-param-type ',name :base ',base :range ',range :curve ',curve :units ',units
                                ,@(and default-p `(:default ',default))
                                :description ',description :convert ',convert))
@@ -467,9 +501,16 @@ file comment)."
   (let* ((kind (getf info :kind))
          (value (if (member kind '(:int :enum)) (convert-node graph id :i64) id))
          (convert (getf info :convert)))
-    ;; CONVERT-UGEN-NAME checked the ugen when the type was defined.
     (if convert
         (let ((ugen (find-ugen convert)))
+          ;; CONVERT-UGEN-NAME checked the ugen when the type was defined,
+          ;; but it may have been redefined since.
+          (unless (and ugen (= 1 (length (ugen-inputs ugen))))
+            (compile-error form "Parameter type ~S converts its value through ugen ~S, which ~
+                                 ~:[is no longer defined~;now takes ~:*~D inputs~]; a conversion ~
+                                 takes one. Define the parameter type again with a ugen of one ~
+                                 input."
+                           (getf info :type) convert (and ugen (length (ugen-inputs ugen)))))
           (let ((value (convert-node graph value :f64))
                 (name (symbol-name (ugen-name ugen))))
             (let ((key (list :call name value)))

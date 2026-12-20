@@ -1348,9 +1348,17 @@ without a default, and without a type to take one from, its default.
 CONVERT designates a ugen of one input, as 'db->amp or #'db->amp: a
 parameter of this type is that ugen applied to the value sent, inlined at
 the parameter, so it runs when the parameter changes rather than every
-sample. Types are matched by name, from any package; a new definition
-replaces the old one for synthdefs defined after it. The names buffer and
-bus are reserved for plan 3c. Signals an error for an invalid argument.
+sample. Types are matched by name, from any package. A new definition
+replaces the old one. When it changes the type, under the profile setting
+:PROPAGATE :AUTO, every synthdef that uses the type is compiled again from
+its source, built and loaded where it is loaded, as a ugen's redefinition
+propagates (see PROPAGATE-UGEN): all or nothing, so if any of them fails the
+old definition stays, nothing changes, and the error names each failing
+synthdef with its error. Under :EXPLICIT (the :INSTALLATION profile) the new
+definition is for synthdefs defined after it; the others keep the old one
+until they are redefined. Single floats in DEFAULT or RANGE give the style
+warning SINGLE-FLOAT-LITERAL once the definition is valid. The names buffer
+and bus are reserved for plan 3c. Signals an error for an invalid argument.
 Returns NAME.
 
 The built-in types: freq (20 to 20000, :exp, "Hz", default 440), db (-90
@@ -1370,6 +1378,10 @@ Examples:
 => (("cutoff" 1000.0d0))
 (defparam-type doc-shape :base (:enum :sine :saw :square) :default :saw)
 => DOC-SHAPE
+(defparam-type doc-cutoff :range (20 10000) :curve :exp :units "Hz" :default 1000)
+=> DOC-CUTOFF
+(getf (first (synthdef-param-info 'doc-filter)) :range)
+=> (20.0d0 10000.0d0)
 ```
 
 ### defsynth
@@ -2497,21 +2509,20 @@ Examples:
 ### param-type-error
 
 Signalled by PLAY and SET-PARAM, before anything is sent,
-for a value its parameter's kind does not take (see SYNTHDEF-PARAM-INFO):
-anything but a whole number the synth receives exactly for an :int: an
-integer or a float with no fractional part (60d0 counts as 60), that fits
-in an i64 and that a double holds exactly, since values travel as doubles
-(10^300, -10^300 and 2^53 + 1 are refused; saturation applies only to
-arithmetic inside a synth). Outside the parameter's range, 200d0 for a 0 to
-127 midinote, it is sent as the integer 200 is, unchanged. Anything
-but a member keyword for an
-:enum, anything but T or NIL for a :bool, and anything but a real for an
-f64. An array parameter takes a vector of at most its :max reals (#(400
-800), whole numbers for an integer element type); a number, a list or a
-longer vector is refused, as is a vector given to any other parameter.
-An f64 outside its range is sent as it is. PARAM-TYPE-ERROR-PARAM is
-the parameter name given, -SYNTHDEF the synthdef's name, -VALUE the value
-and -EXPECTED the kind: :f64, :int, :bool, (:enum key ...), or for an array
+for a value its parameter's kind does not take (see SYNTHDEF-PARAM-INFO).
+An :int takes a whole number the synth receives exactly: an integer or a
+float with no fractional part (60d0 counts as 60), that fits in an i64 and
+that a double holds exactly, since values travel as doubles (10^300, -10^300
+and 2^53 + 1 are refused; saturation applies only to arithmetic inside a
+synth). Outside the parameter's range, 200d0 for a 0 to 127 midinote, it is
+sent as the integer 200 is, unchanged. An :enum takes a member keyword, a
+:bool T or NIL, and an f64 a real that fits in a double-float (10^400 is
+refused); an f64 outside its range is sent as it is. An array parameter
+takes a vector of at most its :max reals (#(400 800), whole numbers for an
+integer element type); a number, a list or a longer vector is refused, as
+is a vector given to any other parameter. PARAM-TYPE-ERROR-PARAM is the
+parameter name given, -SYNTHDEF the synthdef's name, -VALUE the value and
+-EXPECTED the kind: :f64, :int, :bool, (:enum key ...), or for an array
 (:array :max n), with :element e after it for an integer element type E.
 
 Examples (engine):
@@ -2559,9 +2570,13 @@ Examples:
 
 A style warning signalled by DEFSYNTH and DEFUGEN for a body
 holding single-float literals, such as 0.5 read with the default
-*READ-DEFAULT-FLOAT-FORMAT*. Each is converted to a double-float through its
+*READ-DEFAULT-FLOAT-FORMAT*, and by DEFSYNTH and DEFPARAM-TYPE for a
+parameter's default or range holding them (DEFPARAM-TYPE warns only once the
+definition is valid). Each is converted to a double-float through its
 printed form, so 0.707 becomes 0.707d0. Write 0.5d0 or 1/2, or bind
-*READ-DEFAULT-FLOAT-FORMAT* to DOUBLE-FLOAT, to avoid it.
+*READ-DEFAULT-FLOAT-FORMAT* to DOUBLE-FLOAT, to avoid it. The report begins
+with what is being defined: "Synthdef NAME:", "Ugen NAME:" or
+"Parameter type NAME:".
 
 Examples:
 

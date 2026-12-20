@@ -501,3 +501,71 @@ BODY), BODY (+ INPUT (* 1/2 y)) by default."
                 (lfb-message '(loop for i below n :max 4
                                sum (local-feedback (y :delay 3) (+ (* i (%input 0)) (* 1/2 y))))
                              '((n 2))))))
+
+;;; The 3b review's coverage cases (3b2 Task 3, [78]), checked by script in
+;;; the review and kept as tests: two channels of local feedback with other
+;;; state (z1) run one sample at a time; local feedback sharing a region
+;;; with delay-n; :block at block size 1 is the d = 1 comb.
+
+(define-test local-feedback-coverage
+  (at::with-scratch-synthdef-cache (cache)
+    (let* ((frames 1000)
+           (x (test-input-signal frames))
+           (x2 (map '(simple-array double-float (*)) (lambda (v) (* -3/4 v)) x)))
+      ;; Width 2 with z1 of y: v[n] = x[n] + 1/2 v[n - 6] per channel, at
+      ;; block sizes 64, 16 and 1, SIMD equal to scalar and to the reference.
+      (define-comb 'lfb-z1-2 '(:delay 5)
+        :body '(+ (list (%input 0) (%input 1)) (* 1/2 (z1 y))))
+      (is equal '(:per-sample) (mapcar (lambda (r) (getf r :kind)) (nami:synthdef-regions 'lfb-z1-2)))
+      (flet ((want (in)
+               (let ((v (make-array frames :element-type 'double-float :initial-element 0d0)))
+                 (dotimes (i frames v)
+                   (setf (aref v i) (+ (aref in i) (* 0.5d0 (if (>= i 6) (aref v (- i 6)) 0d0))))))))
+        (let ((want0 (want x))
+              (want1 (want x2)))
+          (dolist (block-size '(64 16 1))
+            (let ((outs (loop for simd in '(t nil)
+                              collect (am:run-synthdef 'lfb-z1-2 :frames frames :inputs (list x x2)
+                                                                 :block-size block-size :simd simd))))
+              (loop for o in outs
+                    for simd in '(t nil)
+                    do (is = 2 (length o))
+                       (false (first-mismatch (first o) want0)
+                              "width 2 z1 channel 0 block ~D ~:[scalar~;SIMD~]" block-size simd)
+                       (false (first-mismatch (second o) want1)
+                              "width 2 z1 channel 1 block ~D ~:[scalar~;SIMD~]" block-size simd))
+              (false (first-mismatch (first (first outs)) (first (second outs)))
+                     "channel 0 SIMD vs scalar, block ~D" block-size)
+              (false (first-mismatch (second (first outs)) (second (second outs)))
+                     "channel 1 SIMD vs scalar, block ~D" block-size)))))
+      ;; Local feedback through a delay-n of 17 samples (0.37 ms at 48 kHz),
+      ;; one region: v[n] = x[n] + 1/2 delay-n(y)[n], y[n] = v[n - 5], at
+      ;; block sizes 64 and 1, SIMD and scalar.
+      (nami::define-synthdef 'lfb-delay-n '((tm :range (0 1/1000)))
+        '((out 0 (local-feedback (y :delay 5) (+ (%input 0) (* 1/2 (nami::delay-n y tm))))))
+        :internal t)
+      (is equal '(:per-sample) (mapcar (lambda (r) (getf r :kind)) (nami:synthdef-regions 'lfb-delay-n)))
+      (let ((want (let ((ref (nami::make-delay-reference :n 1/1000 48000))
+                        (v (make-array frames :element-type 'double-float :initial-element 0d0)))
+                    (dotimes (i frames v)
+                      (let ((d (funcall ref (list (if (>= i 5) (aref v (- i 5)) 0d0) 0.37d-3))))
+                        (setf (aref v i) (+ (aref x i) (* 0.5d0 d))))))))
+        (true (> (count-if-not #'zerop (map 'vector #'- want x)) 100) "the feedback path is silent")
+        (dolist (block-size '(64 1))
+          (dolist (simd '(t nil))
+            (false (first-mismatch (first (am:run-synthdef 'lfb-delay-n :frames frames :inputs (list x)
+                                                                        :args '(:tm 0.37d-3)
+                                                                        :block-size block-size
+                                                                        :simd simd))
+                                   want)
+                   "with delay-n, block ~D ~:[scalar~;SIMD~]" block-size simd))))
+      ;; (y :block) built for block size 1 is the d = 1 comb.
+      (define-comb 'lfb-block-1 '(:block))
+      (define-comb 'lfb-comb-d1 '(:delay 1))
+      (dolist (simd '(t nil))
+        (let ((got (first (am:run-synthdef 'lfb-block-1 :frames frames :inputs (list x)
+                                                        :block-size 1 :simd simd))))
+          (false (first-mismatch got (first (am:run-synthdef 'lfb-comb-d1 :frames frames :inputs (list x)
+                                                                          :block-size 1 :simd simd)))
+                 ":block at block size 1 vs d = 1, ~:[scalar~;SIMD~]" simd)
+          (false (first-mismatch got (comb-reference x 1)) ":block at block size 1 ~:[scalar~;SIMD~]" simd))))))

@@ -127,21 +127,20 @@ Examples (engine):
    (value :initarg :value :reader param-type-error-value)
    (expected :initarg :expected :reader param-type-error-expected))
   (:documentation "Signalled by PLAY and SET-PARAM, before anything is sent,
-for a value its parameter's kind does not take (see SYNTHDEF-PARAM-INFO):
-anything but a whole number the synth receives exactly for an :int: an
-integer or a float with no fractional part (60d0 counts as 60), that fits
-in an i64 and that a double holds exactly, since values travel as doubles
-(10^300, -10^300 and 2^53 + 1 are refused; saturation applies only to
-arithmetic inside a synth). Outside the parameter's range, 200d0 for a 0 to
-127 midinote, it is sent as the integer 200 is, unchanged. Anything
-but a member keyword for an
-:enum, anything but T or NIL for a :bool, and anything but a real for an
-f64. An array parameter takes a vector of at most its :max reals (#(400
-800), whole numbers for an integer element type); a number, a list or a
-longer vector is refused, as is a vector given to any other parameter.
-An f64 outside its range is sent as it is. PARAM-TYPE-ERROR-PARAM is
-the parameter name given, -SYNTHDEF the synthdef's name, -VALUE the value
-and -EXPECTED the kind: :f64, :int, :bool, (:enum key ...), or for an array
+for a value its parameter's kind does not take (see SYNTHDEF-PARAM-INFO).
+An :int takes a whole number the synth receives exactly: an integer or a
+float with no fractional part (60d0 counts as 60), that fits in an i64 and
+that a double holds exactly, since values travel as doubles (10^300, -10^300
+and 2^53 + 1 are refused; saturation applies only to arithmetic inside a
+synth). Outside the parameter's range, 200d0 for a 0 to 127 midinote, it is
+sent as the integer 200 is, unchanged. An :enum takes a member keyword, a
+:bool T or NIL, and an f64 a real that fits in a double-float (10^400 is
+refused); an f64 outside its range is sent as it is. An array parameter
+takes a vector of at most its :max reals (#(400 800), whole numbers for an
+integer element type); a number, a list or a longer vector is refused, as
+is a vector given to any other parameter. PARAM-TYPE-ERROR-PARAM is the
+parameter name given, -SYNTHDEF the synthdef's name, -VALUE the value and
+-EXPECTED the kind: :f64, :int, :bool, (:enum key ...), or for an array
 (:array :max n), with :element e after it for an integer element type E.
 
 Examples (engine):
@@ -172,7 +171,7 @@ Examples (engine):
                              ((consp expected) "one of ~{~S~^, ~}")
                              ((eq expected :int) "an integer (a whole number that fits in an i64 and that a double holds exactly)")
                              ((eq expected :bool) "T or NIL")
-                             (t "a real number"))
+                             (t "a real number that fits in a double-float"))
                        (cond ((and (consp expected) (eq (first expected) :array))
                               (list (getf (rest expected) :max) (getf (rest expected) :element)))
                              ((consp expected) (list (rest expected))))
@@ -399,6 +398,24 @@ double holds exactly (values travel as doubles). NaN, the infinities, 1d300,
            (let ((r (rational value)))
              (and (integerp r) (<= (- (expt 2 63)) r (1- (expt 2 63))))))))
 
+(defun param-double (x)
+  "The real X as the double sent for a parameter, or NIL when it is beyond
+the double range. A single float of magnitude 2^24 or more, always a whole
+number, is converted exactly, as (coerce (rational x) 'double-float): its
+printed form names a different number (3.0e10 is 30000001024). Other reals
+convert as REAL-TO-DOUBLE converts them (smaller single floats through their
+printed form, so 440.1 is 440.1d0)."
+  (if (and (typep x 'single-float)
+           (not (sb-ext:float-infinity-p x))
+           (not (sb-ext:float-nan-p x))
+           (>= (abs x) (expt 2 24)))
+      (coerce (rational x) 'double-float)
+      (let ((d (handler-case (real-to-double x)
+                 (arithmetic-error () nil))))
+        ;; A rational beyond the double range is refused, whether
+        ;; converting it signals or (with traps masked) gives an infinity.
+        (and d (or (floatp x) (not (sb-ext:float-infinity-p d))) d))))
+
 (defun param-value (synthdef index param value)
   "VALUE for parameter INDEX of SYNTHDEF (given as PARAM) as the double sent:
 a real for an f64 (outside its range too), a whole number for an :int (see
@@ -426,23 +443,21 @@ otherwise."
         (return-from param-value
           (map 'simple-vector
                (lambda (x)
-                 (handler-case (real-to-double x)
-                   (arithmetic-error ()
-                     (error "The value ~S of parameter ~S does not fit in a double-float." x param))))
+                 (or (param-double x)
+                     (error "The value ~S of parameter ~S does not fit in a double-float." x param)))
                value)))
       (when (and (vectorp value) (not (stringp value)))
         (refuse))
       (ecase kind
-        (:f64 (unless (realp value) (refuse)))
+        (:f64 (unless (and (realp value) (param-double value)) (refuse)))
         (:int (unless (whole-number-p value) (refuse)))
         (:bool (unless (member value '(t nil)) (refuse)))
         (:enum (unless (and value (member value members)) (refuse))))
       (case kind
         (:bool (if value 1d0 0d0))
         (:enum (coerce (position value members) 'double-float))
-        (t (handler-case (real-to-double value)
-             (arithmetic-error ()
-               (error "The value ~S of parameter ~S does not fit in a double-float." value param))))))))
+        ;; A whole number in the i64 range (:int) always fits.
+        (t (param-double value))))))
 
 (defun encode-args (synthdef args)
   "ARGS (a plist of parameter names and values) as the flat (index value ...)

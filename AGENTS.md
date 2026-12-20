@@ -37,6 +37,13 @@ Also:
 
 A plan may be handed between people or tools partway through. When asked to prepare a handoff: finish the current task (never hand over mid-task), write HANDOFF.md on the plan's branch (tasks done with commits, the next task, rulings made, decisions pending and who they wait on, parked items from the ledger, checks still owed, tier and model), commit and push. A session continuing someone else's plan reads HANDOFF.md first. The plan's final pull request deletes HANDOFF.md.
 
+## The ugens workshop
+
+`lisp/ugens-workshop/` (system `nami-ugens-workshop`) is Cian's workshop for ugen helpers and example ugens. It is not part of `make test` or CI; `lisp/ugens-workshop/test.sh` runs its tests.
+
+- Sessions don't modify `lisp/ugens-workshop/` unless Cian asks for that change in that session. If an engine change breaks the workshop, report it to Cian; don't fix it.
+- Exception: when a plan provides a prerequisite listed in `lisp/ugens-workshop/IDEAS.md`, that plan's last task adds the helper to the workshop, with tests, and updates `IDEAS.md`.
+
 ## Gemini's Conductor
 
 Gemini's Conductor may keep working files in `conductor/`. Its product and tech-stack files point to `docs/spec.md`, the design docs and the roadmaps rather than restating them; its workflow file points here. A Conductor track plan counts as a plan once Cian approves it; design decisions still go into `docs/superpowers/specs/`. No tool may overwrite `AGENTS.md` or `CLAUDE.md` with generated content.

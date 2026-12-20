@@ -4,6 +4,116 @@ Nami sound: offline audio editing, envelopes, analysis, and mastering.
 
 ## Functions
 
+### add-change-hook
+
+`(fn)`
+
+Registers FN in *CHANGE-HOOKS* if not already present. FN is called as
+(FUNCALL FN EVENT-TYPE SOUND &KEY DETAIL). Returns FN.
+
+Examples:
+
+```lisp
+(let* ((*change-hooks* nil)
+       (fn (lambda (ev s &key detail) (declare (ignore ev s detail)))))
+  (add-change-hook fn)
+  (length *change-hooks*))
+=> 1
+```
+
+### compare-sounds
+
+`(a b)`
+
+Compares two SOUND versions A and B and returns a property list describing
+their structural and sample differences: :SAME-RATE-P, :SAME-CHANNELS-P,
+:SAME-FRAMES-P, :FRAMES-DIFF, :MAX-ABS-DIFF, and :RMS-DIFF. Sample diffs are
+computed over the overlapping prefix when rates and channel counts match, or
+NIL otherwise.
+
+Examples:
+
+```lisp
+(let* ((s1 (make-sound-from-arrays #(0.0 0.5 -0.5)))
+       (s2 (make-sound-from-arrays #(0.0 0.5 -0.5))))
+  (getf (compare-sounds s1 s2) :max-abs-diff))
+=> 0.0d0
+```
+
+### find-snapshot
+
+`(sound name)`
+
+Searches SOUND's history for the most recent version tagged NAME by SNAPSHOT.
+Returns that SOUND version, or NIL if not found.
+
+Examples:
+
+```lisp
+(let* ((s0 (make-sound-from-arrays #(0 1)))
+       (s1 (snapshot s0 :base))
+       (s2 (snapshot s1 :next)))
+  (eq (find-snapshot s2 :base) s1))
+=> T
+```
+
+### find-sound
+
+`(name)`
+
+Returns the SOUND registered under NAME, or NIL if not registered.
+
+Examples:
+
+```lisp
+(progn
+  (defsound :doc-find-ex (make-sound-from-arrays #(0 1)))
+  (prog1 (soundp (find-sound :doc-find-ex))
+    (remove-sound :doc-find-ex)))
+=> T
+```
+
+### frames->seconds
+
+`(frames sample-rate)`
+
+Converts integer FRAMES at SAMPLE-RATE (Hz) to exact rational seconds.
+
+Examples:
+
+```lisp
+(frames->seconds 24000 48000)
+=> 1/2
+```
+
+### history
+
+`(sound)`
+
+Returns the list of SOUND versions from the root version to SOUND, oldest first.
+
+Examples:
+
+```lisp
+(let* ((s0 (make-sound-from-arrays #(0 1)))
+       (s1 (snapshot s0 :v1)))
+  (length (history s1)))
+=> 2
+```
+
+### list-sounds
+
+`nil`
+
+Returns a list of all currently registered named sound keys.
+
+Examples:
+
+```lisp
+(listp (list-sounds))
+=> T
+```
+
 ### load-sndfile-library
 
 `nil`
@@ -18,6 +128,89 @@ Examples:
 ```lisp
 (stringp (load-sndfile-library))
 => T
+```
+
+### make-sound-from-arrays
+
+`(channels &key (sample-rate 48000) (format :f32) metadata regions marks labels)`
+
+Creates an immutable root SOUND from CHANNELS. CHANNELS may be a single
+1D sequence (mono) or a non-empty list of equal-length 1D sequences (one per
+channel). Data is copied into :F32 (default) or :F64 storage so later mutation
+of the caller's arrays does not affect the sound.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays (list #(0.0 0.5) #(0.5 0.0)) :sample-rate 48000)))
+  (list (sound-channels s) (sound-frames s) (sound-rate s)))
+=> (2 2 48000)
+```
+
+### register-sound
+
+`(name source &key (format :f32) loader)`
+
+Registers a named sound under NAME (symbol or string) and returns the SOUND.
+SOURCE may be an existing SOUND, or a pathname/namestring. When SOURCE is a
+file path, the file is loaded once and cached by path, modification time, and
+FORMAT; calling REGISTER-SOUND again with an unchanged file returns the cached
+SOUND without reloading. LOADER, if supplied, is called as (LOADER PATH :FORMAT FORMAT).
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(0.0 1.0))))
+  (prog1 (eq (register-sound :doc-ex-sound s) s)
+    (remove-sound :doc-ex-sound)))
+=> T
+```
+
+### remove-change-hook
+
+`(fn)`
+
+Removes FN from *CHANGE-HOOKS*. Returns T if FN was present, else NIL.
+
+Examples:
+
+```lisp
+(let* ((*change-hooks* nil)
+       (fn (lambda (ev s &key detail) (declare (ignore ev s detail)))))
+  (add-change-hook fn)
+  (list (remove-change-hook fn) (length *change-hooks*)))
+=> (T 0)
+```
+
+### remove-sound
+
+`(name)`
+
+Removes NAME from the named-sound registry. Returns T if it was present, else NIL.
+
+Examples:
+
+```lisp
+(progn
+  (defsound :doc-rm-ex (make-sound-from-arrays #(0 1)))
+  (remove-sound :doc-rm-ex))
+=> T
+```
+
+### snapshot
+
+`(sound name)`
+
+Returns a new immutable SOUND version tagged with NAME (a symbol or string),
+with SOUND as its parent. Audio data is shared without copying.
+
+Examples:
+
+```lisp
+(let* ((s0 (make-sound-from-arrays #(0 1)))
+       (s1 (snapshot s0 :before-edit)))
+  (list (sound-snapshot-name s1) (eq (sound-parent s1) s0)))
+=> (:BEFORE-EDIT T)
 ```
 
 ### sndfile-supported-formats
@@ -45,6 +238,209 @@ Examples:
 
 ```lisp
 (and (search "libsndfile" (sndfile-version)) t)
+=> T
+```
+
+### sound-channels
+
+`(instance)`
+
+Returns the number of audio channels in SOUND (a positive integer).
+
+Examples:
+
+```lisp
+(sound-channels (make-sound-from-arrays (list #(0 1) #(1 0))))
+=> 2
+```
+
+### sound-duration
+
+`(sound)`
+
+Returns the exact duration of SOUND in seconds as a rational number.
+
+Examples:
+
+```lisp
+(sound-duration (make-sound-from-arrays (make-array 24000 :initial-element 0) :sample-rate 48000))
+=> 1/2
+```
+
+### sound-format
+
+`(instance)`
+
+Returns the storage format of SOUND, either :F32 (default) or :F64.
+
+Examples:
+
+```lisp
+(sound-format (make-sound-from-arrays #(0 1) :format :f64))
+=> :F64
+```
+
+### sound-frames
+
+`(instance)`
+
+Returns the number of sample frames in SOUND (a non-negative integer).
+
+Examples:
+
+```lisp
+(sound-frames (make-sound-from-arrays #(0 0.5 0 -0.5)))
+=> 4
+```
+
+### sound-labels
+
+`(instance)`
+
+Returns the list of labels attached to SOUND.
+
+Examples:
+
+```lisp
+(sound-labels (make-sound-from-arrays #(0 1)))
+=> NIL
+```
+
+### sound-marks
+
+`(instance)`
+
+Returns the list of marks attached to SOUND.
+
+Examples:
+
+```lisp
+(sound-marks (make-sound-from-arrays #(0 1)))
+=> NIL
+```
+
+### sound-metadata
+
+`(instance)`
+
+Returns the metadata property list of SOUND (file metadata, markers, etc.).
+
+Examples:
+
+```lisp
+(sound-metadata (make-sound-from-arrays #(0 1) :metadata '(:title "tone")))
+=> (:TITLE "tone")
+```
+
+### sound-operation
+
+`(instance)`
+
+Returns the operation descriptor (a list or keyword) that produced SOUND.
+
+Examples:
+
+```lisp
+(sound-operation (make-sound-from-arrays #(0 1)))
+=> (:SOURCE :ARRAY)
+```
+
+### sound-parent
+
+`(instance)`
+
+Returns the parent SOUND version that produced SOUND, or NIL for a root sound.
+
+Examples:
+
+```lisp
+(sound-parent (make-sound-from-arrays #(0 1)))
+=> NIL
+```
+
+### sound-rate
+
+`(instance)`
+
+Returns the sample rate of SOUND in Hz (a positive integer).
+
+Examples:
+
+```lisp
+(sound-rate (make-sound-from-arrays #(0 0) :sample-rate 44100))
+=> 44100
+```
+
+### sound-regions
+
+`(instance)`
+
+Returns the list of regions attached to SOUND.
+
+Examples:
+
+```lisp
+(sound-regions (make-sound-from-arrays #(0 1)))
+=> NIL
+```
+
+### sound-snapshot-name
+
+`(instance)`
+
+Returns the snapshot name of SOUND if created by SNAPSHOT, else NIL.
+
+Examples:
+
+```lisp
+(sound-snapshot-name (snapshot (make-sound-from-arrays #(0 1)) :orig))
+=> :ORIG
+```
+
+### soundp
+
+`(object)`
+
+Returns T if OBJECT is a SOUND, else NIL.
+
+Examples:
+
+```lisp
+(list (soundp (make-sound-from-arrays #(0 1))) (soundp 42))
+=> (T NIL)
+```
+
+### time->frames
+
+`(time sample-rate &key (allow-negative nil))`
+
+Converts TIME to an exact integer frame count at SAMPLE-RATE (Hz).
+TIME may be a real number of seconds (rounded to the nearest frame using
+rational arithmetic) or a NAMI:SAMPLES value. Signals SOUND-ERROR with a
+USE-VALUE restart on invalid or disallowed negative values.
+
+Examples:
+
+```lisp
+(time->frames 1/2 48000)
+=> 24000
+(time->frames (nami:samples 123) 48000)
+=> 123
+```
+
+### undo
+
+`(sound &optional (steps 1))`
+
+Returns the ancestor version STEPS back from SOUND (default 1). Signals
+SOUND-ERROR with a USE-VALUE restart if SOUND has fewer than STEPS ancestors.
+
+Examples:
+
+```lisp
+(let* ((s0 (make-sound-from-arrays #(0 1)))
+       (s1 (snapshot s0 :v1)))
+  (eq (undo s1) s0))
 => T
 ```
 
@@ -93,6 +489,24 @@ Examples:
   (restart-case (error 'sound-error :message "no player")
     (write-wav-file (p) p)))
 => "/tmp/out.wav"
+```
+
+## Macros
+
+### defsound
+
+`(name source &key (format :f32) loader)`
+
+Defines or refreshes a named sound NAME from SOURCE (a SOUND or file path).
+Re-evaluating DEFSOUND with an unchanged file returns the cached SOUND without
+reloading.
+
+Examples:
+
+```lisp
+(prog1 (soundp (defsound :doc-macro-sound (make-sound-from-arrays #(0 1))))
+  (remove-sound :doc-macro-sound))
+=> T
 ```
 
 ## Generic functions
@@ -216,6 +630,18 @@ Examples:
 
 ## Variables and symbol macros
 
+### *change-hooks*
+
+List of functions called when a sound version, snapshot, region, or named
+sound changes. Each hook is called as (FUNCALL HOOK EVENT-TYPE SOUND &KEY DETAIL).
+
+Examples:
+
+```lisp
+(listp *change-hooks*)
+=> T
+```
+
 ### *libsndfile-path*
 
 Explicit path or soname for libsndfile loaded by LOAD-SNDFILE-LIBRARY.
@@ -319,6 +745,20 @@ Examples:
 ```lisp
 (unsupported-format-name (make-condition 'unsupported-format :format-name :wma))
 => :WMA
+```
+
+## Classes and types
+
+### sound
+
+An immutable version of an audio sound. Each operation returns a new SOUND
+whose SOUND-PARENT is the input version; nothing is mutated in place.
+
+Examples:
+
+```lisp
+(soundp (make-sound-from-arrays #(0.0d0 0.5d0 -0.5d0)))
+=> T
 ```
 
 ---

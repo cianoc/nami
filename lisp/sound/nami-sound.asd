@@ -10,7 +10,10 @@
   :serial t
   :components ((:file "package")
                (:file "conditions")
-               (:file "ffi-sndfile"))
+               (:file "ffi-sndfile")
+               (:file "time")
+               (:file "version")
+               (:file "registry"))
   :in-order-to ((test-op (test-op "nami-sound/tests"))))
 
 (defsystem "nami-sound/tests"
@@ -22,6 +25,7 @@
   :serial t
   :components ((:file "package")
                (:file "core-tests")
+               (:file "version-tests")
                (:file "doc-tests"))
   :perform (test-op (o c)
              (let ((report (uiop:symbol-call :parachute :test :nami-sound/tests)))

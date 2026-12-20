@@ -10,12 +10,12 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
   - [x] Create `lisp/sound/nami-sound.asd`, `package.lisp`, `conditions.lisp`, `ffi-sndfile.lisp`, `lisp/sound/test.sh`, and `.github/workflows/sound.yml`.
   - [x] Verify `lisp/sound/test.sh`.
 
-- [~] Task 2: Versions, metadata, history, change hooks, `defsound` & time units
-  - [ ] Write failing tests for immutable `sound` versions, metadata, `undo`, `history`, `snapshot`, version comparison, change-notification hooks, `defsound` (path + mtime cache, re-evaluable without reload), and time conversion (seconds and `nami:samples` only).
-  - [ ] Implement `time.lisp`, `version.lisp`, `registry.lisp`.
-  - [ ] Verify `lisp/sound/test.sh`.
+- [x] Task 2: Versions, metadata, history, change hooks, `defsound` & time units
+  - [x] Write failing tests for immutable `sound` versions, metadata, `undo`, `history`, `snapshot`, version comparison, change-notification hooks, `defsound` (path + mtime cache, re-evaluable without reload), and time conversion (seconds and `nami:samples` only).
+  - [x] Implement `time.lisp`, `version.lisp`, `registry.lisp`.
+  - [x] Verify `lisp/sound/test.sh`.
 
-- [ ] Task 3: Pull-based lazy evaluator, position maps, thread-safe LRU cache & `sound-future`
+- [~] Task 3: Pull-based lazy evaluator, position maps, thread-safe LRU cache & `sound-future`
   - [ ] Write failing tests for all 4 operation kinds (local, analyse-then-local, remapping with explicit position maps, whole-buffer), piecewise pull verification (editing the end of a long sound does not recompute the start), f64 processing with f32/f64 storage, LRU cache eviction under `*cache-budget-mb*` (default 256 MB), and `sound-future` (`await-sound`, `future-progress`, `cancel-future`).
   - [ ] Write property tests: pulling any span gives the exact slice of the whole result across random operation chains and random spans; results are identical across chunk sizes and with a tiny cache budget forcing eviction.
   - [ ] Write thread-safety tests: concurrent cache/evaluator access under `sound-future`, and mid-run cancellation leaving the cache consistent.

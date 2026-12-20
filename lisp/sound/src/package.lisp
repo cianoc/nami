@@ -26,4 +26,37 @@
    #:load-sndfile-library
    #:unload-sndfile-library
    #:sndfile-version
-   #:sndfile-supported-formats))
+   #:sndfile-supported-formats
+   ;; Time conversion (time.lisp)
+   #:time->frames
+   #:frames->seconds
+   ;; Sound versions, history, metadata & hooks (version.lisp)
+   #:sound
+   #:soundp
+   #:sound-frames
+   #:sound-rate
+   #:sound-channels
+   #:sound-duration
+   #:sound-format
+   #:sound-parent
+   #:sound-operation
+   #:sound-metadata
+   #:sound-regions
+   #:sound-marks
+   #:sound-labels
+   #:sound-snapshot-name
+   #:make-sound-from-arrays
+   #:undo
+   #:history
+   #:snapshot
+   #:find-snapshot
+   #:compare-sounds
+   #:*change-hooks*
+   #:add-change-hook
+   #:remove-change-hook
+   ;; Named sounds registry (registry.lisp)
+   #:defsound
+   #:register-sound
+   #:find-sound
+   #:list-sounds
+   #:remove-sound))

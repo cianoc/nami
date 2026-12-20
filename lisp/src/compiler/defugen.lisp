@@ -759,17 +759,18 @@ the function behind DEFUGEN. Returns NAME."
       (bt2:with-recursive-lock-held (*definition-lock*)
         ;; Compiled now, so a broken body is an error here and not at a call
         ;; (but see the file comment for inputs declared :expand nil).
-        ;; Single-float literals warn once, now.
-        (let ((single-floats (compile-ugen-checked ugen)))
-          (when single-floats
-            (warn 'single-float-literal :name name :kind "Ugen" :values single-floats)))
-        (let ((old (gethash (symbol-name name) *ugens*)))
+        (let ((single-floats (compile-ugen-checked ugen))
+              (old (gethash (symbol-name name) *ugens*)))
           (if (and old
                    (not (equal (ugen-fingerprint old) (ugen-fingerprint ugen)))
                    (eq (profile-setting :propagate) :auto))
-              ;; Installs UGEN only if every dependent compiles and builds.
+              ;; Installs UGEN only if every dependent compiles and builds;
+              ;; else signals, and nothing below runs.
               (propagate-change ugen)
-              (install-ugens (list ugen)))))
+              (install-ugens (list ugen)))
+          ;; Installed: single-float literals warn once, now.
+          (when single-floats
+            (warn 'single-float-literal :name name :kind "Ugen" :values single-floats))))
       name)))
 
 (defun compile-ugen-checked (ugen)

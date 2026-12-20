@@ -772,9 +772,27 @@ Examples:
   (check-status (ah-call "ah_reset" :pointer (live-instance-pointer inst) :int32) "ah_reset")
   inst)
 
+(defun delay-lines-synthdef (name block-size)
+  "The registered synthdef (a symbol) that has delay lines, a delay (:DELAY)
+or local feedback through a line (:LFB-VAR) in its IR, and whose hash at
+BLOCK-SIZE is NAME (the name a compiler-built library gives it), or NIL.
+A line's samples follow the state, outside the initial state image."
+  (loop for symbol being the hash-keys of nami::*synthdefs*
+        when (and (symbolp symbol)
+                  (some (lambda (node) (member (second node) '(:delay :lfb-var)))
+                        (nami:synthdef-ir symbol))
+                  ;; A synthdef whose hash cannot be computed built no library.
+                  (equal (ignore-errors (nami:synthdef-hash symbol block-size)) name))
+          return symbol))
+
 (defun state-equals-image-p (inst)
   "Test-only: true when INST's state bytes equal its synthdef's initial
 state image (compiler-built synthdefs keep it at the start of Shared).
+Signals HARNESS-ERROR, naming the synthdef, when it has delay lines (a delay,
+or local feedback through a line, read from the IR of the registered
+synthdef whose hash the library names): their samples follow the state,
+outside the image, so the comparison would be wrong. Plan 3b3 Task 12
+covers them.
 
 Examples:
 (nami:defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
@@ -786,8 +804,17 @@ Examples:
                     (state-equals-image-p inst))
     (close-synthdef-library lib)))
 => NIL"
-  (= 1 (check-status (ah-call "ah_state_equals_image" :pointer (live-instance-pointer inst) :int32)
-                     "ah_state_equals_image")))
+  (let* ((pointer (live-instance-pointer inst))
+         (lib (synthdef-instance-lib inst))
+         (symbol (delay-lines-synthdef (synthdef-info-name (synthdef-instance-info inst))
+                                       (library-block-size lib))))
+    (when symbol
+      (harness-error "state-equals-image-p: synthdef ~(~S~) has delay lines, which lie outside ~
+                      the initial state image; comparing them is not supported until plan 3b3 ~
+                      Task 12."
+                     symbol))
+    (= 1 (check-status (ah-call "ah_state_equals_image" :pointer pointer :int32)
+                       "ah_state_equals_image"))))
 
 (defvar *sample-rate* 48000
   "The sample rate measurements of ugens run at unless given :SAMPLE-RATE,

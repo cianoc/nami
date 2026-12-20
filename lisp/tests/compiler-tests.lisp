@@ -2185,6 +2185,29 @@ the number of `odin build` runs."
         (is string= b (nami:synthdef-hash 'prop4-b 64))
         (is equal '((* 0.5d0 x)) (nami::ugen-body (nami::find-ugen 'inner)))))))
 
+(define-test propagate-rejected-no-single-float-warning
+  ;; 3b2 Task 4 fix round (as B3 for DEFPARAM-TYPE): a ugen redefinition
+  ;; that propagation rejects gives no single-float warning; the same
+  ;; literal in an accepted redefinition warns once.
+  (with-propagation-scratch (:ugens (inner) :synthdefs (prop5-a))
+    (with-scratch-synthdef-cache (cache)
+      (let ((nami:*profile-overrides* '(:propagate :auto)))
+        (eval '(nami:defugen inner ((x)) (* 0.5d0 x)))
+        (nami::define-synthdef 'prop5-a '() '((out 0 (inner (%input 0)))) :internal t)
+        (flet ((warnings (form)
+                 (let ((ws '()))
+                   (handler-bind ((nami:single-float-literal
+                                    (lambda (w) (push w ws) (muffle-warning w))))
+                     (handler-case (eval form)
+                       (nami:ugen-propagation-error () :rejected)))
+                   ws)))
+          ;; A required second input breaks PROP5-A's call.
+          (is equal '() (warnings '(nami:defugen inner ((x) (y)) (* 0.25f0 x y)))
+              "a rejected redefinition warned")
+          (is = 1 (length (getf (nami:ugen-metadata 'inner) :inputs)))
+          (is = 1 (length (warnings '(nami:defugen inner ((x)) (* 0.25f0 x)))))
+          (is equal '((* 0.25f0 x)) (nami::ugen-body (nami::find-ugen 'inner))))))))
+
 (define-test propagate-drops-test-wrappers
   ;; The generated test wrappers of a ugen (UGEN-TEST/<U>, and one per SIMD
   ;; width), made as measurement makes them, are not dependents: a
@@ -2559,5 +2582,14 @@ node lines from there up to the cluster's closing `  }` line, in order."
     (fail (setf (documentation 'no-such-ugen-here 'nami::ugen) "x"))
     (fail (setf (documentation 'doc-x 'nami::ugen) 42))
     ;; The ugen's documentation is its own: a function of the same name
-    ;; keeps its docstring.
-    (is eq nil (documentation 'doc-x 'function))))
+    ;; keeps its docstring, and setting either leaves the other.
+    (unwind-protect
+         (progn
+           (eval '(defun doc-x (x) "A function doubling X." (* 2 x)))
+           (is equal "A function doubling X." (documentation 'doc-x 'function))
+           (is equal "Doubles." (setf (documentation 'doc-x 'nami::ugen) "Doubles."))
+           (is equal "A function doubling X." (documentation 'doc-x 'function))
+           (setf (documentation 'doc-x 'function) "Still a function.")
+           (is equal "Doubles." (documentation 'doc-x 'nami::ugen))
+           (is equal "Still a function." (documentation 'doc-x 'function)))
+      (fmakunbound 'doc-x))))

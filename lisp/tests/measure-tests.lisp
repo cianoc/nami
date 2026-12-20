@@ -1434,6 +1434,49 @@ output."
       (am:start-synthdef-instance inst :args '(:cutoff 2000d0))
       (false (am:state-equals-image-p inst) "a changed cutoff left the image as it was"))))
 
+(define-test state-equals-image-refuses-delay-lines
+  ;; 3b2 Task 4 (S9): a synthdef with delay lines (a delay, or local
+  ;; feedback through a line) keeps them after the state, outside the image,
+  ;; so STATE-EQUALS-IMAGE-P refuses it with a HARNESS-ERROR naming the
+  ;; synthdef and plan 3b3, rather than answering wrongly. One without
+  ;; lines still compares.
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (progn
+           (nami::define-synthdef 'sei-delay '((tm :range (0 1/1000)))
+                                  '((out 0 (nami::delay-n (%input 0) tm))) :internal t)
+           (nami::define-synthdef 'sei-lfb '()
+                                  '((out 0 (local-feedback (y :delay 5) (+ (%input 0) (* 0.5d0 y)))))
+                                  :internal t)
+           (nami::define-synthdef 'sei-plain '((g 1d0)) '((out 0 (z1 (* g (%input 0))))) :internal t)
+           (dolist (name '(sei-delay sei-lfb))
+             (let ((lib (am:open-synthdef-library (nami:build-synthdef name :block-size 64)
+                                                  :block-size 64)))
+               (unwind-protect
+                    (am:with-synthdef-instance (inst lib)
+                      (am:start-synthdef-instance inst)
+                      (let ((c (handler-case (progn (am:state-equals-image-p inst) nil)
+                                 (am:harness-error (e) e))))
+                        (true c "~S: no harness-error" name)
+                        (when c
+                          (let ((m (princ-to-string c)))
+                            (true (and (search (string-downcase (symbol-name name)) m)
+                                       (search "delay lines" m) (search "3b3" m))
+                                  "~A" m)))))
+                 (am:close-synthdef-library lib))))
+           (let ((lib (am:open-synthdef-library (nami:build-synthdef 'sei-plain :block-size 64)
+                                                :block-size 64)))
+             (unwind-protect
+                  (am:with-synthdef-instance (inst lib)
+                    (am:start-synthdef-instance inst)
+                    (true (am:state-equals-image-p inst) "start changed the state")
+                    (am:render-synthdef-instance inst :frames 64 :inputs (list (make-array 64 :element-type 'double-float :initial-element 1d0)))
+                    (false (am:state-equals-image-p inst) "rendering left the state at the image")
+                    (am:reset-synthdef-instance inst)
+                    (true (am:state-equals-image-p inst) "reset did not restore the image"))
+               (am:close-synthdef-library lib))))
+      (dolist (name '(sei-delay sei-lfb sei-plain)) (remhash name nami::*synthdefs*)))))
+
 (define-test start-args-equal-defaults
   (with-test-tone-library (lib 64)
     (let* ((info (aref (am:library-defs lib) 0))

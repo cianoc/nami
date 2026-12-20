@@ -250,7 +250,8 @@ all or nothing (PROPAGATE-PARAM-TYPE-CHANGE). Returns NAME."
            (error "~A" (let ((*print-pretty* nil))
                          (format nil "defparam-type ~S: ~?" name control args)))))
     (unless (valid-variable-p name)
-      (error "defparam-type: the name must be a symbol, not ~S." name))
+      (error "~A" (let ((*print-pretty* nil))
+                    (format nil "defparam-type: the name must be a symbol, not ~S." name))))
     (let ((later (later-param-type name)))
       (when later
         (fail "~(~A~) parameters arrive with plan ~A." (car later) (cdr later))))

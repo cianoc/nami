@@ -649,7 +649,9 @@ or NIL."
   (dolist (form '((nami:defparam-type ptl-bad :range (2 1))
                   (nami:defparam-type ptl-bad :base (:enum :a-very-long-member-name :another-long-member-name :a)
                                               :default :not-a-member-of-this-enumeration)
-                  (nami:defparam-type ptl-bad :units (not a string at all but a long list of symbols))))
+                  (nami:defparam-type ptl-bad :units (not a string at all but a long list of symbols))
+                  ;; An invalid name: the message names the list given.
+                  (nami:defparam-type (ptl-bad is not a symbol but a rather long list of symbols))))
     (let ((c (handler-case (progn (eval form) nil) (error (e) e))))
       (true c "~S gave no error" form)
       (when c

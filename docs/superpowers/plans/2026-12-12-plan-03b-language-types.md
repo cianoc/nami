@@ -300,6 +300,50 @@ Added 2026-12-15 at the user's request, as Part A's last task. It is numbered 9a
 
 # Part B: plan 3b2 (own branch and PR, after 3b merges)
 
+## Carried over from 3b
+
+Items the 3b final review deferred to 3b2 (review table numbers in brackets).
+
+**Float traps**
+- `lisp/measure/harness.lisp` masks Lisp work with the foreign calls (`ah_open`, `ah_start`, `%render-instance`, `%render-instance-grouped`). Move the masking into the harness's foreign entry points (save, mask, run, restore, as fpenv does for FTZ/DAZ) and delete `with-float-traps-masked` from harness.lisp; at least move the pinning, `gethash` and `check-status` out of the masked regions.
+- Standing rule: if the Linux check shows a memory fault, stop and tell the user [50].
+
+**Coverage tests**
+- Local feedback: width ≥ 2 per-sample chunked (z1, blocks 64/16/1, SIMD and scalar); local-feedback sharing a region with `delay-n` (blocks 64/1); `:block` at block size 1 equals the d = 1 comb. All checked bit-exact by script in the review; commit them as tests [78].
+- `(/ (i32 x) (i32 0d0))` gives 0 (a computed zero) [15].
+- Shadowing by `fb` or a parallel `let` [18].
+- The accepted case of a one-channel expanding loop count with another input wide, in loops-tests [90].
+- Zero-divisor tests match the op name by substring; match exactly [17].
+
+**Performance (output is exact)**
+- A region with a runtime loop, a delay, or local-feedback plus state loses SIMD across channels for its other nodes; one compiler item [55, 69, 82].
+- The opaque barrier on every signed→unsigned conversion; revisit with native integer SIMD (Task 13) [14].
+- Integer SIMD is per lane; the spec's 2× lanes for 32-bit types is Task 13 [8].
+
+**Correctness edges and error messages**
+- Redefining a `defparam-type` does not recompile dependent synthdefs; reuse 3a's propagate.lisp, and until then say so in the docstring [21].
+- Whole single-floats ≥ 2^24 are sent through their printed form; convert through `rational` [28].
+- An f64 parameter given 10^400 signals float-overflow, not `param-type-error` [29].
+- Poor errors for all-literal `(ash 1 3)` and `(mod 7 3)`; the unify-operands NIL path [9].
+- A ugen redefined with a different arity after a param type gives a confusing error [24].
+- The single-float warning says "Synthdef NAME" for `defparam-type` [26]; it warns before validating [27]; `param-type-error` doc line breaks [30].
+
+**Refactors and cleanup**
+- The integer helpers' Odin text lives in types.lisp and op names are duplicated (Task 13 rewrites them) [10]; the types.lisp D2 header comment is stale [16].
+- emit.lisp's vref closure is duplicated [79]; `valid-variable-p` has a third copy [80].
+- The ABI version test uses a fixed +20 offset; use `offset_of` when Task 11 changes the ABI [25].
+- `ah_state_equals_image` is wrong for delay synthdefs and unused: fix it in Task 12 or delete it [65].
+- docs-tests leaves the MY-UGENS package and its contract tests behind; Task 16b replaces the guide's tests [91].
+- The guide's "Hear it" sweep `(expt 2 (/ i 8))` is single-float; use `(expt 2d0 …)` [92].
+
+**Deferred to other plans**
+- 3c: the synth memory budget and `:out-of-memory` (state arrays up to 32 KB per variable, delay lines up to 32 MB) [57, 60–62]; event buffers of 526 KB per node for 1024-element arrays [40]; `prepare` and `reset` zero lines up to 32 MB, so lifecycle work must not call `reset` on the audio thread for large-line synths, or must zero incrementally [64]; the out-of-memory reply formats with `aprintf`, so preformat it into a fixed buffer [75].
+- 3e: `rt_tick` skips a slot ≥ len silently; make it a `:debug` assertion [41]; memory locking (mlock) [62]; run `odin check -vet` in CI, after fixing the remaining vet errors in `engine/driver` (`adapter.odin:165` shadows `frames`; four unused `i` in `adapter_test.odin`).
+- 8b: whether native and Faust libraries load across ABI versions.
+- Pattern track: `lisp/patterns/tests/time-tests.lisp:55` builds its NaN by subtraction under masked traps; build it from bits and drop the masking.
+- Main, at or after merge: the root `roadmap.md` 3b status and 3b2 row (native integer SIMD, Task 16b) [M6].
+- The user's own audio check: listen to the guide's "Hear it" [87].
+
 ### Task 10: Time values inside synths
 
 **Files:**

@@ -102,6 +102,38 @@ Examples:
 => 0.0d0
 ```
 
+### dither
+
+`(sound &key (method :tpdf) (bits 16) (seed 20261220))`
+
+Applies dithering to SOUND for target bit depth BITS (default 16).
+METHOD may be :TPDF (default; :NOISE-SHAPED arrives in S1b).
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(0.0d0 0.5d0) :format :f64)))
+  (sound-frames (dither s :method :tpdf :bits 16)))
+=> 2
+```
+
+### dither-tpdf
+
+`(sound &key (bits 16) (seed 20261220))`
+
+Returns a new SOUND version with deterministic TPDF dither applied for
+quantisation to BITS-bit signed PCM (8, 16, 24, or 32). Evaluated lazily
+piece by piece; results are identical regardless of chunk size.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0d0 0.25d0 -0.25d0) :format :f64))
+       (d (dither-tpdf s :bits 16)))
+  (list (sound-frames d) (first (sound-operation d))))
+=> (3 :DITHER)
+```
+
 ### eval-async
 
 `(sound &key (start 0) end)`
@@ -242,6 +274,27 @@ Examples:
 => (2 2 48000)
 ```
 
+### read-sound
+
+`(path &key (format :f32))`
+
+Opens audio file PATH (WAV, BWF, RF64, AIFF, FLAC, Ogg, or MP3) and returns
+a lazy root SOUND. Audio samples are not loaded into memory until pulled;
+requests seek and read only the needed chunks through libsndfile.
+
+Examples:
+
+```lisp
+(let* ((tmp (merge-pathnames "nami-sound-doc-read.wav" (uiop:temporary-directory)))
+       (s (make-sound-from-arrays #(0.0 0.5 -0.5 0.0) :sample-rate 48000 :format :f64)))
+  (unwind-protect
+       (progn
+         (write-sound s tmp :bit-depth :f64)
+         (sound-frames (read-sound tmp :format :f64)))
+    (when (probe-file tmp) (delete-file tmp))))
+=> 4
+```
+
 ### register-sound
 
 `(name source &key (format :f32) loader)`
@@ -360,6 +413,27 @@ Examples:
 ```lisp
 (sound-duration (make-sound-from-arrays (make-array 24000 :initial-element 0) :sample-rate 48000))
 => 1/2
+```
+
+### sound-file-info
+
+`(path)`
+
+Inspects the header of audio file PATH via libsndfile without decoding its
+audio samples. Returns a property list with :FRAMES, :SAMPLE-RATE, :CHANNELS,
+:CONTAINER, :SUBTYPE, :SEEKABLE-P, and :METADATA.
+
+Examples:
+
+```lisp
+(let* ((tmp (merge-pathnames "nami-sound-doc-info.wav" (uiop:temporary-directory)))
+       (s (make-sound-from-arrays #(0.0 0.5 -0.5 0.0) :sample-rate 48000)))
+  (unwind-protect
+       (progn
+         (write-sound s tmp :bit-depth :f32)
+         (getf (sound-file-info tmp) :frames))
+    (when (probe-file tmp) (delete-file tmp))))
+=> 4
 ```
 
 ### sound-format
@@ -628,6 +702,29 @@ Examples:
   (restart-case (error 'sound-error :message "missing")
     (use-library-path (p) p)))
 => "/opt/lib/libsndfile.dylib"
+```
+
+### write-sound
+
+`(sound path &key format bit-depth (dither :tpdf) (seed 20261220) metadata (report-clipping t))`
+
+Writes SOUND to PATH (WAV, BWF, RF64, AIFF, or FLAC) via libsndfile and
+returns PATH. FORMAT defaults from PATH's extension; BIT-DEPTH defaults to
+:F32 for WAV/RF64 and :PCM24 for FLAC/BWF/AIFF. Any PCM bit-depth reduction
+applies TPDF dither by default (DITHER :TPDF; pass :NONE to disable). Signals
+CLIPPING-WARNING if any sample exceeds [-1.0, 1.0] when REPORT-CLIPPING is true.
+
+Examples:
+
+```lisp
+(let* ((tmp (merge-pathnames "nami-sound-doc-write.wav" (uiop:temporary-directory)))
+       (s (make-sound-from-arrays #(0.0 0.25 -0.25) :sample-rate 48000)))
+  (unwind-protect
+       (progn
+         (write-sound s tmp :bit-depth :pcm16)
+         (and (probe-file tmp) t))
+    (when (probe-file tmp) (delete-file tmp))))
+=> T
 ```
 
 ### write-wav-file

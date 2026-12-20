@@ -73,4 +73,10 @@
    #:cancel-future
    #:await-sound
    #:sound-samples
-   #:eval-async))
+   #:eval-async
+   ;; Dither & file I/O (dither.lisp, io.lisp)
+   #:dither
+   #:dither-tpdf
+   #:sound-file-info
+   #:read-sound
+   #:write-sound))

@@ -16,7 +16,9 @@
                (:file "registry")
                (:file "cache")
                (:file "futures")
-               (:file "eval"))
+               (:file "eval")
+               (:file "dither")
+               (:file "io"))
   :in-order-to ((test-op (test-op "nami-sound/tests"))))
 
 (defsystem "nami-sound/tests"
@@ -30,6 +32,7 @@
                (:file "core-tests")
                (:file "version-tests")
                (:file "eval-tests")
+               (:file "io-tests")
                (:file "doc-tests"))
   :perform (test-op (o c)
              (let ((report (uiop:symbol-call :parachute :test :nami-sound/tests)))

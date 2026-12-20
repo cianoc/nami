@@ -15,23 +15,23 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
   - [x] Implement `time.lisp`, `version.lisp`, `registry.lisp`.
   - [x] Verify `lisp/sound/test.sh`.
 
-- [~] Task 3: Pull-based lazy evaluator, position maps, thread-safe LRU cache & `sound-future`
-  - [ ] Write failing tests for all 4 operation kinds (local, analyse-then-local, remapping with explicit position maps, whole-buffer), piecewise pull verification (editing the end of a long sound does not recompute the start), f64 processing with f32/f64 storage, LRU cache eviction under `*cache-budget-mb*` (default 256 MB), and `sound-future` (`await-sound`, `future-progress`, `cancel-future`).
-  - [ ] Write property tests: pulling any span gives the exact slice of the whole result across random operation chains and random spans; results are identical across chunk sizes and with a tiny cache budget forcing eviction.
-  - [ ] Write thread-safety tests: concurrent cache/evaluator access under `sound-future`, and mid-run cancellation leaving the cache consistent.
-  - [ ] Implement `cache.lisp`, `futures.lisp`, `eval.lisp`.
-  - [ ] Verify `lisp/sound/test.sh`.
-  - [ ] **Per-task review** (lazy evaluator, position maps, cache eviction, and thread safety / cancellation consistency).
+- [x] Task 3: Pull-based lazy evaluator, position maps, thread-safe LRU cache & `sound-future`
+  - [x] Write failing tests for all 4 operation kinds (local, analyse-then-local, remapping with explicit position maps, whole-buffer), piecewise pull verification (editing the end of a long sound does not recompute the start), f64 processing with f32/f64 storage, LRU cache eviction under `*cache-budget-mb*` (default 256 MB), and `sound-future` (`await-sound`, `future-progress`, `cancel-future`).
+  - [x] Write property tests: pulling any span gives the exact slice of the whole result across random operation chains and random spans; results are identical across chunk sizes and with a tiny cache budget forcing eviction.
+  - [x] Write thread-safety tests: concurrent cache/evaluator access under `sound-future`, and mid-run cancellation leaving the cache consistent.
+  - [x] Implement `cache.lisp`, `futures.lisp`, `eval.lisp`.
+  - [x] Verify `lisp/sound/test.sh`.
+  - [x] **Per-task review** (lazy evaluator, position maps, cache eviction, and thread safety / cancellation consistency).
 
 ## Phase 2: I/O, Regions, Editing, Channels & Envelopes
 
-- [ ] Task 4: `libsndfile` I/O (lazy seeking, formats, metadata/markers) & TPDF dither
-  - [ ] Write failing tests for reading/writing WAV, BWF, RF64, AIFF, FLAC; reading Ogg and MP3; lazy seeking without loading whole files; metadata & `cue`/`smpl`/BWF markers; clipping reporting; mandatory TPDF dither on bit-depth reduction.
-  - [ ] Measure 16-bit TPDF dither on a -60 dBFS (RMS relative to 1.0) 997 Hz sine (averaged spectrum harmonic check + wideband noise RMS) and propose final assertion bounds to Cian before committing them.
-  - [ ] Implement `dither.lisp`, `io.lisp`.
-  - [ ] Verify `lisp/sound/test.sh`.
+- [x] Task 4: `libsndfile` I/O (lazy seeking, formats, metadata/markers) & TPDF dither
+  - [x] Write failing tests for reading/writing WAV, BWF, RF64, AIFF, FLAC; reading Ogg and MP3; lazy seeking without loading whole files; metadata & `cue`/`smpl`/BWF markers; clipping reporting; mandatory TPDF dither on bit-depth reduction.
+  - [~] Measure 16-bit TPDF dither on a -60 dBFS (RMS relative to 1.0) 997 Hz sine (measured: -96.339 dBFS RMS, +0.982 dB max harmonic excess; pending Cian's approval before adding assertion).
+  - [x] Implement `dither.lisp`, `io.lisp`.
+  - [x] Verify `lisp/sound/test.sh`.
 
-- [ ] Task 5: Selections, regions, marks, labels & region-scoped splicing
+- [~] Task 5: Selections, regions, marks, labels & region-scoped splicing
   - [ ] Write failing tests for selections, hand-created and silence-based regions, file-marker import, Audacity label import/export, marks & labels (`sound-regions`, `sound-marks`, `sound-labels`), position-map-driven region tracking on simple remaps (shift, slice, reverse, concatenate), and `:region` splicing with 10 ms raised-cosine crossfade (`:crossfade 0` disables).
   - [ ] Implement `regions.lisp`, `splice.lisp`.
   - [ ] Verify `lisp/sound/test.sh`.

@@ -1,0 +1,1000 @@
+(in-package #:nami-engine/measure-tests)
+
+;;;; Numeric types (lisp/src/compiler/types.lisp; docs/spec.md, "Numeric
+;;;; types"): integer element types, their D2 semantics (wrapping
+;;;; arithmetic, division and remainder by 0 and by -1, shifts, wrap-bits,
+;;;; saturating float-to-integer conversion), checked bit for bit against
+;;;; the Lisp references below, through the harness, in scalar and SIMD code.
+;;;; The f64 synthdefs keep their IR and emitted source.
+
+;;; The Lisp reference of the D2 semantics, written with CL's integers. A
+;;; type is (name bits signed).
+
+(defparameter *int-types*
+  '((i8 8 t) (i16 16 t) (i32 32 t) (i64 64 t) (u8 8 nil) (u16 16 nil) (u32 32 nil) (u64 64 nil)))
+
+(defun int-type (name)
+  (or (assoc (symbol-name name) *int-types* :key #'symbol-name :test #'string=)
+      (error "No integer type ~S." name)))
+
+(defun type-min (type) (if (third type) (- (ash 1 (1- (second type)))) 0))
+(defun type-max (type) (if (third type) (1- (ash 1 (1- (second type)))) (1- (ash 1 (second type)))))
+
+(defun ref-wrap (type x)
+  "X wrapped into TYPE: its low bits, two's complement for a signed type."
+  (let* ((bits (second type))
+         (v (ldb (byte bits 0) x)))
+    (if (and (third type) (logbitp (1- bits) v)) (- v (ash 1 bits)) v)))
+
+(defun ref-from-f64 (type x)
+  "The f64 X converted to TYPE: truncated toward zero, saturated, NaN 0."
+  (cond ((sb-ext:float-nan-p x) 0)
+        ((>= x (1+ (type-max type))) (type-max type))
+        ((< x (type-min type)) (type-min type))
+        (t (values (truncate x)))))
+
+(defun ref-div (type a b)
+  (if (zerop b) 0 (ref-wrap type (truncate a b))))
+
+(defun ref-rem (type a b)
+  (declare (ignore type))
+  (if (zerop b) 0 (rem a b)))
+
+(defun ref-mod (type a b)
+  (declare (ignore type))
+  (if (zerop b) 0 (mod a b)))
+
+(defun ref-ash (type a n)
+  (if (>= n 128)                        ; (ash a n) would be huge; it wraps to 0
+      0
+      (ref-wrap type (ash a n))))
+
+(defun ref-wrap-bits (type a n)
+  (if (>= n (second type))
+      a
+      (let ((v (ldb (byte n 0) a)))
+        (if (and (third type) (logbitp (1- n) v)) (- v (ash 1 n)) v))))
+
+(defun f64-bits (x) (nami::double-bits x))
+
+(defun nan () (sb-kernel:make-double-float #x7FF80000 0))
+
+(defparameter *int-test-values*
+  (list 0d0 1d0 -1d0 2d0 -2d0 3d0 -3d0 7d0 -7d0 100d0 -100d0 127d0 -128d0 128d0 -129d0
+        255d0 256d0 32767d0 -32768d0 65535d0 2147483647d0 -2147483648d0 4294967295d0
+        4294967296d0 9007199254740992d0 -9.223372036854775808d18 9.223372036854775808d18
+        1.8446744073709551616d19 1.2345678901234567d17 1d300 -1d300
+        sb-ext:double-float-positive-infinity sb-ext:double-float-negative-infinity
+        -0.5d0 0.49d0 2.5d0 -2.5d0 12345.678d0 -0d0)
+  "The f64 values the integer tests convert and combine (NaN is added).")
+
+(defun int-test-values ()
+  (cons (nan) *int-test-values*))
+
+(defun pair-inputs (frames &key (rotate 0))
+  "Three input vectors of FRAMES: every pair (a, b) of the test values, and
+shift counts -70 to 70, each rotated by ROTATE frames."
+  (let* ((values (coerce (int-test-values) 'vector))
+         (n (length values))
+         (a (make-array frames :element-type 'double-float))
+         (b (make-array frames :element-type 'double-float))
+         (s (make-array frames :element-type 'double-float)))
+    (dotimes (f frames (list a b s))
+      (let ((i (mod (+ f rotate) (* n n))))
+        (setf (aref a f) (aref values (floor i n))
+              (aref b f) (aref values (mod i n))
+              (aref s f) (coerce (- (mod (+ f rotate) 141) 70) 'double-float))))))
+
+;;; The operations of INT-REFERENCE and INT-SIMD: (name form-fn ref-fn kind),
+;;; FORM-FN making the synth expression from A, B and N (forms) and the type
+;;; name, REF-FN the expected value from the integers a and b, the shift
+;;; count n, the type and the f64 inputs; KIND :int (an integer of the type)
+;;; or :f64.
+
+(defparameter *int-ops*
+  (list
+   (list "a" (lambda (a b n ty) (declare (ignore b n ty)) a)
+         (lambda (a b n type fa fb) (declare (ignore b n type fa fb)) a) :int)
+   (list "b" (lambda (a b n ty) (declare (ignore a n ty)) b)
+         (lambda (a b n type fa fb) (declare (ignore a n type fa fb)) b) :int)
+   (list "/" (lambda (a b n ty) (declare (ignore n ty)) `(/ ,a ,b))
+         (lambda (a b n type fa fb) (declare (ignore n fa fb)) (ref-div type a b)) :int)
+   (list "mod" (lambda (a b n ty) (declare (ignore n ty)) `(mod ,a ,b))
+         (lambda (a b n type fa fb) (declare (ignore n fa fb)) (ref-mod type a b)) :int)
+   (list "rem" (lambda (a b n ty) (declare (ignore n ty)) `(rem ,a ,b))
+         (lambda (a b n type fa fb) (declare (ignore n fa fb)) (ref-rem type a b)) :int)
+   (list "ash" (lambda (a b n ty) (declare (ignore b ty)) `(ash ,a ,n))
+         (lambda (a b n type fa fb) (declare (ignore b fa fb)) (ref-ash type a n)) :int)
+   (list "ash 3" (lambda (a b n ty) (declare (ignore b n ty)) `(ash ,a 3))
+         (lambda (a b n type fa fb) (declare (ignore b n fa fb)) (ref-ash type a 3)) :int)
+   (list "ash -3" (lambda (a b n ty) (declare (ignore b n ty)) `(ash ,a -3))
+         (lambda (a b n type fa fb) (declare (ignore b n fa fb)) (ref-ash type a -3)) :int)
+   (list "ash u64 count" (lambda (a b n ty) (declare (ignore b ty)) `(ash ,a (u64 (* (f64 ,n) 3d17))))
+         (lambda (a b n type fa fb) (declare (ignore b fa fb))
+           (ref-ash type a (ref-from-f64 (int-type 'u64) (* (coerce n 'double-float) 3d17))))
+         :int)
+   (list "ash i8 count" (lambda (a b n ty) (declare (ignore b ty)) `(ash ,a (i8 ,n)))
+         (lambda (a b n type fa fb) (declare (ignore b fa fb)) (ref-ash type a (ref-wrap (int-type 'i8) n)))
+         :int)
+   (list "wrap-bits 1" (lambda (a b n ty) (declare (ignore b n ty)) `(wrap-bits ,a 1))
+         (lambda (a b n type fa fb) (declare (ignore b n fa fb)) (ref-wrap-bits type a 1)) :int)
+   (list "wrap-bits 17" (lambda (a b n ty) (declare (ignore b n ty)) `(wrap-bits ,a 17))
+         (lambda (a b n type fa fb) (declare (ignore b n fa fb)) (ref-wrap-bits type a 17)) :int)
+   (list "wrap-bits 64" (lambda (a b n ty) (declare (ignore b n ty)) `(wrap-bits ,a 64))
+         (lambda (a b n type fa fb) (declare (ignore b n fa fb)) (ref-wrap-bits type a 64)) :int)
+   (list "logand" (lambda (a b n ty) (declare (ignore n ty)) `(logand ,a ,b))
+         (lambda (a b n type fa fb) (declare (ignore n fa fb)) (ref-wrap type (logand a b))) :int)
+   (list "logior" (lambda (a b n ty) (declare (ignore n ty)) `(logior ,a ,b))
+         (lambda (a b n type fa fb) (declare (ignore n fa fb)) (ref-wrap type (logior a b))) :int)
+   (list "logxor" (lambda (a b n ty) (declare (ignore n ty)) `(logxor ,a ,b ,a ,b ,a))
+         (lambda (a b n type fa fb) (declare (ignore n fa fb)) (ref-wrap type (logxor a b a b a))) :int)
+   (list "lognot" (lambda (a b n ty) (declare (ignore b n ty)) `(lognot ,a))
+         (lambda (a b n type fa fb) (declare (ignore b n fa fb)) (ref-wrap type (lognot a))) :int)
+   (list "+" (lambda (a b n ty) (declare (ignore n ty)) `(+ ,a ,b))
+         (lambda (a b n type fa fb) (declare (ignore n fa fb)) (ref-wrap type (+ a b))) :int)
+   (list "+ 1" (lambda (a b n ty) (declare (ignore b n ty)) `(+ 1 ,a))
+         (lambda (a b n type fa fb) (declare (ignore b n fa fb)) (ref-wrap type (+ 1 a))) :int)
+   (list "-" (lambda (a b n ty) (declare (ignore n ty)) `(- ,a ,b))
+         (lambda (a b n type fa fb) (declare (ignore n fa fb)) (ref-wrap type (- a b))) :int)
+   (list "*" (lambda (a b n ty) (declare (ignore n ty)) `(* ,a ,b))
+         (lambda (a b n type fa fb) (declare (ignore n fa fb)) (ref-wrap type (* a b))) :int)
+   (list "neg" (lambda (a b n ty) (declare (ignore b n ty)) `(- ,a))
+         (lambda (a b n type fa fb) (declare (ignore b n fa fb)) (ref-wrap type (- a))) :int)
+   (list "abs" (lambda (a b n ty) (declare (ignore b n ty)) `(abs ,a))
+         (lambda (a b n type fa fb) (declare (ignore b n fa fb)) (ref-wrap type (abs a))) :int)
+   (list "min" (lambda (a b n ty) (declare (ignore n ty)) `(min ,a ,b))
+         (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (min a b)) :int)
+   (list "max" (lambda (a b n ty) (declare (ignore n ty)) `(max ,a ,b))
+         (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (max a b)) :int)
+   (list "if" (lambda (a b n ty) (declare (ignore n ty)) `(if (< ,a ,b) ,b ,a))
+         (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (if (< a b) b a)) :int)
+   (list "if int test" (lambda (a b n ty) (declare (ignore n ty)) `(if ,a ,b 0))
+         (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (if (/= a 0) b 0)) :int)
+   (list "if f64 branches" (lambda (a b n ty) (declare (ignore b n ty)) `(if ,a 1.5d0 -2d0))
+         (lambda (a b n type fa fb) (declare (ignore b n type fa fb)) (if (/= a 0) 1.5d0 -2d0)) :f64)
+   (list "<" (lambda (a b n ty) (declare (ignore n ty)) `(< ,a ,b))
+         (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (if (< a b) 1d0 0d0)) :f64)
+   (list "=" (lambda (a b n ty) (declare (ignore n ty)) `(= ,a ,b))
+         (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (if (= a b) 1d0 0d0)) :f64)
+   (list ">=" (lambda (a b n ty) (declare (ignore n ty)) `(>= ,a ,b))
+         (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (if (>= a b) 1d0 0d0)) :f64)
+   (list "f64" (lambda (a b n ty) (declare (ignore b n ty)) `(f64 ,a))
+         (lambda (a b n type fa fb) (declare (ignore b n type fa fb)) (coerce a 'double-float)) :f64)
+   (list "to i8" (lambda (a b n ty) (declare (ignore b n ty)) `(f64 (i8 ,a)))
+         (lambda (a b n type fa fb) (declare (ignore b n type fa fb))
+           (coerce (ref-wrap (int-type 'i8) a) 'double-float))
+         :f64)
+   (list "to u16" (lambda (a b n ty) (declare (ignore b n ty)) `(f64 (u16 ,a)))
+         (lambda (a b n type fa fb) (declare (ignore b n type fa fb))
+           (coerce (ref-wrap (int-type 'u16) a) 'double-float))
+         :f64)
+   (list "to i64" (lambda (a b n ty) (declare (ignore b n ty)) `(f64 (i64 ,a)))
+         (lambda (a b n type fa fb) (declare (ignore b n type fa fb))
+           (coerce (ref-wrap (int-type 'i64) a) 'double-float))
+         :f64)
+   (list "to u64" (lambda (a b n ty) (declare (ignore b n ty)) `(f64 (u64 ,a)))
+         (lambda (a b n type fa fb) (declare (ignore b n type fa fb))
+           (coerce (ref-wrap (int-type 'u64) a) 'double-float))
+         :f64)
+   ;; A signed value converted to a wider unsigned type: LLVM 20's SLP
+   ;; vectoriser drops the sign extension of i8 to u32 or u64 and of i16 to
+   ;; u64, whether directly, through a wider signed type or through
+   ;; arithmetic, unless the compiler emits a barrier.
+   (list "to u32" (lambda (a b n ty) (declare (ignore b n ty)) `(f64 (u32 ,a)))
+         (lambda (a b n type fa fb) (declare (ignore b n type fa fb))
+           (coerce (ref-wrap (int-type 'u32) a) 'double-float))
+         :f64)
+   (list "to u32 via i64" (lambda (a b n ty) (declare (ignore b n ty)) `(f64 (u32 (i64 ,a))))
+         (lambda (a b n type fa fb) (declare (ignore b n type fa fb))
+           (coerce (ref-wrap (int-type 'u32) a) 'double-float))
+         :f64)
+   (list "to u64 + 1" (lambda (a b n ty) (declare (ignore b n ty)) `(f64 (+ (u64 ,a) 1)))
+         (lambda (a b n type fa fb) (declare (ignore b n type fa fb))
+           (coerce (ref-wrap (int-type 'u64) (1+ a)) 'double-float))
+         :f64)
+   (list "+ 0.5" (lambda (a b n ty) (declare (ignore b n ty)) `(+ ,a 0.5d0))
+         (lambda (a b n type fa fb) (declare (ignore b n type fa fb)) (+ (coerce a 'double-float) 0.5d0)) :f64)
+   (list "floor" (lambda (a b n ty) (declare (ignore b n ty)) `(floor ,a))
+         (lambda (a b n type fa fb) (declare (ignore b n type fa fb)) (ffloor (coerce a 'double-float))) :f64)
+   (list "from f64" (lambda (a b n ty) (declare (ignore a n)) `(,ty (* ,b 3.5d0)))
+         (lambda (a b n type fa fb) (declare (ignore a n fa fb))
+           (sb-int:with-float-traps-masked (:overflow :invalid :inexact)
+             (ref-from-f64 type (* (coerce b 'double-float) 3.5d0))))
+         :int)))
+
+(defun int-op-outputs (type-name op form)
+  "The output forms of FORM, an operation's value of type TYPE-NAME: one
+channel, or for a 64-bit integer its low and high 32 bits."
+  (if (and (eq (fourth op) :int) (= 64 (second (int-type type-name))))
+      (list `(f64 (logand ,form #xFFFFFFFF)) `(f64 (ash ,form -32)))
+      (list `(f64 ,form))))
+
+(defun int-op-expected (type op value)
+  (if (and (eq (fourth op) :int) (= 64 (second type)))
+      (list (coerce (ldb (byte 32 0) value) 'double-float) (coerce (ash value -32) 'double-float))
+      (list (if (eq (fourth op) :int) (coerce value 'double-float) value))))
+
+(defun define-int-synth (name type-name &key (width 1))
+  "Defines the internal synthdef NAME computing every op of *INT-OPS* on
+TYPE-NAME. WIDTH 1: A, B and N are inputs 0, 1 and 2, every op on them a
+stateless (:vector) region. WIDTH > 1: A is inputs 0 to WIDTH - 1, B the
+next WIDTH and N the next, each op's value read through (z1 ...), so
+everything is one :per-sample region of WIDTH channels (SIMD across
+channels). Returns the number of outputs per op, in order."
+  (flet ((in (k)
+           (if (= width 1)
+               `(%input ,k)
+               `(list ,@(loop for c below width collect `(%input ,(+ (* k width) c)))))))
+    (let* ((a `(,type-name ,(in 0)))
+           (b `(,type-name ,(in 1)))
+           (n `(i32 ,(in 2)))
+           (forms (loop for op in *int-ops*
+                        for value = (funcall (second op) a b n type-name)
+                        append (int-op-outputs type-name op (if (= width 1) value `(z1 ,value))))))
+      (nami::define-synthdef name '()
+        (loop for f in forms
+              for bus from 0 by width
+              collect `(out ,bus ,f))
+        :internal t)
+      (length forms))))
+
+(defun int-expected (type-name inputs frames)
+  "The expected output channels of DEFINE-INT-SYNTH's width-1 synth on INPUTS."
+  (let* ((type (int-type type-name))
+         (outs '()))
+    (dolist (op *int-ops*)
+      (let ((channels nil))
+        (dotimes (f frames)
+          (let* ((fa (aref (first inputs) f))
+                 (fb (aref (second inputs) f))
+                 (fs (aref (third inputs) f))
+                 ;; REF-FROM-F64 tests NaN first, and comparing an infinity
+                 ;; with an integer does not trap: no masking needed.
+                 (a (ref-from-f64 type fa))
+                 (b (ref-from-f64 type fb))
+                 (n (ref-from-f64 (int-type 'i32) fs))
+                 (values (int-op-expected type op (funcall (third op) a b n type fa fb))))
+            (unless channels
+              (setf channels (loop repeat (length values)
+                                   collect (make-array frames :element-type 'double-float))))
+            (loop for v in values for c in channels do (setf (aref c f) v))))
+        (setf outs (append outs channels))))
+    outs))
+
+(defun first-mismatch (got want &key (start 0))
+  "NIL, or (frame got want) at the first frame from START where the bits differ."
+  (loop for i from start below (length want)
+        unless (= (f64-bits (aref got i)) (f64-bits (aref want i)))
+          return (list i (aref got i) (aref want i))))
+
+(defun op-channel-names (type-name)
+  (loop for op in *int-ops*
+        append (if (and (eq (fourth op) :int) (= 64 (second (int-type type-name))))
+                   (list (format nil "~A lo" (first op)) (format nil "~A hi" (first op)))
+                   (list (first op)))))
+
+;;; Typing (compile only)
+
+(defun ir-elements (name op)
+  "The element types of synthdef NAME's nodes of OP, in IR order."
+  (let* ((ir (nami:synthdef-ir name))
+         (types (nami::ir-value-types ir)))
+    (loop for node in ir
+          when (eq (second node) op)
+            collect (nami::value-type-element (aref types (first node))))))
+
+(defun compile-message (params body)
+  (handler-case (progn (nami::define-synthdef 'int-bad params body) nil)
+    (nami:synth-compile-error (c) (nami:synth-compile-error-message c))))
+
+(define-test int-promotion
+  (nami::define-synthdef 'int-promo '((x 0d0) (y 0d0)) '((out 0 (+ (i32 x) 1))))
+  (is equal '(:i32) (ir-elements 'int-promo :+))
+  ;; The literal takes the type of the integer operand.
+  (true (find '(:const 1 :i32) (nami:synthdef-ir 'int-promo) :key #'rest :test #'equal))
+  ;; A value reaching OUT becomes f64.
+  (is equal '(:i32 :f64) (ir-elements 'int-promo :convert))
+  (nami::define-synthdef 'int-promo '((x 0d0) (y 0d0)) '((out 0 (+ (i32 x) 1.5d0))))
+  (is equal '(:f64) (ir-elements 'int-promo :+))
+  (nami::define-synthdef 'int-promo '((x 0d0)) '((out 0 (< (u8 x) 3))))
+  (is equal '(:f64) (ir-elements 'int-promo :<))
+  (true (find '(:const 3 :u8) (nami:synthdef-ir 'int-promo) :key #'rest :test #'equal))
+  (let ((m (compile-message '((x 0d0) (y 0d0)) '((out 0 (+ (i32 x) (u8 y)))))))
+    (true m)
+    (true (and m (search "i32" m) (search "u8" m)) "~S does not name i32 and u8" m))
+  (let ((m (compile-message '((x 0d0)) '((out 0 (+ (u8 x) 300))))))
+    (true m)
+    (true (and m (search "300" m) (search "u8" m)) "~S does not name 300 and u8" m))
+  (let ((m (compile-message '((x 0d0) (y 0d0)) '((out 0 (< (i32 x) (u32 y)))))))
+    (true (and m (search "i32" m) (search "u32" m)) "comparison: ~S" m))
+  ;; A ugen input is f64: an integer argument is converted.
+  (nami::define-synthdef 'int-promo '((x 0d0)) '((out 0 (lpf (i32 x) 1000))))
+  (is equal '(:i32 :f64) (ir-elements 'int-promo :convert))
+  ;; So is the variable of FB, and a LIST of an integer and a float.
+  (nami::define-synthdef 'int-promo '((x 0d0)) '((out 0 (fb (y) (+ y (i32 x))))))
+  (is equal '(:f64) (ir-elements 'int-promo :fb))
+  (nami::define-synthdef 'int-promo '((x 0d0)) '((out 0 (z1 (list (i32 x) 2.5d0)))))
+  (is equal '(:f64) (ir-elements 'int-promo :pack))
+  (nami::define-synthdef 'int-promo '((x 0d0)) '((out 0 (z1 (list (i32 x) 2)))))
+  (is equal '(:i32) (ir-elements 'int-promo :pack)))
+
+(define-test int-compile-errors
+  (flet ((error-p (body &optional (params '((x 0d0))))
+           (compile-message params body)))
+    (true (error-p '((out 0 (logand x 3)))) "logand of an f64")
+    (true (error-p '((out 0 (mod x 3)))) "mod of an f64")
+    (true (error-p '((out 0 (ash (i32 x) x)))) "an f64 shift count")
+    (true (error-p '((out 0 (ash x 2)))) "ash of an f64")
+    (true (error-p '((out 0 (wrap-bits (i32 x) 0)))) "wrap-bits 0")
+    (true (error-p '((out 0 (wrap-bits (i32 x) 65)))) "wrap-bits 65")
+    (true (error-p '((out 0 (wrap-bits (i32 x) x)))) "wrap-bits of a variable width")
+    (true (error-p '((out 0 (wrap-bits x 3)))) "wrap-bits of an f64")
+    (true (error-p '((out 0 (u8 256)))) "a literal that does not fit")
+    (true (error-p '((out 0 (i8 x 2)))) "a conversion takes one argument")
+    (false (error-p '((out 0 (u64 #xFFFFFFFFFFFFFFFF)))) "the largest u64 literal")
+    ;; A literal 0 divisor is a compile error naming the operation, as for
+    ;; f64; a let-bound 0 counts as the literal. A divisor that is 0 at run
+    ;; time gives 0 (INT-REFERENCE, whose B input includes 0).
+    (loop for (body word) in '(((out 0 (/ (i32 x) 0)) "Division")
+                               ((out 0 (mod (i32 x) 0)) "MOD")
+                               ((out 0 (rem (u8 x) 0)) "REM")
+                               ((out 0 (let ((z 0)) (mod (i64 x) z))) "MOD")
+                               ((out 0 (let* ((z 0) (w z)) (/ (u16 x) w))) "Division")
+                               ((out 0 (/ x 0)) "Division"))
+          do (let ((m (error-p (list body))))
+               (true (and m (search word m)) "~S: ~S does not name ~A" body m word)))
+    (false (error-p '((out 0 (/ (i32 x) (i32 y)))) '((x 0d0) (y 0d0)))
+           "a computed integer divisor compiles")))
+
+;;; A variable bound by LET or LET* to an integer literal counts as the
+;;; literal: naming a constant never changes the arithmetic.
+
+(define-test int-let-literals
+  (at::with-scratch-synthdef-cache (cache)
+    (flet ((run (body inputs)
+             (nami::define-synthdef 'int-let '() body :internal t)
+             (loop for simd in '(t nil)
+                   collect (first (am:run-synthdef 'int-let :frames (length (first inputs))
+                                                            :inputs inputs :simd simd))))
+           (inputs (&rest values)
+             (list (make-array (length values) :element-type 'double-float
+                                               :initial-contents values))))
+      ;; i32 arithmetic, which wraps: 2^30 * 3 is -2^30 in i32.
+      (dolist (body '((out 0 (let ((k 3)) (* (i32 (%input 0)) k)))
+                      (out 0 (let* ((j 3) (k j)) (* (i32 (%input 0)) k)))))
+        (nami::define-synthdef 'int-let '() (list body) :internal t)
+        (is equal '(:i32) (ir-elements 'int-let :*) "~S" body)
+        (dolist (got (run (list body) (inputs 1073741824d0 5d0 -7d0)))
+          (is equalp #(-1073741824d0 15d0 -21d0) got "~S" body)))
+      ;; logand with a named mask compiles and matches the reference.
+      (dolist (body '((out 0 (let ((m 255)) (logand (i32 (%input 0)) m)))
+                      (out 0 (let* ((m 255)) (logand (i32 (%input 0)) m)))))
+        (dolist (got (run (list body) (inputs -1d0 1000d0 255d0 256d0)))
+          (is equalp (map 'vector (lambda (v) (coerce (logand v 255) 'double-float))
+                          '(-1 1000 255 256))
+              got "~S" body)))
+      ;; A variable rebound to a non-literal is not a literal: f64 arithmetic.
+      (nami::define-synthdef 'int-let '()
+        '((out 0 (let ((k 3)) (let ((k (%input 0))) (* (i32 (%input 0)) k)))))
+        :internal t)
+      (is equal '(:f64) (ir-elements 'int-let :*))
+      ;; A let-bound literal that does not fit is the bare literal's error.
+      (let ((bare (compile-message '((x 0d0)) '((out 0 (+ (u8 x) 300)))))
+            (named (compile-message '((x 0d0)) '((out 0 (let ((k 300)) (+ (u8 x) k))))))
+            (named* (compile-message '((x 0d0)) '((out 0 (let* ((k 300)) (+ (u8 x) k)))))))
+        (true bare)
+        (is equal bare named)
+        (is equal bare named*)))))
+
+;;; Integer to f64 rounds to nearest, ties to even: i64 and u64 values
+;;; halfway between two doubles, made by adding to an exact input.
+
+(define-test int-to-f64-rounding
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((cases
+            ;; (type input addend expected)
+            (list (list 'i64 (expt 2d0 53) 1 (expt 2d0 53))              ; tie, down to even
+                  (list 'i64 (expt 2d0 53) 3 (+ (expt 2d0 53) 4))        ; tie, up to even
+                  (list 'i64 (- (expt 2d0 53)) -1 (- (expt 2d0 53)))      ; negative tie
+                  (list 'i64 (expt 2d0 53) 2 (+ (expt 2d0 53) 2))        ; exact
+                  (list 'u64 (expt 2d0 63) 1024 (expt 2d0 63))           ; tie, down to even
+                  (list 'u64 (expt 2d0 63) 3072 (+ (expt 2d0 63) 4096))  ; tie, up to even
+                  (list 'u64 (expt 2d0 63) 1025 (+ (expt 2d0 63) 2048))))) ; above the tie
+      (nami::define-synthdef 'int-round '()
+        (loop for (type nil addend) in cases
+              for k from 0
+              collect `(out ,k (f64 (+ (,type (%input ,k)) ,addend))))
+        :internal t)
+      (dolist (simd '(t nil))
+        (let ((outs (am:run-synthdef 'int-round :frames 8 :simd simd
+                                                :inputs (loop for (nil input) in cases
+                                                              collect (make-array 8 :element-type 'double-float
+                                                                                    :initial-element input)))))
+          (loop for (type input addend want) in cases
+                for got in outs
+                do (true (every (lambda (v) (= (f64-bits v) (f64-bits want))) got)
+                         "~A~:[ scalar~; SIMD~]: ~A + ~D gave ~A, want ~A"
+                         type simd input addend (aref got 0) want)))))))
+
+(define-test int-state-errors
+  (unwind-protect
+       (flet ((ugen-error-p (&rest body)
+                (handler-case (progn (nami::register-ugen 'int-bad-ugen '() body) nil)
+                  (nami:synth-compile-error (c) (nami:synth-compile-error-message c)))))
+         (true (ugen-error-p '(state (n 0 :type i33)) 'n) "an unknown type")
+         (true (ugen-error-p '(state (n 0 :type)) 'n) "a :type without a type")
+         (true (ugen-error-p '(state (n 300 :type u8)) 'n) "an init that does not fit")
+         (true (ugen-error-p '(state (n 0 :type u8)) '(setf n 1.5d0) 'n) "an f64 into a u8 state")
+         (true (ugen-error-p '(state (n 0 :type u8)) '(setf n (i32 n)) 'n) "an i32 into a u8 state")
+         (false (ugen-error-p '(state (n 0 :type u8)) '(setf n (+ n 1)) 'n))
+         (false (ugen-error-p '(state (n 0 :type u8)) '(setf n 7) 'n) "a literal takes the state's type")
+         (false (ugen-error-p '(state (x 0)) '(setf x (u8 3)) 'x) "an integer into an f64 state converts"))
+    (remhash "INT-BAD-UGEN" nami::*ugens*)))
+
+;;; MIN / -1 and MIN mod / rem -1, every signed width, at init, block and
+;;; sample rate, scalar and SIMD (across time, and across 2, 3 and 4 channels).
+
+(define-test int-min-div
+  (at::with-scratch-synthdef-cache (cache)
+    (dolist (type-name '(i8 i16 i32 i64))
+      (let* ((type (int-type type-name))
+             (min (type-min type))
+             (forms
+               (append
+                ;; Constants: init rate, computed in LOAD.
+                (loop for op in '(/ mod rem) collect `(f64 (,op (,type-name ,min) -1)))
+                ;; Parameters: block rate, computed in UPDATE.
+                (loop for op in '(/ mod rem) collect `(f64 (,op (,type-name a) (,type-name b))))
+                ;; Inputs: per sample, a :vector region (four samples at a time).
+                (loop for op in '(/ mod rem)
+                      collect `(f64 (,op (,type-name (%input 0)) (,type-name (%input 1)))))
+                ;; Per sample across W channels: SIMD across channels.
+                (loop for w in '(2 3 4)
+                      append (loop for op in '(/ mod rem)
+                                   collect `(f64 (z1 (,op (,type-name (list ,@(make-list w :initial-element '(%input 0))))
+                                                          (,type-name (list ,@(make-list w :initial-element '(%input 1)))))))))))
+             (expected (append (list min 0 0) (list min 0 0) (list min 0 0)
+                               (loop repeat 3 append (list min 0 0))))
+             (widths (append (make-list 9 :initial-element 1)
+                             (loop for w in '(2 3 4) append (make-list 3 :initial-element w))))
+             (frames 16)
+             (fmin (coerce min 'double-float))
+             (inputs (list (make-array frames :element-type 'double-float :initial-element fmin)
+                           (make-array frames :element-type 'double-float :initial-element -1d0))))
+        (nami::define-synthdef 'int-min-div '((a 0d0) (b 0d0))
+          (let ((bus 0))
+            (loop for f in forms for w in widths
+                  collect (prog1 `(out ,bus ,f) (incf bus w))))
+          :internal t)
+        (dolist (simd '(t nil))
+          (let ((outs (am:run-synthdef 'int-min-div :frames frames :inputs inputs :simd simd
+                                                    :args (list :a fmin :b -1d0)))
+                (channel 0))
+            (loop for want in expected
+                  for w in widths
+                  for k from 0
+                  do (dotimes (c w)
+                       (let ((got (nth channel outs))
+                             ;; The z1 channels read 0 at the first sample.
+                             (start (if (> w 1) 1 0)))
+                         (loop for i from start below frames
+                               do (unless (= (aref got i) want)
+                                    (fail-once type-name simd k c i (aref got i) want)
+                                    (return))))
+                       (incf channel)))
+            (is = channel (length outs))))))))
+
+(defun fail-once (type simd k c i got want)
+  (false t "~A~:[ scalar~; SIMD~]: form ~D channel ~D sample ~D: got ~A, want ~A"
+         type simd k c i got want))
+
+;;; Every D2 case per sample, against the Lisp reference.
+
+(defun check-int-synth (name type-name inputs frames &key simd)
+  (let ((outs (am:run-synthdef name :frames frames :inputs inputs :simd simd))
+        (want (int-expected type-name inputs frames))
+        (names (op-channel-names type-name)))
+    (is = (length want) (length outs))
+    (loop for got in outs
+          for w in want
+          for op in names
+          do (let ((m (first-mismatch got w)))
+               (false m "~A~:[ scalar~; SIMD~] ~A: frame ~D (a ~A, b ~A, n ~A) got ~A want ~A"
+                      type-name simd op (first m)
+                      (and m (aref (first inputs) (first m)))
+                      (and m (aref (second inputs) (first m)))
+                      (and m (aref (third inputs) (first m)))
+                      (second m) (third m))))))
+
+(define-test int-reference
+  (at::with-scratch-synthdef-cache (cache)
+    (let* ((n (length (int-test-values)))
+           (frames (* n n))
+           (inputs (pair-inputs frames)))
+      (dolist (type *int-types*)
+        (define-int-synth 'int-reference (first type))
+        (check-int-synth 'int-reference (first type) inputs frames :simd t)
+        (check-int-synth 'int-reference (first type) inputs frames :simd nil)))))
+
+;;; The same synth across 2, 3 and 4 channels (SIMD across channels) equals
+;;; its scalar build bit for bit.
+
+(define-test int-simd
+  (at::with-scratch-synthdef-cache (cache)
+    (let* ((n (length (int-test-values)))
+           (frames (* n n)))
+      (dolist (type *int-types*)
+        (dolist (width '(2 3 4))
+          (define-int-synth 'int-simd (first type) :width width)
+          (true (find-if (lambda (r) (and (eq (getf r :kind) :per-sample) (= (getf r :width) width)))
+                         (nami:synthdef-regions 'int-simd))
+                "~A width ~D: no SIMD region" (first type) width)
+          (let* ((per-channel (loop for c below width collect (pair-inputs frames :rotate (* 97 c))))
+                 (inputs (loop for k below 3
+                               append (loop for c below width collect (nth k (nth c per-channel)))))
+                 (simd (am:run-synthdef 'int-simd :frames frames :inputs inputs :simd t))
+                 (scalar (am:run-synthdef 'int-simd :frames frames :inputs inputs :simd nil)))
+            (is = (length scalar) (length simd))
+            (loop for s in simd
+                  for c in scalar
+                  for k from 0
+                  do (let ((m (first-mismatch s c)))
+                       (false m "~A width ~D channel ~D: frame ~D SIMD ~A scalar ~A"
+                              (first type) width k (first m) (second m) (third m))))
+            ;; Channel 0 of each op is also the reference, one sample late.
+            (let ((want (int-expected (first type) (first per-channel) frames)))
+              (loop for w in want
+                    for k from 0
+                    for got = (nth (* k width) simd)
+                    do (let ((m (loop for i from 1 below frames
+                                      unless (= (f64-bits (aref got i)) (f64-bits (aref w (1- i))))
+                                        return (list i (aref got i) (aref w (1- i))))))
+                         (false m "~A width ~D output ~D: frame ~D got ~A want ~A"
+                                (first type) width k (first m) (second m) (third m)))))))))))
+
+;;; A signed value converted to a wider unsigned type keeps its sign
+;;; extension. Each conversion is its own synth, of the sum of A and B (a
+;;; whole vector in SIMD code): that is the shape in which LLVM 20's SLP
+;;; vectoriser, given the plain conversion, converts the narrow signed lanes
+;;; to f64 as unsigned and drops the extension (i8 to u32, i8 to u64 and i16
+;;; to u64; LLVM 22 does not). Directly, through i64, and through arithmetic.
+
+(defun signed-to-unsigned-op (source target form)
+  "The *INT-OPS* entry converting (+ a b) of SOURCE to TARGET in FORM
+(:direct, :via-i64 or :plus-1), as an f64."
+  (list (format nil "~(~A~) to ~(~A~) ~(~A~)" source target form)
+        (lambda (a b n ty)
+          (declare (ignore n ty))
+          (let ((x `(+ ,a ,b)))
+            `(f64 ,(ecase form
+                     (:direct `(,target ,x))
+                     (:via-i64 `(,target (i64 ,x)))
+                     (:plus-1 `(+ (,target ,x) 1))))))
+        (lambda (a b n type fa fb)
+          (declare (ignore n fa fb))
+          (coerce (ref-wrap (int-type target)
+                            (+ (ref-wrap type (+ a b)) (if (eq form :plus-1) 1 0)))
+                  'double-float))
+        :f64))
+
+(define-test int-signed-to-unsigned
+  (at::with-scratch-synthdef-cache (cache)
+    (let* ((n (length (int-test-values)))
+           (frames (* n n))
+           (inputs (pair-inputs frames)))
+      (loop for (source . targets) in '((i8 u16 u32 u64) (i16 u32 u64) (i32 u64))
+            do (dolist (target targets)
+                 (dolist (form '(:direct :via-i64 :plus-1))
+                   (let ((*int-ops* (list (signed-to-unsigned-op source target form))))
+                     (define-int-synth 'int-signed-to-unsigned source)
+                     (dolist (simd '(t nil))
+                       (let ((got (first (am:run-synthdef 'int-signed-to-unsigned
+                                                          :frames frames :simd simd
+                                                          ;; A and B only.
+                                                          :inputs (subseq inputs 0 2))))
+                             (want (first (int-expected source inputs frames))))
+                         (let ((m (first-mismatch got want)))
+                           (false m "~A~:[ scalar~; SIMD~]: frame ~D (a ~A, b ~A) got ~A want ~A"
+                                  (first (first *int-ops*)) simd (first m)
+                                  (and m (aref (first inputs) (first m)))
+                                  (and m (aref (second inputs) (first m)))
+                                  (second m) (third m))))))))))))
+
+;;; Integer state in a defugen.
+
+(define-test int-counter
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (progn
+           (nami::register-ugen 'int-bytebeat '()
+                                '((state (n 0 :type i64))
+                                  (let ((y (/ (f64 (logand (* n (logand (ash n -8) 42)) 255)) 128d0)))
+                                    (setf n (+ n 1))
+                                    y)))
+           (nami::define-synthdef 'int-counter '() '((out 0 (int-bytebeat))))
+           (let ((got (first (am:run-synthdef 'int-counter :frames 48000)))
+                 (want (make-array 48000 :element-type 'double-float)))
+             (dotimes (n 48000)
+               (setf (aref want n)
+                     (/ (coerce (logand (* n (logand (ash n -8) 42)) 255) 'double-float) 128d0)))
+             (false (first-mismatch got want))))
+      (remhash "INT-BYTEBEAT" nami::*ugens*))))
+
+(define-test int-state
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (progn
+           ;; A 17-bit Fibonacci LFSR, taps 17 and 14.
+           (nami::register-ugen 'int-lfsr '()
+                                '((state (s 1 :type u32))
+                                  (let ((y (f64 s)))
+                                    (setf s (wrap-bits (logior (ash s 1)
+                                                               (logand (logxor (ash s -16) (ash s -13)) 1))
+                                                       17))
+                                    y)))
+           (nami::define-synthdef 'int-state '() '((out 0 (int-lfsr))))
+           (let* ((period (1- (expt 2 17)))
+                  (frames (+ (expt 2 17) 16))
+                  (got (first (am:run-synthdef 'int-state :frames frames)))
+                  (want (make-array frames :element-type 'double-float)))
+             (let ((s 1))
+               (dotimes (i frames)
+                 (setf (aref want i) (coerce s 'double-float)
+                       s (ldb (byte 17 0) (logior (ash s 1)
+                                                 (logand (logxor (ash s -16) (ash s -13)) 1))))))
+             (false (first-mismatch got want))
+             ;; Period 2^17 - 1: every state once, then again.
+             (let ((seen (make-hash-table)))
+               (dotimes (i period)
+                 (setf (gethash (aref got i) seen) t))
+               (is = period (hash-table-count seen)))
+             (true (loop for i below 16 always (= (aref got i) (aref got (+ i period)))))))
+      (remhash "INT-LFSR" nami::*ugens*))))
+
+;;; Integer state across channels: a ugen with i64 and u8 state variables
+;;; called on 2, 3 and 4 channels (SIMD across channels) against its
+;;; reference, SIMD and scalar.
+
+(define-test int-state-simd
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (progn
+           (nami::register-ugen 'int-acc '(step)
+                                '((state (n 0 :type i64) (m 7 :type u8))
+                                  (let ((y (+ (f64 (logand n 1023)) (f64 m))))
+                                    (setf n (+ n (i64 step)))
+                                    (setf m (* m 3))
+                                    y)))
+           (dolist (width '(2 3 4))
+             (nami::define-synthdef 'int-state-simd '()
+               `((out 0 (int-acc (list ,@(loop for c from 1 to width collect (* c 1000)))))))
+             (true (find-if (lambda (r) (and (eq (getf r :kind) :per-sample) (= (getf r :width) width)))
+                            (nami:synthdef-regions 'int-state-simd))
+                   "width ~D: no SIMD region" width)
+             (dolist (simd '(t nil))
+               (let ((outs (am:run-synthdef 'int-state-simd :frames 3000 :simd simd)))
+                 (is = width (length outs))
+                 (loop for got in outs
+                       for c from 1
+                       do (let ((want (make-array 3000 :element-type 'double-float))
+                                (n 0) (m 7))
+                            (dotimes (i 3000)
+                              (setf (aref want i) (+ (coerce (logand n 1023) 'double-float)
+                                                     (coerce m 'double-float))
+                                    n (+ n (* c 1000))
+                                    m (ldb (byte 8 0) (* m 3))))
+                            (false (first-mismatch got want)
+                                   "width ~D~:[ scalar~; SIMD~] channel ~D" width simd c)))))))
+      (remhash "INT-ACC" nami::*ugens*))))
+
+;;; f64 synthdefs are unchanged: their graph IR (with the ugen fingerprints
+;;; the hash covers) and their emitted source, with *COMPILER-VERSION* bound
+;;; to the version before numeric types, are those recorded with that
+;;; compiler (0.17.0), with and without SIMD. Only the version changes their
+;;; hash; identical source gives identical output bits.
+
+(defun define-f64-pin-synthdefs ()
+  "Defines the f64 synthdefs whose IR and emitted source F64-UNCHANGED pins;
+returns their names."
+  (at::define-test-tone)
+  (nami::define-synthdef 'pin-fb-stereo '()
+    '((out 0 (fb (y) (+ (* 0.5d0 y) (list (%input 0) (%input 1))))))
+    :internal t)
+  (nami::define-synthdef 'pin-splay '((freq 220d0))
+    '((out 0 (splay (list (saw freq) (sin-osc freq) (pulse freq))))))
+  (nami::define-synthdef 'pin-vector '((k 0.25d0))
+    '((out 0 (let ((x (%input 0)))
+               (if (< x 0d0)
+                   (min x (abs (sin x)))
+                   (max (sqrt x) (- (floor (* k x)) (/ x 3d0) (/ x))))))
+      (out 1 (z1 (exp (cos (log (tan (%input 1))))))))
+    :internal t)
+  (nami::define-synthdef 'pin-wide '((cutoff 1000d0))
+    '((out 0 (lpf (list (%input 0) (%input 1) (%input 2) (%input 3) (%input 4)) cutoff 0.7d0))
+      (out 5 (mix (hpf (list (%input 0) (%input 1) (%input 2)) (list 200d0 300d0 400d0))))
+      (out 6 (bpf (onepole (%input 0) 300d0) 900d0 2d0)))
+    :internal t)
+  (append '(at::test-tone pin-fb-stereo pin-splay pin-vector pin-wide)
+          (loop for u in '(saw sin-osc pulse lpf hpf bpf onepole)
+                collect (nami:ugen-test-synthdef u)
+                collect (nami:ugen-test-synthdef u :width 3))))
+
+(defun f64-pin (name)
+  "(name ir-digest source-digest-simd source-digest-scalar): SHA-256 of the
+printed IR and ugen fingerprints of synthdef NAME, as the hash input prints
+them, and of its emitted source with *COMPILER-VERSION* \"0.17.0\", with and
+without SIMD."
+  (flet ((source (simd)
+           (let ((nami:*compiler-version* "0.17.0")
+                 (nami:*simd* simd))
+             (nami::sha-256-hex (at::emitted-source name)))))
+    (list (symbol-name name)
+          (nami::sha-256-hex
+           (with-standard-io-syntax
+             (let ((*print-readably* nil))
+               (prin1-to-string
+                (list :ir (nami:synthdef-ir name)
+                      :ugens (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name)))))))
+          (source t)
+          (source nil))))
+
+(defparameter *f64-pins*
+  '(("TEST-TONE" "86968d95440172a4590c058eeb9088d0db31a29b3ec35b0d85db7874ca812100"
+     "dc80aa0519d1091fe860a58e49ec153b9c382485c23b60d9a1d4513b5d38c580"
+     "dc80aa0519d1091fe860a58e49ec153b9c382485c23b60d9a1d4513b5d38c580")
+    ("PIN-FB-STEREO" "dde25adad787b903d8b43dad6d8856b013957f6201cbccb4c0b2b63a5e42c6e2"
+     "f7450c10f861962d5425a564032a8a0a1f5c8c531270cd28ff70500c0ed8faf1"
+     "158f687b4ca52d64f94cca5fbad2b6a3380eee22a50cccf0b6a32c7e35be374a")
+    ("PIN-SPLAY" "3c3534853f1d0a60f5f5e7bb5bb59c1efd00a120ff7f3ed87fec91c6dcec2762"
+     "40eb2be66f2803ec0a4e2b8e02b714bc6c0f2246a5c1fa9152815c08b1c2c77e"
+     "8fe38fe0e4b592ad99e0c137c86b257b73d911baa59da1b831dc25f9d983aaa5")
+    ("PIN-VECTOR" "248949557624113beba8c52a45c6685326e91e88db8449ad70d19c78c0450e9d"
+     "f99f20d497ef2f6e2c5da147ddd47eb354e943fa4fd74eb938a6e33b28bd39a7"
+     "9a9d7717fc115f95bac88145c86ff823d868f8b0fe42072e3a5eef15e12aae7b")
+    ("PIN-WIDE" "3b10ece9c9a7bd2912469fea1aea3fba0e659c5b0ad037d3ccaf50d9ad32cd40"
+     "dc83eb884f40b1717282d1ee5fa55c0cb9effee4f0ba556c0ca14e60aaa7a17a"
+     "828d7ff131e14998bd374c7f82d2971e6382feb4aeef842526461d7a34d84484")
+    ("UGEN-TEST/SAW" "9d1b392959320400031b5e2984c4b7c99791e1085fdb1c75827fc2877eae9eae"
+     "6befd5c2660eda5826d4f6e0a4361c9dfd6ac219ddda5f2f7e9bc053037d1966"
+     "6befd5c2660eda5826d4f6e0a4361c9dfd6ac219ddda5f2f7e9bc053037d1966")
+    ("UGEN-TEST/SAW/3" "1cc6ad93c73a0c5c50a821e6439b2742cf7dbdc8faa54295af337281f7df179c"
+     "854c89563ed1bb054178e1788901553a702700576dc55e42d07f074cf95cde8e"
+     "9a0e6cb2cf0c565a66d9d24f7ab0450d32112f435fb275f534475a1e54114d7f")
+    ("UGEN-TEST/SIN-OSC" "30a589ee24e952e78153a4aa0857196fb315c6e500b08f8811dfdb029f96d4f8"
+     "9fe66cd20eede1a2490373d4ccb25740bccb6e43b6df2b6c436521d2496ade33"
+     "9fe66cd20eede1a2490373d4ccb25740bccb6e43b6df2b6c436521d2496ade33")
+    ("UGEN-TEST/SIN-OSC/3" "31f8c1405f9fe6d40073fce482a8b594096442fee94276da5d8ee8ad9fabad5c"
+     "229470bf5ab350bb2c207e46420e5a1a6b8f2d1c60501801adbb37186ed012c7"
+     "0f04b1941ba45498903581287ab1405e8baa569af0ebb9a236e00f8e8111bb45")
+    ("UGEN-TEST/PULSE" "ecac4467c34f0345fb3bc1ccb3b4d1f1479f097b444a4ed17119e5add7f4f544"
+     "6653f2ded35c0fe9de8c1e09e778ded036599ba71b080de8f69267412d0047de"
+     "6653f2ded35c0fe9de8c1e09e778ded036599ba71b080de8f69267412d0047de")
+    ("UGEN-TEST/PULSE/3" "c4827d6ffd4b84a45c59623c800cccb1749b13c6d9699a4a26372182c30430de"
+     "808149a21d6d6162b6abed3cc8597f02f2ff5277bbf72fc15b6b3175b9e6bd70"
+     "8e23d9572eb3862f1f127e7324652a6e3deffcf3c54151f3700f8e7c488ef40e")
+    ("UGEN-TEST/LPF" "6496a33bbdd9cde202ead568beb20f239d00ed00918f674f406b7798f9e4d7f1"
+     "4962ce3bbd0d5c9579234862ac349ca71a14367079b556f15db0b45a6bf21428"
+     "4962ce3bbd0d5c9579234862ac349ca71a14367079b556f15db0b45a6bf21428")
+    ("UGEN-TEST/LPF/3" "356736a8140351821e824dc48625f56c8e754d312bdab140ae88bf8fc905d274"
+     "8d7f19fb06f18e0919f6c7e9c2f8b4c71779da907ea569db1654189ea8e972a1"
+     "648c6a4cfdda7f02c86743d7b9e9b1cbbb3470d2d4408fa2ef66cab175df7a6d")
+    ("UGEN-TEST/HPF" "48273c4a76fb4e3ad94dc4106c6313cc63cacbde5e12d82b7e6b9d69538be8df"
+     "e5617db5852c911415dcaf063795904361f6d45b69e90c0f178b684f6ef16f27"
+     "e5617db5852c911415dcaf063795904361f6d45b69e90c0f178b684f6ef16f27")
+    ("UGEN-TEST/HPF/3" "a7d8ad1b1e1a044a097095b944077534f6bb1ffc9a014ac1bda1ee8229a80c92"
+     "7e68c835602573dd21a725e6ccb8dd0dc355b86a90a70b9b418b87773e9fc175"
+     "673ceae4e52dda4e386021ae6aa06c72650825076ec9246bc881836ceed95d80")
+    ("UGEN-TEST/BPF" "e1d0f49f16daf20e6fd8960ff91206ec23d4dce575ef350238708ddb88cee4ef"
+     "0684fae464540dd27169e64721dabe1cfdf7c752acaa91cbe3d0a388fcd23e90"
+     "0684fae464540dd27169e64721dabe1cfdf7c752acaa91cbe3d0a388fcd23e90")
+    ("UGEN-TEST/BPF/3" "7e79ed07f81066d9ab9ed4fe0d1e36d806765f41dee63e3f2c79ff22fb9920c1"
+     "e9728dfd72a10c9cd28ca7e3de8d26978d1d8b2d437d93abe0dc69632a874e5f"
+     "dc2b3acdbf88d09f295c887a3471c4ccd2996b64c4e3b9e0f91dfc212c62d85b")
+    ("UGEN-TEST/ONEPOLE" "15addc8fc009a0f6520f51364ab3d6fb26c53cbd1eb4d9e5d103d31ba6cd4225"
+     "7ab3f6f9dbbbea0c44a99362384bc79f41e4cfa52074ad6b14b8ca40d59094e6"
+     "7ab3f6f9dbbbea0c44a99362384bc79f41e4cfa52074ad6b14b8ca40d59094e6")
+    ("UGEN-TEST/ONEPOLE/3" "422e13bb0f91618b0a0996451d6d3c49cad143a7eedefa548a0fd13f7664e6e3"
+     "789b6735b947a21b1d5920266e02ae080980bed1c4f890e1ffef4e84c3677049"
+     "72a670eed936bcc3a56cdb374c2f9d250fca378adb79d44d447b5f27b348af7c"))
+  "F64-PIN of each synthdef of DEFINE-F64-PIN-SYNTHDEFS, recorded with
+compiler 0.17.0 (before numeric types). The source digests were recorded
+again for protocol v6 (plan 3b, Task 5), whose EVENT_PARAM payload moved a
+parameter event's value after a count: only PROCESS's reading of a
+parameter event changed (F64-PINS-TRANSITION maps those lines back and
+checks the old digests). The IR digests are the ones recorded first, except
+those of the 8 synthdefs using saw, sin-osc or pulse, recorded again in plan
+3b Task 8 (compiler 0.24.0) with the user's approval: those ugens'
+fingerprints gained their :output-range; the emitted source was compared
+byte for byte with the one before and is identical.")
+
+(define-test f64-unchanged
+  (at::with-scratch-synthdef-cache (cache)
+    (isnt string= "0.17.0" nami:*compiler-version*)
+    (let ((names (define-f64-pin-synthdefs)))
+      (is = (length *f64-pins*) (length names))
+      (loop for name in names
+            for want in *f64-pins*
+            do (is equal want (f64-pin name) "~A changed" (symbol-name name))))))
+
+(defparameter *f64-pins-before-arrays*
+  '(("TEST-TONE" "5007e18124f5963c1384b18422b895c83c2ee9d8e05d56a8b7d3c4cfe2bd6263"
+     "5007e18124f5963c1384b18422b895c83c2ee9d8e05d56a8b7d3c4cfe2bd6263")
+    ("PIN-FB-STEREO" "f7450c10f861962d5425a564032a8a0a1f5c8c531270cd28ff70500c0ed8faf1"
+     "158f687b4ca52d64f94cca5fbad2b6a3380eee22a50cccf0b6a32c7e35be374a")
+    ("PIN-SPLAY" "aa5175997ddf75067c633aded39dd6f1c6f4d5e50747f3a38f65e6040c3edbc8"
+     "cfa7d6fdce0cf5ee73ce7caacaf206334c64acaa52efe85b993f34f2d7ca15c2")
+    ("PIN-VECTOR" "b0fc91b80467bb75ff05dd119406a3e67aaf1ce8ae96b6b6141ceb8586b2212e"
+     "10f3d653cc41b9192a9dd9648f569c84d69ad71d7290973e61acbb59dba6a2f1")
+    ("PIN-WIDE" "093601875fcbb195537fb2ed3fe0cb23c80a8a34f2d47668ece7353d1379c944"
+     "a5a5d0b6a7aef143c491954a18b9deb08443722d831b885da8f34602051468f2")
+    ("UGEN-TEST/SAW" "af33bdd52db14031c1fd98dcfd173f40e7014789f10fc4909a84a400d9e7fe3b"
+     "af33bdd52db14031c1fd98dcfd173f40e7014789f10fc4909a84a400d9e7fe3b")
+    ("UGEN-TEST/SAW/3" "c3d5213eb9b9b89f7db9a3760c4a9a56838810f8a8b8d049f85bda24ecbff77f"
+     "01802b21889c477d4f2154f80c1327e75b8bd76cb2870ea3690effb80a20f62e")
+    ("UGEN-TEST/SIN-OSC" "ba7539a7c8b09d669be93937a0f4ccb67da7d4e4d826fe291814aee540ffaacb"
+     "ba7539a7c8b09d669be93937a0f4ccb67da7d4e4d826fe291814aee540ffaacb")
+    ("UGEN-TEST/SIN-OSC/3" "5c2a62e785cdab8e9df26fd99bc49f0149390ecac8347887ad16ed5dfaf9d223"
+     "d91713311c391eb8b75704303baaadc64b8ff3455d4ecbb9dc276a0c9d1cf8bb")
+    ("UGEN-TEST/PULSE" "9453ab1d73841746bcafbd58fbd98215b09fa4c81294f00726d35fd6cc2a2e02"
+     "9453ab1d73841746bcafbd58fbd98215b09fa4c81294f00726d35fd6cc2a2e02")
+    ("UGEN-TEST/PULSE/3" "0c5e7b0b63238117c1b15cc3f1395b0822164b825c4038aabf287a7325edaa7b"
+     "f1396a7a93f8dfceebd0d4a72ca0947226f4b47ee4d4520a75b565151a94d166")
+    ("UGEN-TEST/LPF" "c871a72ec818469e126862d53e57899f2ad83cf8bf47b13127af558ea61824fe"
+     "c871a72ec818469e126862d53e57899f2ad83cf8bf47b13127af558ea61824fe")
+    ("UGEN-TEST/LPF/3" "aea10e9fd71b4ea2fd2259c06da09cb081565e799aadcaec330ff7f48c8e4262"
+     "53005fffa10078c355f1c0f32134cdba18552b558cd8fc8751f0d8d42a1aefff")
+    ("UGEN-TEST/HPF" "095db6ded87314b8b0ee355ac3ebc64e568bb2bb6c209f91319459bdb3eaef89"
+     "095db6ded87314b8b0ee355ac3ebc64e568bb2bb6c209f91319459bdb3eaef89")
+    ("UGEN-TEST/HPF/3" "58767b973ffd73036291a9c0927ada542a00a99d419b10d94bfeb298f798ab2f"
+     "fbb72f28f5908291d53683bda1c7a32a1c01d01b9339e07e5b85807da611fd29")
+    ("UGEN-TEST/BPF" "fd9aea1b050d395cdc8776ab39299615a9b3d728639b68352acf843e2ef2e27c"
+     "fd9aea1b050d395cdc8776ab39299615a9b3d728639b68352acf843e2ef2e27c")
+    ("UGEN-TEST/BPF/3" "98d3f4877bb83b6f33a3096a8c335164742d662ade7e794bad42dbe83896a944"
+     "4d21c50aa3e6e5aeb657b5ddd796167a6c14ac94df17b79649097746e3907dc2")
+    ("UGEN-TEST/ONEPOLE" "b88d20675d5d041ff3f666dd5da12fa5f8677ace8a935f7232d795d67faa8feb"
+     "b88d20675d5d041ff3f666dd5da12fa5f8677ace8a935f7232d795d67faa8feb")
+    ("UGEN-TEST/ONEPOLE/3" "8de8dff8a26646ce8c1a9bef48fc7857cb30c252311d6c744dc2b48ccd6744d4"
+     "58fc0a5d8b43cc8c2619487de8d4de1ac71240e29f457bd5797374cbc7bcfcf4"))
+  "The source digests of *F64-PINS* as recorded before protocol v6 (plan 3b,
+Task 5): name, then SIMD and scalar digests of the emitted source with
+*COMPILER-VERSION* \"0.17.0\".")
+
+(defun source-before-arrays (source)
+  "SOURCE (emitted code) with the three lines of PROCESS that read a
+parameter event mapped back to their form before EVENT_PARAM gained a count."
+  (let* ((a (format nil "		pe := (^abi.Param_Event)(ev)~%"))
+         (b "&& int(h.port) < NUM_PARAMS && pe.count == 1 {")
+         (c "s.p[h.port] = abi.param_event_values(pe)[0]"))
+    (setf source (uiop:frob-substrings source (list a) ""))
+    (setf source (uiop:frob-substrings source (list b) "&& int(h.port) < NUM_PARAMS {"))
+    (uiop:frob-substrings source (list c) "s.p[h.port] = (^f64)(rawptr(uintptr(ev) + size_of(abi.Event_Header)))^")))
+
+(define-test f64-pins-transition
+  ;; The re-recorded source digests differ from the first ones only in how
+  ;; PROCESS reads a parameter event: mapping those lines back gives the old
+  ;; digests, for every pin synthdef, with and without SIMD.
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((names (define-f64-pin-synthdefs)))
+      (is = (length *f64-pins-before-arrays*) (length names))
+      (loop for name in names
+            for (want-name want-simd want-scalar) in *f64-pins-before-arrays*
+            do (is string= want-name (symbol-name name))
+               (flet ((old (simd)
+                        (let ((nami:*compiler-version* "0.17.0")
+                              (nami:*simd* simd))
+                          (nami::sha-256-hex (source-before-arrays (at::emitted-source name))))))
+                 (is string= want-simd (old t) "~A (SIMD)" want-name)
+                 (is string= want-scalar (old nil) "~A (scalar)" want-name))))))
+
+;;; Arrays (docs/spec.md, "Arrays"; plan 3b D3): a vector literal is one
+;;; constant array and never expands; AREF clamps its index; LENGTH is i64;
+;;; CHANNELS is a flat value of the maximum's channels. A ugen input not
+;;; declared :type (array ...) refuses an array; one declared so takes it whole.
+
+(define-test array-literal-no-expand
+  (at::with-scratch-synthdef-cache (cache)
+    (flet ((run (body &optional (frames 2))
+             (nami::define-synthdef 'arr '() body :internal t)
+             (loop for simd in '(t nil)
+                   collect (mapcar (lambda (v) (aref v 0))
+                                   (am:run-synthdef 'arr :frames frames :simd simd)))))
+      ;; A literal index is clamped to [0, length - 1].
+      (is equal '((3d0) (3d0)) (run '((out 0 (aref #(1 2 3) 5)))))
+      (is equal '((1d0) (1d0)) (run '((out 0 (aref #(1 2 3) -1)))))
+      (is equal '((2d0) (2d0)) (run '((out 0 (aref #(1 2 3) 1)))))
+      ;; An empty array gives 0.
+      (is equal '((0d0) (0d0)) (run '((out 0 (aref #() 2)))))
+      ;; LENGTH is an i64 (shown here as f64 at OUT); CHANNELS a flat value.
+      (is equal '((3d0) (3d0)) (run '((out 0 (length #(4 5 6))))))
+      (is equal '((4d0 5d0 6d0) (4d0 5d0 6d0)) (run '((out 0 (channels #(4 5 6))))))
+      ;; Bound by LET, an array is still one value; a list still expands.
+      (is equal '((6d0 3d0) (6d0 3d0))
+          (run '((out 0 (let ((a #(4 5 6))) (list (aref a 9) (length a)))))))
+      (is equal '((4d0 8d0) (4d0 8d0)) (run '((out 0 (* (list 1 2) (aref #(4 5 6) 0))))))
+      ;; An integer index computed at run time (an i64 counter) is clamped too.
+      (unwind-protect
+           (progn
+             (nami::register-ugen 'arr-counter '()
+                                  '((state (n -1 :type i64))
+                                    (let ((y n)) (setf n (+ n 1)) y)))
+             (is equal '((10d0 10d0 20d0 30d0 30d0) (10d0 10d0 20d0 30d0 30d0))
+                 (loop for simd in '(t nil)
+                       collect (progn
+                                 (nami::define-synthdef 'arr '()
+                                   '((out 0 (list (aref #(10 20 30) (arr-counter)))))
+                                   :internal t)
+                                 (coerce (first (am:run-synthdef 'arr :frames 5 :simd simd)) 'list)))))
+        (remhash "ARR-COUNTER" nami::*ugens*))
+      ;; A u64 index at run time is clamped as a u64: 2^63, 2^64 - 1 and 2^40
+      ;; select the last element (they do not wrap to a negative i64), 1 the
+      ;; second.
+      (unwind-protect
+           (dolist (case (list (list (expt 2 63) 30d0) (list (1- (expt 2 64)) 30d0)
+                               (list (expt 2 40) 30d0) (list 1 20d0)))
+             (destructuring-bind (index want) case
+               (nami::register-ugen 'arr-u64 '()
+                                    `((state (n ,index :type u64))
+                                      n))
+               (is equal (list (list want) (list want))
+                   (run '((out 0 (aref #(10 20 30) (arr-u64)))))
+                   "index ~D" index)))
+        (remhash "ARR-U64" nami::*ugens*)))
+    ;; An array is never expanded over a ugen input: an error naming the
+    ;; ugen and the input.
+    (flet ((message-has (body &rest parts)
+             (let ((m (compile-message '() body)))
+               (true m "no error for ~S" body)
+               (dolist (p parts)
+                 (true (and m (search p m)) "~S: ~S does not mention ~S" body m p)))))
+      (message-has '((out 0 (sin-osc #(1 2)))) "SIN-OSC" "FREQ" "array")
+      (message-has '((out 0 (+ 1 #(1 2)))) "array")
+      (message-has '((out 0 #(1 2))) "array")
+      (message-has '((out 0 (aref #(1 2) 0.5))) "AREF" "integer")
+      (message-has '((out 0 (aref 3 0))) "AREF" "array")
+      (message-has '((out 0 (length 3))) "LENGTH" "array")
+      (message-has '((out 0 (aref #(1 :x) 0))) "array")
+      (message-has '((out 0 (channels (list 1 2)))) "CHANNELS" "array"))))
+
+(define-test array-ugen-input
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (progn
+           ;; An input declared :type (array :max 8) receives the array whole.
+           (eval '(nami:defugen arr-sum ((xs :type (array :max 8)))
+                   (+ (mix (channels xs)) (* 100 (length xs)))))
+           (eval '(nami:defugen arr-pick ((xs :type (array :max 4)) (i))
+                   (aref xs (i64 i))))
+           (flet ((run (body)
+                    (nami::define-synthdef 'arr-in '((n :type :int :default 1)) body :internal t)
+                    (loop for simd in '(t nil)
+                          collect (mapcar (lambda (v) (aref v 0))
+                                          (am:run-synthdef 'arr-in :frames 2 :simd simd)))))
+             (is equal '((306d0) (306d0)) (run '((out 0 (arr-sum #(1 2 3))))))
+             (is equal '((0d0) (0d0)) (run '((out 0 (arr-sum #())))))
+             (is equal '((5d0) (5d0)) (run '((out 0 (arr-pick #(4 5 6) n)))))
+             ;; The other input still expands.
+             (is equal '((4d0 6d0) (4d0 6d0)) (run '((out 0 (arr-pick #(4 5 6) (list 0 2)))))))
+           ;; An array parameter passes through too.
+           (nami::define-synthdef 'arr-param '((fs :type (array :max 3) :default #(1 2))) '((out 0 (arr-sum fs))))
+           (is equal '(203d0) (mapcar (lambda (v) (aref v 0)) (am:run-synthdef 'arr-param :frames 1)))
+           (is equal '(160d0) (mapcar (lambda (v) (aref v 0))
+                                      (am:run-synthdef 'arr-param :frames 1 :args '(:fs #(60)))))
+           ;; Errors: a non-array to an array input; an array longer than the maximum.
+           (flet ((message-has (body &rest parts)
+                    (let ((m (compile-message '() body)))
+                      (true m "no error for ~S" body)
+                      (dolist (p parts)
+                        (true (and m (search p m)) "~S: ~S does not mention ~S" body m p)))))
+             (message-has '((out 0 (arr-sum 3))) "ARR-SUM" "XS" "#(")
+             (message-has '((out 0 (arr-sum (list 1 2)))) "ARR-SUM" "XS")
+             (message-has '((out 0 (arr-sum #(1 2 3 4 5 6 7 8 9)))) "ARR-SUM" "XS" "8"))
+           ;; A ugen whose body has an array literal keeps its fingerprint when
+           ;; defined again with the same body (a vector compares by identity
+           ;; under EQUAL; the fingerprint holds its elements).
+           (eval '(nami:defugen arr-lit ((x)) (* x (aref #(1 2) 1))))
+           (let ((before (nami::ugen-fingerprint (nami::find-ugen 'arr-lit))))
+             (eval '(nami:defugen arr-lit ((x)) (* x (aref #(1 2) 1))))
+             (is equal before (nami::ugen-fingerprint (nami::find-ugen 'arr-lit)))))
+      (remhash "ARR-LIT" nami::*ugens*)
+      (remhash "ARR-SUM" nami::*ugens*)
+      (remhash "ARR-PICK" nami::*ugens*))))

@@ -4,6 +4,19 @@ A Common Lisp front end for an audio engine written in Odin. The engine runs as
 a separate process; Lisp starts it, defines synths with `defsynth`, and talks to
 it through shared-memory rings.
 
+## Documentation
+
+- [`lisp/README.md`](lisp/README.md): the engine's Lisp client, `nami-engine`,
+  in brief.
+- [`docs/guides/engine-getting-started.md`](docs/guides/engine-getting-started.md):
+  a tutorial that defines a synth and a ugen, plays the synth, changes it
+  while it plays, measures the ugen and renders to a WAV file.
+- [`docs/reference/nami-engine.md`](docs/reference/nami-engine.md) and
+  [`docs/reference/nami-engine-measure.md`](docs/reference/nami-engine-measure.md):
+  every export, generated from the docstrings (`make docs`).
+- [`lisp/patterns/README.md`](lisp/patterns/README.md): patterns, scales and
+  playing them on the engine.
+
 ## Prerequisites
 
 - Odin `dev-2026-12` (see `tools/odin-version`).
@@ -18,7 +31,9 @@ it through shared-memory rings.
 - Quicklisp, with these libraries available: `cffi` and `bordeaux-threads`
   (needed by `nami`), and `parachute` (needed by the tests and, at run
   time, by `nami-engine/measure`, whose `deftest-ugen` and contract tests are
-  Parachute tests). `ironclad` is not used.
+  Parachute tests), and `named-readtables` (needed by the documentation
+  tooling, `lisp/tools/nami-doc-tools.asd`, which `make test` runs).
+  `ironclad` is not used.
 - Real-time audio (the `:miniaudio` driver) works on macOS arm64 and on
   Linux, where miniaudio picks PulseAudio, ALSA or JACK. On Linux `make`
   first builds Odin's `vendor/miniaudio` static library (`make miniaudio-lib`),
@@ -45,6 +60,9 @@ Checked on Ubuntu 24.04 (arm64) with `tools/linux-check.sh`:
     make test-loopback   # latency through a loopback device (macOS, BlackHole 2ch:
                          # `brew install blackhole-2ch`); opens audio devices
     make bench-build     # best-of-5 clean build times of synthdef libraries
+    make docs            # regenerates docs/reference/nami-engine*.md from the
+                         # docstrings; commit the result
+    make check-docs      # fails with a diff when those pages are out of date
 
 On Linux, `tools/linux-check.sh` runs `make && make test`, starts PulseAudio
 with a null sink (`nami_null`) and runs `make test-realtime` against it, so
@@ -55,10 +73,34 @@ it needs no sound card; it prints `LINUX CHECK PASSED` or the failing step.
 `.github/workflows/ci.yml` runs on every push and pull request, in one job
 (`linux-amd64`, `ubuntu-latest`): `tools/ci-setup.sh` installs the Odin and
 SBCL releases named in `tools/odin-version` and `tools/sbcl-version`, plus
-Quicklisp and its libraries (cached by version); then `make` and `make test`.
+Quicklisp and its libraries (cached by version); then `make`, `make test`
+and `make check-docs`.
 CI does not run the real-time checks (no audio device); run
 `tools/linux-check.sh` for those. Timing-dependent assertions are reported
 but not asserted when the `CI` environment variable is set.
+
+### Upgrading Odin
+
+`tools/odin-version` names the Odin release that CI installs and the Prerequisites
+above require. To upgrade, change it (and the version named under Prerequisites),
+then run `make test` on macOS and `tools/linux-check.sh` on Linux. Because a new
+Odin brings a new LLVM, also check whether this workaround is still needed:
+
+- **LLVM 20's SLP vectoriser** (seen on Linux with LLVM 20.1.8) drops the sign
+  extension when SIMD code converts a signed integer to a wider unsigned type,
+  so -1 converted to u64 gives 255. The compiler works around it by passing
+  every signed-to-unsigned conversion through a volatile load (`opaque_<type>`;
+  the comment in `lisp/src/compiler/emit.lisp` explains). To check, delete that
+  clause in `emit.lisp` so the conversion has no volatile load, then run the
+  conversion test on Linux, from the repository root after `make`:
+
+      sbcl --non-interactive \
+        --eval '(asdf:load-asd (merge-pathnames "lisp/nami-engine.asd" (uiop:getcwd)))' \
+        --eval '(asdf:load-system "nami-engine/measure-tests")' \
+        --eval '(uiop:quit (if (eq :passed (parachute:status (parachute:test (quote nami-engine/measure-tests::int-signed-to-unsigned)))) 0 1))'
+
+  If it passes, the LLVM bug is fixed and the clause can go; otherwise restore
+  it.
 
 ## Quickstart
 
@@ -66,7 +108,7 @@ From the repository root, in an SBCL REPL:
 
     (asdf:load-asd (merge-pathnames "lisp/nami-engine.asd" (uiop:getcwd)))
     (asdf:load-system :nami-engine)
-    (nami:defsynth test-tone ((freq 220) (cutoff 1000) (q 0.707) (amp 0.25))
+    (nami:defsynth test-tone ((freq 220) (cutoff 1000) (q 707/1000) (amp 1/4))
       (out 0 (list (* amp (lpf (saw freq) cutoff q)) (* amp (lpf (saw freq) cutoff q)))))
     (nami:boot)
     (nami:play 'test-tone :args '(:freq 330))   ; you should hear a tone

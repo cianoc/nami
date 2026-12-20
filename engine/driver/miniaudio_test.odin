@@ -2,7 +2,6 @@ package driver
 
 import "core:mem"
 import "core:testing"
-import ma "vendor:miniaudio"
 import "engine:core"
 
 // The device data callback, called the way miniaudio calls it (no device is

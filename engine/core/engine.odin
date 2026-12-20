@@ -21,8 +21,20 @@ import "engine:abi"
 //   no late report, frac 0. (Render time -1 is a real time during the first
 //   output_latency samples, so the protocol's -1 is mapped to RT_ASAP by the
 //   control thread in Task 7.)
-// - rt_post puts messages in a preallocated binary min-heap keyed by
-//   (time, post order), so same-time messages keep send order.
+// - Messages live in a preallocated pool of max_pending slots (Rt_Body). The
+//   pending heap holds small keys (time, post order, slot), so same-time
+//   messages keep send order and a pop copies 24 bytes, not the message.
+//   The control side takes slots (and array chunks) from free lists it alone
+//   owns; the RT side hands each slot back, once the message has been applied,
+//   through the `returns` ring, and engine_reclaim (control side) puts it and
+//   its chunks back on the free lists. The RT side never touches a free list.
+// - A Set's values: one inline (Rt_Body.value) when there is one; more go in
+//   a chain of ARRAY_CHUNK_VALUES-value chunks from the array chunk pool
+//   (Engine_Config.array_values values in all). When too few chunks are free
+//   the message cannot be built (engine_make_body returns false; the control
+//   side refuses the SET_PARAM with an error naming the array pool).
+// - rt_post (one thread playing both sides: tests) reclaims, builds and posts;
+//   rt_tick (control.odin) posts the slots the control side sends (rt_post_slot).
 // - Rt_Start also links the node into the node list immediately, as Pending.
 //   A node can be linked once: a second Start for it is refused.
 //   The list is in post order, and that is the processing order.
@@ -54,7 +66,13 @@ import "engine:abi"
 //   process is not called, same outcome.
 // - Per-node events: capacity NODE_EVENT_CAPACITY per block (more for a
 //   Pending node, accumulated until it starts); overflow is dropped and counted
-//   in node.events_dropped and e.events_dropped.
+//   in node.events_dropped and e.events_dropped. Events are packed back to
+//   back, each param_event_size(count) bytes; a node's buffer holds
+//   NODE_EVENT_CAPACITY events of its synthdef's largest (max_event_size), so
+//   the count is the only limit. An array parameter's Set carries all its
+//   values (at most abi.MAX_ARRAY_LENGTH), and its event sets every element
+//   at one offset. A Set whose count exceeds its parameter's limit is ignored
+//   (the control side checks it first).
 // - Garbage: Done nodes leave the node list into garbage_out (capacity
 //   max_nodes). rt_tick (control.odin) empties garbage_out after every block
 //   into the RT -> control ring or its intrusive overflow list
@@ -62,8 +80,9 @@ import "engine:abi"
 //   rt_tick garbage_out never fills and no Done node is left linked. For direct
 //   engine use without rt_tick: if garbage_out is full the node stays in the
 //   list as Done (ignored for lookup and processing) and is retried next block.
-// - Posting fails (returns false, counted in posts_dropped) if the heap is
-//   full, or for a Start if the node list is full or the node is not Pending.
+// - Posting fails (returns false, counted in posts_dropped) if the heap or the
+//   slot pool is full, or for a Start if the node list is full or the node is
+//   not Pending.
 // - Output mixing: each node writes into its own zeroed scratch buffers; the
 //   engine sums (PORT_SUM) or overwrites (PORT_REPLACE) the frames
 //   [start, start + frames) into e.outputs per its out ports. Routing uses
@@ -72,17 +91,24 @@ import "engine:abi"
 //   read here; they arrive with the bus plan (plan 1 has no bus parameters).
 //   Channels on buses >= num_outputs are ignored.
 // - Inputs: nodes get num_in zeroed input buffers (bus inputs come later).
-// - Process_Ctx.flags is 0 (no flag bits are defined in ABI v2 yet).
+// - Process_Ctx.flags is 0 (no flag bits are defined in ABI v4 yet).
 
 DEFAULT_SAMPLE_RATE :: 48000.0
 DEFAULT_BLOCK_SIZE :: 64
 DEFAULT_NUM_OUTPUTS :: 2
 DEFAULT_MAX_NODES :: 1024
 DEFAULT_MAX_PENDING :: 4096
+// Values in the array chunk pool: 2 MiB of f64, as much as max_pending
+// messages of 64 values each (the array limit before it became 1024).
+DEFAULT_ARRAY_VALUES :: 1 << 18
+ARRAY_CHUNK_VALUES :: 64 // values per chunk: a 1024-value array takes 16
+NO_CHUNK :: max(u32)
+PAGE_BYTES :: 4096 // pre_touch stride (at most the page size)
 
 NODE_EVENT_CAPACITY :: 64 // events per node per block
-PARAM_EVENT_SIZE :: size_of(abi.Event_Header) + size_of(f64)
-#assert(PARAM_EVENT_SIZE == 32)
+#assert(size_of(abi.Param_Event) == 32)
+PARAM_EVENT_SIZE :: size_of(abi.Param_Event) + size_of(f64) // a scalar parameter's event
+#assert(PARAM_EVENT_SIZE == 40)
 BUFFER_ALIGN :: 64
 
 // Rt_Msg / Node time meaning "as soon as possible" (see header comment).
@@ -94,7 +120,8 @@ Engine_Config :: struct {
 	block_size:     int,
 	num_outputs:    int,
 	max_nodes:      int, // 1024
-	max_pending:    int, // 4096
+	max_pending:    int, // 4096: the pending heap and the message slot pool
+	array_values:   int, // DEFAULT_ARRAY_VALUES; rounded up to whole chunks
 	output_latency: i64,
 }
 
@@ -119,8 +146,9 @@ Node :: struct {
 
 	channels:       [][^]f64, // num_in input buffers, then num_out output buffers, block_size each
 	scratch:        [^]f64, // backing memory for channels, 64-aligned
-	events:         [^]u8, // NODE_EVENT_CAPACITY packed EVENT_PARAM events
+	events:         [^]u8, // up to NODE_EVENT_CAPACITY packed EVENT_PARAM events (see max_event_size)
 	num_events:     int,
+	events_used:    int, // bytes of `events` in use
 	events_dropped: int,
 
 	// RT-only, per block
@@ -133,15 +161,18 @@ Node :: struct {
 	linked:         bool, // set by rt_post when the Start is accepted
 }
 
+// A message as the control side writes it (engine_make_body turns it into an Rt_Body).
 Rt_Start :: struct {
 	node: ^Node,
 }
+// A parameter set: 1 value for a scalar parameter; 0 to its max_length for an
+// array parameter, all set at once. `values` is only read by engine_make_body.
 Rt_Set :: struct {
 	node_id: u64,
 	time:    i64,
 	frac:    f64,
 	index:   u16,
-	value:   f64,
+	values:  []f64,
 }
 Rt_Free :: struct {
 	node_id: u64,
@@ -154,16 +185,40 @@ Rt_Msg :: union {
 	Rt_Free,
 }
 
+Rt_Kind :: enum u32 {
+	None,
+	Start,
+	Set,
+	Free,
+}
+
+// A message as the RT side keeps it: one slot of the pool (Engine.slots).
+// Written by the control side before the slot is sent; read by the RT side.
+Rt_Body :: struct {
+	kind:        Rt_Kind,
+	index:       u16, // Set
+	count:       u16, // Set: values
+	first_chunk: u32, // Set with count > 1: the chunk chain (Engine.chunk_next), else NO_CHUNK
+	node:        ^Node, // Start
+	node_id:     u64, // Set, Free
+	time:        i64, // Set, Free (a Start's is node.start_time)
+	frac:        f64, // Set, Free
+	value:       f64, // Set with count 1
+}
+#assert(size_of(Rt_Body) == 56)
+
 Late :: struct {
 	node_id: u64,
 	late_by: i64, // samples
 }
 
-Queued_Msg :: struct {
+// A pending heap entry: the message is in slot `slot`.
+Queued_Key :: struct {
 	time: i64,
 	seq:  u64,
-	msg:  Rt_Msg,
+	slot: u32,
 }
+#assert(size_of(Queued_Key) == 24)
 
 Engine :: struct {
 	cfg:            Engine_Config,
@@ -171,9 +226,22 @@ Engine :: struct {
 	outputs:        [][]f64, // num_outputs planar channels of block_size
 	out_mem:        [^]f64,
 
-	queue:          []Queued_Msg, // min-heap, capacity max_pending
+	queue:          []Queued_Key, // min-heap, capacity max_pending
 	queue_len:      int,
 	next_seq:       u64,
+
+	// Message and array pools (see the header). Free lists: control side only.
+	slots:          []Rt_Body, // max_pending
+	free_slots:     []u32, // stack; free_slot_count in use
+	free_slot_count: int,
+	chunks:         [^][ARRAY_CHUNK_VALUES]f64, // num_chunks, 64-aligned
+	chunk_next:     []u32, // chain links; NO_CHUNK ends a chain
+	num_chunks:     int,
+	free_chunks:    []u32, // stack; free_chunk_count in use
+	free_chunk_count: int,
+	returns:        ^Ring, // RT -> control: slot ids (u32) of applied messages; never fills
+	returns_lost:   int, // returns that did not fit (cannot happen); those slots are leaked
+	node_bytes_touched: int, // control side: bytes engine_make_node has pre-touched (state, scratch, events)
 
 	nodes:          []^Node, // processing order, capacity max_nodes
 	num_nodes:      int,
@@ -192,41 +260,76 @@ Engine :: struct {
 	ctx:            abi.Process_Ctx,
 }
 
+// A start argument: one value for a scalar parameter, 0 to max_length for an array.
 Param_Value :: struct {
-	index: u16,
-	value: f64,
+	index:  u16,
+	values: []f64,
 }
 
 @(private = "file")
 no_extension :: proc "c" (id: cstring) -> rawptr {return nil}
 
-// The Engine_Services every Process_Ctx points at (no extensions in ABI v2).
+// The Engine_Services every Process_Ctx points at (no extensions in ABI v4).
 // Shared with the offline harness (harness/harness.odin).
 default_services :: proc "contextless" () -> abi.Engine_Services {
 	return {struct_size = size_of(abi.Engine_Services), version = 1, get_extension = no_extension}
 }
 
-// Writes one packed EVENT_PARAM event (PARAM_EVENT_SIZE bytes) at `dst`.
-// The one place events are packed: the engine (apply_msg) and the offline
-// harness both use it, so a synthdef sees identical event lists from either.
+// The bytes of an EVENT_PARAM event of `count` values.
+param_event_size :: #force_inline proc "contextless" (count: int) -> int {
+	return size_of(abi.Param_Event) + count * size_of(f64)
+}
+
+// The largest EVENT_PARAM event of synthdef `d`: one of its longest array
+// parameter (at least one value).
+max_event_size :: proc "contextless" (d: ^abi.Synth_Desc) -> int {
+	n := 1
+	for i in 0 ..< d.num_params {
+		if d.params[i].kind == abi.PARAM_ARRAY {n = max(n, d.params[i].max_length)}
+	}
+	return param_event_size(n)
+}
+
+// Writes one packed EVENT_PARAM event of `count` values (param_event_size(count)
+// bytes) at `dst`. The one place events are packed: the engine (apply_msg) and
+// the offline harness both use it, so a synthdef sees identical event lists
+// from either.
 pack_param_event :: #force_inline proc "contextless" (
 	dst: rawptr,
 	index: u16,
-	value: f64,
+	values: [^]f64,
+	count: int,
 	offset: i32,
 	frac: f32,
 	node_id: u64,
 ) {
-	h := (^abi.Event_Header)(dst)
-	h^ = {
-		size    = PARAM_EVENT_SIZE,
-		type    = abi.EVENT_PARAM,
-		port    = index,
-		offset  = offset,
-		frac    = frac,
-		node_id = node_id,
+	dv := pack_param_header(dst, index, count, offset, frac, node_id)
+	for k in 0 ..< count {dv[k] = values[k]}
+}
+
+// Writes the fixed part of an EVENT_PARAM event of `count` values at `dst`;
+// returns where its values go.
+pack_param_header :: #force_inline proc "contextless" (
+	dst: rawptr,
+	index: u16,
+	count: int,
+	offset: i32,
+	frac: f32,
+	node_id: u64,
+) -> [^]f64 {
+	e := (^abi.Param_Event)(dst)
+	e^ = {
+		header = {
+			size    = u16(param_event_size(count)),
+			type    = abi.EVENT_PARAM,
+			port    = index,
+			offset  = offset,
+			frac    = frac,
+			node_id = node_id,
+		},
+		count = u32(count),
 	}
-	(^f64)(rawptr(uintptr(dst) + size_of(abi.Event_Header)))^ = value
+	return abi.param_event_values(e)
 }
 
 // Control side. Allocates everything the RT side will ever use.
@@ -237,6 +340,9 @@ engine_init :: proc(e: ^Engine, cfg: Engine_Config) {
 	if c.num_outputs == 0 {c.num_outputs = DEFAULT_NUM_OUTPUTS}
 	if c.max_nodes == 0 {c.max_nodes = DEFAULT_MAX_NODES}
 	if c.max_pending == 0 {c.max_pending = DEFAULT_MAX_PENDING}
+	if c.array_values == 0 {c.array_values = DEFAULT_ARRAY_VALUES}
+	assert(c.max_pending > 0 && c.max_pending < int(max(u32)), "max_pending out of range")
+	assert(c.array_values > 0 && c.array_values / ARRAY_CHUNK_VALUES < int(max(u32)), "array_values out of range")
 	assert(c.block_size > 0 && c.block_size & (c.block_size - 1) == 0, "block_size must be a power of two")
 
 	e^ = {}
@@ -248,10 +354,40 @@ engine_init :: proc(e: ^Engine, cfg: Engine_Config) {
 	for ch in 0 ..< c.num_outputs {
 		e.outputs[ch] = e.out_mem[ch * bs:][:bs]
 	}
-	e.queue = make([]Queued_Msg, c.max_pending)
+	e.queue = make([]Queued_Key, c.max_pending)
 	e.nodes = make([]^Node, c.max_nodes)
 	e.late_out = make([]Late, c.max_pending)
 	e.garbage_out = make([]^Node, c.max_nodes)
+
+	// Pools, free lists (every slot and chunk free) and the returns ring.
+	e.slots = make([]Rt_Body, c.max_pending)
+	e.free_slots = make([]u32, c.max_pending)
+	for i in 0 ..< c.max_pending {e.free_slots[i] = u32(c.max_pending - 1 - i)} // slot 0 is taken first
+	e.free_slot_count = c.max_pending
+	e.num_chunks = (c.array_values + ARRAY_CHUNK_VALUES - 1) / ARRAY_CHUNK_VALUES
+	cp, _ := mem.alloc(e.num_chunks * size_of([ARRAY_CHUNK_VALUES]f64), BUFFER_ALIGN)
+	e.chunks = ([^][ARRAY_CHUNK_VALUES]f64)(cp)
+	e.chunk_next = make([]u32, e.num_chunks)
+	e.free_chunks = make([]u32, e.num_chunks)
+	for i in 0 ..< e.num_chunks {e.free_chunks[i] = u32(e.num_chunks - 1 - i)}
+	e.free_chunk_count = e.num_chunks
+	// Every slot can be out at once and is returned once, so a ring of one
+	// 8-byte record per slot never fills (records are all 8 bytes: no wrap waste).
+	ret_bytes := u64(16)
+	for ret_bytes < u64(c.max_pending) * 8 {ret_bytes *= 2}
+	rp, _ := mem.alloc(ring_bytes_needed(ret_bytes), 64)
+	e.returns = (^Ring)(rp)
+	ring_init(e.returns, ret_bytes)
+
+	// First-touch page faults belong here, not on the RT thread.
+	pre_touch(raw_data(e.queue), len(e.queue) * size_of(Queued_Key))
+	pre_touch(raw_data(e.slots), len(e.slots) * size_of(Rt_Body))
+	pre_touch(e.chunks, e.num_chunks * size_of([ARRAY_CHUNK_VALUES]f64))
+	pre_touch(raw_data(e.chunk_next), len(e.chunk_next) * size_of(u32))
+	pre_touch(e.returns, ring_bytes_needed(ret_bytes))
+	pre_touch(raw_data(e.late_out), len(e.late_out) * size_of(Late))
+	pre_touch(raw_data(e.nodes), len(e.nodes) * size_of(^Node))
+	pre_touch(raw_data(e.garbage_out), len(e.garbage_out) * size_of(^Node))
 	e.services = default_services()
 	e.ctx = {
 		struct_size = size_of(abi.Process_Ctx),
@@ -266,15 +402,56 @@ engine_destroy :: proc(e: ^Engine) {
 	free(e.out_mem)
 	delete(e.outputs)
 	delete(e.queue)
+	delete(e.slots)
+	delete(e.free_slots)
+	free(e.chunks)
+	delete(e.chunk_next)
+	delete(e.free_chunks)
+	free(e.returns)
 	delete(e.nodes)
 	delete(e.late_out)
 	delete(e.garbage_out)
 	e^ = {}
 }
 
+// Which of a new node's allocations failed (see engine_make_node).
+Node_Buffer :: enum u8 {
+	None, // nothing failed
+	Node, // the Node record
+	State, // the instance state
+	Channels, // the channel table
+	Scratch, // the input and output buffers
+	Events, // the event buffer
+	Start_Params, // the temporary arrays for the start parameters
+}
+
+// An allocation engine_make_node could not make: which buffer, and the bytes it asked for.
+Node_Alloc_Failure :: struct {
+	buffer: Node_Buffer,
+	bytes:  int,
+}
+
+// The name of a node buffer in error messages, e.g. "state".
+node_buffer_name :: proc(b: Node_Buffer) -> string {
+	switch b {
+	case .None:         return "nothing"
+	case .Node:         return "node record"
+	case .State:        return "state"
+	case .Channels:     return "channel table"
+	case .Scratch:      return "scratch buffers"
+	case .Events:       return "events"
+	case .Start_Params: return "start parameters"
+	}
+	return "?"
+}
+
 // Control side. Allocates the instance state (aligned) and its buffers, then
-// calls prepare and start (out-of-range parameter indices are skipped).
+// calls prepare and start (out-of-range parameter indices are skipped; the
+// caller checks each value count against its parameter).
 // The node is Pending; post Rt_Start{node} to schedule it at `time`.
+// If an allocation fails it frees what it allocated for the node and returns
+// nil with the failed buffer and its byte count; prepare and start are not
+// called, the def's refcount and e.node_bytes_touched are unchanged.
 engine_make_node :: proc(
 	e: ^Engine,
 	def: ^Loaded_Def,
@@ -282,10 +459,27 @@ engine_make_node :: proc(
 	params: []Param_Value,
 	time: i64 = RT_ASAP,
 	frac: f64 = 0,
-) -> ^Node {
+) -> (
+	node: ^Node,
+	fail: Node_Alloc_Failure,
+) {
 	d := def.desc
 	bs := e.cfg.block_size
-	n := new(Node)
+	n, n_err := new(Node)
+	if n_err != nil || n == nil {return nil, {.Node, size_of(Node)}}
+	indices, counts: []u16
+	values: []f64
+	defer delete(indices)
+	defer delete(counts)
+	defer delete(values)
+	// Every return below that sets fail frees the node's buffers (refcount not yet taken).
+	defer if fail.buffer != .None {
+		free(n.state)
+		free(n.scratch)
+		free(n.events)
+		delete(n.channels)
+		free(n)
+	}
 	n.id = id
 	n.def = def
 	n.start_time, n.start_frac = split_frac(time, frac)
@@ -293,29 +487,53 @@ engine_make_node :: proc(
 	n.status = .Pending
 	n.block_end = bs
 
-	if size := d.state_size(e.cfg.sample_rate); size > 0 {
-		n.state, _ = mem.alloc(size, max(d.state_align, BUFFER_ALIGN))
+	// Allocate everything first, so a failure calls nothing in the synthdef.
+	state_bytes := d.state_size(e.cfg.sample_rate)
+	if state_bytes > 0 {
+		p, err := mem.alloc(state_bytes, max(d.state_align, BUFFER_ALIGN))
+		if err != nil || p == nil {return nil, {.State, state_bytes}}
+		n.state = p
 	}
 	num_ch := d.num_in + d.num_out
-	n.channels = make([][^]f64, num_ch)
+	scratch_bytes := num_ch * bs * size_of(f64)
 	if num_ch > 0 {
-		p, _ := mem.alloc(num_ch * bs * size_of(f64), BUFFER_ALIGN)
+		ch, ch_err := make([][^]f64, num_ch)
+		if ch_err != nil {return nil, {.Channels, num_ch * size_of([^]f64)}}
+		n.channels = ch
+		p, err := mem.alloc(scratch_bytes, BUFFER_ALIGN)
+		if err != nil || p == nil {return nil, {.Scratch, scratch_bytes}}
 		n.scratch = ([^]f64)(p)
 		for c in 0 ..< num_ch {n.channels[c] = n.scratch[c * bs:]}
 	}
-	ev, _ := mem.alloc(NODE_EVENT_CAPACITY * PARAM_EVENT_SIZE, BUFFER_ALIGN)
-	n.events = ([^]u8)(ev)
+	event_bytes := NODE_EVENT_CAPACITY * max_event_size(d)
+	{
+		p, err := mem.alloc(event_bytes, BUFFER_ALIGN)
+		if err != nil || p == nil {return nil, {.Events, event_bytes}}
+		n.events = ([^]u8)(p)
+	}
+	total := 0
+	for p in params {total += len(p.values)}
+	err: mem.Allocator_Error
+	if indices, err = make([]u16, len(params)); err != nil {return nil, {.Start_Params, len(params) * size_of(u16)}}
+	if counts, err = make([]u16, len(params)); err != nil {return nil, {.Start_Params, len(params) * size_of(u16)}}
+	if values, err = make([]f64, total); err != nil {return nil, {.Start_Params, total * size_of(f64)}}
+
+	// Large allocations come back as lazily mapped zero pages: touch every
+	// page here, on the control thread, so the RT thread's first writes to
+	// the state, the scratch buffers and the events never page-fault.
+	pre_touch(n.state, state_bytes)
+	pre_touch(n.scratch, scratch_bytes)
+	pre_touch(n.events, event_bytes)
+	e.node_bytes_touched += max(state_bytes, 0) + scratch_bytes + event_bytes
 
 	d.prepare(n.state, def.shared)
-	indices := make([]u16, len(params))
-	values := make([]f64, len(params))
-	defer delete(indices)
-	defer delete(values)
-	count := 0
+	count, nvalues := 0, 0
 	for p in params {
 		if int(p.index) >= d.num_params {continue}
 		indices[count] = p.index
-		values[count] = p.value
+		counts[count] = u16(len(p.values))
+		copy(values[nvalues:], p.values)
+		nvalues += len(p.values)
 		count += 1
 	}
 	args := abi.Start_Args {
@@ -323,10 +541,110 @@ engine_make_node :: proc(
 		count       = count,
 		indices     = raw_data(indices),
 		values      = raw_data(values),
+		counts      = raw_data(counts),
 	}
 	d.start(n.state, def.shared, &args)
 	def.refcount += 1
-	return n
+	return n, {}
+}
+
+// Control side. Reads and writes every page of [p, p + n), keeping its
+// contents, so the pages are resident before the RT side touches them.
+pre_touch :: proc "contextless" (p: rawptr, n: int) {
+	if p == nil || n <= 0 {return}
+	b := ([^]u8)(p)
+	for i := 0; i < n; i += PAGE_BYTES {
+		intrinsics.volatile_store(&b[i], intrinsics.volatile_load(&b[i]))
+	}
+	intrinsics.volatile_store(&b[n - 1], intrinsics.volatile_load(&b[n - 1]))
+}
+
+// The values of chunk `c`.
+chunk_values :: #force_inline proc "contextless" (e: ^Engine, c: u32) -> [^]f64 {
+	return raw_data(e.chunks[c][:])
+}
+
+// Control side. Builds the body of `m`. A Set of more than one value takes
+// chunks for its values from the free list (reclaiming returned slots first if
+// too few are free); if there are still too few it returns ok = false and
+// takes nothing.
+engine_make_body :: proc "contextless" (e: ^Engine, m: Rt_Msg) -> (b: Rt_Body, ok: bool) {
+	b.first_chunk = NO_CHUNK
+	switch v in m {
+	case Rt_Start:
+		b.kind = .Start
+		b.node = v.node
+	case Rt_Free:
+		b.kind = .Free
+		b.node_id, b.time, b.frac = v.node_id, v.time, v.frac
+	case Rt_Set:
+		b.kind = .Set
+		b.node_id, b.time, b.frac, b.index = v.node_id, v.time, v.frac, v.index
+		count := min(len(v.values), abi.MAX_ARRAY_LENGTH)
+		b.count = u16(count)
+		if count == 1 {
+			b.value = v.values[0]
+		} else if count > 1 {
+			need := (count + ARRAY_CHUNK_VALUES - 1) / ARRAY_CHUNK_VALUES
+			if e.free_chunk_count < need {engine_reclaim(e)}
+			if e.free_chunk_count < need {return {}, false}
+			// Take the chain back to front so each link is known when written.
+			next := NO_CHUNK
+			for i := need - 1; i >= 0; i -= 1 {
+				e.free_chunk_count -= 1
+				c := e.free_chunks[e.free_chunk_count]
+				e.chunk_next[c] = next
+				lo := i * ARRAY_CHUNK_VALUES
+				hi := min(lo + ARRAY_CHUNK_VALUES, count)
+				intrinsics.mem_copy_non_overlapping(chunk_values(e, c), &v.values[lo], (hi - lo) * size_of(f64))
+				next = c
+			}
+			b.first_chunk = next
+		}
+	case:
+		return {}, false
+	}
+	return b, true
+}
+
+// Control side. Returns a body's chunks to the free list.
+engine_free_chunks :: proc "contextless" (e: ^Engine, first: u32) {
+	for c := first; c != NO_CHUNK; c = e.chunk_next[c] {
+		e.free_chunks[e.free_chunk_count] = c
+		e.free_chunk_count += 1
+	}
+}
+
+// Control side. Takes a free slot (reclaiming returned ones first if none is
+// free) and copies `b` into it. false: every slot is in use; nothing taken.
+engine_take_slot :: proc "contextless" (e: ^Engine, b: Rt_Body) -> (slot: u32, ok: bool) {
+	if e.free_slot_count == 0 {engine_reclaim(e)}
+	if e.free_slot_count == 0 {return 0, false}
+	e.free_slot_count -= 1
+	slot = e.free_slots[e.free_slot_count]
+	e.slots[slot] = b
+	return slot, true
+}
+
+// Control side. Puts slot `s` and its chunks back on the free lists.
+engine_release_slot :: proc "contextless" (e: ^Engine, s: u32) {
+	engine_free_chunks(e, e.slots[s].first_chunk)
+	e.slots[s] = {}
+	e.free_slots[e.free_slot_count] = s
+	e.free_slot_count += 1
+}
+
+// Control side. Releases every slot the RT side has returned. Returns how many.
+engine_reclaim :: proc "contextless" (e: ^Engine) -> int {
+	got := 0
+	for {
+		s: u32
+		n, ok := ring_read(e.returns, mem.ptr_to_bytes(&s))
+		if !ok {break}
+		if n == size_of(u32) && int(s) < len(e.slots) {engine_release_slot(e, s)}
+		got += 1
+	}
+	return got
 }
 
 // Control side. Frees a node that is not linked into any engine
@@ -345,12 +663,12 @@ engine_free_node :: proc(n: ^Node) {
 // ---------------------------------------------------------------- RT side
 
 @(private = "file")
-msg_less :: #force_inline proc "contextless" (a, b: ^Queued_Msg) -> bool {
+msg_less :: #force_inline proc "contextless" (a, b: ^Queued_Key) -> bool {
 	return a.time < b.time || (a.time == b.time && a.seq < b.seq)
 }
 
 @(private = "file")
-heap_push :: proc "contextless" (e: ^Engine, m: Queued_Msg) {
+heap_push :: proc "contextless" (e: ^Engine, m: Queued_Key) {
 	q := e.queue
 	i := e.queue_len
 	e.queue_len += 1
@@ -364,7 +682,7 @@ heap_push :: proc "contextless" (e: ^Engine, m: Queued_Msg) {
 }
 
 @(private = "file")
-heap_pop :: proc "contextless" (e: ^Engine) -> Queued_Msg {
+heap_pop :: proc "contextless" (e: ^Engine) -> Queued_Key {
 	q := e.queue
 	top := q[0]
 	e.queue_len -= 1
@@ -402,39 +720,77 @@ normalize_time :: proc "contextless" (time: i64, frac: f64) -> (i64, f64) {
 	return t, f64(f)
 }
 
-// Queues a message. Returns false (and counts posts_dropped) if it cannot be queued.
+// One thread playing both sides (tests): reclaims returned slots, builds the
+// message into a slot and posts it. Returns false (and counts posts_dropped)
+// if it cannot be queued.
 rt_post :: proc "contextless" (e: ^Engine, m: Rt_Msg) -> bool {
 	if e.queue_len == len(e.queue) {
 		e.posts_dropped += 1
 		return false
 	}
-	q := Queued_Msg {
-		seq = e.next_seq,
-		msg = m,
+	engine_reclaim(e)
+	b, ok := engine_make_body(e, m)
+	if !ok {
+		e.posts_dropped += 1
+		return false
 	}
-	switch &v in q.msg {
-	case Rt_Start:
-		if v.node == nil || v.node.linked || v.node.status != .Pending || e.num_nodes == len(e.nodes) {
+	s, sok := engine_take_slot(e, b)
+	if !sok {
+		engine_free_chunks(e, b.first_chunk)
+		e.posts_dropped += 1
+		return false
+	}
+	if !rt_post_slot(e, s) {
+		engine_release_slot(e, s)
+		return false
+	}
+	return true
+}
+
+// RT side. Queues the message in slot `s`. Returns false (and counts
+// posts_dropped) if it cannot be queued; the slot is then still the caller's.
+rt_post_slot :: proc "contextless" (e: ^Engine, s: u32) -> bool {
+	if e.queue_len == len(e.queue) || int(s) >= len(e.slots) {
+		e.posts_dropped += 1
+		return false
+	}
+	b := &e.slots[s]
+	q := Queued_Key {
+		seq  = e.next_seq,
+		slot = s,
+	}
+	switch b.kind {
+	case .Start:
+		n := b.node
+		if n == nil || n.linked || n.status != .Pending || e.num_nodes == len(e.nodes) {
 			e.posts_dropped += 1
 			return false
 		}
-		v.node.linked = true
-		e.nodes[e.num_nodes] = v.node
+		n.linked = true
+		e.nodes[e.num_nodes] = n
 		e.num_nodes += 1
-		q.time = v.node.start_time
-	case Rt_Set:
-		v.time, v.frac = normalize_time(v.time, v.frac)
-		q.time = v.time
-	case Rt_Free:
-		v.time, v.frac = normalize_time(v.time, v.frac)
-		q.time = v.time
-	case:
+		q.time = n.start_time
+	case .Set, .Free:
+		b.time, b.frac = normalize_time(b.time, b.frac)
+		q.time = b.time
+	case .None:
 		e.posts_dropped += 1
 		return false
 	}
 	e.next_seq += 1
 	heap_push(e, q)
 	return true
+}
+
+// RT side. Hands slot `s` back to the control side (engine_reclaim).
+@(private = "file")
+rt_return_slot :: #force_inline proc "contextless" (e: ^Engine, s: u32) {
+	s := s
+	if !ring_write(e.returns, mem.ptr_to_bytes(&s)) {
+		// Cannot happen: the ring holds every slot.
+		e.returns_lost += 1
+		when ODIN_DEBUG {intrinsics.debug_trap()}
+	}
 }
 
 @(private = "file")
@@ -446,19 +802,21 @@ find_live :: proc "contextless" (e: ^Engine, id: u64) -> ^Node {
 }
 
 @(private = "file")
-event_at :: #force_inline proc "contextless" (n: ^Node, i: int) -> ^abi.Event_Header {
-	return (^abi.Event_Header)(&n.events[i * PARAM_EVENT_SIZE])
+event_at_byte :: #force_inline proc "contextless" (n: ^Node, pos: int) -> ^abi.Event_Header {
+	return (^abi.Event_Header)(&n.events[pos])
 }
 
 @(private = "file")
-apply_msg :: proc "contextless" (e: ^Engine, q: ^Queued_Msg, offset: int, exact: bool) {
-	switch v in q.msg {
-	case Rt_Start:
+apply_msg :: proc "contextless" (e: ^Engine, v: ^Rt_Body, offset: int, exact: bool) {
+	switch v.kind {
+	case .None:
+	case .Start:
 		n := v.node
 		if n.status != .Pending {return}
 		if n.free_at_start {
 			n.status = .Done
 			n.num_events = 0
+			n.events_used = 0
 			return
 		}
 		n.status = .Running
@@ -467,16 +825,22 @@ apply_msg :: proc "contextless" (e: ^Engine, q: ^Queued_Msg, offset: int, exact:
 		n.first_block = true
 		n.ctx_start_frac = exact ? n.start_frac : 0
 		// Everything queued before the start applies at the start offset, in order.
-		for i in 0 ..< n.num_events {
-			h := event_at(n, i)
+		pos := 0
+		for _ in 0 ..< n.num_events {
+			h := event_at_byte(n, pos)
 			h.offset = i32(offset)
 			h.frac = 0
+			pos += int(h.size)
 		}
 
-	case Rt_Set:
+	case .Set:
 		n := find_live(e, v.node_id)
 		if n == nil || n.freeing || n.free_at_start {return}
 		if int(v.index) >= n.def.desc.num_params {return}
+		count := int(v.count)
+		p := &n.def.desc.params[v.index]
+		limit := min(p.max_length, abi.MAX_ARRAY_LENGTH) if p.kind == abi.PARAM_ARRAY else 1
+		if count > limit {return} // the control side checks this; the event buffer depends on it
 		if n.num_events == NODE_EVENT_CAPACITY {
 			n.events_dropped += 1
 			e.events_dropped += 1
@@ -484,15 +848,29 @@ apply_msg :: proc "contextless" (e: ^Engine, q: ^Queued_Msg, offset: int, exact:
 		}
 		off := offset
 		if n.status == .Running {off = max(off, n.block_start)}
-		pack_param_event(event_at(n, n.num_events), v.index, v.value, i32(off), exact ? f32(v.frac) : 0, n.id)
+		// count is within the parameter's limit, and the buffer holds
+		// NODE_EVENT_CAPACITY events of max_event_size, so it fits.
+		dv := pack_param_header(&n.events[n.events_used], v.index, count, i32(off), exact ? f32(v.frac) : 0, n.id)
+		if count == 1 {
+			dv[0] = v.value
+		} else {
+			k := 0
+			for c := v.first_chunk; k < count && c != NO_CHUNK; c = e.chunk_next[c] {
+				m := min(ARRAY_CHUNK_VALUES, count - k)
+				intrinsics.mem_copy_non_overlapping(&dv[k], chunk_values(e, c), m * size_of(f64))
+				k += m
+			}
+		}
+		n.events_used += param_event_size(count)
 		n.num_events += 1
 
-	case Rt_Free:
+	case .Free:
 		n := find_live(e, v.node_id)
 		if n == nil || n.freeing || n.free_at_start {return}
 		if n.status == .Pending {
 			n.free_at_start = true
 			n.num_events = 0
+			n.events_used = 0
 			n.end_time = n.start_time
 			return
 		}
@@ -500,8 +878,29 @@ apply_msg :: proc "contextless" (e: ^Engine, q: ^Queued_Msg, offset: int, exact:
 		n.block_end = f
 		n.freeing = true
 		n.end_time = e.sample_time + i64(f)
-		for n.num_events > 0 && int(event_at(n, n.num_events - 1).offset) >= f {
-			n.num_events -= 1
+		// Events are in offset order: keep those before the free offset.
+		// Invariant: a Running node's offsets never decrease. Messages pop in
+		// time order, a Set's offset is at least block_start, and the events
+		// of the start block were all moved to the start offset when the
+		// Start popped; events are cleared after every block.
+		when ODIN_DEBUG {
+			prev, at := i32(min(i32)), 0
+			for _ in 0 ..< n.num_events {
+				h := event_at_byte(n, at)
+				if h.offset < prev {intrinsics.debug_trap()}
+				prev = h.offset
+				at += int(h.size)
+			}
+		}
+		pos := 0
+		for i in 0 ..< n.num_events {
+			h := event_at_byte(n, pos)
+			if int(h.offset) >= f {
+				n.num_events = i
+				n.events_used = pos
+				break
+			}
+			pos += int(h.size)
 		}
 	}
 }
@@ -551,6 +950,7 @@ rt_process_block :: proc "contextless" (e: ^Engine) {
 	// 1-2. Due messages, in (time, post order); events are appended in offset order.
 	for e.queue_len > 0 && e.queue[0].time < t_end {
 		q := heap_pop(e)
+		b := &e.slots[q.slot]
 		offset := 0
 		exact := false
 		if q.time >= t0 {
@@ -559,19 +959,15 @@ rt_process_block :: proc "contextless" (e: ^Engine) {
 		} else if q.time != RT_ASAP {
 			rt_counter_add(&e.late_events)
 			if e.late_count < len(e.late_out) {
-				id: u64
-				switch v in q.msg {
-				case Rt_Start: id = v.node.id
-				case Rt_Set:   id = v.node_id
-				case Rt_Free:  id = v.node_id
-				}
+				id := b.node.id if b.kind == .Start else b.node_id
 				e.late_out[e.late_count] = {node_id = id, late_by = t0 - q.time}
 				e.late_count += 1
 			} else {
 				rt_counter_add(&e.late_dropped)
 			}
 		}
-		apply_msg(e, &q, offset, exact)
+		apply_msg(e, b, offset, exact)
+		rt_return_slot(e, q.slot)
 	}
 
 	// 3. Process running nodes in list order.
@@ -600,6 +996,7 @@ rt_process_block :: proc "contextless" (e: ^Engine) {
 		n.block_end = bs
 		n.first_block = false
 		n.num_events = 0
+		n.events_used = 0
 	}
 
 	// 4. Done nodes to garbage_out; if it is full they stay listed and are retried next block.

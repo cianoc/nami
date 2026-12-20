@@ -71,13 +71,13 @@
                  (error "nami-patterns/tests failed")))))
 
 (defsystem "nami-patterns/doc-tools"
-  :description "Documentation tooling for nami-patterns: examples as tests, generated reference."
+  :description "Documentation tooling for nami-patterns: the shared nami-doc-tools
+(lisp/tools/nami-doc-tools.asd), whose package keeps this system's name as a
+nickname."
   :license "GPL-3.0-or-later"
-  :depends-on ("nami-patterns" "named-readtables")
+  :depends-on ("nami-patterns" "nami-doc-tools")
   :pathname "tools/"
-  :serial t
-  :components ((:file "doc-tools")
-               (:file "reference")))
+  :components ((:file "patterns")))
 
 (defsystem "nami-patterns/doc-tests"
   :description "Parachute tests for the nami-patterns documentation tooling."

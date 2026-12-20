@@ -19,10 +19,10 @@ package harness
 //   ah_num_defs(lib) -> i32
 //   ah_def_info(lib, i, out: ^Def_Info) -> i32  pointers in Def_Info live as long as lib
 //   ah_new(lib, def) -> inst                    aligned zeroed state, then prepare
-//   ah_start(inst, start_offset, start_frac, nargs, idx, vals) -> i32
+//   ah_start(inst, start_offset, start_frac, nargs, idx, counts, vals) -> i32
 //   ah_set_ftz(inst, enabled) -> i32            flush-to-zero (default) or forced off during this instance's ah_start and ah_run
 //   ah_ftz_enabled() -> i32                     1 if the calling thread flushes subnormals now
-//   ah_run(inst, frames, block_size, inputs, outputs, nevents, ev_pos, ev_param, ev_val, ev_frac) -> i32
+//   ah_run(inst, frames, block_size, inputs, outputs, nevents, ev_pos, ev_param, ev_count, ev_val, ev_frac) -> i32
 //   ah_run_timed(inst, ...as ah_run..., block_ns) -> i32  ah_run, writing each block's `process` time (ns, monotonic)
 //   ah_run_grouped(inst, frames, block_size, group_blocks, inputs, outputs, group_ns) -> i32  no events; one time per group of blocks
 //   ah_free(inst)                               safe on nil
@@ -32,6 +32,12 @@ package harness
 //   ah_now_ns() -> u64                          CLOCK_MONOTONIC
 //   ah_fft_real(n, x, re, im) -> i32            dsp.fft_real; re and im hold n/2+1 bins
 //   ah_window_fill(kind, n, out) -> i32         dsp.window_fill; kind is a dsp.Window value
+//
+// Values. Start argument i and event i carry counts[i] (ev_count[i]) values,
+// back to back in vals (ev_val): 1 for a scalar parameter, 0 to max_length
+// for an array parameter. A nil counts (ev_count) means every count is 1.
+// The harness checks a count against its parameter as the engine's control
+// thread does (1 for a scalar, at most max_length for an array).
 //
 // Timeline. An instance has its own sample counter, starting at 0 and
 // advancing by `frames` with every ah_run. ah_start's start_offset is a
@@ -99,8 +105,8 @@ Lib :: struct {
 }
 
 Held_Event :: struct {
-	index: u16,
-	value: f64,
+	index:  u16,
+	values: []f64, // allocated; freed when the event is applied or the instance freed
 }
 
 Instance :: struct {
@@ -256,6 +262,7 @@ ah_free :: proc "c" (inst: rawptr) {
 	n := (^Instance)(inst)
 	if n == nil {return}
 	free(n.state)
+	clear_held(n)
 	delete(n.held)
 	free(n)
 }
@@ -275,7 +282,7 @@ ah_reset :: proc "c" (inst: rawptr) -> i32 {
 	n.start_time = 0
 	n.start_frac = 0
 	n.time = 0
-	clear(&n.held)
+	clear_held(n)
 	return 0
 }
 
@@ -319,8 +326,32 @@ ah_ftz_enabled :: proc "c" () -> i32 {
 	return 1 if fpenv.ftz_enabled() else 0
 }
 
+@(private)
+clear_held :: proc(n: ^Instance) {
+	for h in n.held {delete(h.values)}
+	clear(&n.held)
+}
+
+// "" when `count` values suit parameter `index` of `d` (as the engine's
+// control thread checks: 1 for a scalar, at most max_length for an array).
+@(private)
+count_problem :: proc(d: ^abi.Synth_Desc, index: u16, count: int) -> string {
+	p := d.params[index]
+	if p.kind == abi.PARAM_ARRAY {
+		// The loader keeps max_length within 1 to MAX_ARRAY_LENGTH, so the
+		// limit is max_length; the min guards a descriptor built by hand.
+		limit := min(p.max_length, abi.MAX_ARRAY_LENGTH)
+		if count > limit {
+			return fmt.tprintf("array parameter %s holds at most %d values, got %d", p.name, limit, count)
+		}
+	} else if count != 1 {
+		return fmt.tprintf("parameter %s takes 1 value, got %d", p.name, count)
+	}
+	return ""
+}
+
 @(export)
-ah_start :: proc "c" (inst: rawptr, start_offset: i32, start_frac: f64, nargs: i32, idx: [^]u16, vals: [^]f64) -> i32 {
+ah_start :: proc "c" (inst: rawptr, start_offset: i32, start_frac: f64, nargs: i32, idx: [^]u16, counts: [^]u16, vals: [^]f64) -> i32 {
 	context = runtime.default_context()
 	defer free_all(context.temp_allocator)
 	n := (^Instance)(inst)
@@ -337,6 +368,14 @@ ah_start :: proc "c" (inst: rawptr, start_offset: i32, start_frac: f64, nargs: i
 		if int(idx[i]) >= d.num_params {
 			return set_error(AH_ERR_ARG, "ah_start: parameter index %d, the synthdef has %d", idx[i], d.num_params)
 		}
+		if problem := count_problem(d, idx[i], counts != nil ? int(counts[i]) : 1); problem != "" {
+			return set_error(AH_ERR_ARG, "ah_start: argument %d: %s", i, problem)
+		}
+	}
+	ones: []u16
+	if counts == nil && nargs > 0 {
+		ones = make([]u16, int(nargs), context.temp_allocator)
+		for &c in ones {c = 1}
 	}
 	// As engine_make_node: floor(frac) carried into the time, frac kept f64.
 	n.start_time, n.start_frac = core.split_frac(i64(start_offset), start_frac)
@@ -348,6 +387,7 @@ ah_start :: proc "c" (inst: rawptr, start_offset: i32, start_frac: f64, nargs: i
 		count       = int(nargs),
 		indices     = idx,
 		values      = vals,
+		counts      = counts != nil ? counts : raw_data(ones),
 	}
 	d.start(n.state, n.def.shared, &args)
 	n.started = true
@@ -381,12 +421,13 @@ ah_run :: proc "c" (
 	nevents: i32,
 	ev_pos: [^]i64,
 	ev_param: [^]u16,
+	ev_count: [^]u16,
 	ev_val: [^]f64,
 	ev_frac: [^]f32,
 ) -> i32 {
 	context = runtime.default_context()
 	defer free_all(context.temp_allocator)
-	return run_blocks("ah_run", inst, frames, block_size, inputs, outputs, nevents, ev_pos, ev_param, ev_val, ev_frac, nil)
+	return run_blocks("ah_run", inst, frames, block_size, inputs, outputs, nevents, ev_pos, ev_param, ev_count, ev_val, ev_frac, nil)
 }
 
 // ah_run, and also writes each block's wall time in nanoseconds to
@@ -408,6 +449,7 @@ ah_run_timed :: proc "c" (
 	nevents: i32,
 	ev_pos: [^]i64,
 	ev_param: [^]u16,
+	ev_count: [^]u16,
 	ev_val: [^]f64,
 	ev_frac: [^]f32,
 	block_ns: [^]u64,
@@ -415,7 +457,7 @@ ah_run_timed :: proc "c" (
 	context = runtime.default_context()
 	defer free_all(context.temp_allocator)
 	if block_ns == nil {return set_error(AH_ERR_ARG, "ah_run_timed: block_ns is null")}
-	return run_blocks("ah_run_timed", inst, frames, block_size, inputs, outputs, nevents, ev_pos, ev_param, ev_val, ev_frac, block_ns)
+	return run_blocks("ah_run_timed", inst, frames, block_size, inputs, outputs, nevents, ev_pos, ev_param, ev_count, ev_val, ev_frac, block_ns)
 }
 
 // The body of ah_run and ah_run_timed (block_ns nil: untimed). `who` names
@@ -431,6 +473,7 @@ run_blocks :: proc(
 	nevents: i32,
 	ev_pos: [^]i64,
 	ev_param: [^]u16,
+	ev_count: [^]u16,
 	ev_val: [^]f64,
 	ev_frac: [^]f32,
 	block_ns: [^]u64,
@@ -464,7 +507,15 @@ run_blocks :: proc(
 		if ev_frac != nil && !(ev_frac[i] >= 0 && ev_frac[i] < 1) {
 			return set_error(AH_ERR_ARG, "%s: event %d: frac %v not in [0, 1)", who, i, ev_frac[i])
 		}
+		if problem := count_problem(d, ev_param[i], ev_count != nil ? int(ev_count[i]) : 1); problem != "" {
+			return set_error(AH_ERR_ARG, "%s: event %d: %s", who, i, problem)
+		}
 	}
+	// Where each event's values start in ev_val (back to back).
+	ev_first := make([]int, int(nevents) + 1)
+	defer delete(ev_first)
+	for i in 0 ..< int(nevents) {ev_first[i + 1] = ev_first[i] + (ev_count != nil ? int(ev_count[i]) : 1)}
+	ev_n :: #force_inline proc(ev_first: []int, i: int) -> int {return ev_first[i + 1] - ev_first[i]}
 
 	// Scratch, once per call: num_in + num_out block buffers and room for every event.
 	num_ch := d.num_in + d.num_out
@@ -478,7 +529,10 @@ run_blocks :: proc(
 	defer delete(channels)
 	for c in 0 ..< num_ch {channels[c] = scratch[c * bs:]}
 	max_events := int(nevents) + len(n.held)
-	ev_mem, _ := mem.alloc(max(max_events, 1) * core.PARAM_EVENT_SIZE, core.BUFFER_ALIGN)
+	ev_bytes := 0
+	for i in 0 ..< int(nevents) {ev_bytes += core.param_event_size(ev_n(ev_first, i))}
+	for h in n.held {ev_bytes += core.param_event_size(len(h.values))}
+	ev_mem, _ := mem.alloc(max(ev_bytes, core.PARAM_EVENT_SIZE), core.BUFFER_ALIGN)
 	if !n.running {reserve(&n.held, max_events)} // every event of this call may be held
 	defer free(ev_mem)
 	events := ([^]u8)(ev_mem)
@@ -515,10 +569,15 @@ run_blocks :: proc(
 		start := 0
 		first_block := false
 		num_events := 0
+		used := 0 // bytes of `events` packed
 		if !n.running {
 			if n.start_time >= t0 + i64(len_) {
 				// Still pending: hold the events, output nothing.
-				for i in first ..< last {append(&n.held, Held_Event{ev_param[i], ev_val[i]})}
+				for i in first ..< last {
+					vs := make([]f64, ev_n(ev_first, i))
+					copy(vs, ev_val[ev_first[i]:][:len(vs)])
+					append(&n.held, Held_Event{ev_param[i], vs})
+				}
 				for c in 0 ..< d.num_out {mem.zero(outputs[c][pos:], len_ * size_of(f64))}
 				if block_ns != nil {block_ns[pos / bs] = 0}
 				n.time += i64(len_)
@@ -528,16 +587,19 @@ run_blocks :: proc(
 			first_block = true
 			n.running = true
 			for h in n.held {
-				core.pack_param_event(&events[num_events * core.PARAM_EVENT_SIZE], h.index, h.value, i32(start), 0, 0)
+				core.pack_param_event(&events[used], h.index, raw_data(h.values), len(h.values), i32(start), 0, 0)
+				used += core.param_event_size(len(h.values))
 				num_events += 1
 			}
-			clear(&n.held)
+			clear_held(n)
 		}
 		for i in first ..< last {
 			off := int(ev_pos[i]) - pos
 			frac := ev_frac != nil ? ev_frac[i] : 0
 			if off < start {off, frac = start, 0} // before the start: applies at it, as for a pending node
-			core.pack_param_event(&events[num_events * core.PARAM_EVENT_SIZE], ev_param[i], ev_val[i], i32(off), frac, 0)
+			count := ev_n(ev_first, i)
+			core.pack_param_event(&events[used], ev_param[i], ev_val[ev_first[i]:], count, i32(off), frac, 0)
+			used += core.param_event_size(count)
 			num_events += 1
 		}
 

@@ -14,6 +14,7 @@
                                         ; given: what propagate.lisp compiles again
   (test-wrapper nil :read-only t)       ; true for UGEN-TEST-SYNTHDEF's wrappers, which
                                         ; propagation drops instead of compiling again
+  (range-notes nil :read-only t)        ; GRAPH-RANGE-NOTES of its graph, for IR-RANGES
   (library-name nil))                   ; SYNTHDEF-LIBRARY-NAME, made at its first use
 
 (defvar *synthdefs* (make-hash-table :test 'eq :synchronized t)
@@ -29,14 +30,14 @@
 (defun compile-synthdef (name params body &key param-ranges internal test-wrapper)
   "Synthdef NAME compiled from its source with the ugens of *UGENS*, not
 registered. Signals SYNTH-COMPILE-ERROR (see BUILD-GRAPH)."
-  (multiple-value-bind (ir parsed-params num-outputs ugens)
+  (multiple-value-bind (ir parsed-params num-outputs ugens range-notes)
       (build-graph name params body :param-ranges param-ranges :internal internal)
     (let ((ugens (mapcar (lambda (u) (gethash u *ugens*)) ugens)))
       (%make-synthdef :name name :ir ir :params parsed-params :num-outputs num-outputs
                       :ugen-fingerprints (mapcar #'ugen-fingerprint ugens)
                       :ugens (mapcar #'ugen-name ugens)
                       :source (list params body :param-ranges param-ranges :internal internal)
-                      :test-wrapper test-wrapper))))
+                      :test-wrapper test-wrapper :range-notes range-notes))))
 
 (declaim (ftype function read-build-environment-if-possible)) ; build.lisp
 
@@ -55,20 +56,47 @@ Reads the build environment (see REFRESH-BUILD-ENVIRONMENT)."
   name)
 
 (defun synthdef-dependencies (name)
-  "The ugens synthdef NAME uses (symbols, sorted by name): the ones it calls
-and, transitively, the ones they call, as it was last compiled. Redefining
-any of them recompiles it (see DEFUGEN)."
+  "Returns the ugens synthdef NAME uses (symbols, sorted by name): the ones
+it calls and, transitively, the ones they call, as it was last compiled.
+Redefining any of them recompiles it (see DEFUGEN). A fresh list.
+
+Examples:
+(defsynth doc-pair ((freq 220)) (out 0 (list (saw freq) (z1 (saw freq)))))
+(synthdef-dependencies 'doc-pair)
+=> (NAMI::SAW)"
   (copy-list (%synthdef-ugens (find-synthdef name))))
 
 (defmacro defsynth (name (&rest params) &body body)
-  "Defines synthdef NAME. PARAMS is a list of (parameter default); parameters
-are double-floats, numbered from 0 in the order written. The BODY forms are
+  "Defines synthdef NAME. PARAMS lists its parameters, numbered from 0 in the
+order written: (name default), a double-float without a range, or (name
+&key type default range curve units description), typed. TYPE is a
+parameter type (DEFPARAM-TYPE; built in: freq, db, amp, pan, midinote, ms,
+seconds, beats and bool) or a base: :f64, :int, :bool or (:enum key ...);
+the other keys override the type's (see DEFPARAM-TYPE for their values; a
+parameter with no type is an f64). In the body an :int or :enum parameter
+is an i64, converted from the f64 sent (truncated toward zero, saturated,
+NaN 0; an enum value is its member's index), a :bool is 1 or 0, and a type's
+:convert ugen is applied to the value at the parameter, so the conversion
+runs when the parameter changes, not every sample. The engine gets each
+parameter's kind, range and default; the rest is kept in Lisp
+(SYNTHDEF-PARAM-INFO). PLAY and SET-PARAM check values by kind
+(PARAM-TYPE-ERROR). A buffer or bus type is a compile error until plan 3c.
+An array parameter, (name :type (array :max n [:element type]) :default
+#(...)), holds up to N (1 to 1024) values, f64 or of an integer type; its
+current length is the length of the vector last sent.
+The BODY forms are
 (OUT bus signal), BUS a literal integer: the signal's channels go to
 consecutive channels from BUS. Signals are numbers, parameter names,
 ugen calls such as (SAW freq), (SIN-OSC freq), (PULSE freq width), (LPF in
 freq q), (HPF in freq q), (BPF in freq q) and (ONEPOLE in freq) (see
 ugen-library.lisp; inputs by position, then by keyword, as (LPF x :q 2), a
-missing one taking its default) or of ugens defined with DEFUGEN, (+ a b ...), (- a b ...), (- a) (a sign flip), (* a b ...), (/ a b) and (/ a)
+missing one taking its default) or of ugens defined with DEFUGEN; the
+delay lines (DELAY-N in time &key max), (DELAY-L ...) and (DELAY-C ...),
+none, linear and cubic (4-point Hermite) interpolation, TIME in seconds,
+each line sized when the synth is created from :MAX (a literal number of
+seconds) or else TIME's range: an unbounded TIME without :MAX is a compile
+error, as is a line above 2^22 samples (32 MB) at 192 kHz; at run time TIME
+is clamped to [0, max] (NaN gives 0); (+ a b ...), (- a b ...), (- a) (a sign flip), (* a b ...), (/ a b) and (/ a)
 (the reciprocal); (min a b), (max a b), (abs x), (floor x), (sqrt x), (sin x), (cos x),
 (tan x), (exp x), (log x); the comparisons (< a b), (<= a b), (> a b), (>= a b), (= a b)
 and (/= a b), giving 1 or 0; (if c a b), a where c is not 0 (NaN included) and b
@@ -77,11 +105,44 @@ SuperCollider, so stateful ugens in either branch keep advancing); pi and
 (sample-rate); and (let ((name value) ...) body ...) and let*, which name
 signals (no nodes are created for the names; a name shadows a parameter).
 
+Numeric types: signals are f64 unless converted with (i8 x), (i16 x),
+(i32 x), (i64 x), (u8 x), (u16 x), (u32 x), (u64 x) or back with (f64 x).
+Integers wrap on overflow and take +, -, *, / (truncating), (mod a b) (the
+sign of b), (rem a b) (the sign of a), min, max, abs, the comparisons and
+if, (logand a b ...), (logior a b ...), (logxor a b ...), (lognot a),
+(ash a n) (left for positive n, right for negative n; n an integer) and
+(wrap-bits a n) (the low N bits, N a literal from 1 to 64, sign-extended
+for a signed type). Division, mod and rem by a literal 0 are compile
+errors; by a 0 computed at run time they give 0. The most negative value
+divided by -1 wraps to itself, and its mod and rem by -1 give 0.
+Converting a float to an integer truncates toward zero and saturates at
+the type's limits; NaN gives 0. Converting between integer types keeps the
+low bits; converting an integer to f64 rounds to nearest, ties to even. An
+integer literal, or a variable bound to one by LET or LET*, takes the type
+of the integer it meets (a compile error if it does not fit), so naming a
+constant never changes the arithmetic: (let ((k 3)) (* (i32 x) k)) is i32
+arithmetic. An integer and a float combine as floats; two different
+integer types need an explicit conversion. Comparisons give f64 1 or 0.
+OUT, ugen inputs and parameters are f64: an integer reaching them is
+converted.
+
 Feedback of one sample: (z1 x) is x's value one sample earlier (0 at the
 node's first sample), and (fb (y) expr) is expr's value, in which y names
 that value one sample earlier (0 at the first sample; y is bound only
 inside the form). Both keep their state per channel and make the code
 around them run one sample at a time (see SYNTHDEF-REGIONS).
+
+Feedback of d samples: (local-feedback (y :delay d) expr) is expr's value,
+in which y names that value d samples earlier (0 before the node has run d
+samples), D a literal positive integer of samples or (samples d); with d
+= 1 it is fb. (local-feedback (y :block) expr) delays by the block size
+the synthdef is built for, so its output depends on the block size by
+design. Both count from the node's own start sample and keep their state
+per channel, as fb's variable (y is bound only inside the form, and has the
+value's width). The code around them runs in chunks of at most d samples,
+vectorised within each chunk when nothing else in it has state (see
+SYNTHDEF-REGIONS). A local-feedback inside a runtime LOOP's body is a
+compile error.
 
 Multichannel expansion follows SuperCollider: (list a b ...) of
 one-channel signals is a signal of that many channels; a list holding a
@@ -94,29 +155,138 @@ or channel I of a flat one; (mix signal) sums the channels left to right;
 the channels across two, as SuperCollider's Splay.ar. OUT takes a flat
 signal only.
 
+Arrays: a vector literal #(400 800 1200) is one constant array and never
+expands; so is an array parameter's name. An array is taken only by LET
+and LET* bindings, (aref a i) (I an integer literal or integer value,
+clamped to [0, length - 1]; 0 for an empty array), (length a) (an i64),
+(channels a) (a flat signal of its maximum's channels, 0 past the current
+length) and ugen inputs declared :type (array :max n); anywhere else it
+is a compile error.
+
 The definition is compiled to the graph IR when the DEFSYNTH form is
 evaluated (anything else in the body is a SYNTH-COMPILE-ERROR then);
 BUILD-SYNTHDEF turns it into a library. Single-float literals are converted
 through their printed form, with a style warning. The source is kept: when
 a ugen it uses, directly or through other ugens, is redefined, the synthdef
 is compiled again from it (see DEFUGEN and SYNTHDEF-DEPENDENCIES). Returns
-NAME."
+NAME.
+
+Examples:
+(defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
+=> DOC-TONE
+(synthdef-params 'doc-tone)
+=> ((\"freq\" 440.0d0) (\"amp\" 0.25d0))
+(defsynth doc-stereo ((freq 220)) (out 0 (list (saw freq) (saw (* freq 3/2)))))
+(synthdef-num-outputs 'doc-stereo)
+=> 2
+(defsynth doc-crush ((x 1/3)) (out 0 (/ (f64 (i16 (* x 32767))) 32767)))
+=> DOC-CRUSH
+(handler-case (defsynth doc-mixed ((x 1) (y 2)) (out 0 (+ (i32 x) (u8 y))))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> \"+ combines i32 and u8: two integer types combine only through an explicit conversion, as in (i32 x).\"
+(handler-case (defsynth doc-let-literal ((x 1)) (out 0 (let ((k 300)) (+ (u8 x) k))))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> \"The literal 300 does not fit in u8 (0 to 255).\"
+(defsynth doc-pad ((freq :type freq) (level :type db :default -12) (pan :type pan))
+  (out 0 (* level (sin-osc freq) (list (- 1 pan) (+ 1 pan)))))
+(synthdef-params 'doc-pad)
+=> ((\"freq\" 440.0d0) (\"level\" -12.0d0) (\"pan\" 0.0d0))
+(handler-case (defsynth doc-sampler ((buf :type buffer)) (out 0 buf))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> \"Parameter BUF: buffer parameters arrive with plan 3c (buffers and buses are created there).\"
+(defsynth doc-chord ((freqs :type (array :max 4) :default #(220 330)))
+  (out 0 (list (aref freqs 1) (length freqs))))
+(synthdef-num-outputs 'doc-chord)
+=> 2
+(defsynth doc-echo ((time :type seconds :range (0 2)))
+  (out 0 (+ (saw 220) (* 1/2 (delay-l (saw 220) time)))))
+=> DOC-ECHO
+(handler-case (defsynth doc-unsized ((time 1/2)) (out 0 (delay-n (saw 220) time)))
+  (synth-compile-error (c)
+    (and (search \"parameter time has no range\" (synth-compile-error-message c)) t)))
+=> T
+(defsynth doc-comb ((freq 220) (feedback 1/2))
+  (out 0 (local-feedback (y :delay 37) (+ (saw freq) (* feedback y)))))
+=> DOC-COMB
+(defsynth doc-block-echo ((freq 220))
+  (out 0 (local-feedback (y :block) (+ (sin-osc freq) (* 1/4 y)))))
+=> DOC-BLOCK-ECHO
+(handler-case (defsynth doc-no-delay () (out 0 (local-feedback (y :delay 0) (saw 220))))
+  (synth-compile-error (c)
+    (and (search \"positive integer\" (synth-compile-error-message c)) t)))
+=> T"
   `(define-synthdef ',name ',params ',body))
 
 (defun synthdef-ir (name)
-  "The graph IR of synthdef NAME: a list of nodes (id op . operands) in
-topological order (see graph.lisp)."
+  "Returns the graph IR of synthdef NAME: a list of nodes (id op . operands)
+in topological order (see graph.lisp), the operands of an operation being
+the ids of the nodes it reads.
+
+Examples:
+(defsynth doc-gain ((amp 1/2)) (out 0 (* amp 3)))
+(synthdef-ir 'doc-gain)
+=> ((0 :PARAM 0 \"amp\" 0.5d0) (1 :CONST 3.0d0) (2 :* 0 1) (3 :OUT 0 2))"
   (%synthdef-ir (find-synthdef name)))
 
 (defun synthdef-params (name)
-  "Synthdef NAME's parameters in index order, as a list of (name default):
-the library's parameter name (a lowercase string) and the double-float default."
+  "Returns synthdef NAME's parameters in index order, as a list of (name
+default): the library's parameter name (a lowercase string) and the
+double-float default.
+
+Examples:
+(defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
+(synthdef-params 'doc-tone)
+=> ((\"freq\" 440.0d0) (\"amp\" 0.25d0))"
   (mapcar (lambda (p) (list (string-downcase (symbol-name (first p))) (second p)))
           (%synthdef-params (find-synthdef name))))
 
+(defun synthdef-param-info (name)
+  "Returns synthdef NAME's parameters in index order, each a plist (:name
+:index :kind :type :default :range :curve :units :description), with
+:members too for an :enum, and :max and :element for an :array. NAME is the
+library's parameter name (a lowercase string); KIND is :f64, :int, :bool,
+:enum or :array; TYPE is the parameter type's symbol (see DEFPARAM-TYPE), or
+NIL; DEFAULT is a double-float for :f64, an integer for :int, T or NIL for
+:bool, the member for :enum and a vector for :array (doubles, or integers
+for an integer element type); RANGE is (lo hi) in double-floats or NIL ((0
+1) for :bool, (0 n-1) for an :enum of n members, which are sent as their
+indices; NIL for :array). MAX is an array's most elements and ELEMENT its
+element type (:f64, or an integer type such as :i32). CURVE, UNITS and
+DESCRIPTION are the metadata that stays in Lisp.
+
+Examples:
+(defsynth doc-pad ((freq :type freq) (level :type db :default -12) (wave :type (:enum :sine :saw)))
+  (out 0 (* level (if (= wave 0) (sin-osc freq) (saw freq)))))
+(mapcar (lambda (p) (getf p :kind)) (synthdef-param-info 'doc-pad))
+=> (:F64 :F64 :ENUM)
+(first (synthdef-param-info 'doc-pad))
+=> (:NAME \"freq\" :INDEX 0 :KIND :F64 :TYPE NAMI::FREQ :DEFAULT 440.0d0 :RANGE (20.0d0 20000.0d0) :CURVE :EXP :UNITS \"Hz\" :DESCRIPTION NIL)
+(getf (third (synthdef-param-info 'doc-pad)) :members)
+=> (:SINE :SAW)
+(defsynth doc-chord ((freqs :type (array :max 16) :default #(400 800 1200)))
+  (out 0 (* 1/4 (mix (sin-osc (channels freqs))))))
+(first (synthdef-param-info 'doc-chord))
+=> (:NAME \"freqs\" :INDEX 0 :KIND :ARRAY :TYPE NIL :DEFAULT #(400.0d0 800.0d0 1200.0d0) :RANGE NIL :CURVE NIL :UNITS NIL :DESCRIPTION NIL :MAX 16 :ELEMENT :F64)"
+  (loop for (symbol nil info) in (%synthdef-params (find-synthdef name))
+        for index from 0
+        collect (append (list :name (string-downcase (symbol-name symbol)) :index index
+                              :kind (getf info :kind) :type (getf info :type)
+                              :default (let ((d (getf info :default))) (if (vectorp d) (copy-seq d) d))
+                              :range (getf info :range)
+                              :curve (getf info :curve) :units (getf info :units)
+                              :description (getf info :description))
+                        (case (getf info :kind)
+                          (:enum (list :members (getf info :members)))
+                          (:array (list :max (getf info :max) :element (getf info :element)))))))
+
 (defun synthdef-num-outputs (name)
-  "The number of output channels of synthdef NAME: the widths of its OUT
-signals, summed."
+  "Returns the number of output channels of synthdef NAME: the widths of its
+OUT signals, summed.
+
+Examples:
+(defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
+(synthdef-num-outputs 'doc-tone)
+=> 1"
   (%synthdef-num-outputs (find-synthdef name)))
 
 (defun synthdef-library-name (name)

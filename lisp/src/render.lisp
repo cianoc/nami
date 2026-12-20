@@ -14,7 +14,19 @@ rounded to the nearest frame."
 bound to it (THUNK schedules with absolute times, e.g. PLAY with :AT),
 renders DURATION (seconds, or (SAMPLES n)) from time 0 to the WAV file PATH
 in FORMAT (:F32 or :F64), awaits the render, quits the engine and returns
-PATH. The global *SERVER* is left as it was."
+PATH. The global *SERVER* is left as it was. The WAV file has one channel
+per engine output (2).
+
+Examples (engine):
+(defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
+(let ((path (render-offline (lambda ()
+                              (let ((n (play 'doc-tone :at 0)))
+                                (free n :at 1/2)))
+                            (merge-pathnames \"build/doc-render-offline.wav\" (repository-root))
+                            :duration 1)))
+  (with-open-file (s path :element-type '(unsigned-byte 8))
+    (file-length s)))
+=> 768056"
   (let* ((frames (duration-frames duration sample-rate))
          (file (merge-pathnames path)))
     (check-type frames (integer 0))

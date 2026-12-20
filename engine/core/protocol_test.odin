@@ -2,6 +2,7 @@ package core
 
 import "core:encoding/endian"
 import "core:mem"
+import "core:strings"
 import "core:testing"
 
 @(private = "file")
@@ -10,13 +11,13 @@ VEC_HELLO := [?]u8{
 	0x01, 0x00, 0x00, 0x00,
 }
 
-// HELLO_OK (layout from v4), request 1: client 1, version 5, 48000 Hz, block 64, 2 outputs,
+// HELLO_OK (layout from v4), request 1: client 1, version 6, 48000 Hz, block 64, 2 outputs,
 // output latency 256, device latency 512, callback period 256.
 @(private = "file")
-VEC_HELLO_OK_V5 := [?]u8{
+VEC_HELLO_OK_V6 := [?]u8{
 	0x36, 0x00, 0x00, 0x00, 0x65, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 	0x01, 0x00,
-	0x05, 0x00, 0x00, 0x00,
+	0x06, 0x00, 0x00, 0x00,
 	0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0xe7, 0x40,
 	0x40, 0x00, 0x00, 0x00,
 	0x02, 0x00, 0x00, 0x00,
@@ -53,12 +54,44 @@ VEC_FREE_NODE := [?]u8{
 	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 }
 
+// NEW_NODE (v6), request 9: node 0x0001000000000001, "test-tone", time 100,
+// frac 0.5, one parameter entry: index 0, count 1, value 220.
 @(private = "file")
 VEC_NEW_NODE := [?]u8{
-	0x3f, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x41, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 	0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x09, 0x00, 0x74, 0x65, 0x73, 0x74, 0x2d, 0x74,
 	0x6f, 0x6e, 0x65, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0x00, 0xe0, 0x3f, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x6b, 0x40,
+	0x00, 0xe0, 0x3f, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x6b,
+	0x40,
+}
+
+// NEW_NODE (v6), request 3: node 2, "ap", time -1, frac 0, two entries:
+// index 1 with count 3 (10, 20, 30), then index 0 with count 0 (an empty array).
+@(private = "file")
+VEC_NEW_NODE_ARRAY := [?]u8{
+	0x4e, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x02, 0x00, 0x61, 0x70,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x02, 0x00,
+	0x01, 0x00, 0x03, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0x40,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x40,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3e, 0x40,
+	0x00, 0x00, 0x00, 0x00,
+}
+
+// SET_PARAM (v6), request 4: node 2, time 480, frac 0.25, index 1, count 2 (5, 6).
+@(private = "file")
+VEC_SET_PARAM_ARRAY := [?]u8{
+	0x3c, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0xe0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd0, 0x3f,
+	0x01, 0x00, 0x02, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x40,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x40,
 }
 
 @(test)
@@ -95,14 +128,18 @@ test_decode_new_node :: proc(t: ^testing.T) {
 	testing.expect_value(t, n.time, 100)
 	testing.expect_value(t, n.frac, 0.5)
 	testing.expect_value(t, n.count, 1)
-	idx, val := new_node_param(n, 0)
-	testing.expect_value(t, idx, 0)
-	testing.expect_value(t, val, 220.0)
+	pos := 0
+	e, eok := next_param_entry(n.params_raw, &pos)
+	testing.expect(t, eok)
+	testing.expect_value(t, e.index, 0)
+	testing.expect_value(t, e.count, 1)
+	testing.expect_value(t, param_entry_value(e.values_raw, 0), 220.0)
+	testing.expect_value(t, pos, len(n.params_raw))
 }
 
 @(test)
 test_decode_rejects_truncated :: proc(t: ^testing.T) {
-	vecs := [3][]u8{VEC_HELLO[:], VEC_FREE_NODE[:], VEC_NEW_NODE[:]}
+	vecs := [5][]u8{VEC_HELLO[:], VEC_FREE_NODE[:], VEC_NEW_NODE[:], VEC_NEW_NODE_ARRAY[:], VEC_SET_PARAM_ARRAY[:]}
 	for v in vecs {
 		_, _, ok := decode_command(v[:len(v) - 1])
 		testing.expect(t, !ok)
@@ -133,10 +170,26 @@ test_decode_rejects_malformed :: proc(t: ^testing.T) {
 	_, _, ok = decode_command(bad[:])
 	testing.expect(t, !ok)
 
-	// NEW_NODE whose count claims more pairs than present.
+	// NEW_NODE whose count claims more entries than present.
 	nn := VEC_NEW_NODE
-	nn[len(VEC_NEW_NODE) - 10 - 2] = 2
+	nn[len(VEC_NEW_NODE) - 12 - 2] = 2
 	_, _, ok = decode_command(nn[:])
+	testing.expect(t, !ok)
+	// An entry whose count claims more values than present, or fewer (bytes left over).
+	nn = VEC_NEW_NODE
+	nn[len(VEC_NEW_NODE) - 8 - 2] = 2
+	_, _, ok = decode_command(nn[:])
+	testing.expect(t, !ok)
+	nn[len(VEC_NEW_NODE) - 8 - 2] = 0
+	_, _, ok = decode_command(nn[:])
+	testing.expect(t, !ok)
+	// SET_PARAM whose count disagrees with its values.
+	sp := VEC_SET_PARAM_ARRAY
+	sp[len(VEC_SET_PARAM_ARRAY) - 16 - 2] = 3
+	_, _, ok = decode_command(sp[:])
+	testing.expect(t, !ok)
+	sp[len(VEC_SET_PARAM_ARRAY) - 16 - 2] = 1
+	_, _, ok = decode_command(sp[:])
 	testing.expect(t, !ok)
 
 	// NEW_NODE string length running off the end.
@@ -165,7 +218,7 @@ test_decode_rejects_malformed :: proc(t: ^testing.T) {
 @(test)
 test_encode_command_matches_vectors :: proc(t: ^testing.T) {
 	buf: [128]u8
-	vecs := [3][]u8{VEC_HELLO[:], VEC_FREE_NODE[:], VEC_NEW_NODE[:]}
+	vecs := [5][]u8{VEC_HELLO[:], VEC_FREE_NODE[:], VEC_NEW_NODE[:], VEC_NEW_NODE_ARRAY[:], VEC_SET_PARAM_ARRAY[:]}
 	for v in vecs {
 		rid, c, ok := decode_command(v)
 		testing.expect(t, ok)
@@ -197,16 +250,19 @@ test_encode_error_roundtrip :: proc(t: ^testing.T) {
 test_roundtrip_all :: proc(t: ^testing.T) {
 	buf: [256]u8
 
-	params: [20]u8
-	put_new_node_param(params[:], 0, 0, 220.0)
-	put_new_node_param(params[:], 1, 7, -1.5)
+	params: [24]u8
+	p1 := [1]f64{220.0}
+	p2 := [1]f64{-1.5}
+	testing.expect_value(t, put_param_entry(params[:], put_param_entry(params[:], 0, 0, p1[:]), 7, p2[:]), 24)
 
 	cmds := [?]Command{
 		Cmd_Hello{protocol_version = 1},
 		Cmd_Load_Synthdef{count = 1, entries_raw = []u8{0, 0, 0, 0, 0, 0}},
 		Cmd_New_Node{node_id = 0x0002000000000005, def_name = "x", time = -1, frac = 0.25, count = 2, params_raw = params[:]},
 		Cmd_New_Node{node_id = 1, def_name = "", time = 0, frac = 0, count = 0, params_raw = nil},
-		Cmd_Set_Param{node_id = 9, time = 123456789, frac = 0.75, index = 3, value = 1e9},
+		set_cmd(9, 3, 1e9, time = 123456789),
+		set_cmd_values(9, 3, {1, 2, 3, 4}),
+		set_cmd_values(9, 3, {}),
 		Cmd_Free_Node{node_id = 9, time = -1, frac = 0},
 		Cmd_Render{until = 48000, path = "out.wav", format = 0},
 		Cmd_Render{until = 1, path = "", format = 1},
@@ -234,9 +290,13 @@ test_roundtrip_all :: proc(t: ^testing.T) {
 		nn := c2.(Cmd_New_Node)
 		testing.expect_value(t, nn.def_name, "x")
 		testing.expect_value(t, nn.time, -1)
-		i1, v1 := new_node_param(nn, 1)
-		testing.expect_value(t, i1, 7)
-		testing.expect_value(t, v1, -1.5)
+		pos := 0
+		next_param_entry(nn.params_raw, &pos)
+		e1, ok1 := next_param_entry(nn.params_raw, &pos)
+		testing.expect(t, ok1)
+		testing.expect_value(t, e1.index, 7)
+		testing.expect_value(t, e1.count, 1)
+		testing.expect_value(t, param_entry_value(e1.values_raw, 0), -1.5)
 	}
 
 	replies := [?]Reply{
@@ -246,6 +306,7 @@ test_roundtrip_all :: proc(t: ^testing.T) {
 		Reply_Error{kind = .bad_message, node_id = 0, message = ""},
 		Reply_Error{kind = .io_error, node_id = 42, message = "disk full"},
 		Reply_Error{kind = .invalid_argument, node_id = 0, message = "entry 0"},
+		Reply_Error{kind = .array_pool_full, node_id = 3, message = "array pool full"},
 		Reply_Late{node_id = 7, late_by = 96},
 	}
 	for r, i in replies {
@@ -277,13 +338,14 @@ reply_bytes_equal :: proc(a, b: Reply) -> bool {
 
 @(test)
 test_encode_too_small :: proc(t: ^testing.T) {
-	params: [10]u8
-	put_new_node_param(params[:], 0, 0, 220.0)
+	params: [12]u8
+	p1 := [1]f64{220.0}
+	put_param_entry(params[:], 0, 0, p1[:])
 	cmds := [?]Command{
 		Cmd_Hello{protocol_version = 1},
 		Cmd_Load_Synthdef{count = 1, entries_raw = []u8{0, 0, 0, 0, 0, 0}},
 		Cmd_New_Node{node_id = 1, def_name = "test-tone", time = 1, frac = 0, count = 1, params_raw = params[:]},
-		Cmd_Set_Param{node_id = 1, time = 1, frac = 0, index = 0, value = 1},
+		set_cmd(1, 0, 1, time = 1),
 		Cmd_Free_Node{node_id = 1},
 		Cmd_Render{until = 1, path = "p", format = 0},
 		Cmd_Quit{},
@@ -333,8 +395,8 @@ test_command_request_id :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_load_and_new_node_layouts_unchanged_in_v5 :: proc(t: ^testing.T) {
-	// The v3 LOAD_SYNTHDEF and NEW_NODE layouts are unchanged in v5 (test_protocol_v5).
+test_load_and_new_node_layouts :: proc(t: ^testing.T) {
+	// The v3 LOAD_SYNTHDEF layout is unchanged in v6; NEW_NODE's entries gained a count in v6.
 	buf: [256]u8
 
 	lc, made := make_load_cmd(
@@ -380,9 +442,7 @@ test_load_and_new_node_layouts_unchanged_in_v5 :: proc(t: ^testing.T) {
 		testing.expect(t, !no_entries)
 	}
 
-	params: [10]u8
-	put_new_node_param(params[:], 0, 3, 0.5)
-	n = encode_command(buf[:], 8, Cmd_New_Node{node_id = 42, def_name = "test-tone", time = 100, frac = 0.25, count = 1, params_raw = params[:]})
+	n = encode_command(buf[:], 8, Cmd_New_Node{node_id = 42, def_name = "test-tone", time = 100, frac = 0.25, count = 1, params_raw = scalar_entry(3, 0.5)})
 	rid, c, ok = decode_command(buf[:n])
 	testing.expect(t, ok)
 	testing.expect_value(t, rid, 8)
@@ -392,9 +452,15 @@ test_load_and_new_node_layouts_unchanged_in_v5 :: proc(t: ^testing.T) {
 	testing.expect_value(t, nn.def_name, "test-tone")
 	testing.expect_value(t, nn.time, 100)
 	testing.expect_value(t, nn.frac, 0.25)
-	i0, v0 := new_node_param(nn, 0)
-	testing.expect_value(t, i0, 3)
-	testing.expect_value(t, v0, 0.5)
+	pos = 0
+	p0, pok := next_param_entry(nn.params_raw, &pos)
+	testing.expect(t, pok)
+	testing.expect_value(t, p0.index, 3)
+	testing.expect_value(t, p0.count, 1)
+	testing.expect_value(t, param_entry_value(p0.values_raw, 0), 0.5)
+	// An entry's count must match the entries: encode refuses params_raw that does not.
+	testing.expect_value(t, encode_command(buf[:], 8, Cmd_New_Node{node_id = 42, def_name = "x", count = 2, params_raw = scalar_entry(3, 0.5)}), 0)
+	testing.expect_value(t, encode_command(buf[:], 8, Cmd_Set_Param{node_id = 42, count = 2, values_raw = make([]u8, 8, context.temp_allocator)}), 0)
 }
 
 @(test)
@@ -415,33 +481,37 @@ test_hello_old_versions_refused :: proc(t: ^testing.T) {
 	control_handle_command(&h.c, 4, Cmd_Hello{protocol_version = 4})
 	expect_error(t, &h, 4, .protocol_version, 0)
 	control_handle_command(&h.c, 5, Cmd_Hello{protocol_version = 5})
-	r, ok := last_reply(t, &h, 5)
+	if msg, eok := expect_error(t, &h, 5, .protocol_version, 0); eok {
+		testing.expectf(t, strings.contains(msg, "client speaks 5, engine speaks 6"), "message %q", msg)
+	}
+	control_handle_command(&h.c, 6, Cmd_Hello{protocol_version = 6})
+	r, ok := last_reply(t, &h, 6)
 	if ok {
 		hello, is_hello := r.(Reply_Hello_Ok)
 		testing.expect(t, is_hello)
-		testing.expect_value(t, hello.protocol_version, 5)
+		testing.expect_value(t, hello.protocol_version, 6)
 	}
 }
 
 @(test)
-test_protocol_v5 :: proc(t: ^testing.T) {
-	testing.expect_value(t, PROTOCOL_VERSION, 5)
+test_protocol_v6 :: proc(t: ^testing.T) {
+	testing.expect_value(t, PROTOCOL_VERSION, 6)
 	testing.expect_value(t, MSG_STATUS, 8)
 	testing.expect_value(t, MSG_STATUS_OK, 104)
 	buf: [128]u8
 
 	// HELLO_OK: device_latency and callback_period follow output_latency.
-	rid, r, ok := decode_reply(VEC_HELLO_OK_V5[:])
+	rid, r, ok := decode_reply(VEC_HELLO_OK_V6[:])
 	testing.expect(t, ok)
 	testing.expect_value(t, rid, 1)
 	testing.expect_value(t, r, Reply(Reply_Hello_Ok{
-		client_id = 1, protocol_version = 5, sample_rate = 48000, block_size = 64, num_outputs = 2,
+		client_id = 1, protocol_version = 6, sample_rate = 48000, block_size = 64, num_outputs = 2,
 		output_latency = 256, device_latency = 512, callback_period = 256,
 	}))
 	n := encode_reply(buf[:], 1, r)
-	testing.expect(t, string(buf[:n]) == string(VEC_HELLO_OK_V5[:]))
+	testing.expect(t, string(buf[:n]) == string(VEC_HELLO_OK_V6[:]))
 	// A v3 HELLO_OK (no device latency or period) is malformed.
-	v3 := VEC_HELLO_OK_V5
+	v3 := VEC_HELLO_OK_V6
 	v3[0] = 0x2e
 	_, _, ok = decode_reply(v3[:0x2e])
 	testing.expect(t, !ok)
@@ -477,4 +547,60 @@ test_protocol_v5 :: proc(t: ^testing.T) {
 	short[0] = 0x40
 	_, _, ok = decode_reply(short[:0x40])
 	testing.expect(t, !ok)
+}
+
+@(test)
+test_protocol_v6_array_entries :: proc(t: ^testing.T) {
+	// NEW_NODE: an array entry of count 3, then an empty one.
+	rid, c, ok := decode_command(VEC_NEW_NODE_ARRAY[:])
+	testing.expect(t, ok)
+	testing.expect_value(t, rid, 3)
+	n, is_new := c.(Cmd_New_Node)
+	if !testing.expect(t, is_new) {return}
+	testing.expect_value(t, n.count, 2)
+	pos := 0
+	e0, ok0 := next_param_entry(n.params_raw, &pos)
+	testing.expect(t, ok0)
+	testing.expect_value(t, e0.index, 1)
+	testing.expect_value(t, e0.count, 3)
+	testing.expect_value(t, param_entry_value(e0.values_raw, 0), 10.0)
+	testing.expect_value(t, param_entry_value(e0.values_raw, 1), 20.0)
+	testing.expect_value(t, param_entry_value(e0.values_raw, 2), 30.0)
+	e1, ok1 := next_param_entry(n.params_raw, &pos)
+	testing.expect(t, ok1)
+	testing.expect_value(t, e1.index, 0)
+	testing.expect_value(t, e1.count, 0)
+	testing.expect_value(t, len(e1.values_raw), 0)
+	testing.expect_value(t, pos, len(n.params_raw))
+
+	// The same message built with put_param_entry encodes to the vector.
+	raw: [PARAM_ENTRY_HEADER + 3 * 8 + PARAM_ENTRY_HEADER]u8
+	vs := [3]f64{10, 20, 30}
+	end := put_param_entry(raw[:], put_param_entry(raw[:], 0, 1, vs[:]), 0, {})
+	testing.expect_value(t, end, len(raw))
+	buf: [128]u8
+	m := encode_command(buf[:], 3, Cmd_New_Node{node_id = 2, def_name = "ap", time = -1, count = 2, params_raw = raw[:]})
+	testing.expect(t, string(buf[:m]) == string(VEC_NEW_NODE_ARRAY[:]))
+	// put_param_entry refuses an entry that does not fit.
+	testing.expect_value(t, put_param_entry(raw[:5], 0, 1, vs[:]), -1)
+
+	// SET_PARAM with count 2.
+	rid, c, ok = decode_command(VEC_SET_PARAM_ARRAY[:])
+	testing.expect(t, ok)
+	testing.expect_value(t, rid, 4)
+	sp, is_set := c.(Cmd_Set_Param)
+	if !testing.expect(t, is_set) {return}
+	testing.expect_value(t, sp.node_id, 2)
+	testing.expect_value(t, sp.time, 480)
+	testing.expect_value(t, sp.frac, 0.25)
+	testing.expect_value(t, sp.index, 1)
+	testing.expect_value(t, sp.count, 2)
+	testing.expect_value(t, param_entry_value(sp.values_raw, 0), 5.0)
+	testing.expect_value(t, param_entry_value(sp.values_raw, 1), 6.0)
+	m = encode_command(buf[:], 4, set_cmd_values(2, 1, {5, 6}, time = 480))
+	testing.expect(t, m > 0)
+	// The frac differs (0 here, 0.25 in the vector): patch it, then compare.
+	buf[32 + 6] = 0xd0
+	buf[32 + 7] = 0x3f
+	testing.expect(t, string(buf[:m]) == string(VEC_SET_PARAM_ARRAY[:]))
 }

@@ -15,21 +15,55 @@
 (defvar *odin-path* nil
   "The Odin executable. NIL means the environment variable ODIN_PATH, else \"odin\".
 Part of the build environment (see REFRESH-BUILD-ENVIRONMENT): a snapshot
-read while it is bound with LET serves that binding only.")
+read while it is bound with LET serves that binding only.
+
+Examples:
+(let ((*odin-path* \"/nonexistent/odin\"))
+  (handler-case (refresh-build-environment)
+    (error (c) (and (search \"/nonexistent/odin\" (princ-to-string c)) :no-odin))))
+=> :NO-ODIN")
 
 (defvar *engine-path* nil
-  "The engine executable. NIL means build/nami-engine under the repository.")
+  "The engine executable that BOOT launches, a pathname or namestring. NIL
+means build/nami-engine under the repository (REPOSITORY-ROOT).
+
+Examples:
+(let ((*engine-path* \"/nonexistent/nami-engine\"))
+  (handler-case (boot :driver :null)
+    (engine-start-failed (c) (engine-start-failed-message c))))
+=> \"/nonexistent/nami-engine not found (run `make engine`, or set *ENGINE-PATH*)\"")
 
 (defvar *client-library-path* nil
-  "The client library. NIL means build/libnami_client.<ext> under the repository.")
+  "The client library that LOAD-CLIENT-LIBRARY loads, a pathname or
+namestring. NIL means build/libnami_client.<ext> under the repository, where
+<ext> is SHARED-LIBRARY-EXTENSION.
+
+Examples:
+(let ((*client-library-path* \"/nonexistent/libnami_client.so\"))
+  (handler-case (load-client-library)
+    (error (c) (princ-to-string c))))
+=> \"Nami client library /nonexistent/libnami_client.so not found (run `make client`, or set *CLIENT-LIBRARY-PATH*).\"")
 
 (defun shared-library-extension ()
-  "The file extension of shared libraries on this platform: \"dylib\" or \"so\"."
+  "Returns the file extension of shared libraries on this platform:
+\"dylib\" on macOS, else \"so\".
+
+Examples:
+(if (member (shared-library-extension) '(\"dylib\" \"so\") :test #'string=) t nil)
+=> T"
   #+darwin "dylib"
   #-darwin "so")
 
 (defun repository-root ()
-  "The repository directory: the parent of the directory holding nami-engine.asd."
+  "Returns the repository directory, a pathname: the parent of the directory
+holding nami-engine.asd. The default engine, library and build paths are
+relative to it.
+
+Examples:
+(uiop:directory-pathname-p (repository-root))
+=> T
+(and (probe-file (merge-pathnames \"lisp/nami-engine.asd\" (repository-root))) t)
+=> T"
   (uiop:pathname-parent-directory-pathname (asdf:system-source-directory "nami-engine")))
 
 (defun odin-path ()
@@ -70,7 +104,14 @@ library is unloaded and the new one loaded.
 The library is loaded with :DONT-SAVE, so a saved image never records the
 build machine's path (SBCL would try to reopen it at startup), and
 CLIENT-LIBRARY-SAVE-HOOK clears the state before saving: the restarted image
-loads the library afresh, from the then current path, at the next BOOT."
+loads the library afresh, from the then current path, at the next BOOT.
+
+Signals an error when the library file is missing (run `make client`) or
+lacks one of the client's symbols.
+
+Examples:
+(stringp (load-client-library))
+=> T"
   (let ((path (uiop:native-namestring (client-library-path))))
     (unless (equal path *client-library*)
       (unless (probe-file path)

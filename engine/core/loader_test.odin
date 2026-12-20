@@ -118,3 +118,42 @@ test_load_missing_proc :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(msg, "reset"))
 	testing.expect_value(t, len(out), 0)
 }
+
+@(test)
+test_load_bad_param :: proc(t: ^testing.T) {
+	env := test_env()
+	out: [dynamic]^Loaded_Def
+	defer delete(out)
+	path := fixture_path("bad_param")
+	err, msg := load_library(path, &env, &out)
+	defer delete(msg)
+	testing.expect_value(t, err, Load_Error.Bad_Param)
+	testing.expect(t, strings.contains(msg, path), msg)
+	testing.expect(t, strings.contains(msg, "synthdef 'bad_param'"), msg)
+	testing.expect(t, strings.contains(msg, "array parameter huge (index 1) has max_length 1025, outside 1 to 1024"), msg)
+	testing.expect_value(t, len(out), 0)
+}
+
+@(test)
+test_param_desc_problem :: proc(t: ^testing.T) {
+	Case :: struct {
+		p:    abi.Param_Desc,
+		want: string,
+	}
+	cases := [?]Case {
+		{{name = "ok", kind = abi.PARAM_ARRAY, max_length = 1}, ""},
+		{{name = "ok", kind = abi.PARAM_ARRAY, max_length = abi.MAX_ARRAY_LENGTH}, ""},
+		{{name = "ok", kind = abi.PARAM_ENUM}, ""},
+		{{name = "k", kind = 5}, "parameter k (index 0) has unknown kind 5"},
+		{{name = "z", kind = abi.PARAM_ARRAY, max_length = 0}, "array parameter z (index 0) has max_length 0, outside 1 to 1024"},
+		{{name = "n", kind = abi.PARAM_ARRAY, max_length = -3}, "array parameter n (index 0) has max_length -3, outside 1 to 1024"},
+		{{name = "s", kind = abi.PARAM_INT, max_length = 4}, "parameter s (index 0) is not an array but has max_length 4"},
+	}
+	for c in cases {
+		p := c.p
+		d := abi.Synth_Desc{num_params = 1, params = &p}
+		got := param_desc_problem(&d)
+		defer delete(got)
+		testing.expect_value(t, got, c.want)
+	}
+}

@@ -5,23 +5,35 @@
 ;;;; compiled once into an IR template and inlined at each call, an optional
 ;;;; pure-Lisp reference implementation, and metadata the test framework
 ;;;; reads (latency, characteristic frequency, ...). The built-in ugens are in
-;;;; ugen-library.lisp. Everything is f64, and the operation order of a
-;;;; built-in's body is the contract with its reference: change neither
-;;;; without changing both (and the ugen's :VERSION).
+;;;; ugen-library.lisp. Every ugen input is f64 (an integer argument is
+;;;; converted), and the operation order of a built-in's body is the
+;;;; contract with its reference: change neither without changing both (and
+;;;; the ugen's :VERSION).
 ;;;;
 ;;;; libm functions are declared as foreign procs (m_<name>): they are the same
 ;;;; functions SBCL's TAN, SIN, ... call for a double, so references can match
 ;;;; bit for bit.
 
-(defparameter *compiler-version* "0.17.0"
-  "The version of the defsynth compiler; part of every synthdef hash.")
+(defparameter *compiler-version* "0.25.0"
+  "The version of the defsynth compiler, a string; part of every synthdef
+hash, so a new compiler rebuilds every synthdef.
+
+Examples:
+(stringp *compiler-version*)
+=> T")
 
 (defvar *vectorize-across-time* t
   "True (the default) to emit each stateless (:vector) region of a synthdef
 as a #simd[4]f64 loop across time, between scalar prologue and epilogue
 loops; NIL to emit every region as one scalar loop. Part of the synthdef
 hash, so the two builds are cached apart; read when the hash is computed
-and the source emitted, in the same thread.")
+and the source emitted, in the same thread.
+
+Examples:
+(defsynth doc-gain ((amp 1/2)) (out 0 (* amp 3)))
+(string= (synthdef-hash 'doc-gain 64)
+         (let ((*vectorize-across-time* nil)) (synthdef-hash 'doc-gain 64)))
+=> NIL")
 
 (defvar *simd* t
   "The default of BUILD-SYNTHDEF's :SIMD option, read when the hash is
@@ -30,7 +42,13 @@ a :per-sample region of width N >= 2 computes its values and state in
 #simd[W]f64 lanes (SIMD across channels; see EMIT-SYNTHDEF-BODY), and
 :vector regions are vectorised across time when *VECTORIZE-ACROSS-TIME*.
 NIL: no SIMD at all; every channel is scalar code. Part of the synthdef
-hash.")
+hash.
+
+Examples:
+(defsynth doc-gain ((amp 1/2)) (out 0 (* amp 3)))
+(string= (synthdef-hash 'doc-gain 64)
+         (let ((*simd* nil)) (synthdef-hash 'doc-gain 64)))
+=> NIL")
 
 ;;; Odin text helpers
 
@@ -78,7 +96,19 @@ digits becomes _, and a leading digit gets a s_ prefix."
 
 (defparameter *reserved-operator-names*
   (append '("+" "-" "*" "/" "OUT" "LIST" "PARAM" "CONST" "INPUT" "%INPUT" "LET" "LET*" "PI"
-            "CHAN" "MIX" "SPLAY" "PACK" "Z1" "FB" "FB-VAR" "STATE" "SETF" "ARG")
+            "CHAN" "MIX" "SPLAY" "PACK" "Z1" "FB" "FB-VAR" "STATE" "SETF" "ARG"
+            ;; Numeric types and integer operations (types.lisp).
+            "MOD" "REM" "LOGAND" "LOGIOR" "LOGXOR" "LOGNOT" "ASH" "WRAP-BITS" "CONVERT"
+            "F64" "I8" "I16" "I32" "I64" "U8" "U16" "U32" "U64"
+            ;; Arrays (graph.lisp) and their IR ops.
+            "AREF" "LENGTH" "CHANNELS" "PARAM-ELT" "PARAM-LEN"
+            ;; Loops (loops.lisp) and their IR ops.
+            "LOOP" "LOOP-REDUCE" "LOOP-COLLECT" "LOOP-DO" "LOOP-ELT" "LOOP-LEN" "LOOP-CARRY"
+            "LOOP-NEXT" "LOOP-FINAL" "PARAM-AT" "ARRAY-AT"
+            ;; Delay lines (delays.lisp) and their IR op.
+            "%DELAY-LINE" "DELAY"
+            ;; local-feedback (delays.lisp) and its IR ops.
+            "LOCAL-FEEDBACK" "LFB-VAR" "LFB")
           (mapcar #'first *expression-operators*))
   "Names a ugen cannot take (see DEFUGEN).")
 
@@ -96,6 +126,7 @@ digits becomes _, and a leading digit gets a s_ prefix."
   (max-output 1d6 :read-only t)
   (description nil :read-only t)
   (version 1 :read-only t)
+  (output-range nil :read-only t)            ; NIL or (lo hi) in doubles, the declared output range
   ;; Compiled IR templates (defugen.lisp) by the widths of the inputs that
   ;; do not expand; emptied whenever any ugen is defined, as a template
   ;; holds the ugens its body calls inlined. Not read-only only so that
@@ -113,7 +144,9 @@ digits becomes _, and a leading digit gets a s_ prefix."
   (widths #() :read-only t)             ; node widths, by id
   (dependent #() :read-only t)          ; by id: depends on an expanding input, or on state that does
   (widenable nil :read-only t)          ; true when every dependent node, and the output, is 1 wide
-  (ugens '() :read-only t))             ; names of the ugens it inlines, transitively
+  (ugens '() :read-only t)              ; names of the ugens it inlines, transitively
+  (declared '() :read-only t))          ; (id lo hi arg-ids): the outputs of calls in it of ugens
+                                        ; with an :output-range, for range analysis (ranges.lisp)
 
 (defvar *ugens* (make-hash-table :test 'equal :synchronized t)
   "Ugens by symbol name. Operators in a body are matched by symbol name, so
@@ -141,6 +174,10 @@ synthdefs, or it waits for the LOAD it is holding up.")
 (defun input-range (input) (getf (rest input) :range))
 (defun input-default (input) (getf (rest input) :default))
 (defun input-expands-p (input) (getf (rest input) :expand))
+(defun input-array-max (input)
+  "The :max of INPUT when it is declared :type (array :max n), else NIL."
+  (let ((type (getf (rest input) :type)))
+    (and type (getf (rest type) :max))))
 
 (defun ugen-metadata (name)
   "A plist describing ugen NAME (a symbol, matched by name), or NIL: :NAME
@@ -149,7 +186,16 @@ variables' names) :TEMPLATE (the IR template with every input one channel
 wide, see TEMPLATE-FORM; NIL for a ugen whose :EXPAND NIL input must be wider)
 :REFERENCE :LATENCY :MIN-BLOCK-SIZE :CHARACTERISTIC :MAX-OUTPUT
 :DESCRIPTION :VERSION :LIBM (the libm functions the template calls, in
-order of first use)."
+order of first use) :OUTPUT-RANGE (NIL, or the declared (lo hi) in
+double-floats; see DEFUGEN).
+
+Examples:
+(getf (ugen-metadata 'lpf) :characteristic)
+=> (:CUTOFF NAMI::FREQ)
+(getf (ugen-metadata 'saw) :output-range)
+=> (-1.0d0 1.0d0)
+(ugen-metadata 'no-such-ugen)
+=> NIL"
   (let ((u (find-ugen name)))
     (and u
          (let ((template (ugen-base-template u)))
@@ -159,17 +205,22 @@ order of first use)."
                  :min-block-size (ugen-min-block-size u) :characteristic (ugen-characteristic u)
                  :max-output (ugen-max-output u) :description (ugen-description u)
                  :version (ugen-version u)
-                 :libm (and template (libm-functions-in (template-nodes template))))))))
+                 :libm (and template (libm-functions-in (template-nodes template)))
+                 :output-range (ugen-output-range u))))))
 
 (defun canonical-forms (forms)
   "FORMS with every symbol but NIL, T and keywords replaced by its name (the
 compiler matches operators by name; the package a body was read in does not
 change it), and each uninterned symbol (a macro's gensym) by (:uninterned n),
 n counting them in order of first appearance, so a fingerprint prints the
-same in every session."
+same in every session; and each vector (an array literal) by (:vector
+element ...), so fingerprints compare with EQUAL."
   (let ((uninterned '()))
     (labels ((walk (x)
                (cond ((consp x) (cons (walk (car x)) (walk (cdr x))))
+                     ;; A vector literal (an array) as a list, so fingerprints
+                     ;; compare with EQUAL.
+                     ((and (vectorp x) (not (stringp x))) (list* :vector (map 'list #'walk x)))
                      ((or (null x) (eq x t) (keywordp x) (not (symbolp x))) x)
                      ((symbol-package x) (symbol-name x))
                      (t (list :uninterned
@@ -180,10 +231,13 @@ same in every session."
 
 (defun ugen-fingerprint (ugen)
   "What identifies UGEN's code, for the content hash: its name, :VERSION,
-inputs and body forms, canonical (CANONICAL-FORMS); the ugens it calls have
-their own fingerprints."
-  (list (symbol-name (ugen-name ugen)) (ugen-version ugen)
-        (canonical-forms (list :inputs (ugen-inputs ugen) :body (ugen-body ugen)))))
+inputs and body forms, canonical (CANONICAL-FORMS), then (:output-range (lo
+hi)) when it declares one, as range analysis sizes delay lines from it
+(delays.lisp); the ugens it calls have their own fingerprints."
+  (list* (symbol-name (ugen-name ugen)) (ugen-version ugen)
+         (canonical-forms (list :inputs (ugen-inputs ugen) :body (ugen-body ugen)))
+         (and (ugen-output-range ugen)
+              (list (list :output-range (ugen-output-range ugen))))))
 
 (defun libm-functions-in (ir)
   "The names of the libm functions the nodes of IR call, in order of first use."

@@ -2377,3 +2377,26 @@ FTZ off: normal ~,3F, decaying ~,3F ns/sample, ratio ~,3F (max ns/block decaying
       (if (at::ci-p)
           (format t "~&denormal-cost-with-ftz: ratio ~,3F (not asserted on CI)~%" (getf on :ratio))
           (true (< (getf on :ratio) 1.5) "FTZ on: decaying/normal ratio ~,3F" (getf on :ratio))))))
+
+;;; Measurement functions and FFT-REAL take any vector or list of reals,
+;;; converted to double-float, and give the same results as on the
+;;; equivalent double-float vector.
+(define-test measurements-accept-real-vectors
+  (let* ((ints #(0 3 -2 7 1 0 -5 4))
+         (ratios (list 1/2 -3/4 0 2 1/8 -1 3 5/2))
+         (doubles (lambda (x) (map '(simple-array double-float (*)) (lambda (e) (float e 1d0)) x))))
+    (dolist (x (list ints ratios (map 'vector (lambda (e) (float e 1f0)) ints)))
+      (let ((d (funcall doubles x)))
+        (is equalp (multiple-value-list (am:fft-real d)) (multiple-value-list (am:fft-real x)))
+        (is eql (am:dc-offset d) (am:dc-offset x))
+        (is eql (am:onset-sample d) (am:onset-sample x))
+        (is eql (am:stable-p d) (am:stable-p x))
+        (is eql (am:snr d (funcall doubles ints)) (am:snr x ints))))
+    (let* ((scaled (coerce (loop for i below 8192
+                                 collect (round (* 30000 (sin (/ (* 2 pi 1234.5d0 i) 48000)))))
+                           'vector))
+           (d (funcall doubles scaled)))
+      (is eql (am:thd d 48000 1234.5d0) (am:thd scaled 48000 1234.5d0))
+      (is eql (am:alias-energy d 48000 1234.5d0) (am:alias-energy scaled 48000 1234.5d0)))
+    (fail (am:fft-real #(1 :x 0 0)) am:harness-error)
+    (fail (am:dc-offset (list 1 "a")) am:measurement-error)))

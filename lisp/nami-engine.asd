@@ -2,6 +2,10 @@
 ;;;; engine/main/main.odin); this system launches it and talks to it through
 ;;;; the C-ABI client library (client/client.odin) over shared-memory rings.
 
+;;; The shared documentation tooling (nami-engine/doc-tests uses it).
+(asdf:load-asd (merge-pathnames "tools/nami-doc-tools.asd"
+                                (or *load-truename* *compile-file-truename*)))
+
 (defsystem "nami-engine"
   :description "Client for the Nami audio engine."
   :version "0.1.0"
@@ -17,10 +21,15 @@
                (:file "profile")
                (:file "compiler/ugens")
                (:file "compiler/graph")
+               (:file "compiler/types")
                (:file "compiler/defugen")
+               (:file "compiler/delays")
                (:file "compiler/ugen-library")
+               (:file "compiler/params")
                (:file "compiler/defsynth")
+               (:file "compiler/ranges")
                (:file "compiler/loop-ir")
+               (:file "compiler/loops")
                (:file "compiler/emit")
                (:file "compiler/graphviz")
                (:file "compiler/build")
@@ -42,6 +51,7 @@
                (:file "protocol-tests")
                (:file "server-tests")
                (:file "compiler-tests")
+               (:file "ranges-tests")
                (:file "reference")
                (:file "e2e-tests"))
   ;; Signals an error when any test fails, so `asdf:test-system` (and the
@@ -102,10 +112,31 @@ generated from ugen metadata (run with one scratch synthdef cache)."
   :pathname "tests/"
   :serial t
   :components ((:file "measure-tests")
-               (:file "contract-tests"))
+               (:file "contract-tests")
+               (:file "types-tests")
+               (:file "params-tests")
+               (:file "loops-tests")
+               (:file "delay-tests"))
   ;; Batched-build fallbacks are handled as in nami-engine/tests.
   :perform (test-op (o c)
              (let ((failed (uiop:symbol-call :nami-engine/test-run :run-named-suites
                                              "nami-engine/measure-tests" "nami-engine/contract-tests")))
+               (when failed
+                 (error "~{~A~^, ~} failed" failed)))))
+
+(defsystem "nami-engine/doc-tests"
+  :description "The documentation rule for nami-engine and nami-engine/measure:
+every export documented with examples, the examples run (the engine ones on
+the :null driver), and docs/reference/nami-engine.md and
+nami-engine-measure.md up to date (`make docs` regenerates them)."
+  :license "GPL-3.0-or-later"
+  :depends-on ("nami-engine" "nami-engine/measure" "nami-engine/tests"
+               "nami-doc-tools" "parachute")
+  :pathname "tests/"
+  :components ((:file "docs-tests"))
+  ;; Batched-build fallbacks are handled as in nami-engine/tests.
+  :perform (test-op (o c)
+             (let ((failed (uiop:symbol-call :nami-engine/test-run :run-named-suites
+                                             "nami-engine/doc-tests")))
                (when failed
                  (error "~{~A~^, ~} failed" failed)))))

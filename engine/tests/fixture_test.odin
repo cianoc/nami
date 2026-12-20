@@ -4,9 +4,10 @@ import "core:sys/posix"
 import "core:testing"
 import "engine:abi"
 
+// A scalar parameter's EVENT_PARAM event: the Param_Event, count 1, then the value.
 Event_Param :: struct {
-	using hdr: abi.Event_Header,
-	value:     f64,
+	using ev: abi.Param_Event,
+	value:    f64,
 }
 
 @(test)
@@ -74,9 +75,10 @@ test_fixture_level_process :: proc(t: ^testing.T) {
 		type   = abi.EVENT_PARAM,
 		port   = 0,
 		offset = 3,
+		count  = 1,
 		value  = 0.75,
 	}
-	testing.expect_value(t, size_of(Event_Param), 32)
+	testing.expect_value(t, size_of(Event_Param), 40)
 	ctx.events = cast([^]u8)&ev
 	ctx.num_events = 1
 	d.process(&state, nil, &ctx)
@@ -88,8 +90,8 @@ test_fixture_level_process :: proc(t: ^testing.T) {
 
 	// Unknown event types are skipped by size.
 	unk := [2]Event_Param{}
-	unk[0] = {size = size_of(Event_Param), type = 0x8001, offset = 1, value = 9}
-	unk[1] = {size = size_of(Event_Param), type = abi.EVENT_PARAM, offset = 2, value = 0.1}
+	unk[0] = {size = size_of(Event_Param), type = 0x8001, offset = 1, count = 1, value = 9}
+	unk[1] = {size = size_of(Event_Param), type = abi.EVENT_PARAM, offset = 2, count = 1, value = 0.1}
 	ctx.events = cast([^]u8)&unk[0]
 	ctx.num_events = 2
 	d.process(&state, nil, &ctx)

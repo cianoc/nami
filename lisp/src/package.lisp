@@ -56,7 +56,16 @@
    #:*vectorize-across-time*
    #:*simd*
    #:synthdef-params
+   #:synthdef-param-info
+   #:defparam-type
+   #:find-param-type
    #:synthdef-num-outputs
+   ;; Range analysis (compiler/ranges.lisp)
+   #:ir-ranges
+   #:range-lo
+   #:range-hi
+   #:range-unbounded-source
+   #:synthdef-value-range
    #:synthdef-hash
    #:build-synthdef
    #:build-synthdefs
@@ -121,6 +130,11 @@
    #:unknown-param-synthdef
    #:unknown-param-param
    #:unknown-param-known
+   #:param-type-error
+   #:param-type-error-param
+   #:param-type-error-synthdef
+   #:param-type-error-value
+   #:param-type-error-expected
    #:unknown-node
    #:unknown-node-node
    #:unknown-node-server))

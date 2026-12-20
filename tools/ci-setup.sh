@@ -3,7 +3,7 @@
 #   - the Odin release named in tools/odin-version (linux-amd64),
 #   - the SBCL release named in tools/sbcl-version (sbcl.org's binary),
 #   - Quicklisp and the libraries lisp/nami-engine.asd needs (cffi,
-#     bordeaux-threads, parachute),
+#     bordeaux-threads, parachute, and named-readtables for the docs tooling),
 # and writes ~/.sbclrc so that SBCL loads Quicklisp. It does not install
 # PulseAudio: the real-time checks are not run in CI.
 # It replaces ~/.sbclrc. Meant for CI or a throwaway account; an existing
@@ -65,7 +65,7 @@ if [ -f "$HOME/.sbclrc" ] && ! printf '%s\n' "$sbclrc" | cmp -s - "$HOME/.sbclrc
 fi
 printf '%s\n' "$sbclrc" > "$HOME/.sbclrc"
 "$sbcl_root/bin/sbcl" --noinform --non-interactive \
-	--eval '(ql:quickload (list "cffi" "bordeaux-threads" "parachute"))'
+	--eval '(ql:quickload (list "cffi" "bordeaux-threads" "parachute" "named-readtables"))'
 
 printf '%s\n%s\n' "$odin_dir" "$sbcl_root/bin" > "$dir/path"
 

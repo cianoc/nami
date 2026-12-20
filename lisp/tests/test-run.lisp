@@ -134,7 +134,8 @@ printed to *ERROR-OUTPUT* and the remaining suites and the check still run."
   (list (list "nami-engine/tests" (lambda () (test :nami-engine/tests)))
         (list "nami-engine/measure-tests" (lambda () (test :nami-engine/measure-tests)))
         (list "nami-engine/contract-tests"
-              (lambda () (uiop:symbol-call :nami-engine/contract-tests :run))))
+              (lambda () (uiop:symbol-call :nami-engine/contract-tests :run)))
+        (list "nami-engine/doc-tests" (lambda () (test :nami-engine/doc-tests))))
   "The suites by name: (name thunk), as RUN-SUITES takes them. The system
 holding a suite must be loaded before it runs.")
 

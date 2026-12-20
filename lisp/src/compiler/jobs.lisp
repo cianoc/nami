@@ -10,7 +10,13 @@
   (:documentation "Signalled by BUILD-SYNTHDEFS (and BUILD-SYNTHDEFS-SEPARATELY) once every
 build has finished, when one or more synthdefs failed to build;
 SYNTH-BUILD-ERRORS-FAILURES lists each one's SYNTH-BUILD-ERROR in the order
-of the names. The synthdefs that built are cached.")
+of the names. The synthdefs that built are cached.
+
+Examples:
+(let ((failure (make-condition 'synth-build-error :name 'tone :command '() :output \"\")))
+  (search \"1 synthdef build failed: TONE.\"
+          (princ-to-string (make-condition 'synth-build-errors :failures (list failure)))))
+=> 0")
   (:report (lambda (c s)
              (let ((failures (synth-build-errors-failures c)))
                (format s "~D synthdef build~:P failed: ~{~S~^, ~}."
@@ -25,12 +31,46 @@ of the names. The synthdefs that built are cached.")
           :documentation "The batch's SYNTH-BUILD-ERROR."))
   (:documentation "Signalled (with WARN) by BUILD-SYNTHDEFS when a batched
 build failed but each of its synthdefs then built on its own, so they are
-kept, each in its own library.")
+kept, each in its own library. BATCHED-BUILD-FALLBACK-NAMES and
+BATCHED-BUILD-FALLBACK-ERROR read the batch's names and its error. It points
+to a compiler bug: the test suites fail on it.
+
+Examples:
+(typep (make-condition 'batched-build-fallback :names '(kick snare) :error nil)
+       'warning)
+=> T")
   (:report (lambda (c s)
              (let ((names (batched-build-fallback-names c)))
                (format s "A batched build of ~D synthdefs (~{~S~^, ~}) failed, but each built ~
 on its own; they are now in separate libraries. The batch's error:~%~A"
                        (length names) names (batched-build-fallback-error c))))))
+
+(setf (documentation 'synth-build-errors-failures 'function)
+      "Returns the SYNTH-BUILD-ERROR of each synthdef that failed, in the
+order of the names given to BUILD-SYNTHDEFS, from the SYNTH-BUILD-ERRORS C.
+
+Examples:
+(let ((failure (make-condition 'synth-build-error :name 'tone :command '() :output \"\")))
+  (mapcar #'synth-build-error-name
+          (synth-build-errors-failures
+           (make-condition 'synth-build-errors :failures (list failure)))))
+=> (TONE)"
+      (documentation 'batched-build-fallback-names 'function)
+      "Returns the batch's synthdef names, in order, from the
+BATCHED-BUILD-FALLBACK C.
+
+Examples:
+(batched-build-fallback-names
+ (make-condition 'batched-build-fallback :names '(kick snare) :error nil))
+=> (KICK SNARE)"
+      (documentation 'batched-build-fallback-error 'function)
+      "Returns the batch's SYNTH-BUILD-ERROR from the BATCHED-BUILD-FALLBACK C.
+
+Examples:
+(let ((e (make-condition 'synth-build-error :name 'kick :command '() :output \"\")))
+  (eq e (batched-build-fallback-error
+         (make-condition 'batched-build-fallback :names '(kick) :error e))))
+=> T")
 
 ;;; How many jobs
 
@@ -67,7 +107,15 @@ assuming 1, so synthdef builds run one at a time. Set :compile-jobs to an intege
   "The number of concurrent builds for the :COMPILE-JOBS SETTING. :AUTO is 1
 when CORES is at most 4, else (max 1 (min 8 (- cores audio-threads 2))): a
 machine with few cores keeps them for audio. An integer is used as given
-(at least 1)."
+(at least 1); anything else is an error.
+
+Examples:
+(resolve-compile-jobs :auto :cores 4)
+=> 1
+(resolve-compile-jobs :auto :cores 12)
+=> 8
+(resolve-compile-jobs 3)
+=> 3"
   (cond ((eq setting :auto)
          (if (<= cores 4)
              1
@@ -136,8 +184,15 @@ batches built in threads, the first such error is signalled as an ERROR
 naming its batch. Reads the build environment first (see
 REFRESH-BUILD-ENVIRONMENT).
 
-Example: (build-synthdefs '(kick snare) :block-size 64)
-  => ((#P\".../synth.dylib\" \"3f2a...\") (#P\".../synth.dylib\" \"9c1e...\"))"
+Examples:
+(defsynth doc-gain ((amp 1/2)) (out 0 (* amp 3)))
+(defsynth doc-pair ((freq 220)) (out 0 (list (saw freq) (z1 (saw freq)))))
+(let ((built (build-synthdefs '(doc-gain doc-pair) :block-size 64)))
+  (list (length built)
+        (every #'pathnamep (mapcar #'first built))
+        (equal (mapcar #'second built)
+               (list (synthdef-hash 'doc-gain 64) (synthdef-hash 'doc-pair 64)))))
+=> (2 T T)"
   (check-type block-size (integer 1))
   (check-type jobs (integer 1))
   (let ((pending '())                   ; (hash . name) of each uncached hash
@@ -303,8 +358,11 @@ is part of the hash, so the two builds are cached apart; the output is the
 same, bit for bit. Reads the build environment first (see
 REFRESH-BUILD-ENVIRONMENT).
 
-Example: (build-synthdef 'test-tone :block-size 64)
-  => #P\"/Users/me/.cache/nami/synthdefs/8130af67.../synth.dylib\", \"8130af67...\""
+Examples:
+(defsynth doc-gain ((amp 1/2)) (out 0 (* amp 3)))
+(multiple-value-bind (library hash) (build-synthdef 'doc-gain :block-size 64)
+  (list (and (probe-file library) t) (string= hash (synthdef-hash 'doc-gain 64))))
+=> (T T)"
   (check-type block-size (integer 1))
   (let ((*simd* (and simd t)))
     (build-synthdef-1 name block-size (resolve-compile-jobs (profile-setting :compile-jobs))

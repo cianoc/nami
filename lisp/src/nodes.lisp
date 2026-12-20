@@ -15,11 +15,27 @@
 ;;;;
 ;;;; Parameter values are converted to double-float like DEFSYNTH literals:
 ;;;; single floats through their printed form, so 0.707 is sent as 0.707d0.
+;;;; Typed parameters (params.lisp) are checked by kind first: an :int takes
+;;;; a whole number (an integer, or a float with no fractional part that
+;;;; fits in an i64), a :bool T or NIL (sent as 1 or 0), an :enum a member (sent as
+;;;; its index); see PARAM-VALUE.
 
 (define-condition unknown-param (error)
   ((synthdef :initarg :synthdef :reader unknown-param-synthdef)
    (param :initarg :param :reader unknown-param-param)
    (known :initarg :known :initform '() :reader unknown-param-known))
+  (:documentation "Signalled by PLAY and SET-PARAM, before anything is sent, for a
+parameter name the synthdef does not have. UNKNOWN-PARAM-SYNTHDEF is the
+synthdef's name, UNKNOWN-PARAM-PARAM the name given and UNKNOWN-PARAM-KNOWN
+the synthdef's parameters.
+
+Examples (engine):
+(defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
+(boot :driver :null)
+(handler-case (play 'doc-tone :args '(:pitch 1))
+  (unknown-param (c) (princ-to-string c)))
+=> \"Synthdef DOC-TONE has no parameter :PITCH; its parameters are freq, amp.\"
+(quit)")
   (:report (lambda (c s)
              (format s "Synthdef ~S has no parameter ~S~:[ (it has none)~;; its parameters are ~:*~{~(~A~)~^, ~}~]."
                      (unknown-param-synthdef c) (unknown-param-param c)
@@ -38,14 +54,18 @@ refused when it is scheduled at or after the free time, or sent once that
 time has passed, however it is scheduled. (FREE on a node past its free time
 is not an error: it does nothing and returns NIL.)
 
-Example: (let ((n (play 'tone)))
-           (free n)
-           (set-param n :freq 330))
-         signals UNKNOWN-NODE: N's free time is now, and it has passed.
-
-Example: (handler-case (set-param 12345 :freq 330)
-           (unknown-node (c) (unknown-node-node c)))
-         => 12345, a node PLAY never started")
+Examples (engine):
+(defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
+(boot :driver :null)
+(let ((n (play 'doc-tone :at 1)))
+  (free n :at 2)
+  (handler-case (set-param n :freq 330 :at 2)
+    (unknown-node () :refused)))
+=> :REFUSED
+(handler-case (set-param 12345 :freq 330)
+  (unknown-node (c) (unknown-node-node c)))
+=> 12345
+(quit)")
   (:report (lambda (c s)
              (format s "~S is not a node that ~S started on ~A and that is running at the time ~
 given: ~S never started it there, or the command is scheduled at or after the node's free ~
@@ -53,16 +73,148 @@ time (the time of its earliest ~S), or that time has passed."
                      (unknown-node-node c) 'play (unknown-node-server c) 'play 'free))))
 
 (setf (documentation 'unknown-node-node 'function)
-      "The node id of an UNKNOWN-NODE condition, as given to SET-PARAM or FREE.
+      "Returns the node ID of the UNKNOWN-NODE condition C, as given to SET-PARAM
+or FREE (any object).
 
-Example: (handler-case (free :nope) (unknown-node (c) (unknown-node-node c))) => :NOPE")
+Examples (engine):
+(boot :driver :null)
+(handler-case (free :nope) (unknown-node (c) (unknown-node-node c)))
+=> :NOPE
+(quit)")
 
 (setf (documentation 'unknown-node-server 'function)
-      "The server of an UNKNOWN-NODE condition: the one SET-PARAM or FREE was
-called for.
+      "Returns the server of the UNKNOWN-NODE condition C: the one SET-PARAM or
+FREE was called for.
 
-Example: (handler-case (free :nope) (unknown-node (c) (unknown-node-server c)))
-         => the value of *SERVER*")
+Examples (engine):
+(boot :driver :null)
+(handler-case (free :nope)
+  (unknown-node (c) (eq (unknown-node-server c) *server*)))
+=> T
+(quit)")
+
+(setf (documentation 'unknown-param-synthdef 'function)
+      "Returns the name of the synthdef, a symbol, from the UNKNOWN-PARAM
+condition C.
+
+Examples:
+(unknown-param-synthdef (make-condition 'unknown-param :synthdef 'tone :param :pitch))
+=> TONE"
+      (documentation 'unknown-param-param 'function)
+      "Returns the parameter name that was given, from the UNKNOWN-PARAM
+condition C.
+
+Examples:
+(unknown-param-param (make-condition 'unknown-param :synthdef 'tone :param :pitch))
+=> :PITCH"
+      (documentation 'unknown-param-known 'function)
+      "Returns the synthdef's parameter names, a list of symbols in order,
+from the UNKNOWN-PARAM condition C.
+
+Examples (engine):
+(defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
+(boot :driver :null)
+(handler-case (play 'doc-tone :args '(:pitch 1))
+  (unknown-param (c) (unknown-param-known c)))
+=> (FREQ AMP)
+(quit)")
+
+;;; Typed parameter values
+
+(define-condition param-type-error (error)
+  ((param :initarg :param :reader param-type-error-param)
+   (synthdef :initarg :synthdef :reader param-type-error-synthdef)
+   (value :initarg :value :reader param-type-error-value)
+   (expected :initarg :expected :reader param-type-error-expected))
+  (:documentation "Signalled by PLAY and SET-PARAM, before anything is sent,
+for a value its parameter's kind does not take (see SYNTHDEF-PARAM-INFO):
+anything but a whole number the synth receives exactly for an :int: an
+integer or a float with no fractional part (60d0 counts as 60), that fits
+in an i64 and that a double holds exactly, since values travel as doubles
+(10^300, -10^300 and 2^53 + 1 are refused; saturation applies only to
+arithmetic inside a synth). Outside the parameter's range, 200d0 for a 0 to
+127 midinote, it is sent as the integer 200 is, unchanged. Anything
+but a member keyword for an
+:enum, anything but T or NIL for a :bool, and anything but a real for an
+f64. An array parameter takes a vector of at most its :max reals (#(400
+800), whole numbers for an integer element type); a number, a list or a
+longer vector is refused, as is a vector given to any other parameter.
+An f64 outside its range is sent as it is. PARAM-TYPE-ERROR-PARAM is
+the parameter name given, -SYNTHDEF the synthdef's name, -VALUE the value
+and -EXPECTED the kind: :f64, :int, :bool, (:enum key ...), or for an array
+(:array :max n), with :element e after it for an integer element type E.
+
+Examples (engine):
+(defsynth doc-voice ((note :type midinote) (wave :type (:enum :sine :saw)) (gate :type bool))
+  (out 0 (* gate (if (= wave 0) (sin-osc note) (saw note)))))
+(boot :driver :null)
+(handler-case (play 'doc-voice :args '(:wave :tri))
+  (param-type-error (c) (princ-to-string c)))
+=> \"Parameter :WAVE of synthdef DOC-VOICE takes one of :SINE, :SAW, not :TRI.\"
+(handler-case (play 'doc-voice :args '(:note 60.5))
+  (param-type-error (c) (princ-to-string c)))
+=> \"Parameter :NOTE of synthdef DOC-VOICE takes an integer (a whole number that fits in an i64 and that a double holds exactly), not 60.5.\"
+(typep (play 'doc-voice :args '(:note 62 :wave :saw :gate t)) 'integer)
+=> T
+(defsynth doc-chord ((freqs :type (array :max 4) :default #(220 330))) (out 0 (mix (channels freqs))))
+(handler-case (play 'doc-chord :args '(:freqs (220 330 440)))
+  (param-type-error (c) (princ-to-string c)))
+=> \"Parameter :FREQS of synthdef DOC-CHORD takes a vector of at most 4 reals, written #(...) as in #(220 330), not (220 330 440).\"
+(quit)")
+  (:report (lambda (c s)
+             (let ((expected (param-type-error-expected c))
+                   (*print-pretty* nil))     ; a list value prints on one line
+               (format s "Parameter ~S of synthdef ~S takes ~?, not ~S.~@[ A vector is sent only ~
+                          to an array parameter.~]"
+                       (param-type-error-param c) (param-type-error-synthdef c)
+                       (cond ((and (consp expected) (eq (first expected) :array))
+                              "a vector of at most ~D ~:[reals~;whole numbers~], written #(...) as in #(220 330)")
+                             ((consp expected) "one of ~{~S~^, ~}")
+                             ((eq expected :int) "an integer (a whole number that fits in an i64 and that a double holds exactly)")
+                             ((eq expected :bool) "T or NIL")
+                             (t "a real number"))
+                       (cond ((and (consp expected) (eq (first expected) :array))
+                              (list (getf (rest expected) :max) (getf (rest expected) :element)))
+                             ((consp expected) (list (rest expected))))
+                       (param-type-error-value c)
+                       (and (vectorp (param-type-error-value c))
+                            (not (stringp (param-type-error-value c)))
+                            (not (and (consp expected) (eq (first expected) :array)))))))))
+
+(setf (documentation 'param-type-error-param 'function)
+      "Returns the parameter name given (a keyword, as passed to PLAY or
+SET-PARAM), from the PARAM-TYPE-ERROR condition C.
+
+Examples:
+(param-type-error-param (make-condition 'param-type-error :param :gate :synthdef 'voice
+                                                          :value 1 :expected :bool))
+=> :GATE"
+      (documentation 'param-type-error-synthdef 'function)
+      "Returns the name of the synthdef, a symbol, from the PARAM-TYPE-ERROR
+condition C.
+
+Examples:
+(param-type-error-synthdef (make-condition 'param-type-error :param :gate :synthdef 'voice
+                                                             :value 1 :expected :bool))
+=> VOICE"
+      (documentation 'param-type-error-value 'function)
+      "Returns the value that was refused, from the PARAM-TYPE-ERROR condition C.
+
+Examples:
+(param-type-error-value (make-condition 'param-type-error :param :gate :synthdef 'voice
+                                                          :value 1 :expected :bool))
+=> 1"
+      (documentation 'param-type-error-expected 'function)
+      "Returns what the parameter takes, from the PARAM-TYPE-ERROR condition C:
+its kind, :f64, :int or :bool, or (:enum key ...) listing its members.
+
+Examples (engine):
+(defsynth doc-osc ((wave :type (:enum :sine :saw))) (out 0 wave))
+(boot :driver :null)
+(handler-case (play 'doc-osc :args '(:wave :tri))
+  (param-type-error (c) (param-type-error-expected c)))
+=> (:ENUM :SINE :SAW)
+(quit)")
 
 ;;; Times
 
@@ -71,8 +223,19 @@ Example: (handler-case (free :nope) (unknown-node (c) (unknown-node-server c)))
   (n 0 :type integer :read-only t))
 
 (setf (documentation 'samples 'function)
-      "The exact sample time N (an integer): the engine's render position N,
-with no sub-sample fraction.")
+      "Returns the exact sample time N (an integer): the engine's render
+position N, with no sub-sample fraction. PLAY, SET-PARAM and FREE take it as
+a time; it prints as #<SAMPLES n>.
+
+Examples:
+(samples 96)
+=> #<SAMPLES 96>
+Examples (engine):
+(defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
+(boot :driver :null)
+(integerp (play 'doc-tone :at (samples 96)))
+=> T
+(quit)")
 
 (defmethod print-object ((s sample-time) stream)
   (if *print-readably*
@@ -157,7 +320,14 @@ though it may pause for a moment when the record does. L is nominal: the true
 render-to-speaker delay of a block is count + D (count, the frames ahead of
 it in its callback, is up to the callback size - 1). Reads the record under
 SERVER-TIMING-LOCK, so it never waits for a sender (a full command ring holds
-SERVER-SEND-LOCK)."
+SERVER-SEND-LOCK). Returns a double-float; signals an error when no server
+is running.
+
+Examples (engine):
+(boot :driver :null)
+(now)
+=> 0.0d0
+(quit)"
   (let* ((server (current-server server))
          (timing (bt2:with-lock-held ((server-timing-lock server))
                    (let ((handle (server-handle server)))
@@ -215,21 +385,75 @@ UNKNOWN-PARAM."
         (error 'unknown-param :synthdef (%synthdef-name synthdef) :param param
                               :known (mapcar #'first params)))))
 
-(defun param-value (param value)
-  (unless (realp value)
-    (error "The value of parameter ~S must be a real number, not ~S." param value))
-  (handler-case (real-to-double value)
-    (arithmetic-error ()
-      (error "The value ~S of parameter ~S does not fit in a double-float." value param))))
+(defun whole-number-p (value)
+  "True when VALUE is a whole number that the synth receives exactly: an
+integer or a float with no fractional part, that fits in an i64 and that a
+double holds exactly (values travel as doubles). NaN, the infinities, 1d300,
+10^300, -10^300 and 2^53 + 1 are not."
+  (or (and (integerp value)
+           (<= (- (expt 2 63)) value (1- (expt 2 63)))
+           (= value (rational (coerce value 'double-float))))
+      (and (floatp value)
+           (not (sb-ext:float-infinity-p value))
+           (not (sb-ext:float-nan-p value))
+           (let ((r (rational value)))
+             (and (integerp r) (<= (- (expt 2 63)) r (1- (expt 2 63))))))))
+
+(defun param-value (synthdef index param value)
+  "VALUE for parameter INDEX of SYNTHDEF (given as PARAM) as the double sent:
+a real for an f64 (outside its range too), a whole number for an :int (see
+WHOLE-NUMBER-P: in the i64 range and exact as a double), T or NIL
+for a :bool (1 or 0), a member for an :enum (its index). For an :array, a
+vector of at most its :max reals (whole numbers for an integer element
+type), sent as a simple-vector of doubles. Signals PARAM-TYPE-ERROR
+otherwise."
+  (let* ((info (third (nth index (%synthdef-params synthdef))))
+         (kind (getf info :kind :f64))
+         (members (getf info :members)))
+    (flet ((refuse ()
+             (error 'param-type-error :param param :synthdef (%synthdef-name synthdef) :value value
+                                      :expected (case kind
+                                                  (:enum (cons :enum members))
+                                                  (:array (list* :array :max (getf info :max)
+                                                                 (unless (eq (getf info :element) :f64)
+                                                                   (list :element (getf info :element)))))
+                                                  (t kind)))))
+      (when (eq kind :array)
+        (unless (and (vectorp value) (not (stringp value))
+                     (<= (length value) (getf info :max))
+                     (every (if (eq (getf info :element) :f64) #'realp #'whole-number-p) value))
+          (refuse))
+        (return-from param-value
+          (map 'simple-vector
+               (lambda (x)
+                 (handler-case (real-to-double x)
+                   (arithmetic-error ()
+                     (error "The value ~S of parameter ~S does not fit in a double-float." x param))))
+               value)))
+      (when (and (vectorp value) (not (stringp value)))
+        (refuse))
+      (ecase kind
+        (:f64 (unless (realp value) (refuse)))
+        (:int (unless (whole-number-p value) (refuse)))
+        (:bool (unless (member value '(t nil)) (refuse)))
+        (:enum (unless (and value (member value members)) (refuse))))
+      (case kind
+        (:bool (if value 1d0 0d0))
+        (:enum (coerce (position value members) 'double-float))
+        (t (handler-case (real-to-double value)
+             (arithmetic-error ()
+               (error "The value ~S of parameter ~S does not fit in a double-float." value param))))))))
 
 (defun encode-args (synthdef args)
-  "ARGS (a plist of parameter names and numbers) as the flat (index value ...)
-list of NEW_NODE."
+  "ARGS (a plist of parameter names and values) as the flat (index value ...)
+list of NEW_NODE (see PARAM-VALUE): each value a double, or for an array
+parameter a vector of doubles."
   (unless (and (listp args) (evenp (length args)))
     (error "ARGS must be a plist of parameter names and values, not ~S." args))
   (loop for (param value) on args by #'cddr
-        collect (param-index synthdef param)
-        collect (param-value param value)))
+        for index = (param-index synthdef param)
+        collect index
+        collect (param-value synthdef index param value)))
 
 ;;; Synthdef libraries
 
@@ -244,13 +468,48 @@ version fails (the engine rejected it). Nothing else was sent: no node was
 started. The engine binds a LOAD all or nothing, so it still holds the
 version it held before under that name (if any), and the synthdef cannot
 play on that server until a LOAD succeeds; the next PLAY tries again. Its
-kind, node id and message are the cause's.")
+kind, node id and message are the cause's. SYNTHDEF-LOAD-REFUSED-SERVER,
+-SYNTHDEF and -CAUSE read the server, the synthdef's name and the
+ENGINE-ERROR of the failed LOAD.
+
+Examples:
+(let ((c (make-condition 'synthdef-load-refused :synthdef 'tone :kind :load-failed
+                                                :message \"bad library\")))
+  (list (typep c 'engine-error) (engine-error-kind c)))
+=> (T :LOAD-FAILED)")
   (:report (lambda (c s)
              (format s "~A rejected the LOAD of synthdef ~S, so no node was started. The engine ~
 still holds the version it had before under that name (if any); ~S cannot play there until a ~
 LOAD succeeds (the next PLAY tries again). The engine's error:~%~A"
                      (synthdef-load-refused-server c) (synthdef-load-refused-synthdef c)
                      (synthdef-load-refused-synthdef c) (synthdef-load-refused-cause c)))))
+
+(setf (documentation 'synthdef-load-refused-server 'function)
+      "Returns the server whose engine rejected the LOAD, from the
+SYNTHDEF-LOAD-REFUSED condition C.
+
+Examples:
+(synthdef-load-refused-server (make-condition 'synthdef-load-refused :server nil
+                                              :synthdef 'tone :kind :load-failed))
+=> NIL"
+      (documentation 'synthdef-load-refused-synthdef 'function)
+      "Returns the name of the synthdef PLAY tried to load, a symbol, from the
+SYNTHDEF-LOAD-REFUSED condition C.
+
+Examples:
+(synthdef-load-refused-synthdef (make-condition 'synthdef-load-refused
+                                                :synthdef 'tone :kind :load-failed))
+=> TONE"
+      (documentation 'synthdef-load-refused-cause 'function)
+      "Returns the ENGINE-ERROR of the failed LOAD, from the
+SYNTHDEF-LOAD-REFUSED condition C.
+
+Examples:
+(let ((cause (make-condition 'engine-error :kind :load-failed :message \"bad library\")))
+  (eq cause (synthdef-load-refused-cause
+             (make-condition 'synthdef-load-refused :synthdef 'tone :cause cause
+                                                    :kind :load-failed))))
+=> T")
 
 (defvar *load-failure-hook* nil
   "Test only: NIL, or a function of a display name (a string). A LOAD with an
@@ -274,7 +533,14 @@ entry. For a compiled synthdef the descriptor is its hash.
 The low-level protocol layer: it bypasses PLAY's rule (a node never starts
 on a version the client has not successfully loaded on that server) and
 does not update the client's record of loaded versions, which PLAY and
-propagation rely on."
+propagation rely on.
+
+Examples (engine):
+(boot :driver :null)
+(handler-case (await (load-synthdef-entries '((\"/nonexistent/lib.so\" \"0123\" \"doc-missing\"))))
+  (engine-error (c) (engine-error-kind c)))
+=> :INVALID-ARGUMENT
+(quit)"
   (send-command (current-server server) :load-synthdef entries))
 
 (defun load-built-synthdefs (server built names)
@@ -539,30 +805,42 @@ time."
 (defun play (name &key at args (server *server*))
   "Starts a node of synthdef NAME at time AT (seconds, (SAMPLES n), or NIL
 for as soon as possible) and returns its node id. ARGS is a plist of
-parameter names and numbers, e.g. (:freq 440 :amp 0.1); the others keep
-their defaults. The synthdef is built for the server's block size and
+parameter names and numbers, e.g. (:freq 440 :amp 0.1), or vectors for
+array parameters, e.g. (:freqs #(400 800 1200)); the others keep their
+defaults. The synthdef is built for the server's block size and
 loaded first if needed (awaiting the load), after reading the build
 environment. A play that needs neither (this version of the synthdef is
 loaded on SERVER, and the build environment has not been read differently
 since) does no file-system, hashing or ASDF work: its hash is remembered
 per synthdef version and block size (see REFRESH-BUILD-ENVIRONMENT for when
 a change to the environment takes effect). Signals UNKNOWN-PARAM, before
-anything is sent, for a name the synthdef does not have. If the LOAD fails,
+anything is sent, for a name the synthdef does not have, and
+PARAM-TYPE-ERROR for a value its parameter's kind does not take: an :int
+takes an integer or a float with no fractional part that fits in an i64
+(60d0 is sent as 60; one outside the parameter's range is sent unchanged,
+as the same integer is), a :bool T or NIL (sent as 1 or 0), an :enum one of its
+members (sent as its index), an array a vector of at most its :max reals
+(its current length becomes the vector's) and an f64 any real, in its range or not. If the LOAD fails,
 no node is started and nothing more is sent: it signals
 SYNTHDEF-LOAD-REFUSED if the engine rejected the LOAD, else the timeout
 (FUTURE-TIMEOUT) or connection error (ENGINE-GONE, ...). Either way no
 loaded version is recorded for the synthdef on SERVER, so the next PLAY
 sends the LOAD again: a node started by PLAY never runs a version the client
-has not successfully loaded on that server.
+has not successfully loaded on that server. Signals an error when no server
+is running.
 
 The client remembers the node's synthdef, for SET-PARAM, until the node's
 free time (see FREE) has passed; PLAY first drops the nodes whose free time
 has, so the table holds only nodes not yet past it. If the NEW_NODE send
 fails, the node is forgotten and the error is signalled.
 
-Example: (let ((n (play 'tone :at (+ (now) 0.1) :args '(:freq 440))))
-           (free n :at (+ (now) 0.6)))
-         plays a 0.5 s note 0.1 s from now."
+Examples (engine):
+(defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
+(boot :driver :null)
+(let ((n (play 'doc-tone :at (+ (now) 1/10) :args '(:freq 220))))
+  (typep (free n :at (+ (now) 6/10)) 'future))
+=> T
+(quit)"
   (let* ((server (current-server server))
          (synthdef (find-synthdef name))
          (params (encode-args synthdef args)))
@@ -593,15 +871,22 @@ Example: (let ((n (play 'tone :at (+ (now) 0.1) :args '(:freq 440))))
   "Sets parameter PARAM (a keyword, matched by name) of NODE to VALUE at time
 AT (as for PLAY; NIL is the client's current time). Returns the command's
 future. Signals UNKNOWN-PARAM, before anything is sent, for a name NODE's
-synthdef does not have. Signals UNKNOWN-NODE, before anything is sent, if
+synthdef does not have, and PARAM-TYPE-ERROR for a value of the wrong kind
+(see PLAY). Signals UNKNOWN-NODE, before anything is sent, if
 PLAY never started NODE on SERVER, if AT is at or after NODE's free time
 (the time its earliest FREE is scheduled for), or if that free time has
 passed, however AT is scheduled. Drops the nodes past their free time first.
 
-Example: (let ((n (play 'tone :at 1)))
-           (free n :at 2)
-           (set-param n :freq 330 :at 1.5)   ; sent: before the free time
-           (set-param n :freq 330 :at 2))    ; signals UNKNOWN-NODE"
+Examples (engine):
+(defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
+(boot :driver :null)
+(let ((n (play 'doc-tone :at 1)))
+  (free n :at 2)
+  (list (typep (set-param n :freq 330 :at 3/2) 'future)
+        (handler-case (set-param n :freq 330 :at 2)
+          (unknown-node () :refused))))
+=> (T :REFUSED)
+(quit)"
   (let ((server (current-server server)))
     (multiple-value-bind (time frac) (wire-time server at)
       (let* ((current (client-time server))
@@ -615,8 +900,8 @@ Example: (let ((n (play 'tone :at 1)))
                                 synthdef)))))
         (unless synthdef
           (error 'unknown-node :node node :server server))
-        (let ((index (param-index synthdef param))
-              (value (param-value param value)))
+        (let* ((index (param-index synthdef param))
+               (value (param-value synthdef index param value)))
           (send-command server :set-param node time frac index value))))))
 
 (defun free (node &key at (server *server*))
@@ -630,10 +915,15 @@ anything is sent, if PLAY never started NODE on SERVER. Drops the nodes past
 their free time first. If the send fails (COMMAND-RING-FULL, ENGINE-GONE),
 NODE's free time is put back as it was and the error is signalled.
 
-Example: (let ((n (play 'tone :at 1)))
-           (free n :at 3)    ; => a future: the free time is 3
-           (free n :at 2)    ; => a future: the free time is now 2
-           (free n :at 2.5)) ; => NIL, sends nothing"
+Examples (engine):
+(defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
+(boot :driver :null)
+(let ((n (play 'doc-tone :at 1)))
+  (list (typep (free n :at 3) 'future)
+        (typep (free n :at 2) 'future)
+        (free n :at 5/2)))
+=> (T T NIL)
+(quit)"
   (let ((server (current-server server)))
     (multiple-value-bind (time frac) (wire-time server at)
       (let* ((current (client-time server))

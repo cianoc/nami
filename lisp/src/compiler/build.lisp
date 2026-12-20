@@ -15,12 +15,17 @@
 ;;;; needs no build does no file-system, hashing or ASDF work. The snapshot
 ;;;; is forgotten before saving an image.
 
-(defconstant +synth-abi-version+ 2
+(defconstant +synth-abi-version+ 4
   "SYNTH_ABI_VERSION of engine/abi/abi.odin, which emitted code is built against.")
 
 (defvar *synthdef-cache-directory* nil
-  "Where built synthdef libraries are cached, one subdirectory per hash.
-NIL means (uiop:xdg-cache-home \"nami\" \"synthdefs\").")
+  "Where built synthdef libraries are cached, one subdirectory per hash, a
+directory pathname. NIL means (uiop:xdg-cache-home \"nami\" \"synthdefs\").
+
+Examples:
+(let ((*synthdef-cache-directory* #p\"/tmp/nami-synthdefs/\"))
+  (getf (refresh-build-environment) :cache-directory))
+=> #P\"/tmp/nami-synthdefs/\"")
 
 (defvar *extra-odin-flags* '()
   "Flags appended to the odin build command line; not part of the hash (for tests).")
@@ -49,6 +54,19 @@ slower; this exists for the benchmark.")
    (exit-code :initarg :exit-code :initform nil :reader synth-build-error-exit-code)
    (output :initarg :output :reader synth-build-error-output)
    (source :initarg :source :initform nil :reader synth-build-error-source))
+  (:documentation "Signalled when `odin build` fails on a synthdef's generated
+source. SYNTH-BUILD-ERROR-NAME is the synthdef, SYNTH-BUILD-ERROR-COMMAND
+the command (a list of strings), SYNTH-BUILD-ERROR-EXIT-CODE its exit code,
+SYNTH-BUILD-ERROR-OUTPUT Odin's output and SYNTH-BUILD-ERROR-SOURCE the
+generated source file (or NIL). A failure is a compiler bug or a broken
+toolchain, never a fault of the synthdef's body.
+
+Examples:
+(search \"Building synthdef TONE failed (exit code 1).\"
+        (princ-to-string (make-condition 'synth-build-error :name 'tone
+                                                             :command '(\"odin\" \"build\")
+                                                             :exit-code 1 :output \"error\")))
+=> 0")
   (:report (lambda (c s)
              (format s "Building synthdef ~S failed~@[ (exit code ~D)~].~@[~%Source: ~A~]~%Command: ~{~A~^ ~}~%~A"
                      (synth-build-error-name c)
@@ -71,6 +89,47 @@ slower; this exists for the benchmark.")
                    #xa2bfe8a1 #xa81a664b #xc24b8b70 #xc76c51a3 #xd192e819 #xd6990624 #xf40e3585 #x106aa070
                    #x19a4c116 #x1e376c08 #x2748774c #x34b0bcb5 #x391c0cb3 #x4ed8aa4a #x5b9cca4f #x682e6ff3
                    #x748f82ee #x78a5636f #x84c87814 #x8cc70208 #x90befffa #xa4506ceb #xbef9a3f7 #xc67178f2)))
+
+(setf (documentation 'synth-build-error-name 'function)
+      "Returns the name (a symbol) of the synthdef whose build failed, from
+the SYNTH-BUILD-ERROR C.
+
+Examples:
+(synth-build-error-name (make-condition 'synth-build-error :name 'tone :command '()
+                                                           :output \"\"))
+=> TONE"
+      (documentation 'synth-build-error-command 'function)
+      "Returns the build command that failed, a list of strings, from the
+SYNTH-BUILD-ERROR C.
+
+Examples:
+(synth-build-error-command (make-condition 'synth-build-error :name 'tone :output \"\"
+                                                              :command '(\"odin\" \"build\")))
+=> (\"odin\" \"build\")"
+      (documentation 'synth-build-error-exit-code 'function)
+      "Returns the exit code of the failed build, or NIL, from the
+SYNTH-BUILD-ERROR C.
+
+Examples:
+(synth-build-error-exit-code (make-condition 'synth-build-error :name 'tone :command '()
+                                                                :output \"\" :exit-code 1))
+=> 1"
+      (documentation 'synth-build-error-output 'function)
+      "Returns the build's output (Odin's messages), a string, from the
+SYNTH-BUILD-ERROR C.
+
+Examples:
+(synth-build-error-output (make-condition 'synth-build-error :name 'tone :command '()
+                                                             :output \"error\"))
+=> \"error\""
+      (documentation 'synth-build-error-source 'function)
+      "Returns the generated source file of the failed build, or NIL, from
+the SYNTH-BUILD-ERROR C.
+
+Examples:
+(synth-build-error-source (make-condition 'synth-build-error :name 'tone :command '()
+                                                             :output \"\"))
+=> NIL")
 
 (defun sha-256 (octets)
   "The SHA-256 digest of the (unsigned-byte 8) vector OCTETS, as 32 octets."
@@ -374,12 +433,14 @@ its next PLAY.
 A snapshot read while *ODIN-PATH* or *ODIN-FLAGS-FILE* is bound with LET
 serves that binding only.
 
-Example, after editing tools/odin-flags-darwin:
-  (refresh-build-environment)
-  => (:FLAGS-FILE #P\"/.../tools/odin-flags-darwin\" :FLAGS \"-o:speed...\"
-      :ODIN-PATH \"odin\" :ODIN-VERSION \"dev-2026-12:709b1cf51\"
-      :CACHE-DIRECTORY #P\"/Users/me/.cache/nami/synthdefs/\")
-  (play 'test-tone)   ; built with the new flags, then played"
+After editing tools/odin-flags-<os>, (refresh-build-environment) makes the
+next PLAY of a synthdef build it with the new flags.
+
+Examples:
+(loop for (key) on (refresh-build-environment) by #'cddr collect key)
+=> (:FLAGS-FILE :FLAGS :ODIN-PATH :ODIN-VERSION :CACHE-DIRECTORY)
+(stringp (getf (refresh-build-environment) :odin-version))
+=> T"
   (build-environment-plist (read-build-environment :recheck-odin t)))
 
 (defun build-environment-save-hook ()
@@ -431,7 +492,15 @@ part of it, so identical bodies under different names have one hash. The
 Odin version and flags file are those of the current build environment
 (see REFRESH-BUILD-ENVIRONMENT).
 
-Example: (synthdef-hash 'test-tone 64) => \"8130af675d3ab4e7...\""
+Examples:
+(defsynth doc-gain ((amp 1/2)) (out 0 (* amp 3)))
+(length (synthdef-hash 'doc-gain 64))
+=> 64
+(defsynth doc-gain-2 ((amp 1/2)) (out 0 (* amp 3)))
+(string= (synthdef-hash 'doc-gain 64) (synthdef-hash 'doc-gain-2 64))
+=> T
+(string= (synthdef-hash 'doc-gain 64) (synthdef-hash 'doc-gain 128))
+=> NIL"
   (check-type block-size (integer 1))
   (sha-256-hex (synthdef-hash-input name block-size (current-build-environment))))
 
@@ -565,14 +634,23 @@ build, from any thread and any caller, passes through it."
     (bt2:condition-broadcast *build-running-cv*)))
 
 (defun build-statistics ()
-  "A plist: :BUILDS, the `odin build` runs in this process (as
+  "Returns a plist: :BUILDS, the `odin build` runs in this process (as
 ODIN-BUILD-COUNT), and :MAX-CONCURRENT, the most running at once since the
-last RESET-BUILD-STATISTICS."
+last RESET-BUILD-STATISTICS.
+
+Examples:
+(loop for (key) on (build-statistics) by #'cddr collect key)
+=> (:BUILDS :MAX-CONCURRENT)"
   (list :builds (odin-build-count)
         :max-concurrent (bt2:with-lock-held (*build-running-lock*) *build-max-running*)))
 
 (defun reset-build-statistics ()
-  "Forgets :MAX-CONCURRENT (to the number running now)."
+  "Resets the :MAX-CONCURRENT of BUILD-STATISTICS to the number of builds
+running now. Returns NIL.
+
+Examples:
+(progn (reset-build-statistics) (getf (build-statistics) :max-concurrent))
+=> 0"
   (bt2:with-lock-held (*build-running-lock*)
     (setf *build-max-running* *build-running*))
   nil)
@@ -728,7 +806,8 @@ ENV is the build environment snapshot to hash and build with."
                                (loop for d in synthdefs append (libm-functions-used (%synthdef-ir d)))
                                :test #'string=)
                               #'string<)
-                      (merge-vector-libm-functions (mapcar #'vector-libm-functions loop-irs)))
+                      (merge-vector-libm-functions (mapcar #'vector-libm-functions loop-irs))
+                      (merge-integer-elements (mapcar #'loop-ir-integer-elements loop-irs)))
          (emit-descriptor-table
           s (loop for d in synthdefs
                   for lir in loop-irs

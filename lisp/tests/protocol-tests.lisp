@@ -21,16 +21,17 @@
                              #x02 #x00 #x00 #x00 #x00 #x00 #x01 #x00
                              #xa0 #x0f #x00 #x00 #x00 #x00 #x00 #x00
                              #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00)))
-  ;; NEW_NODE, request 9, node #x0001000000000001, "test-tone", time 100,
-  ;; frac 0.5, one parameter (index 0, value 220).
+  ;; NEW_NODE (v6), request 9, node #x0001000000000001, "test-tone", time 100,
+  ;; frac 0.5, one parameter entry (index 0, count 1, value 220).
   (true (octet-equal (nami:encode-command 3 9 #x0001000000000001 "test-tone" 100 0.5 '(0 220))
-                     (octets #x3f #x00 #x00 #x00 #x03 #x00 #x00 #x00 #x09 #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                     (octets #x41 #x00 #x00 #x00 #x03 #x00 #x00 #x00 #x09 #x00 #x00 #x00 #x00 #x00 #x00 #x00
                              #x01 #x00 #x00 #x00 #x00 #x00 #x01 #x00
                              #x09 #x00 #x74 #x65 #x73 #x74 #x2d #x74 #x6f #x6e #x65
                              #x64 #x00 #x00 #x00 #x00 #x00 #x00 #x00
                              #x00 #x00 #x00 #x00 #x00 #x00 #xe0 #x3f
                              #x01 #x00
-                             #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x80 #x6b #x40))))
+                             #x00 #x00 #x01 #x00
+                             #x00 #x00 #x00 #x00 #x00 #x80 #x6b #x40))))
 
 (define-test encode-load-synthdef
   ;; Protocol v3: a u16 entry count, then per entry the path, the descriptor
@@ -54,8 +55,37 @@
   (fail (nami:encode-command :load-synthdef 3 '()))
   (fail (nami:encode-command :load-synthdef 3 '(("/a.dylib" "x")))))
 
-(define-test protocol-version-5
-  (is = 5 nami:+protocol-version+))
+(define-test protocol-version-6
+  (is = 6 nami:+protocol-version+))
+
+(define-test protocol-v6
+  ;; NEW_NODE: an array parameter is a vector, its entry index, count, then the
+  ;; values; an empty vector is count 0. The engine's VEC_NEW_NODE_ARRAY
+  ;; (engine/core/protocol_test.odin).
+  (true (octet-equal (nami:encode-command :new-node 3 2 "ap" -1 0 (list 1 #(10 20 30) 0 #()))
+                     (octets #x4e #x00 #x00 #x00 #x03 #x00 #x00 #x00 #x03 #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                             #x02 #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                             #x02 #x00 #x61 #x70
+                             #xff #xff #xff #xff #xff #xff #xff #xff
+                             #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                             #x02 #x00
+                             #x01 #x00 #x03 #x00
+                             #x00 #x00 #x00 #x00 #x00 #x00 #x24 #x40
+                             #x00 #x00 #x00 #x00 #x00 #x00 #x34 #x40
+                             #x00 #x00 #x00 #x00 #x00 #x00 #x3e #x40
+                             #x00 #x00 #x00 #x00)))
+  ;; SET_PARAM with a vector: count 2. The engine's VEC_SET_PARAM_ARRAY.
+  (true (octet-equal (nami:encode-command :set-param 4 2 480 0.25 1 #(5 6))
+                     (octets #x3c #x00 #x00 #x00 #x04 #x00 #x00 #x00 #x04 #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                             #x02 #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                             #xe0 #x01 #x00 #x00 #x00 #x00 #x00 #x00
+                             #x00 #x00 #x00 #x00 #x00 #x00 #xd0 #x3f
+                             #x01 #x00 #x02 #x00
+                             #x00 #x00 #x00 #x00 #x00 #x00 #x14 #x40
+                             #x00 #x00 #x00 #x00 #x00 #x00 #x18 #x40)))
+  ;; A vector element that is not a real, or more than 65535 values, is refused.
+  (fail (nami:encode-command :set-param 4 2 480 0 1 #(5 :x)))
+  (fail (nami:encode-command :new-node 3 2 "ap" -1 0 (list 1 (make-array 65536 :initial-element 0d0)))))
 
 (define-test encode-status
   ;; STATUS (type 8), request 5, no payload.
@@ -99,14 +129,14 @@
                              #x00 #x00))))
 
 (define-test encode-set-param
-  ;; request 2, node #x0001000000000001, time -1, frac 0, index 3, value 440
+  ;; request 2, node #x0001000000000001, time -1, frac 0, index 3, count 1, value 440
   ;; (an integer: the client converts every number it sends to double-float).
   (true (octet-equal (nami:encode-command 4 2 #x0001000000000001 -1 0 3 440)
-                     (octets #x32 #x00 #x00 #x00 #x04 #x00 #x00 #x00 #x02 #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                     (octets #x34 #x00 #x00 #x00 #x04 #x00 #x00 #x00 #x02 #x00 #x00 #x00 #x00 #x00 #x00 #x00
                              #x01 #x00 #x00 #x00 #x00 #x00 #x01 #x00
                              #xff #xff #xff #xff #xff #xff #xff #xff
                              #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00
-                             #x03 #x00
+                             #x03 #x00 #x01 #x00
                              #x00 #x00 #x00 #x00 #x00 #x80 #x7b #x40))))
 
 (define-test encode-render
@@ -136,11 +166,11 @@
       (nami:decode-reply (octets #x10 #x00 #x00 #x00 #x64 #x00 #x00 #x00 #x07 #x00 #x00 #x00 #x00 #x00 #x00 #x00))))
 
 (define-test decode-hello-ok
-  ;; The engine's VEC_HELLO_OK_V5 (engine/core/protocol_test.odin).
+  ;; The engine's VEC_HELLO_OK_V6 (engine/core/protocol_test.odin).
   (let ((r (nami:decode-reply
             (octets #x36 #x00 #x00 #x00 #x65 #x00 #x00 #x00 #x01 #x00 #x00 #x00 #x00 #x00 #x00 #x00
                     #x01 #x00                                       ; client_id 1
-                    #x05 #x00 #x00 #x00                             ; protocol_version 5
+                    #x06 #x00 #x00 #x00                             ; protocol_version 6
                     #x00 #x00 #x00 #x00 #x00 #x70 #xe7 #x40         ; sample_rate 48000.0
                     #x40 #x00 #x00 #x00                             ; block_size 64
                     #x02 #x00 #x00 #x00                             ; num_outputs 2
@@ -150,7 +180,7 @@
     (is eq :hello-ok (getf r :type))
     (is = 1 (getf r :request-id))
     (is = 1 (getf r :client-id))
-    (is = 5 (getf r :protocol-version))
+    (is = 6 (getf r :protocol-version))
     (is eql 48000d0 (getf r :sample-rate))
     (is = 64 (getf r :block-size))
     (is = 2 (getf r :num-outputs))
@@ -184,6 +214,15 @@
                     #x00 #x00))))
     (is equal '(:type :error :request-id 9 :kind :invalid-argument :node-id 0 :message "") r)))
 
+(define-test decode-array-pool-full-error
+  ;; Kind 10, added within protocol v6.
+  (let ((r (nami:decode-reply
+            (octets #x1c #x00 #x00 #x00 #x66 #x00 #x00 #x00 #x09 #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                    #x0a #x00
+                    #x03 #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                    #x00 #x00))))
+    (is equal '(:type :error :request-id 9 :kind :array-pool-full :node-id 3 :message "") r)))
+
 (define-test decode-late
   (is equal '(:type :late :request-id 0 :node-id #x0001000000000002 :late-by 37)
       (nami:decode-reply
@@ -204,9 +243,9 @@
                                  #x02 #x00 #x00 #x00 #x00 #x00 #x01 #x00
                                  #x25 #x00 #x00 #x00 #x00 #x00 #x00))
       'nami:malformed-message)
-  ;; ERROR with kind 10 (out of range).
+  ;; ERROR with kind 11 (out of range).
   (fail (nami:decode-reply (octets #x1c #x00 #x00 #x00 #x66 #x00 #x00 #x00 #x01 #x00 #x00 #x00 #x00 #x00 #x00 #x00
-                                 #x0a #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00))
+                                 #x0b #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00))
       'nami:malformed-message)
   ;; Unknown reply type.
   (fail (nami:decode-reply (octets #x10 #x00 #x00 #x00 #x01 #x00 #x00 #x00 #x07 #x00 #x00 #x00 #x00 #x00 #x00 #x00))

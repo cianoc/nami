@@ -20,6 +20,17 @@
   ((kind :initarg :kind :reader engine-error-kind)
    (node-id :initarg :node-id :initform 0 :reader engine-error-node-id)
    (message :initarg :message :initform "" :reader engine-error-message))
+  (:documentation "An ERROR reply from the engine, signalled by AWAIT on the
+command's future. ENGINE-ERROR-KIND is the error kind (a keyword, see
+DECODE-REPLY), ENGINE-ERROR-NODE-ID the node it concerns (0 for none) and
+ENGINE-ERROR-MESSAGE the engine's text.
+
+Examples (engine):
+(boot :driver :null)
+(handler-case (await (send-command *server* :free-node 999999 -1 0))
+  (engine-error (c) (princ-to-string c)))
+=> \"Nami engine error :UNKNOWN-NODE (node 999999): unknown node 999999\"
+(quit)")
   (:report (lambda (c s)
              (format s "Nami engine error ~S~:[~; (node ~:*~D)~]: ~A"
                      (engine-error-kind c)
@@ -28,11 +39,28 @@
 
 (define-condition engine-gone (error)
   ((pid :initarg :pid :initform nil :reader engine-gone-pid))
+  (:documentation "Signalled when a command is sent to a server whose engine is not
+running: it exited, was killed, or QUIT was called. The report names the
+engine's process ID.
+
+Examples (engine):
+(let ((server (boot :driver :null)))
+  (quit)
+  (handler-case (send-command server :status)
+    (engine-gone () :gone)))
+=> :GONE")
   (:report (lambda (c s)
              (format s "The Nami engine~@[ (pid ~D)~] is gone." (engine-gone-pid c)))))
 
 (define-condition command-ring-full (error)
   ((seconds :initarg :seconds :reader command-ring-full-seconds))
+  (:documentation "Signalled by SEND-COMMAND when the command ring to the engine
+stayed full for the retry time (2 s): the engine is not draining commands.
+The report names the time.
+
+Examples:
+(princ-to-string (make-condition 'command-ring-full :seconds 2))
+=> \"The Nami command ring stayed full for 2 s.\"")
   (:report (lambda (c s)
              (format s "The Nami command ring stayed full for ~A s." (command-ring-full-seconds c)))))
 
@@ -40,13 +68,91 @@
   ((message :initarg :message :reader engine-start-failed-message)
    (exit-code :initarg :exit-code :initform nil :reader engine-start-failed-exit-code)
    (stderr :initarg :stderr :initform nil :reader engine-start-failed-stderr))
+  (:documentation "Signalled by BOOT when the engine does not start.
+ENGINE-START-FAILED-MESSAGE says why, ENGINE-START-FAILED-EXIT-CODE is the
+engine's exit code and ENGINE-START-FAILED-STDERR the end of its standard
+error output, a string; both are NIL when no engine process ran.
+
+Examples:
+(let ((*engine-path* \"/nonexistent/nami-engine\"))
+  (handler-case (boot :driver :null)
+    (engine-start-failed (c) (engine-start-failed-exit-code c))))
+=> NIL
+Examples (engine):
+(handler-case (boot :driver :null :block-size 0)
+  (engine-start-failed (c) (engine-start-failed-message c)))
+=> \"the engine exited before READY\"")
   (:report (lambda (c s)
              (format s "The Nami engine did not start: ~A~@[ (exit code ~D)~]~@[~%engine stderr:~%~A~]"
                      (engine-start-failed-message c)
                      (engine-start-failed-exit-code c)
                      (engine-start-failed-stderr c)))))
 
-(defvar *server* nil "The server BOOT started last (NIL after QUIT).")
+(setf (documentation 'engine-error-kind 'function)
+      "Returns the kind of the ENGINE-ERROR C, a keyword: :BAD-MESSAGE,
+:PROTOCOL-VERSION, :LOAD-FAILED, :UNKNOWN-SYNTHDEF, :UNKNOWN-NODE,
+:BAD-PARAM, :NOT-OFFLINE, :IO-ERROR, :INVALID-ARGUMENT or :ARRAY-POOL-FULL
+(a SET-PARAM whose array values do not fit in the engine's array pool; see
+BOOT's :ARRAY-POOL).
+
+Examples:
+(engine-error-kind (make-condition 'engine-error :kind :bad-param))
+=> :BAD-PARAM"
+      (documentation 'engine-error-node-id 'function)
+      "Returns the node ID the ENGINE-ERROR C concerns, or 0 when it concerns
+no node.
+
+Examples (engine):
+(boot :driver :null)
+(handler-case (await (send-command *server* :free-node 999999 -1 0))
+  (engine-error (c) (engine-error-node-id c)))
+=> 999999
+(quit)"
+      (documentation 'engine-error-message 'function)
+      "Returns the engine's message for the ENGINE-ERROR C, a string.
+
+Examples (engine):
+(boot :driver :null)
+(handler-case (await (send-command *server* :new-node 5 \"nope\" -1 0 '()))
+  (engine-error (c) (engine-error-message c)))
+=> \"unknown synthdef 'nope'\"
+(quit)"
+      (documentation 'engine-start-failed-message 'function)
+      "Returns why the engine did not start, a string, from the
+ENGINE-START-FAILED condition C.
+
+Examples:
+(let ((*engine-path* \"/nonexistent/nami-engine\"))
+  (handler-case (boot :driver :null)
+    (engine-start-failed (c) (engine-start-failed-message c))))
+=> \"/nonexistent/nami-engine not found (run `make engine`, or set *ENGINE-PATH*)\""
+      (documentation 'engine-start-failed-exit-code 'function)
+      "Returns the engine's exit code from the ENGINE-START-FAILED condition C,
+or NIL when no engine process ran.
+
+Examples (engine):
+(handler-case (boot :driver :null :block-size 0)
+  (engine-start-failed (c) (engine-start-failed-exit-code c)))
+=> 1"
+      (documentation 'engine-start-failed-stderr 'function)
+      "Returns the end of the engine's standard error output (up to its last
+50 lines, as one string) from the ENGINE-START-FAILED condition C, or NIL
+when no engine process ran.
+
+Examples (engine):
+(handler-case (boot :driver :null :block-size 0)
+  (engine-start-failed (c) (engine-start-failed-stderr c)))
+=> \"nami-engine: bad --block-size \\\"0\\\": must be a power of two from 1 to 65536\"")
+
+(defvar *server* nil
+  "The server BOOT started last, the default server of the functions that
+take one; NIL before the first BOOT and after QUIT.
+
+Examples (engine):
+(eq (boot :driver :null) *server*)
+=> T
+(progn (quit) *server*)
+=> NIL")
 
 (defvar *servers* '()
   "Every server BOOT started that has not shut down, newest first; guarded by
@@ -158,9 +264,9 @@ it too. (ENGINE-STATUS) gives the exact count. The limit, the summary and
 QUIT's flush apply across all servers in the process, not to each server.
 Anything else is printed as is.
 
-Example, after BOOT, when no late line was printed in the last second:
-  (funcall #'default-notification-hook '(:late :node-id 3 :late-ms 2.5))
-prints nami: late by 2.50 ms (node 3)"
+After BOOT, when no late line was printed in the last second,
+(funcall #'default-notification-hook '(:late :node-id 3 :late-ms 2.5))
+prints nami: late by 2.50 ms (node 3)."
   (if (eq (first notification) :late)
       (note-late-event (getf (rest notification) :late-ms 0) (getf (rest notification) :node-id))
       (progn
@@ -181,9 +287,14 @@ It must not wait for an engine reply, because only the receiver thread
 delivers replies: not ENGINE-STATUS (which signals an error at once when called
 here), and not a PLAY that has to load a synthdef.
 
-Example: (setf *notification-hook*
-               (lambda (n) (when (eq (first n) :late) (push n my-late-events))))
-sees every late notification, with no rate limit.")
+The hook runs on the receiver thread, so it sees the global value: set it
+with SETF, not LET. For example, (setf *notification-hook* (lambda (n) (when
+(eq (first n) :late) (push n my-late-events)))) sees every late
+notification, with no rate limit. Its default is DEFAULT-NOTIFICATION-HOOK.
+
+Examples:
+(functionp *notification-hook*)
+=> T")
 
 (defconstant +recv-timeout-ms+ 50)
 (defconstant +send-retry-seconds+ 2)
@@ -192,7 +303,17 @@ sees every late notification, with no rate limit.")
 (defconstant +stderr-tail-lines+ 50)
 
 (defstruct (server (:constructor %make-server))
-  "A running (or finished) engine process and the client's connection to it."
+  "A running (or finished) engine process and the client's connection to it,
+made by BOOT. Its readers give what the engine reported at HELLO:
+SERVER-SAMPLE-RATE, SERVER-BLOCK-SIZE, SERVER-NUM-OUTPUTS,
+SERVER-OUTPUT-LATENCY, SERVER-DEVICE-LATENCY, SERVER-CALLBACK-PERIOD and
+SERVER-CLIENT-ID; and how it was started: SERVER-PROCESS, SERVER-SHM-NAME and
+SERVER-SOCKET-PATH.
+
+Examples (engine):
+(typep (boot :driver :null) 'server)
+=> T
+(quit)"
   process
   shm-name
   socket-path
@@ -254,13 +375,81 @@ sees every late notification, with no rate limit.")
   (print-unreadable-object (s stream :type t :identity t)
     (format stream "~A ~:[dead~;alive~]" (server-shm-name s) (server-alive s))))
 
+(setf (documentation 'server-process 'function)
+      "Returns the engine process of SERVER, a UIOP process-info object.
+
+Examples (engine):
+(uiop:process-alive-p (server-process (boot :driver :null)))
+=> T
+(quit)"
+      (documentation 'server-shm-name 'function)
+      "Returns the name of SERVER's shared-memory region, a string starting
+with \"/nmi-\", which BOOT passed to the engine.
+
+Examples (engine):
+(subseq (server-shm-name (boot :driver :null)) 0 5)
+=> \"/nmi-\"
+(quit)"
+      (documentation 'server-socket-path 'function)
+      "Returns the path of the socket SERVER's engine reported in its READY
+line, a string; the client library attaches through it.
+
+Examples (engine):
+(stringp (server-socket-path (boot :driver :null)))
+=> T
+(quit)"
+      (documentation 'server-sample-rate 'function)
+      "Returns the sample rate of SERVER's engine in Hz, a double-float, as
+reported at HELLO.
+
+Examples (engine):
+(server-sample-rate (boot :driver :null :sample-rate 44100))
+=> 44100.0d0
+(quit)"
+      (documentation 'server-block-size 'function)
+      "Returns the block size of SERVER's engine in frames, as reported at
+HELLO.
+
+Examples (engine):
+(server-block-size (boot :driver :null :block-size 128))
+=> 128
+(quit)"
+      (documentation 'server-num-outputs 'function)
+      "Returns the number of output channels of SERVER's engine, as reported
+at HELLO.
+
+Examples (engine):
+(server-num-outputs (boot :driver :null :outputs 4))
+=> 4
+(quit)"
+      (documentation 'server-output-latency 'function)
+      "Returns the output latency L of SERVER's engine in frames, as reported
+at HELLO: the engine renders an event scheduled for speaker time t at render
+time t - L. (SAMPLES n) times are render positions, so the client adds L to
+them. The null driver reports 0.
+
+Examples (engine):
+(server-output-latency (boot :driver :null))
+=> 0
+(quit)"
+      (documentation 'server-client-id 'function)
+      "Returns the ID the engine gave SERVER's client at HELLO, an integer.
+
+Examples (engine):
+(integerp (server-client-id (boot :driver :null)))
+=> T
+(quit)")
+
 (setf (documentation 'server-device-latency 'function)
       "The device latency D of SERVER's engine, in frames at the engine's
 sample rate, as reported at HELLO: from the callback's entry until its first
 frame is heard. The null driver reports 0 unless SERVER was booted with
 :REPORT-LATENCY.
 
-Example: (server-device-latency (boot :driver :null :report-latency 512)) => 512")
+Examples (engine):
+(server-device-latency (boot :driver :null :report-latency 512))
+=> 512
+(quit)")
 
 (setf (documentation 'server-callback-period 'function)
       "The callback period of SERVER's audio device, in frames at the engine's
@@ -269,9 +458,13 @@ was booted with :REPORT-PERIOD. When the device reports no period, the block
 size is reported instead (the engine warns at boot); :REPORT-PERIOD :NONE
 makes the null driver take that path.
 
-Example: (server-callback-period (boot :driver :null :report-period :none)) => 64
-
-Example: (server-callback-period (boot :driver :null :report-period 256)) => 256")
+Examples (engine):
+(server-callback-period (boot :driver :null :report-period 256))
+=> 256
+(quit)
+(server-callback-period (boot :driver :null :report-period :none))
+=> 64
+(quit)")
 
 (defun server-required-lead (&optional (server *server*))
   "The lead an event needs, in frames: SERVER's device latency D plus one
@@ -280,16 +473,21 @@ HELLO). An event sent later than its onset minus this lead is late. Unlike
 this function, SERVER-DEVICE-LATENCY and SERVER-CALLBACK-PERIOD take the
 server explicitly (they are accessors of SERVER).
 
-Example:
-  (boot :driver :null :report-latency 512 :report-period 256)
-  (server-required-lead) => 768
-  (boot :driver :null :report-period :none)  ; warns; period = block size
-  (server-callback-period *server*) => 64"
+Examples (engine):
+(boot :driver :null :report-latency 512 :report-period 256)
+(server-required-lead)
+=> 768
+(quit)"
   (check-type server server)
   (+ (server-device-latency server) (server-callback-period server)))
 
 (defun server-alive-p (server)
-  "True while the engine is running and attached."
+  "Returns true while SERVER's engine is running and attached, else NIL.
+
+Examples (engine):
+(let ((server (boot :driver :null)))
+  (list (server-alive-p server) (progn (quit) (server-alive-p server))))
+=> (T NIL)"
   (and (server-alive server) t))
 
 (defun log-message (server format-control &rest args)
@@ -354,7 +552,13 @@ not running.
 The low-level protocol layer: a NEW_NODE or LOAD_SYNTHDEF sent with it
 bypasses PLAY's rule (a node never starts on a version the client has not
 successfully loaded on that server) and does not update the client's record
-of loaded versions (nodes.lisp)."
+of loaded versions (nodes.lisp).
+
+Examples (engine):
+(boot :driver :null)
+(getf (await (send-command *server* :status)) :late-events)
+=> 0
+(quit)"
   (declare (dynamic-extent fields))
   (bt2:with-lock-held ((server-send-lock server))
     (let* ((id (incf (server-next-id server)))
@@ -511,7 +715,7 @@ ENGINE-GONE instead of waiting forever."
 (declaim (ftype function read-build-environment-if-possible)) ; compiler/build.lisp
 
 (defun boot (&key (driver :miniaudio) (sample-rate 48000) (block-size 64) (outputs 2) device
-                  (profile :live) (overrides '()) report-latency report-period)
+                  (profile :live) (overrides '()) report-latency report-period array-pool)
   "Starts an engine process, connects to it and says HELLO. Returns the
 server and sets *SERVER*. DRIVER is :MINIAUDIO or :NULL. DEVICE (a string,
 :MINIAUDIO only) picks the playback device by a case-insensitive match on its
@@ -523,6 +727,13 @@ that profile's settings (see PROFILE-SETTING); an unknown one is an error
 naming the valid ones. Reads the build environment (see
 REFRESH-BUILD-ENVIRONMENT).
 
+ARRAY-POOL (values, from 64 to 2^26; default NIL, which is 262144, 2 MiB)
+sizes the engine's array pool, where the values of an array parameter's
+SET-PARAM wait until the sample they apply at. It is rounded up to a
+multiple of 64. A SET-PARAM whose values do not fit in what is free is
+refused: its future fails with an ENGINE-ERROR of kind :ARRAY-POOL-FULL
+whose message names the array pool.
+
 REPORT-LATENCY and REPORT-PERIOD (frames, from 0 to 2^32 - 1; default NIL,
 which is 0) are for the :NULL driver only, for tests: they set the device
 latency and callback period the engine reports at HELLO (see
@@ -532,16 +743,24 @@ period: the engine reports the block size as the period and warns at boot
 that the required lead may be understated. Given with :MINIAUDIO, either is
 an error.
 
-Examples:
-  (boot :driver :null)                       ; offline engine, for tests
-  (boot :device \"BlackHole\")               ; real-time, on that device
-  (boot :driver :null :report-latency 512 :report-period 256)
-  (server-required-lead) => 768"
+For example, (boot) starts a real-time engine on the default device and
+(boot :device \"BlackHole\") one on the device whose name contains
+\"BlackHole\". The :NULL driver renders offline, with no audio device.
+
+Examples (engine):
+(server-sample-rate (boot :driver :null))
+=> 48000.0d0
+(quit)
+(boot :driver :null :report-latency 512 :report-period 256)
+(server-required-lead)
+=> 768
+(quit)"
   (check-type driver (member :miniaudio :null))
   (check-profile-overrides profile overrides)
   (check-type device (or null (and string (satisfies plusp-length))))
   (check-type report-latency (or null (unsigned-byte 32)))
   (check-type report-period (or null (unsigned-byte 32) (eql :none)))
+  (check-type array-pool (or null (integer 64 #.(expt 2 26))))
   (when (and device (not (eq driver :miniaudio)))
     (error "~S ~S needs ~S ~S." :device device :driver :miniaudio))
   (loop for (option value) on (list :report-latency report-latency :report-period report-period) by #'cddr
@@ -566,6 +785,7 @@ Examples:
                             (append
                              (when device (list "--device" device))
                              (when report-latency (list "--report-latency" (format-number-arg report-latency)))
+                             (when array-pool (list "--array-pool" (format-number-arg array-pool)))
                              (when report-period
                                (list "--report-period" (if (eq report-period :none)
                                                            "none"
@@ -650,11 +870,13 @@ running. Called on SERVER's receiver thread (for example from
 *NOTIFICATION-HOOK*) it signals an error at once, since that thread is the one
 that would deliver the reply.
 
-Example:
-  (engine-status)
-  => (:CALLBACKS 0 :LATE-CALLBACKS 0 :LIKELY-UNDERRUNS 0 :WORST-GAP-NS 0
-      :OVERSIZED-CALLBACKS 0 :LATE-EVENTS 0 :LATE-NOTIFICATIONS-DROPPED 0
-      :LATE-NOTIFICATIONS-RECEIVED 0)"
+Examples (engine):
+(boot :driver :null)
+(getf (engine-status) :late-events)
+=> 0
+(loop for (key) on (engine-status) by #'cddr collect key)
+=> (:CALLBACKS :LATE-CALLBACKS :LIKELY-UNDERRUNS :WORST-GAP-NS :OVERSIZED-CALLBACKS :LATE-EVENTS :LATE-NOTIFICATIONS-DROPPED :LATE-NOTIFICATIONS-RECEIVED)
+(quit)"
   (check-type server server)
   (when (eq (bt2:current-thread) (server-receiver server))
     (error "ENGINE-STATUS was called on the receiver thread (from ~
@@ -697,8 +919,14 @@ stops the receiver, releases everything and closes the streams. Idempotent."
     nil))
 
 (defun quit (&optional (server *server*))
-  "Asks the engine to quit and waits for it to exit (killing it after 2 s),
-then detaches. Idempotent, and safe after the engine has died."
+  "Asks SERVER's engine to quit and waits for it to exit (killing it after
+2 s), then detaches; sets *SERVER* to NIL when it was SERVER. Returns NIL.
+Idempotent, and safe after the engine has died.
+
+Examples (engine):
+(let ((server (boot :driver :null)))
+  (list (quit) (server-alive-p server) *server*))
+=> (NIL NIL NIL)"
   (when server
     (let ((first nil))
       (bt2:with-lock-held ((server-state-lock server))

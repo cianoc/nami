@@ -11,16 +11,24 @@
 ;;;;
 ;;;; The body is the synth language of DEFSYNTH bodies (without OUT), plus:
 ;;;;
-;;;;   (state (var init) ...)  as the first form: per-instance, per-channel
+;;;;   (state (var init [:type type]) ...)
+;;;;                           as the first form: per-instance, per-channel
 ;;;;                           variables. INIT is a one-channel constant or
 ;;;;                           init-rate expression; its value is the
 ;;;;                           variable's at the first sample, written into the
-;;;;                           initial state image in LOAD.
+;;;;                           initial state image in LOAD. The variable has
+;;;;                           INIT's element type, or TYPE (f64, i32, u8, ...;
+;;;;                           types.lisp): an integer literal INIT is then a
+;;;;                           constant of TYPE, and an integer INIT of an f64
+;;;;                           variable is converted.
 ;;;;   (setf var expr)         at the top level of the body (or in the body of
 ;;;;                           a LET or LET* there): later forms of the same
 ;;;;                           sample see the new value, and so does the next
 ;;;;                           sample. EXPR is one channel wide (per channel
-;;;;                           of the call).
+;;;;                           of the call), of the variable's element type:
+;;;;                           an integer literal takes it, an integer value
+;;;;                           given to an f64 variable is converted, and any
+;;;;                           other mismatch is an error.
 ;;;;
 ;;;; The value of the last form is the ugen's output. A state variable is an
 ;;;; (:fb-var 1 init) node holding the value it had at the end of the last
@@ -44,11 +52,24 @@
 ;;;; one of them (as (chan xs 2) is) may compile at another width: there the
 ;;;; check goes on with a placeholder, and the error is left to the calls
 ;;;; (a SYNTH-WIDTH-ERROR, naming the call's form). Every other error is an
-;;;; error at definition, as for any ugen.
+;;;; error at definition, as for any ugen. A runtime loop's count is one
+;;;; channel: a multichannel call whose count would differ between channels
+;;;; (it depends on an expanding input given more than one channel) is a
+;;;; compile error naming the input (CHECK-LOOP-COUNTS-ONE-CHANNEL).
+;;;;
+;;;; An input declared :type (array :max n) takes an array (graph.lisp)
+;;;; whole: it never expands, and the template sees it as an array of N f64
+;;;; elements, an (:arg i n) placeholder, and its current length, an (:arg j
+;;;; 1 :i64) placeholder numbered after the inputs (j = the number of inputs
+;;;; plus the array input's ordinal). A call passes an array of at most N
+;;;; elements (a longer one is a compile error), its elements converted to
+;;;; f64 and padded with zeros to N; any other value there is a compile
+;;;; error, as is an array given to an input not declared so.
 ;;;;
 ;;;; A ugen's fingerprint, for the hash of the synthdefs that use it, is its
-;;;; name, :version, inputs and body forms; the ugens it calls are recorded in
-;;;; each such synthdef with their own fingerprints. Redefining a ugen with a
+;;;; name, :version, inputs and body forms, and its :output-range when it
+;;;; declares one (delay lines are sized from ranges); the ugens it calls are
+;;;; recorded in each such synthdef with their own fingerprints. Redefining a ugen with a
 ;;;; new fingerprint recompiles its dependents (propagate.lisp).
 ;;;;
 ;;;; Identical calls (the same ugen on the same values) are inlined once.
@@ -63,6 +84,30 @@
 (defun binding-value (binding)
   "The node a name bound to BINDING (a value, or a STATE-BINDING) stands for."
   (if (state-binding-p binding) (state-binding-value binding) binding))
+
+;;; A state array, (state (s #(0 0 0 0) [:type type])): one state variable
+;;; per element, each its own STATE-BINDING, and the name an array
+;;; (graph.lisp) of their current values, of constant length.
+
+(defstruct (state-array (:constructor make-state-array (name bindings element)))
+  (name nil :read-only t)               ; the symbol
+  (bindings '() :read-only t)           ; a STATE-BINDING per element
+  (element :f64 :read-only t))          ; the elements' type
+
+(defun state-array-value (graph array)
+  "The ARRAY-VALUE of the state array ARRAY: its elements' current values."
+  (let ((n (length (state-array-bindings array))))
+    (make-array-value (mapcar #'state-binding-value (state-array-bindings array))
+                      (add-node graph :const (list n :i64)) n (state-array-element array) n)))
+
+(defun state-bindings-in-scope (graph)
+  "Every STATE-BINDING the names of GRAPH reach, a state array's elements
+included."
+  (let ((bindings '()))
+    (loop for (nil . b) in (graph-params graph)
+          do (cond ((state-binding-p b) (pushnew b bindings))
+                   ((state-array-p b) (dolist (e (state-array-bindings b)) (pushnew e bindings)))))
+    (nreverse bindings)))
 
 ;;; Templates
 
@@ -87,11 +132,11 @@ the value stored into it."
                  (destructuring-bind (id op &rest operands) node
                    (when (case op
                            (:arg (nth (first operands) expands))
-                           ((:const :sample-rate :fb-var) nil)
+                           ((:const :sample-rate :fb-var :lfb-var) nil)
                            (:chan (aref dependent (first operands)))
-                           (t (some (lambda (o) (aref dependent o)) operands)))
+                           (t (some (lambda (o) (aref dependent o)) (node-operand-ids op operands))))
                      (mark id))
-                   (when (and (eq op :fb) (aref dependent (second operands)))
+                   (when (and (member op '(:fb :lfb :loop-next)) (aref dependent (second operands)))
                      (mark (first operands)))))))
     dependent))
 
@@ -108,9 +153,12 @@ once."
                            (let ((node (graph-node graph id)))
                              (case (second node)
                                ((:const :sample-rate) t)
-                               ((:arg :param :input :fb-var :z1 :fb) nil)
+                               ((:arg :param :param-elt :param-len :input :fb-var :z1 :fb
+                                 :loop :loop-reduce :loop-collect :loop-do :loop-elt :loop-len
+                                 :loop-carry :loop-next :loop-final :param-at :delay :lfb-var :lfb)
+                                nil)
                                (:chan (walk (third node)))
-                               (t (every #'walk (cddr node))))))))))
+                               (t (every #'walk (node-operand-ids (second node) (cddr node)))))))))))
       (walk id))))
 
 (defun state-form-p (form)
@@ -120,14 +168,19 @@ once."
   (and (symbolp x) x (not (eq x t)) (not (keywordp x))))
 
 (defun compile-state-form (graph form ugen)
-  "Adds the state variables of FORM, (state (var init) ...), to GRAPH and
-binds them; returns their STATE-BINDINGs in order."
+  "Adds the state variables of FORM, (state (var init [:type type]) ...), to
+GRAPH and binds them; returns their STATE-BINDINGs in order."
   (unless (proper-list-p form)
     (compile-error form "STATE takes a list of (variable init) pairs."))
   (let ((bindings '()))
     (dolist (spec (rest form) (nreverse bindings))
-      (unless (and (proper-list-p spec) (= (length spec) 2) (valid-variable-p (first spec)))
-        (compile-error form "A STATE variable must be (name init), not ~S." spec))
+      (unless (and (proper-list-p spec) (member (length spec) '(2 4)) (valid-variable-p (first spec))
+                   (or (= (length spec) 2) (eq (third spec) :type)))
+        (compile-error form "A STATE variable must be (name init) or (name init :type type), not ~S."
+                       spec))
+      (when (and (= (length spec) 4) (not (element-named (fourth spec))))
+        (compile-error spec "~S is not a numeric type; the types are f64, i8, i16, i32, i64, u8, ~
+                             u16, u32 and u64." (fourth spec)))
       (let ((name (first spec)))
         (when (find (symbol-name name) bindings
                     :key (lambda (b) (symbol-name (state-binding-name b))) :test #'string=)
@@ -135,16 +188,55 @@ binds them; returns their STATE-BINDINGs in order."
         (when (find (symbol-name name) (ugen-inputs ugen)
                     :key (lambda (i) (symbol-name (input-name i))) :test #'string=)
           (compile-error form "State variable ~S has the name of an input." name))
-        (let ((init (compile-expression graph (second spec))))
-          (unless (flat-width-1-p graph init)
-            (compile-error spec "The init of state variable ~S must be one channel." name))
-          (unless (constant-or-init-p graph init)
-            (compile-error spec "The init of state variable ~S must be a constant or init-rate ~
-                                 expression (of constants and (sample-rate) only)." name))
-          (let ((var (add-node graph :fb-var (list 1 init) :intern nil)))
-            (let ((binding (make-state-binding name var var)))
-              (push (cons name binding) (graph-params graph))
-              (push binding bindings))))))))
+        (if (and (vectorp (second spec)) (not (stringp (second spec))))
+            ;; A state array: a variable per element.
+            (setf bindings (revappend (compile-state-array graph spec name
+                                                           (and (= (length spec) 4)
+                                                                (element-named (fourth spec))))
+                                      bindings))
+            (let* ((element (and (= (length spec) 4) (element-named (fourth spec))))
+                   (init (if (and element (integer-element-p element) (integerp (second spec)))
+                             (integer-literal-node graph spec (second spec) element)
+                             (compile-expression graph (second spec)))))
+              (unless (flat-width-1-p graph init)
+                (compile-error spec "The init of state variable ~S must be one channel." name))
+              (when (and element (not (eq element (graph-element graph init))))
+                (if (eq element :f64)
+                    (setf init (convert-node graph init :f64))
+                    (compile-error spec "The init of state variable ~S is ~(~A~), not ~(~A~); convert ~
+                                         it, as in (~(~A~) x)."
+                                   name (graph-element graph init) element element)))
+              (unless (constant-or-init-p graph init)
+                (compile-error spec "The init of state variable ~S must be a constant or init-rate ~
+                                     expression (of constants and (sample-rate) only)." name))
+              (let ((var (add-node graph :fb-var (list 1 init) :intern nil)))
+                (let ((binding (make-state-binding name var var)))
+                  (push (cons name binding) (graph-params graph))
+                  (push binding bindings)))))))))
+
+(defun compile-state-array (graph spec name element)
+  "The state variables of the state array SPEC, (NAME #(init ...) [:type
+type]), ELEMENT the type or NIL (f64), bound to NAME; returns their
+STATE-BINDINGs in order."
+  (let ((init (second spec))
+        (element (or element :f64)))
+    (when (zerop (length init))
+      (compile-error spec "State array ~S needs at least one element." name))
+    (let ((bindings
+            (loop for x across init
+                  collect (let ((value (cond ((not (realp x))
+                                              (compile-error spec "The elements of state array ~S must be ~
+                                                                   numbers, not ~S." name x))
+                                             ((integer-element-p element)
+                                              (unless (integerp x)
+                                                (compile-error spec "State array ~S is ~(~A~): its element ~
+                                                                     ~S is not an integer." name element x))
+                                              (integer-literal-node graph spec x element))
+                                             (t (add-node graph :const (list (literal-double x spec)))))))
+                            (let ((var (add-node graph :fb-var (list 1 value) :intern nil)))
+                              (make-state-binding name var var))))))
+      (push (cons name (make-state-array name bindings element)) (graph-params graph))
+      bindings)))
 
 (defun compile-setf (graph form statement)
   "(setf var value ...): each VAR, a state variable, takes VALUE (one
@@ -156,16 +248,73 @@ channel), from here on and for the next sample. Returns the last value."
     (compile-error form "SETF takes pairs of a state variable and a value."))
   (let ((last nil))
     (loop for (name value) on (rest form) by #'cddr
-          do (let ((binding (cdr (assoc name (graph-params graph)))))
-               (unless (state-binding-p binding)
-                 (compile-error form "~S is not a state variable: SETF sets only the variables of ~
-                                      the ugen's STATE form." name))
-               (let ((v (compile-expression graph value)))
-                 (unless (flat-width-1-p graph v)
-                   (compile-error form "The value given to state variable ~S must be one channel." name))
-                 (setf (state-binding-value binding) v
-                       last v))))
+          do (if (and (consp name) (symbolp (car name)) (string= (symbol-name (car name)) "AREF"))
+                 (setf last (compile-setf-element graph form name value))
+                 (let ((binding (cdr (assoc name (graph-params graph)))))
+                   (when (state-array-p binding)
+                     (compile-error form "~S is a state array: SETF sets one of its elements, as in ~
+                                          (SETF (AREF ~S i) x)." name name))
+                   (unless (state-binding-p binding)
+                     (compile-error form "~S is not a state variable: SETF sets only the variables of ~
+                                          the ugen's STATE form." name))
+                   (let ((v (setf-value graph form name value (graph-element graph (state-binding-var binding)))))
+                     (when *setf-log*
+                       (pushnew binding (car *setf-log*)))
+                     (setf (state-binding-value binding) v
+                           last v)))))
     last))
+
+(defun setf-value (graph form name value element)
+  "The node of VALUE, given by SETF to state variable NAME of type ELEMENT:
+one channel, of that type (an integer literal takes it, an integer given
+to an f64 variable is converted)."
+  (let ((v (compile-expression graph value)))
+    (unless (flat-width-1-p graph v)
+      (compile-error form "The value given to state variable ~S must be one channel." name))
+    ;; The variable's element type (types.lisp).
+    (if (eq (graph-element graph v) element)
+        v
+        (cond ((eq element :f64) (convert-node graph v :f64))
+              ((literal-integer graph value)
+               (integer-literal-node graph form (literal-integer graph value) element))
+              (t (compile-error form "The value given to state variable ~S is ~(~A~), not ~(~A~); ~
+                                      convert it, as in (~(~A~) x)."
+                                name (graph-element graph v) element element))))))
+
+(defun compile-setf-element (graph form place value)
+  "(setf (aref s i) value): element I of the state array S takes VALUE, I
+clamped to [0, length - 1] as AREF clamps it. A literal I sets one
+element; any other (an integer, one channel) sets each element to VALUE
+where it is I and to itself elsewhere. Returns VALUE's node."
+  (unless (and (proper-list-p place) (= (length place) 3))
+    (compile-error form "(SETF (AREF s i) x) takes a state array S and an index I."))
+  (let ((array (cdr (assoc (second place) (graph-params graph)))))
+    (unless (state-array-p array)
+      (compile-error form "~S is not a state array: (SETF (AREF s i) x) sets an element of an array ~
+                           of the ugen's STATE form." (second place)))
+    (let* ((bindings (state-array-bindings array))
+           (n (length bindings))
+           (literal (literal-integer graph (third place)))
+           (index (and (not literal) (compile-aref-index graph place)))
+           (v (setf-value graph form (second place) value (state-array-element array))))
+      (flet ((set-element (binding value)
+               (when *setf-log*
+                 (pushnew binding (car *setf-log*)))
+               (setf (state-binding-value binding) value)))
+        (if literal
+            (set-element (nth (max 0 (min literal (1- n))) bindings) v)
+            (let ((k (add-node graph :max (list (add-node graph :const (list 0 :i64))
+                                                (add-node graph :min (list index (add-node graph :const
+                                                                                           (list (1- n) :i64))))))))
+              (loop for binding in bindings
+                    for j from 0
+                    do (set-element binding
+                                    (typed-flat-call graph form :if
+                                                     (list (add-node graph := (list k (add-node graph :const
+                                                                                                 (list j :i64))))
+                                                           v (state-binding-value binding))
+                                                     '(nil nil nil)))))))
+      v)))
 
 (defun compile-template (ugen widths &key check)
   "UGEN's body compiled into a template, each input I an (:arg i w) node of
@@ -185,13 +334,25 @@ signal, and WIDTH-LIMITED is then true (the template is not usable)."
          (graph (make-graph))
          (body (ugen-body ugen))
          (expands (mapcar #'input-expands-p (ugen-inputs ugen))))
-    (loop for input in (ugen-inputs ugen)
+    (loop with arrays = 0
+          with n = (length (ugen-inputs ugen))
+          for input in (ugen-inputs ugen)
           for w in widths
           for i from 0
+          for max = (input-array-max input)
           do (let ((arg (add-node graph :arg (list i w) :intern nil)))
-               (unless (input-expands-p input)
-                 (push arg *narrow-args*))
-               (push (cons (input-name input) arg) (graph-params graph))))
+               (cond (max
+                      (push (cons (input-name input)
+                                  (make-array-value (value-channels graph arg)
+                                                    (add-node graph :arg (list (+ n arrays) 1 :i64)
+                                                              :intern nil)
+                                                    max :f64 nil))
+                            (graph-params graph))
+                      (incf arrays))
+                     (t
+                      (unless (input-expands-p input)
+                        (push arg *narrow-args*))
+                      (push (cons (input-name input) arg) (graph-params graph))))))
     (let ((state (when (state-form-p (first body))
                    (compile-state-form graph (pop body) ugen)))
           (value nil))
@@ -215,7 +376,11 @@ signal, and WIDTH-LIMITED is then true (the template is not usable)."
           :widenable (and (= (aref node-widths value) 1)
                           (loop for id below (length nodes)
                                 never (and (aref dependent id) (> (aref node-widths id) 1))))
-          :ugens (sort (copy-list *ugens-used*) #'string<))
+          :ugens (sort (copy-list *ugens-used*) #'string<)
+          :declared (loop for id being the hash-keys of (graph-declared graph)
+                            using (hash-value declared)
+                          collect (destructuring-bind (lo hi args) declared
+                                    (list id lo hi args))))
          (reverse *single-floats*)
          (and *width-check* (car *width-check*)))))))
 
@@ -228,19 +393,35 @@ defined.)"
         (bt2:with-lock-held (*ugens-lock*)
           (setf (gethash widths (ugen-templates ugen)) template)))))
 
+(defun ugen-base-widths (ugen)
+  "The input widths of UGEN's template at its definition: an array input's
+:max, 1 for every other input."
+  (mapcar (lambda (input) (or (input-array-max input) 1)) (ugen-inputs ugen)))
+
+(defun ugen-narrow-inputs-p (ugen)
+  "True when UGEN has an input declared :EXPAND NIL (not an array input),
+whose width comes from each call."
+  (some (lambda (input) (not (or (input-expands-p input) (input-array-max input))))
+        (ugen-inputs ugen)))
+
 (defun ugen-base-template (ugen)
-  "UGEN's template with every input one channel wide, or NIL when UGEN has an
-input declared :EXPAND NIL and its body needs that input wider."
-  (handler-case (ugen-template ugen (make-list (length (ugen-inputs ugen)) :initial-element 1))
+  "UGEN's template with every input one channel wide (an array input its
+:max), or NIL when UGEN has an input declared :EXPAND NIL and its body needs
+that input wider."
+  (handler-case (ugen-template ugen (ugen-base-widths ugen))
     (synth-width-error () nil)))
 
 ;;; Calls
 
-(defun replay-template (template graph args width)
-  "Adds TEMPLATE's nodes to GRAPH, input i being the flat value (nth i ARGS),
-each state variable a fresh node. WIDTH NIL: as they are; else every node
-that depends on an expanding input is WIDTH wide (TEMPLATE must be
-widenable, and each expanding argument 1 or WIDTH wide). Returns the value."
+(defun replay-template (template graph args width ugen &optional delay-max)
+  "Adds TEMPLATE's nodes, UGEN's, to GRAPH, input i being the flat value (nth
+i ARGS), each state variable a fresh node. WIDTH NIL: as they are; else
+every node that depends on an expanding input is WIDTH wide (TEMPLATE must
+be widenable, and each expanding argument 1 or WIDTH wide). DELAY-MAX, a
+delay ugen's :MAX, is the maximum of a :delay node that has none
+(delays.lisp). Returns the value. Records for range analysis (ranges.lisp) that the state variables
+are UGEN's, and the declared output ranges of UGEN and of the ugens TEMPLATE
+calls."
   (let ((map (make-array (length (template-nodes template))))
         (dependent (template-dependent template)))
     (flet ((m (id) (aref map id)))
@@ -250,23 +431,95 @@ widenable, and each expanding argument 1 or WIDTH wide). Returns the value."
                 (case op
                   (:arg (nth (first operands) args))
                   ((:const :sample-rate) (add-node graph op operands))
-                  (:fb-var (add-node graph :fb-var
-                                     (list* (if (and width (aref dependent id)) width (first operands))
-                                            (mapcar #'m (rest operands)))
-                                     :intern nil))
+                  (:fb-var (let ((var (add-node graph :fb-var
+                                                (list* (if (and width (aref dependent id))
+                                                           width
+                                                           (first operands))
+                                                       (mapcar #'m (rest operands)))
+                                                :intern nil)))
+                             (setf (gethash var (graph-owners graph)) (ugen-name ugen))
+                             var))
+                  ;; local-feedback's variable (delays.lisp): a new one, its
+                  ;; delay kept.
+                  (:lfb-var (add-node graph :lfb-var
+                                      (list (if (and width (aref dependent id)) width (first operands))
+                                            (second operands))
+                                      :intern nil))
                   (:chan (value-channel graph (m (first operands)) (second operands)))
+                  ;; Runtime loops (loops.lisp): literal operands are kept,
+                  ;; and every loop, carry and run node is a new one.
+                  (:loop (add-node graph :loop (list (m (first operands)) (second operands)) :intern nil))
+                  (:loop-reduce (add-node graph op (list* (first operands) (m (second operands))
+                                                          (m (third operands))
+                                                          (and (fourth operands) (m (fourth operands)))
+                                                          (mapcar #'m (nthcdr 4 operands)))
+                                          :intern nil))
+                  (:loop-collect (add-node graph op (list* (m (first operands)) (m (second operands))
+                                                           (and (third operands) (m (third operands)))
+                                                           (mapcar #'m (nthcdr 3 operands)))
+                                           :intern nil))
+                  ((:loop-do :loop-next :loop-final) (add-node graph op (mapcar #'m operands) :intern nil))
+                  (:loop-elt (add-node graph op (list (m (first operands)) (second operands))))
+                  (:loop-carry (add-node graph op (list (m (first operands)) (m (second operands))
+                                                        (if (and width (aref dependent id))
+                                                            width
+                                                            (third operands)))
+                                         :intern nil))
+                  ;; Literal operands (types.lisp) are kept.
+                  (:convert (add-node graph op (list (first operands) (m (second operands)))))
+                  (:wrap-bits (add-node graph op (list (m (first operands)) (second operands))))
+                  ;; A delay line (delays.lisp): a new one, its literals kept.
+                  (:delay (destructuring-bind (kind in time max) operands
+                            (add-node graph op (list kind (m in) (m time) (or max delay-max))
+                                      :intern nil)))
                   (t (add-node graph op (mapcar #'m operands)))))))
-      (m (template-output template)))))
+      (loop for (id lo hi call-args) in (template-declared template)
+            do (setf (gethash (m id) (graph-declared graph)) (list lo hi (mapcar #'m call-args))))
+      (let ((value (m (template-output template)))
+            (range (ugen-output-range ugen)))
+        (when range
+          (setf (gethash value (graph-declared graph)) (list (first range) (second range) args)))
+        value))))
 
-(defun inline-ugen (graph ugen form flat)
+(defun check-loop-counts-one-channel (graph ugen form template flat input-expands)
+  "Signals a compile error, naming the input, when a runtime loop count in
+TEMPLATE (UGEN's) depends on an expanding input whose argument in FLAT is
+wider than one channel: the count would differ between channels, and a
+runtime LOOP's count is one channel (spec, \"Arrays and loops\")."
+  (let ((counts (loop for node in (template-nodes template)
+                      when (eq (second node) :loop) collect (third node))))
+    (when counts
+      (loop for input in (ugen-inputs ugen)
+            for expands in input-expands
+            for arg in flat
+            for i from 0
+            when (and expands (> (graph-width graph arg) 1))
+              do (let ((dependent (template-dependence
+                                   (template-nodes template)
+                                   (loop for k below (length (template-expands template))
+                                         collect (= k i)))))
+                   (when (some (lambda (count) (aref dependent count)) counts)
+                     (compile-error form "Input ~A of ~A sets the count of a runtime LOOP, and is ~D ~
+                                          channels wide in this call: a runtime LOOP's count is one ~
+                                          channel, so it cannot differ between channels. Declare the ~
+                                          input :EXPAND NIL to share one count, or call ~A once per ~
+                                          channel."
+                                    (symbol-name (input-name input)) (symbol-name (ugen-name ugen))
+                                    (graph-width graph arg) (symbol-name (ugen-name ugen)))))))))
+
+(defun inline-ugen (graph ugen form flat &optional delay-max)
   "The value of a flat call of UGEN (FORM) on the flat values FLAT, one per
-input: the template inlined (see the file comment)."
-  (let* ((expands (mapcar #'input-expands-p (ugen-inputs ugen)))
+input: the template inlined (see the file comment); DELAY-MAX as for
+REPLAY-TEMPLATE."
+  (let* ((input-expands (mapcar #'input-expands-p (ugen-inputs ugen)))
+         ;; FLAT has the inputs' values, then the array inputs' lengths,
+         ;; which do not expand.
+         (expands (append input-expands (make-list (- (length flat) (length input-expands)))))
          (width (reduce #'max (loop for a in flat for e in expands
                                     when e collect (graph-width graph a))
                         :initial-value 1))
          (template
-           (handler-case (ugen-template ugen (loop for a in flat for e in expands
+           (handler-case (ugen-template ugen (loop for a in flat for e in input-expands
                                                    collect (if e 1 (graph-width graph a))))
              (synth-width-error (e)
                ;; From an argument too narrow; when that argument depends on
@@ -282,13 +535,15 @@ input: the template inlined (see the file comment)."
                    (error e))))))
     (dolist (name (cons (symbol-name (ugen-name ugen)) (template-ugens template)))
       (pushnew name *ugens-used* :test #'string=))
+    (when (> width 1)
+      (check-loop-counts-one-channel graph ugen form template flat input-expands))
     (cond ((= width 1)
-           (replay-template template graph flat nil))
+           (replay-template template graph flat nil ugen delay-max))
           ((template-widenable template)
            (let ((value (replay-template template graph
                                          (loop for a in flat for e in expands
                                                collect (if e (repack graph a width) a))
-                                         width)))
+                                         width ugen delay-max)))
              ;; An output that depends on no expanding input is the same
              ;; on every channel.
              (if (= (graph-width graph value) 1)
@@ -304,7 +559,7 @@ input: the template inlined (see the file comment)."
                                             collect (if e
                                                         (value-channel graph a (mod k (graph-width graph a)))
                                                         a))
-                                      nil)))))))
+                                      nil ugen delay-max)))))))
 
 (defun ugen-call-arguments (graph form ugen)
   "The values of FORM's arguments, a call of UGEN, one per input in
@@ -336,46 +591,105 @@ rest; a missing input is its default (a constant)."
                  (setf (aref given i) (list (pop args))))))
     (loop for input in inputs
           for g across given
-          collect (cond (g (compile-expression graph (first g)))
+          collect (cond (g (let ((v (compile-value graph (first g))))
+                             (cond ((input-array-max input)
+                                    (unless (array-value-p v)
+                                      (compile-error form "Input ~A of ~A is declared :type (array ~
+                                                           :max ~D): it takes an array, as in #(1 2 3) ~
+                                                           or an array parameter, not ~S."
+                                                     (symbol-name (input-name input)) name
+                                                     (input-array-max input) (first g))))
+                                   ((array-value-p v)
+                                    (compile-error form "Input ~A of ~A is not declared :type (array ~
+                                                         ...), so it cannot take the array ~S: an ~
+                                                         array never expands. Pick elements with ~
+                                                         (AREF a i), or pass (CHANNELS a)."
+                                                   (symbol-name (input-name input)) name (first g))))
+                             v))
                         ((input-default input) (const-node graph (input-default input)))
                         (t (compile-error form "~A: input ~(~A~) is required (it has no default)."
                                           name (input-name input)))))))
 
-(defun compile-ugen-call (graph form ugen)
+(defun array-argument (graph form ugen input array)
+  "The flat value an array INPUT of UGEN receives for ARRAY: its elements as
+f64, padded with zeros to the input's :max."
+  (let ((max (input-array-max input)))
+    (when (> (array-value-max array) max)
+      (compile-error form "Input ~A of ~A holds at most ~D elements (:max ~D); the array given ~
+                           holds up to ~D."
+                     (symbol-name (input-name input)) (symbol-name (ugen-name ugen)) max max
+                     (array-value-max array)))
+    (list-value graph (append (mapcar (lambda (e) (convert-node graph e :f64))
+                                      (array-value-elements array))
+                              (loop repeat (- max (array-value-max array))
+                                    collect (const-node graph 0d0)))
+                :form form)))
+
+(defun compile-ugen-call (graph form ugen &key delay-max)
   "The value of FORM, a call of UGEN (see the file comment). Inputs
-declared :EXPAND NIL get their whole value, which must be flat."
+declared :EXPAND NIL get their whole value, which must be flat. DELAY-MAX:
+the :MAX of a delay ugen's call (COMPILE-DELAY-CALL)."
   (let ((name (symbol-name (ugen-name ugen))))
     (when (member name *inlining* :test #'string=)
       (compile-error form "~A calls itself (in ~S); a ugen cannot be recursive." name form))
-    (let ((expands (mapcar #'input-expands-p (ugen-inputs ugen)))
-          (values (ugen-call-arguments graph form ugen)))
+    (let* ((expands (mapcar #'input-expands-p (ugen-inputs ugen)))
+           (lengths '())
+           ;; Ugen inputs are f64: integer arguments are converted. An array
+           ;; argument becomes its elements, padded to the input's :max, and
+           ;; its length, passed after the inputs.
+           (values (loop for v in (ugen-call-arguments graph form ugen)
+                         for input in (ugen-inputs ugen)
+                         for max = (input-array-max input)
+                         collect (if max
+                                     (progn
+                                       (push (array-value-length v) lengths)
+                                       (array-argument graph form ugen input v))
+                                     (value-to-f64 graph v)))))
       (loop for v in values
             for input in (ugen-inputs ugen)
             unless (or (input-expands-p input) (integerp v))
               do (compile-error form "Input ~A of ~A does not expand, so its value cannot be nested."
                                 (symbol-name (input-name input)) name))
+      (setf values (append values (reverse lengths))
+            expands (append expands (make-list (length lengths))))
       (expand-call graph values expands
                    (lambda (flat)
                      ;; Identical calls are inlined once.
-                     (let ((key (list* :call name flat)))
+                     (let ((key (if delay-max
+                                    (list* :call name :max delay-max flat)
+                                    (list* :call name flat))))
                        (or (gethash key (graph-table graph))
                            (setf (gethash key (graph-table graph))
-                                 (inline-ugen graph ugen form flat)))))))))
+                                 (inline-ugen graph ugen form flat delay-max)))))))))
 
 ;;; Definition
 
 (defun normalize-ugen-input (ugen-name spec)
-  "SPEC, NAME or (name &key range default units (expand t)), checked, with
-every key present."
+  "SPEC, NAME or (name &key range default units (expand t) type), checked,
+with every key present but :type, which is kept only when given (an array
+input: (array :max n); it does not expand)."
   (let ((spec (if (symbolp spec) (list spec) spec)))
     (unless (and (proper-list-p spec) spec (evenp (length (rest spec))))
-      (error "defugen ~S: input spec ~S must be NAME or (NAME &key range default units expand)."
+      (error "defugen ~S: input spec ~S must be NAME or (NAME &key range default units expand type)."
              ugen-name spec))
     (loop for (key) on (rest spec) by #'cddr
-          unless (member key '(:range :default :units :expand))
+          unless (member key '(:range :default :units :expand :type))
             do (error "defugen ~S: input ~S has the unknown key ~S; the keys are :RANGE :DEFAULT ~
-                       :UNITS :EXPAND." ugen-name (first spec) key))
-    (destructuring-bind (name &key range default units (expand t)) spec
+                       :UNITS :EXPAND :TYPE." ugen-name (first spec) key))
+    (destructuring-bind (name &key range default units (expand t) (type nil type-p)) spec
+      (when type-p
+        (unless (array-type-spec-p type)
+          (error "defugen ~S: input ~S has :type ~S; an input's type is (array :max n)."
+                 ugen-name name type))
+        (parse-array-type type (lambda (control &rest args)
+                                 (error "defugen ~S: input ~S: ~?" ugen-name name control args))
+                          :elements nil)
+        (when (or range default (member :expand (rest spec)))
+          (error "defugen ~S: array input ~S takes no :range, :default or :expand (an array ~
+                  never expands)." ugen-name name))
+        (return-from normalize-ugen-input
+          (list name :range nil :default nil :units units :expand nil
+                     :type (list :array :max (getf (rest type) :max)))))
       (unless (valid-variable-p name)
         (error "defugen ~S: input name ~S is not a symbol." ugen-name name))
       (when range
@@ -395,7 +709,7 @@ every key present."
 
 (defun register-ugen (name inputs body &key reference (latency 0) (min-block-size 1)
                                             characteristic (max-output 1d6) description
-                                            (version 1))
+                                            (version 1) output-range)
   "Checks UGEN NAME, compiles its BODY into its template and registers it;
 the function behind DEFUGEN. Returns NAME."
   (check-type name (and symbol (not null) (not keyword)))
@@ -416,6 +730,11 @@ the function behind DEFUGEN. Returns NAME."
     (check-type max-output (real 0))
     (unless (or (null description) (stringp description))
       (error "defugen ~S: :description must be a string." name))
+    (when output-range
+      (unless (and (proper-list-p output-range) (= (length output-range) 2)
+                   (every #'realp output-range) (<= (first output-range) (second output-range)))
+        (error "defugen ~S: :output-range ~S must be (lo hi), two numbers with lo <= hi."
+               name output-range)))
     (when characteristic
       (unless (and (consp characteristic) (proper-list-p characteristic)
                    (= (length characteristic) 2)
@@ -435,7 +754,9 @@ the function behind DEFUGEN. Returns NAME."
                              :reference reference :latency latency :min-block-size min-block-size
                              :characteristic characteristic
                              :max-output (coerce max-output 'double-float)
-                             :description description :version version)))
+                             :description description :version version
+                             :output-range (and output-range
+                                                (mapcar #'real-to-double output-range)))))
       (bt2:with-recursive-lock-held (*definition-lock*)
         ;; Compiled now, so a broken body is an error here and not at a call
         ;; (but see the file comment for inputs declared :expand nil).
@@ -457,9 +778,9 @@ the function behind DEFUGEN. Returns NAME."
 definition (see the file comment), with the ugens of *UGENS*; caches the
 template unless it is width-limited and records the ugens it calls (UGEN-USES).
 Signals SYNTH-COMPILE-ERROR; returns the single-float literals."
-  (let ((widths (make-list (length (ugen-inputs ugen)) :initial-element 1)))
+  (let ((widths (ugen-base-widths ugen)))
     (multiple-value-bind (template single-floats width-limited)
-        (compile-template ugen widths :check (notevery #'input-expands-p (ugen-inputs ugen)))
+        (compile-template ugen widths :check (ugen-narrow-inputs-p ugen))
       (unless width-limited
         (setf (gethash widths (ugen-templates ugen)) template))
       (setf (ugen-uses ugen) (template-ugens template))
@@ -483,29 +804,47 @@ required. Returns NAME.
 
   (defugen name (input-spec ...)
     [:description string] [:version n] [:latency n] [:characteristic (kind input)]
-    [:max-output x] [:min-block-size n] [:reference fn]
+    [:max-output x] [:min-block-size n] [:reference fn] [:output-range (lo hi)]
     form ...)
 
-An INPUT-SPEC is NAME or (NAME &key range default units (expand t)): RANGE
-is (lo hi), DEFAULT a number. An input declared :EXPAND NIL takes no part
-in multichannel expansion: the body gets its whole value, and is compiled
-for its width at each call (a body that needs it wider than one channel is
-checked there, not at definition).
+An INPUT-SPEC is NAME or (NAME &key range default units (expand t) type):
+RANGE is (lo hi), DEFAULT a number. An input declared :EXPAND NIL takes no
+part in multichannel expansion: the body gets its whole value, and is
+compiled for its width at each call (a body that needs it wider than one
+channel is checked there, not at definition). An input declared :TYPE
+(array :max n) takes an array whole (see DEFSYNTH, Arrays): in the body it
+is an array of N f64 elements and its current length, padded with zeros
+past the array given; it has no range, default or expansion, and any
+other value there is a compile error, as is an array given to an input
+not declared so.
 
 The body is the language of DEFSYNTH bodies (without OUT), plus (state
 (var init) ...) as its first form, per-instance and per-channel variables
 starting at INIT (a constant or init-rate expression: constants and
-(sample-rate) only), and (setf var expr) at the body's top level (or in
-the body of a LET or LET* there, but not in an argument, an IF branch or a
-binding's value), after which later forms of the same sample see the new
-value, and so does the next sample. The value of the last form is the ugen's output. A ugen may
-call the ugens defined before it, but not itself. The body is compiled when the DEFUGEN
+(sample-rate) only; (var init :type u32) gives the variable a numeric type,
+f64 or an integer type, else it has INIT's), and (setf var expr) at the
+body's top level (or in the body of a LET or LET* there, but not in an
+argument, an IF branch or a binding's value), after which later forms of
+the same sample see the new value, and so does the next sample (EXPR must
+have the variable's type: an integer literal takes it, and an integer given
+to an f64 variable is converted). A state array, (var #(init ...)) (with
+:type as for a variable; the inits are literal numbers), is a variable per
+element, read as an array of their current values (AREF, LENGTH,
+CHANNELS) and set an element at a time with (setf (aref var i) expr), I
+clamped to the array's indices like AREF's; a literal I sets one element,
+any other sets the element it selects. SETF of state is also allowed in
+the forms of a LOOP's DO (docs/spec.md, Arrays and loops). The value of
+the last form is the ugen's output. Its inputs are f64. A ugen may call the ugens defined before it,
+but not itself. The body is compiled when the DEFUGEN
 form is evaluated (an error then is a SYNTH-COMPILE-ERROR naming the ugen)
 into an IR template, inlined at each call with fresh state; a multichannel
-call is one instance per channel.
+call is one instance per channel. A runtime LOOP's count is one channel, so
+a multichannel call in which a count depends on an expanding input given
+more than one channel is a compile error naming the input; declare that
+input :EXPAND NIL to share one count.
 
-Redefining a ugen with a new fingerprint (name, :VERSION, inputs or body)
-under the profile setting :PROPAGATE :AUTO (the :LIVE profile) compiles
+Redefining a ugen with a new fingerprint (name, :VERSION, inputs, body or
+:OUTPUT-RANGE) under the profile setting :PROPAGATE :AUTO (the :LIVE profile) compiles
 again every ugen and synthdef that uses it, directly or through other ugens,
 and builds the synthdefs; only if all of them succeed does it replace them
 all, with the ugen, and load them again on each server where any is loaded.
@@ -525,13 +864,64 @@ input); MAX-OUTPUT, the bound on |output| (default 1e6); MIN-BLOCK-SIZE,
 the smallest block size it allows (default 1); REFERENCE, NIL or (lambda
 (sample-rate) -> (lambda (inputs) -> y)): a fresh closure per run taking
 the list of every input's value at one sample, in declaration order, and
-computing the same equations in the same order as the body."
+computing the same equations in the same order as the body.
+
+OUTPUT-RANGE, (lo hi), declares that every output sample lies in [lo, hi]
+when every input is finite. Range analysis (SYNTHDEF-VALUE-RANGE,
+IR-RANGES) takes it as given for each call, instead of the range of the
+inlined body, which is unbounded when it reads a state variable; a call
+with an unbounded input is unbounded. It changes emitted code only where a
+range sizes something, such as a delay line fed from the output. The
+built-in oscillators saw, sin-osc and pulse declare (-1 1). It is a promise
+about the output value, which is attached to the node holding it; identical
+nodes are shared, so a ugen that returns its input unchanged gives that
+input the declared range everywhere it is used.
+
+Examples:
+(defugen doc-double (x) (* 2 x))
+=> DOC-DOUBLE
+(defsynth doc-doubled ((freq 100)) (out 0 (doc-double (sin-osc freq))))
+(synthdef-dependencies 'doc-doubled)
+=> (DOC-DOUBLE NAMI::SIN-OSC)
+(defugen doc-ramp ((rate :range (0 1) :default 1/100))
+  :description \"A ramp from 0 to 1 that wraps.\"
+  (state (phase 0))
+  (setf phase (let ((p (+ phase rate))) (- p (floor p))))
+  phase)
+=> DOC-RAMP
+(getf (ugen-metadata 'doc-ramp) :state)
+=> (PHASE)
+(defugen doc-lfsr ()
+  :description \"A 17-bit LFSR, taps 17 and 14, from 1 to 131071.\"
+  (state (s 1 :type u32))
+  (let ((y (f64 s)))
+    (setf s (wrap-bits (logior (ash s 1) (logand (logxor (ash s -16) (ash s -13)) 1)) 17))
+    y))
+=> DOC-LFSR
+(defugen doc-sum ((xs :type (array :max 8))) (mix (channels xs)))
+=> DOC-SUM
+(defugen doc-delay4 (x)
+  :description \"X four samples late: a state array as a ring buffer.\"
+  (state (buf #(0 0 0 0)) (pos 0 :type i64))
+  (let ((y (aref buf pos)))
+    (setf (aref buf pos) x)
+    (setf pos (mod (+ pos 1) 4))
+    y))
+=> DOC-DELAY4
+(defugen doc-phase ((rate :range (0 1) :default 1/100))
+  :output-range (0 1)
+  (state (phase 0))
+  (setf phase (let ((p (+ phase rate))) (- p (floor p))))
+  phase)
+(defsynth doc-phases ((rate :range (0 1/2))) (out 0 (doc-phase rate)))
+(multiple-value-list (synthdef-value-range 'doc-phases '(doc-phase rate)))
+=> (0.0d0 1.0d0 NIL)"
   (let ((options '())
         (body options-and-body))
     (loop while (and body (keywordp (first body)))
           do (let ((key (pop body)))
                (unless (member key '(:description :version :latency :characteristic
-                                     :max-output :min-block-size :reference))
+                                     :max-output :min-block-size :reference :output-range))
                  (error "defugen ~S: unknown option ~S." name key))
                (unless body
                  (error "defugen ~S: option ~S has no value." name key))
@@ -546,4 +936,5 @@ computing the same equations in the same order as the body."
                       :characteristic ',(option :characteristic nil)
                       :max-output ,(option :max-output 1d6)
                       :description ,(option :description nil)
-                      :version ,(option :version 1)))))
+                      :version ,(option :version 1)
+                      :output-range ',(option :output-range nil)))))

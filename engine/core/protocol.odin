@@ -2,7 +2,7 @@ package core
 
 import "core:encoding/endian"
 
-// Wire protocol v5 (client <-> engine), carried over the SPSC byte rings.
+// Wire protocol v6 (client <-> engine), carried over the SPSC byte rings.
 //
 // Everything is little-endian. A message is a packed byte stream, not a
 // struct image: fields are NOT aligned (after a string the next i64 sits at
@@ -13,8 +13,12 @@ import "core:encoding/endian"
 // flags u16 (written as 0, ignored on read), request_id u64.
 //
 // Strings are u16 length + UTF-8 bytes. Decoding never allocates: strings
-// are slices into the message bytes, and NEW_NODE parameter pairs stay as a
-// raw byte slice read through new_node_param. Decoded values therefore
+// are slices into the message bytes, and parameter entries stay as raw byte
+// slices read through next_param_entry and param_entry_value.
+//
+// A parameter entry (NEW_NODE, SET_PARAM) is index u16, count u16, then
+// count f64 values: count is 1 for a scalar parameter, and 0 to max_length
+// for an array parameter, whose elements are set all at once. Decoded values therefore
 // borrow the input buffer and are valid only while it is.
 //
 // Decoding is strict: size must equal len(bytes) exactly, every field must
@@ -25,9 +29,11 @@ import "core:encoding/endian"
 // v4: HELLO_OK adds device_latency and callback_period; STATUS / STATUS_OK.
 // v5: the rename to Nami (shared-memory prefix /nmi-, magic NMI1); the wire
 // layout is unchanged from v4.
-PROTOCOL_VERSION :: 5
+// v6: array parameters. Every NEW_NODE and SET_PARAM parameter entry is
+// index u16, count u16, values f64 * count.
+PROTOCOL_VERSION :: 6
 HEADER_SIZE :: 16
-NEW_NODE_PARAM_SIZE :: 10 // index u16 + value f64
+PARAM_ENTRY_HEADER :: 4 // index u16 + count u16; count f64 values follow
 
 Msg_Header :: struct {
 	size:       u32,
@@ -64,6 +70,7 @@ Error_Kind :: enum u16 {
 	not_offline      = 7,
 	io_error         = 8,
 	invalid_argument = 9,
+	array_pool_full  = 10, // a SET_PARAM's values do not fit in the free array chunks
 }
 
 // `time` is speaker time in samples; -1 means "as soon as possible".
@@ -91,15 +98,17 @@ Cmd_New_Node :: struct {
 	def_name:   string, // a display name, resolved to the hash currently bound to it
 	time:       i64,
 	frac:       f64,
-	count:      u16,
-	params_raw: []u8, // count * NEW_NODE_PARAM_SIZE bytes; read with new_node_param
+	count:      u16, // parameter entries
+	params_raw: []u8, // count entries back to back; read with next_param_entry
 }
+// One parameter entry: index, count, then the values (count * 8 bytes).
 Cmd_Set_Param :: struct {
-	node_id: u64,
-	time:    i64,
-	frac:    f64,
-	index:   u16,
-	value:   f64,
+	node_id:    u64,
+	time:       i64,
+	frac:       f64,
+	index:      u16,
+	count:      u16, // values: 1 for a scalar parameter, 0 to max_length for an array
+	values_raw: []u8, // count * 8 bytes; read with param_entry_value
 }
 Cmd_Free_Node :: struct {
 	node_id: u64,
@@ -333,20 +342,54 @@ wr_finish :: proc "contextless" (w: ^Writer) -> int {
 
 // ---------------------------------------------------------------- params
 
-// Reads parameter pair i (0 <= i < c.count) of a decoded NEW_NODE.
-new_node_param :: proc "contextless" (c: Cmd_New_Node, i: int) -> (index: u16, value: f64) {
-	off := i * NEW_NODE_PARAM_SIZE
-	index, _ = endian.get_u16(c.params_raw[off:off + 2], .Little)
-	value, _ = endian.get_f64(c.params_raw[off + 2:off + 10], .Little)
-	return
+// A parameter entry read from a message: `count` values in values_raw.
+Param_Entry :: struct {
+	index:      u16,
+	count:      u16,
+	values_raw: []u8, // count * 8 bytes, little-endian f64s
 }
 
-// Writes parameter pair i into a raw buffer of at least (i+1) * 10 bytes,
-// for building Cmd_New_Node.params_raw.
-put_new_node_param :: proc "contextless" (raw: []u8, i: int, index: u16, value: f64) {
-	off := i * NEW_NODE_PARAM_SIZE
-	endian.put_u16(raw[off:off + 2], .Little, index)
-	endian.put_f64(raw[off + 2:off + 10], .Little, value)
+// The bytes of a parameter entry of `count` values.
+param_entry_size :: #force_inline proc "contextless" (count: int) -> int {
+	return PARAM_ENTRY_HEADER + 8 * count
+}
+
+// Value k (0 <= k < count) of an entry's values_raw.
+param_entry_value :: #force_inline proc "contextless" (values_raw: []u8, k: int) -> f64 {
+	v, _ := endian.get_f64(values_raw[k * 8:k * 8 + 8], .Little)
+	return v
+}
+
+// Reads the parameter entry at byte offset `pos` of `raw` (a NEW_NODE's
+// params_raw) and advances `pos`. ok is false at the end or on a truncated entry.
+next_param_entry :: proc "contextless" (raw: []u8, pos: ^int) -> (e: Param_Entry, ok: bool) {
+	r := Reader{b = raw, pos = pos^, ok = true}
+	e.index = rd_u16(&r)
+	e.count = rd_u16(&r)
+	e.values_raw = rd_take(&r, 8 * int(e.count))
+	if !r.ok {return {}, false}
+	pos^ = r.pos
+	return e, true
+}
+
+// Writes a parameter entry (index, len(values), values) at byte offset `pos`
+// of `raw`, for building Cmd_New_Node.params_raw; returns the offset after
+// it, or -1 if it does not fit (or has more than 65535 values).
+put_param_entry :: proc "contextless" (raw: []u8, pos: int, index: u16, values: []f64) -> int {
+	if len(values) > int(max(u16)) {return -1}
+	w := Writer{b = raw, pos = pos, ok = true}
+	wr_u16(&w, index)
+	wr_u16(&w, u16(len(values)))
+	for v in values {wr_f64(&w, v)}
+	return w.pos if w.ok else -1
+}
+
+// Writes `values` as an entry's values_raw (8 bytes each) into `raw`, for
+// building Cmd_Set_Param; returns the bytes written, or -1 if they do not fit.
+put_param_values :: proc "contextless" (raw: []u8, values: []f64) -> int {
+	w := Writer{b = raw, ok = true}
+	for v in values {wr_f64(&w, v)}
+	return w.pos if w.ok else -1
 }
 
 // Reads the entry at byte offset `pos` of a decoded LOAD_SYNTHDEF's entries_raw
@@ -417,9 +460,14 @@ decode_command :: proc "contextless" (bytes: []u8) -> (request_id: u64, c: Comma
 		n.frac = rd_f64(&r)
 		n.count = rd_u16(&r)
 		if !r.ok {return}
-		// The pairs must exactly fill the remainder.
-		if len(body) - r.pos != int(n.count) * NEW_NODE_PARAM_SIZE {return}
+		// The entries must exactly fill the remainder.
 		n.params_raw = rd_take(&r, len(body) - r.pos)
+		pos := 0
+		for _ in 0 ..< n.count {
+			_, eok := next_param_entry(n.params_raw, &pos)
+			if !eok {return}
+		}
+		if pos != len(n.params_raw) {return}
 		c = n
 	case MSG_SET_PARAM:
 		s: Cmd_Set_Param
@@ -427,7 +475,8 @@ decode_command :: proc "contextless" (bytes: []u8) -> (request_id: u64, c: Comma
 		s.time = rd_i64(&r)
 		s.frac = rd_f64(&r)
 		s.index = rd_u16(&r)
-		s.value = rd_f64(&r)
+		s.count = rd_u16(&r)
+		s.values_raw = rd_take(&r, 8 * int(s.count))
 		c = s
 	case MSG_FREE_NODE:
 		f: Cmd_Free_Node
@@ -479,7 +528,12 @@ encode_command :: proc "contextless" (buf: []u8, request_id: u64, c: Command) ->
 		d := wr_take(&w, len(v.entries_raw))
 		if w.ok {copy(d, v.entries_raw)}
 	case Cmd_New_Node:
-		if len(v.params_raw) != int(v.count) * NEW_NODE_PARAM_SIZE {return 0}
+		// params_raw must hold exactly `count` entries.
+		pos := 0
+		for _ in 0 ..< v.count {
+			if _, eok := next_param_entry(v.params_raw, &pos); !eok {return 0}
+		}
+		if pos != len(v.params_raw) {return 0}
 		wr_header(&w, MSG_NEW_NODE, request_id)
 		wr_u64(&w, v.node_id)
 		wr_str(&w, v.def_name)
@@ -493,8 +547,11 @@ encode_command :: proc "contextless" (buf: []u8, request_id: u64, c: Command) ->
 		wr_u64(&w, v.node_id)
 		wr_i64(&w, v.time)
 		wr_f64(&w, v.frac)
+		if len(v.values_raw) != 8 * int(v.count) {return 0}
 		wr_u16(&w, v.index)
-		wr_f64(&w, v.value)
+		wr_u16(&w, v.count)
+		d := wr_take(&w, len(v.values_raw))
+		if w.ok {copy(d, v.values_raw)}
 	case Cmd_Free_Node:
 		wr_header(&w, MSG_FREE_NODE, request_id)
 		wr_u64(&w, v.node_id)
@@ -581,7 +638,7 @@ decode_reply :: proc "contextless" (bytes: []u8) -> (request_id: u64, rep: Reply
 	case MSG_ERROR:
 		e: Reply_Error
 		kind := rd_u16(&r)
-		if kind < u16(Error_Kind.bad_message) || kind > u16(Error_Kind.invalid_argument) {return}
+		if kind < u16(Error_Kind.bad_message) || kind > u16(Error_Kind.array_pool_full) {return}
 		e.kind = Error_Kind(kind)
 		e.node_id = rd_u64(&r)
 		e.message = rd_str(&r)

@@ -40,5 +40,6 @@ done
 run_suite 'lisp nami-engine/tests' "$LISP_DEPS" lisp_suite nami-engine/tests nami-engine/tests
 run_suite 'lisp nami-engine/measure-tests' "$LISP_DEPS" lisp_suite nami-engine/measure-tests nami-engine/measure-tests
 run_suite 'lisp nami-engine/contract-tests' "$LISP_DEPS" lisp_suite nami-engine/measure-tests nami-engine/contract-tests
+run_suite 'lisp nami-engine/doc-tests' "$LISP_DEPS" lisp_suite nami-engine/doc-tests nami-engine/doc-tests
 
 suite_summary

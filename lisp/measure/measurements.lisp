@@ -12,9 +12,31 @@
 (define-condition measurement-error (error)
   ((message :initarg :message :reader measurement-error-message))
   (:report (lambda (c s) (write-string (measurement-error-message c) s)))
-  (:documentation "A measurement cannot be made: its input is too short, empty or malformed."))
+  (:documentation "A measurement cannot be made: its input is too short, empty or
+malformed, or an ASSERT-DB outside a test failed. MEASUREMENT-ERROR-MESSAGE
+says why, naming the minimum where there is one; the report is the message.
+
+Examples:
+(handler-case (dc-offset #())
+  (measurement-error (c) (princ-to-string c)))
+=> \"dc-offset: empty signal: at least 1 sample is needed.\""))
+
+(setf (documentation 'measurement-error-message 'function)
+      "Returns why the measurement cannot be made, a string, from the
+MEASUREMENT-ERROR C.
+
+Examples:
+(handler-case (ugen-spec '(no-such-ugen :freq 1))
+  (measurement-error (c) (measurement-error-message c)))
+=> \"ugen-spec: no ugen named NO-SUCH-UGEN.\"")
 
 (defun measurement-error (control &rest args)
+  "Signals a MEASUREMENT-ERROR whose message is CONTROL formatted with ARGS.
+
+Examples:
+(handler-case (measurement-error \"~D samples\" 3)
+  (measurement-error (c) (princ-to-string c)))
+=> \"3 samples\""
   (error 'measurement-error :message (apply #'format nil control args)))
 
 ;;; Helpers
@@ -22,7 +44,7 @@
 (deftype dvec () '(simple-array double-float (*)))
 
 (defun signal-vector (x who)
-  (handler-case (coerce x 'dvec)
+  (handler-case (reals->double-vector x)
     (error () (measurement-error "~(~A~): ~S is not a vector of reals." who x))))
 
 (defun next-power-of-two (n)
@@ -104,7 +126,15 @@ how the ugen's test wrapper is built (BUILD-SYNTHDEF's :SIMD), so the
 measurements of the spec run SIMD or scalar code. The key is reserved: an
 input named SIMD cannot be given through a spec. Signals MEASUREMENT-ERROR
 if SPEC is malformed or names no ugen. Inside DEFTEST-UGEN, (lpf :freq 1000
-:q 0.707) written as a form evaluates to such a spec."
+:q 0.707) written as a form evaluates to such a spec.
+
+Examples:
+(ugen-spec '(lpf :freq 1000 :q 0.707))
+=> LPF
+(nth-value 1 (ugen-spec '(lpf :freq 1000 :q 0.707)))
+=> (:FREQ 1000.0d0 :Q 0.707d0)
+(nth-value 2 (ugen-spec '(lpf :freq 1000 :simd nil)))
+=> NIL"
   (unless (and (consp spec) (symbolp (first spec)) (first spec)
                (listp (rest spec)) (evenp (length (rest spec))))
     (measurement-error "~(~A~): ~S is not a ugen spec (ugen-name :param value ...)." who spec))
@@ -149,7 +179,12 @@ of RUN-SYNTHDEF's channel 0."
 (defun ugen-output (ugen-spec frames &key (sample-rate *sample-rate*) inputs)
   "Channel 0 of UGEN-SPEC's test wrapper run for FRAMES frames at
 SAMPLE-RATE. INPUTS gives the audio inputs in order (missing ones are
-silence). UGEN-SPEC is (ugen-name . param-plist), e.g. (saw :freq 440)."
+silence). UGEN-SPEC is (ugen-name . param-plist), e.g. (saw :freq 440).
+Returns a (simple-array double-float (FRAMES)).
+
+Examples:
+(ugen-output '(sin-osc :freq 12000) 4)
+=> #(0.0d0 1.0d0 1.2246467991473532d-16 -1.0d0)"
   (call-with-ugen-run ugen-spec sample-rate frames
                       (lambda (i) (or (nth i inputs) (silence frames)))
                       'ugen-output
@@ -158,7 +193,14 @@ silence). UGEN-SPEC is (ugen-name . param-plist), e.g. (saw :freq 440)."
 (defun impulse-response (ugen-spec &key (sample-rate *sample-rate*) (n 65536))
   "The first N samples of UGEN-SPEC's output with a unit impulse at sample 0
 on its first audio input (any others silent). UGEN-SPEC is (ugen-name .
-param-plist), e.g. (lpf :freq 1000 :q 0.707)."
+param-plist), e.g. (lpf :freq 1000 :q 0.707). Returns a
+(simple-array double-float (N)).
+
+Examples:
+(length (impulse-response '(onepole :freq 1000) :n 64))
+=> 64
+(measured-latency (impulse-response '(onepole :freq 1000) :n 64) (impulse 64))
+=> 0"
   (ugen-output ugen-spec n :sample-rate sample-rate :inputs (list (impulse n))))
 
 ;;; Frequency response
@@ -166,13 +208,61 @@ param-plist), e.g. (lpf :freq 1000 :q 0.707)."
 (defstruct (response (:constructor %make-response))
   "A measured frequency response: the impulse response and its spectrum
 (magnitude in dB and unwrapped phase in radians, per bin of an FFT-SIZE
-transform at SAMPLE-RATE). INFO is a plist: :N :FFT-SIZE :PADDED :SAMPLE-RATE."
+transform at SAMPLE-RATE). INFO is a plist: :N :FFT-SIZE :PADDED :SAMPLE-RATE.
+MEASURE-RESPONSE makes one; RESPONSE-IMPULSE-RESPONSE, -SAMPLE-RATE,
+-FFT-SIZE, -MAGNITUDE-DB, -PHASE and -INFO read it.
+
+Examples:
+(typep (measure-response '(lpf :freq 1000 :q 0.707) :n 8192) 'response)
+=> T"
   (impulse-response nil :type dvec :read-only t)
   (sample-rate 0d0 :type double-float :read-only t)
   (fft-size 0 :type fixnum :read-only t)
   (magnitude-db nil :type dvec :read-only t)
   (phase nil :type dvec :read-only t)
   (info '() :type list :read-only t))
+
+(setf (documentation 'response-impulse-response 'function)
+      "Returns the measured impulse response of the RESPONSE R, a
+(simple-array double-float (n)).
+
+Examples:
+(length (response-impulse-response (measure-response '(lpf :freq 1000 :q 0.707) :n 8192)))
+=> 8192"
+      (documentation 'response-sample-rate 'function)
+      "Returns the sample rate of the RESPONSE R, a double-float.
+
+Examples:
+(response-sample-rate (measure-response '(lpf :freq 1000 :q 0.707) :n 8192))
+=> 48000.0d0"
+      (documentation 'response-fft-size 'function)
+      "Returns the FFT size of the RESPONSE R: the impulse response's length
+rounded up to a power of two.
+
+Examples:
+(response-fft-size (measure-response '(lpf :freq 1000 :q 0.707) :n 6000))
+=> 8192"
+      (documentation 'response-magnitude-db 'function)
+      "Returns the magnitude of the RESPONSE R in dB, one double-float per bin
+from DC to Nyquist (FFT-SIZE/2 + 1 of them).
+
+Examples:
+(length (response-magnitude-db (measure-response '(lpf :freq 1000 :q 0.707) :n 8192)))
+=> 4097"
+      (documentation 'response-phase 'function)
+      "Returns the unwrapped phase of the RESPONSE R in radians, one
+double-float per bin from DC to Nyquist.
+
+Examples:
+(aref (response-phase (measure-response '(lpf :freq 1000 :q 0.707) :n 8192)) 0)
+=> 0.0d0"
+      (documentation 'response-info 'function)
+      "Returns the plist (:N n :FFT-SIZE size :PADDED padded :SAMPLE-RATE sr)
+of the RESPONSE R.
+
+Examples:
+(response-info (measure-response '(lpf :freq 1000 :q 0.707) :n 8192))
+=> (:N 8192 :FFT-SIZE 8192 :PADDED NIL :SAMPLE-RATE 48000)")
 
 (defun unwrap-phase (re im)
   (let* ((n (length re))
@@ -191,7 +281,12 @@ transform at SAMPLE-RATE). INFO is a plist: :N :FFT-SIZE :PADDED :SAMPLE-RATE."
 (defun measure-response (ugen-spec &key (sample-rate *sample-rate*) (n 65536))
   "The frequency response of UGEN-SPEC (see IMPULSE-RESPONSE) from its first
 N samples, zero-padded to the next power of two. Returns a RESPONSE; query it
-with MAGNITUDE-AT, PHASE-AT and GROUP-DELAY-AT."
+with MAGNITUDE-AT, PHASE-AT and GROUP-DELAY-AT. Signals MEASUREMENT-ERROR
+for N below 2.
+
+Examples:
+(format nil \"~,2F\" (magnitude-at (measure-response '(lpf :freq 1000 :q 0.707) :n 8192) 1000))
+=> \"-3.01\""
   (unless (typep n '(integer 2))
     (measurement-error "measure-response: n = ~S: at least 2 samples are needed." n))
   (let* ((ir (impulse-response ugen-spec :sample-rate sample-rate :n n))
@@ -224,15 +319,25 @@ with MAGNITUDE-AT, PHASE-AT and GROUP-DELAY-AT."
           (+ (* (- 1 frac) (funcall fn k)) (* frac (funcall fn (1+ k))))))))
 
 (defun magnitude-at (r hz)
-  "The magnitude of response R at HZ, in dB, interpolated linearly in dB
-between bins."
+  "Returns the magnitude of response R at HZ, in dB, interpolated linearly in
+dB between bins. HZ outside 0 to Nyquist signals MEASUREMENT-ERROR.
+
+Examples:
+(let ((r (measure-response '(lpf :freq 1000 :q 0.707) :n 8192)))
+  (list (format nil \"~,2F\" (magnitude-at r 1000))
+        (format nil \"~,2F\" (magnitude-at r 0))))
+=> (\"-3.01\" \"0.00\")"
   (let ((mag (response-magnitude-db r)))
     (interpolate-bins (lambda (k) (aref mag k)) (response-bin r hz 'magnitude-at)
                       (1- (length mag)))))
 
 (defun phase-at (r hz)
-  "The unwrapped phase of response R at HZ, in radians, interpolated linearly
-between bins."
+  "Returns the unwrapped phase of response R at HZ, in radians, interpolated
+linearly between bins. HZ outside 0 to Nyquist signals MEASUREMENT-ERROR.
+
+Examples:
+(format nil \"~,3F\" (phase-at (measure-response '(lpf :freq 1000 :q 0.707) :n 8192) 1000))
+=> \"-1.571\""
   (let ((phase (response-phase r)))
     (interpolate-bins (lambda (k) (aref phase k)) (response-bin r hz 'phase-at)
                       (1- (length phase)))))
@@ -240,7 +345,12 @@ between bins."
 (defun group-delay-at (r hz)
   "The group delay of response R at HZ in samples: -dphi/domega by central
 difference of the unwrapped phase, interpolated linearly between bins. At DC
-and Nyquist the phase's symmetry makes the central difference one-sided."
+and Nyquist the phase's symmetry makes the central difference one-sided.
+HZ outside 0 to Nyquist signals MEASUREMENT-ERROR.
+
+Examples:
+(format nil \"~,2F\" (group-delay-at (measure-response '(lpf :freq 1000 :q 0.707) :n 8192) 100))
+=> \"10.90\""
   (let* ((phase (response-phase r))
          (last (1- (length phase)))
          (domega (/ (* 2 pi) (response-fft-size r))))
@@ -300,7 +410,12 @@ and Nyquist the phase's symmetry makes the central difference one-sided."
   "Total harmonic distortion of SIGNAL (fundamental F0 Hz, sample rate SR), in
 dB relative to the fundamental: the energy of harmonics 2 to HARMONICS below
 Nyquist, each summed over +-3 bins. Returns (values dB info), info a plist
-:FFT-SIZE :PADDED."
+:FFT-SIZE :PADDED.
+
+Examples:
+(let ((x (map 'vector #'+ (bin-sine 4096 64) (bin-sine 4096 128 :amp 1/100))))
+  (format nil \"~,2F\" (thd x 48000 750)))
+=> \"-40.00\""
   (multiple-value-bind (power size padded sr) (analysis-spectrum signal sr f0 'thd)
     (let ((fundamental (region-energy power (harmonic-bin 1 f0 size sr)))
           (distortion (loop for h from 2 to harmonics
@@ -596,7 +711,12 @@ converge, or a fitted f0 more than 3 bins from F0 signals MEASUREMENT-ERROR.
 
 Returns (values dB info), info a plist :F0 (the fitted frequency in Hz)
 :HARMONICS :ITERATIONS :SAMPLES. (The spec's sweep form arrives with
-rate-varying wrappers.)"
+rate-varying wrappers.)
+
+Examples:
+(let ((x (map 'vector #'+ (bin-sine 4096 64) (bin-sine 4096 100 :amp 1/1000))))
+  (format nil \"~,2F\" (alias-energy x 48000 750)))
+=> \"-60.00\""
   (let* ((x (signal-vector signal 'alias-energy))
          (sr (positive-rate sr 'alias-energy))
          (total (loop for v across x sum (* v v) of-type double-float)))
@@ -615,7 +735,12 @@ fundamental: what is left after a least-squares fit of DC and the fundamental
 fitted fundamental's energy. Exact for any f0, on a bin or not. Fewer than 4
 periods of F0, a fit that does not converge, or a fitted f0 more than 3 bins
 from F0 signals MEASUREMENT-ERROR. Returns (values dB info), info a plist :F0
-(fitted, Hz) :ITERATIONS :SAMPLES."
+(fitted, Hz) :ITERATIONS :SAMPLES.
+
+Examples:
+(let ((x (map 'vector #'+ (bin-sine 4096 64) (bin-sine 4096 100 :amp 1/1000))))
+  (format nil \"~,2F\" (thd+n x 48000 750)))
+=> \"-60.00\""
   (let ((x (signal-vector signal 'thd+n))
         (sr (positive-rate sr 'thd+n)))
     (multiple-value-bind (residual fundamental fitted harmonics iterations)
@@ -630,7 +755,14 @@ from F0 signals MEASUREMENT-ERROR. Returns (values dB info), info a plist :F0
 
 (defun snr (signal reference)
   "Signal-to-noise ratio of SIGNAL against REFERENCE in dB: reference
-energy over the energy of their difference (+infinity if identical)."
+energy over the energy of their difference (+infinity if identical).
+Signals MEASUREMENT-ERROR for empty signals or signals of different lengths.
+
+Examples:
+(format nil \"~,2F\" (snr #(1d0 1d0) #(1d0 1.1d0)))
+=> \"23.44\"
+(sb-ext:float-infinity-p (snr (dc 4 1) (dc 4 1)))
+=> T"
   (let ((x (signal-vector signal 'snr))
         (r (signal-vector reference 'snr)))
     (unless (= (length x) (length r))
@@ -645,7 +777,12 @@ energy over the energy of their difference (+infinity if identical)."
           (power-db (/ signal-energy noise))))))
 
 (defun dc-offset (signal)
-  "The mean of SIGNAL."
+  "Returns the mean of SIGNAL, a double-float. Signals MEASUREMENT-ERROR for an
+empty signal.
+
+Examples:
+(dc-offset #(1d0 2d0 3d0))
+=> 2.0d0"
   (let ((x (signal-vector signal 'dc-offset)))
     (when (zerop (length x))
       (measurement-error "dc-offset: empty signal: at least 1 sample is needed."))
@@ -654,7 +791,11 @@ energy over the energy of their difference (+infinity if identical)."
 (defun measured-latency (output input)
   "The lag in samples (>= 0) at which OUTPUT best matches INPUT: the peak of
 |cross-correlation|, by FFT. Returns (values lag info), info a plist
-:FFT-SIZE :PADDED."
+:FFT-SIZE :PADDED.
+
+Examples:
+(measured-latency (impulse 16 :at 3) (impulse 16))
+=> 3"
   (let ((y (signal-vector output 'measured-latency))
         (x (signal-vector input 'measured-latency)))
     (when (or (zerop (length y)) (zerop (length x)))
@@ -684,11 +825,25 @@ energy over the energy of their difference (+infinity if identical)."
               (values best (list :fft-size size :padded (/= size needed))))))))))
 
 (defun onset-sample (signal &key (threshold 1d-9))
-  "The index of the first sample of SIGNAL with |x| > THRESHOLD, or NIL."
+  "Returns the index of the first sample of SIGNAL with |x| > THRESHOLD, or
+NIL.
+
+Examples:
+(onset-sample (impulse 8 :at 5))
+=> 5
+(onset-sample (silence 4))
+=> NIL"
   (position-if (lambda (v) (> (abs v) threshold)) (signal-vector signal 'onset-sample)))
 
 (defun stable-p (signal &key (bound 1d6))
-  "True if every sample of SIGNAL is finite and |x| <= BOUND."
+  "Returns true if every sample of SIGNAL is finite and |x| <= BOUND, else
+NIL.
+
+Examples:
+(stable-p (dc 4 1))
+=> T
+(stable-p (cdr (assoc :nan (special-values))))
+=> NIL"
   (every (lambda (v)
            (and (not (sb-ext:float-nan-p v))
                 (not (sb-ext:float-infinity-p v))
@@ -701,7 +856,11 @@ energy over the energy of their difference (+infinity if identical)."
   "The wall time of UGEN-SPEC's test wrapper per sample, in nanoseconds: the
 best of REPEAT runs of FRAMES frames (white noise on audio inputs), timed by
 ah_now_ns around ah_run alone. Returns (values ns info), info a plist
-:FRAMES :REPEAT :TIMES-NS."
+:FRAMES :REPEAT :TIMES-NS.
+
+Examples:
+(plusp (cost-ns-per-sample '(onepole :freq 1000) :frames 4096 :repeat 1))
+=> T"
   (unless (typep repeat '(integer 1))
     (measurement-error "cost-ns-per-sample: repeat = ~S: at least 1 is needed." repeat))
   (let* ((noise (and (typep frames '(integer 1)) (white-noise frames)))
@@ -912,7 +1071,14 @@ frames needed. The default, 480000, gives 32 groups down to about 43 ns per
 64-frame block.
 A single call has no repeat: on macOS a slow spell of the machine can make
 it read up to twice as slow, so compare costs by repeated runs (as
-SIMD-GAIN and DENORMAL-COST do, best of 3 alternating) or by ratios."
+SIMD-GAIN and DENORMAL-COST do, best of 3 alternating) or by ratios.
+
+Examples:
+(loop for (key) on (measure-cost '(onepole :freq 1000)) by #'cddr collect key)
+=> (:NS-PER-SAMPLE :NS-PER-BLOCK :MAX-NS-PER-BLOCK :BLOCKS :GROUPS :GROUP-BLOCKS)
+(handler-case (measure-cost '(onepole :freq 1000) :frames 1000)
+  (measurement-error () :too-short))
+=> :TOO-SHORT"
   (%measure-cost spec :frames frames :block-size block-size :sample-rate sample-rate
                       :simd simd :simd-p simd-p :ftz ftz))
 
@@ -948,7 +1114,12 @@ REPEAT times, alternating, and the fastest run kept. Returns a plist:
 :NS-PER-SAMPLE divided by SIMD :NS-PER-SAMPLE (above 1: SIMD is faster). The
 cost is per frame of all WIDTH channels together, not per channel: a width-4
 wrapper at 5.3 ns per frame takes 1.3 ns per channel-sample. Reported, not
-judged: a ratio below 1 is a result too."
+judged: a ratio below 1 is a result too.
+
+Examples:
+(loop for (key) on (simd-gain '(lpf :freq 1000) :frames 192000 :repeat 1) by #'cddr
+      collect key)
+=> (:SCALAR :SIMD :RATIO)"
   (unless (typep width '(integer 1))
     (measurement-error "simd-gain: width ~S is not a positive integer." width))
   (unless (eq (spec-simd-given spec) :absent)
@@ -982,7 +1153,12 @@ kept. Returns a plist: :NORMAL and :DECAYING, each a MEASURE-COST plist, and
 :RATIO, decaying ns per sample divided by normal ns per sample: subnormal
 arithmetic slows some CPUs (x86 without FTZ and DAZ) many times over; with
 FTZ (the engine's mode) the ratio should be about 1. Compare
-:MAX-NS-PER-BLOCK for spikes."
+:MAX-NS-PER-BLOCK for spikes.
+
+Examples:
+(loop for (key) on (denormal-cost '(lpf :freq 1000) :frames 192000 :repeat 1) by #'cddr
+      collect key)
+=> (:NORMAL :DECAYING :RATIO)"
   (let ((decaying-x nil))
     (flet ((cost (input-fn)
              (lambda ()
@@ -1057,7 +1233,15 @@ below the peak, as for a bandpass)."
 parabolic-interpolated peak (in dB, Blackman-Harris window, above DC's main
 lobe) of 65536 samples of its output; :CUTOFF the -3.01 dB point of its
 response relative to the passband (DC for lowpass, Nyquist for highpass);
-:CENTER the frequency of maximum magnitude, parabolic-interpolated."
+:CENTER the frequency of maximum magnitude, parabolic-interpolated.
+
+Examples:
+(format nil \"~,1F\" (characteristic-frequency '(lpf :freq 1000 :q 0.707) :cutoff))
+=> \"999.8\"
+(round (characteristic-frequency '(sin-osc :freq 1000) :fundamental))
+=> 1000
+(round (characteristic-frequency '(bpf :freq 1000 :q 2) :center))
+=> 1000"
   (ecase kind
     (:fundamental
      (let* ((n 65536)
@@ -1084,7 +1268,17 @@ response relative to the passband (DC for lowpass, Nyquist for highpass);
   "Checks a level in dB: ACTUAL within TOLERANCE of EXPECTED, or with
 AT-MOST, ACTUAL <= EXPECTED, or with AT-LEAST, ACTUAL >= EXPECTED. Inside a
 Parachute test it records a result like PARACHUTE:TRUE and returns its value;
-elsewhere it returns T or signals MEASUREMENT-ERROR."
+elsewhere it returns T or signals MEASUREMENT-ERROR. (The examples bind
+Parachute's context to NIL, as outside a test.)
+
+Examples:
+(let ((parachute:*context* nil))
+  (assert-db -60.05d0 -60))
+=> T
+(let ((parachute:*context* nil))
+  (handler-case (assert-db -50 -60 :at-most t)
+    (measurement-error (c) (measurement-error-message c))))
+=> \"assert-db failed: -50 dB, expected at most -60 dB.\""
   (when (and at-most at-least)
     (measurement-error "assert-db: give at most one of :at-most and :at-least."))
   (let* ((ok (and (realp actual)

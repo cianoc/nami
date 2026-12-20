@@ -69,5 +69,5 @@ fi
 exec "$SBCL" --noinform --non-interactive \
   --eval '(require :asdf)' \
   --eval '(let ((s (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))) (when (and (probe-file s) (not (find-package :ql))) (load s)))' \
-  --eval '(handler-bind ((error (lambda (c) (format *error-output* "~&ERROR: ~A~%" c) (sb-ext:exit :code 1 :abort t)))) (dolist (f (list "lisp/nami-engine.asd" "lisp/patterns/nami-scales.asd" "lisp/patterns/nami-patterns.asd" "lisp/patterns/nami-play.asd" "lisp/patterns/nami-syntax.asd")) (asdf:load-asd (merge-pathnames f (uiop:getcwd)))))' \
+  --eval '(handler-bind ((error (lambda (c) (format *error-output* "~&ERROR: ~A~%" c) (sb-ext:exit :code 1 :abort t)))) (dolist (f (list "lisp/tools/nami-doc-tools.asd" "lisp/nami-engine.asd" "lisp/patterns/nami-scales.asd" "lisp/patterns/nami-patterns.asd" "lisp/patterns/nami-play.asd" "lisp/patterns/nami-syntax.asd")) (asdf:load-asd (merge-pathnames f (uiop:getcwd)))))' \
   --eval "(handler-bind ((error (lambda (c) (format *error-output* \"~&ERROR: ~A~%\" c) (sb-ext:exit :code 1 :abort t)))) $form)"

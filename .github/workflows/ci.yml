@@ -27,3 +27,5 @@ jobs:
           cat "$HOME/nami-tools/path" >> "$GITHUB_PATH"
       - run: make
       - run: make test
+      # The engine client's reference pages must match its docstrings.
+      - run: make check-docs

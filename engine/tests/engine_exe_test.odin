@@ -270,6 +270,9 @@ test_engine_exe_bad_flags :: proc(t: ^testing.T) {
 		// The reported latency and period are null-driver only (refused before any device is opened).
 		{"--report-latency", "512", "--driver", "miniaudio"},
 		{"--report-period", "256", "--driver", "miniaudio"},
+		{"--array-pool", "63"}, // below one chunk
+		{"--array-pool", "67108865"}, // over 2^26
+		{"--array-pool", "x"},
 	}
 	for args in cases {
 		e, ok := engine_start(t, ..args)

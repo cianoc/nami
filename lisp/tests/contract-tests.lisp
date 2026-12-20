@@ -19,7 +19,7 @@
 
 (define-contract-tests)
 
-(defparameter *built-in-ugens* '(saw sin-osc pulse lpf hpf bpf onepole))
+(defparameter *built-in-ugens* '(saw sin-osc pulse lpf hpf bpf onepole db->amp amp->db))
 
 (define-test contract-tests-generated
   (dolist (ugen *built-in-ugens*)

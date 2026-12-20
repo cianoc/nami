@@ -38,27 +38,118 @@ them, and at least :init (a computation is never a :constant node)."
 (defun expression-op-p (op)
   "True when OP is an arithmetic or expression-language IR op computed from
 its operands alone (no state)."
-  (or (member op '(:+ :- :* :/ :neg))
+  (or (member op '(:+ :- :* :/ :neg
+                   ;; Numeric types and integer operations (types.lisp).
+                   :convert :mod :rem :logand :logior :logxor :lognot :ash :wrap-bits))
       (and (find op *expression-operators* :key #'third)
            (not (eq op :sample-rate)))))
 
 (defun feedback-op-p (op)
-  "True for the IR ops with one sample of state of their own: :z1, :fb-var
-(an fb form's variable or a ugen's state variable) and :fb (graph.lisp)."
-  (member op '(:z1 :fb-var :fb)))
+  "True for the IR ops with state of their own: :z1, :fb-var (an fb form's
+variable or a ugen's state variable) and :fb (graph.lisp), one sample each,
+:delay, a delay line, and :lfb-var and :lfb, a local-feedback's line of d
+samples (delays.lisp)."
+  (member op '(:z1 :fb-var :fb :delay :lfb-var :lfb)))
+
+(defun param-op-p (op)
+  "True for the ops that read a parameter from the state: :param, and an
+array parameter's :param-elt (an element) and :param-len (its length)."
+  (member op '(:param :param-elt :param-len)))
 
 (defun alias-op-p (op)
   "True for the ops that compute nothing but name channels of other nodes."
   (member op '(:pack :chan)))
 
 (defun node-inputs (node)
-  "The node ids NODE (id op . operands) reads: its operands but literals."
+  "The node ids NODE (id op . operands) reads: its operands but literals. A
+runtime loop (LOOP-RUN-OP-P) reads what its body reads from outside the
+loop (LOOP-OUTER-READS); a :loop-final node reads its loop."
   (destructuring-bind (op &rest operands) (rest node)
     (case op
-      ((:const :param :input :sample-rate :fb-var) '())
+      ((:const :param :param-elt :param-len :input :sample-rate :fb-var :lfb-var) '())
       (:chan (list (first operands)))
       (:out (rest operands))
-      (t operands))))
+      ((:loop-reduce :loop-collect :loop-do) (loop-outer-reads node))
+      (:loop-final (list (second operands)))
+      (t (node-operand-ids op operands)))))
+
+;;; Runtime loops (loops.lisp). A runtime loop is a :loop node L, the
+;;; iteration index, its body (the nodes that read L, directly or through
+;;; other nodes of the body, and the state of ugens called with them) and one
+;;; node R that runs it: a :loop-reduce, :loop-collect or :loop-do node, which
+;;; lists what the body reads from outside the loop after its own operands.
+;;; The body's nodes are the loop's members: no phase computes them on their
+;;; own; R computes them, all of them, on each iteration (emit.lisp).
+
+(defun loop-run-op-p (op)
+  "True for the ops of the node that runs a runtime loop."
+  (member op '(:loop-reduce :loop-collect :loop-do)))
+
+(defun loop-value-op-p (op)
+  "True for the ops that read a runtime loop's result outside it."
+  (member op '(:loop-elt :loop-len :loop-final)))
+
+(defun loop-run-loop (node)
+  "The id of the :loop node of the runtime loop that NODE (a LOOP-RUN-OP-P
+node) runs."
+  (destructuring-bind (op &rest operands) (rest node)
+    (ecase op
+      (:loop-reduce (second operands))
+      ((:loop-collect :loop-do) (first operands)))))
+
+(defun loop-outer-reads (node)
+  "The ids that the body of the runtime loop NODE runs reads from outside it."
+  (destructuring-bind (op &rest operands) (rest node)
+    (ecase op
+      (:loop-reduce (nthcdr 4 operands))
+      (:loop-collect (nthcdr 3 operands))
+      (:loop-do (rest operands)))))
+
+(defun ir-loop-members (ir)
+  "By id, the :loop node whose body each node of IR (a list or vector of
+nodes in id order) belongs to, or NIL; the :loop node belongs to itself.
+The second value is the id of a node that would belong to two loops, or of
+a runtime loop (its :loop or run node) inside another's body, else NIL."
+  (let* ((nodes (coerce ir 'vector))
+         (members (make-array (length nodes) :initial-element nil))
+         (conflict nil)
+         (changed t))
+    (flet ((join (id loop)
+             (let ((old (aref members id)))
+               (cond ((null old) (setf (aref members id) loop changed t))
+                     ((/= old loop) (setf conflict (or conflict id)))))))
+      (loop while changed
+            do (setf changed nil)
+               (loop for node across nodes
+                     do (destructuring-bind (id op &rest operands) node
+                          (if (eq op :loop)
+                              (join id id)
+                              (dolist (o (node-inputs node))
+                                (let ((l (aref members o)))
+                                  (when l (join id l)))))
+                          ;; The state stored by a body's :fb (or :lfb) is the body's.
+                          (when (member op '(:fb :lfb))
+                            (let ((l (aref members (second operands))))
+                              (when l (join (first operands) l)))))))
+      (loop for node across nodes
+            for (id op . operands) = node
+            when (or (and (loop-run-op-p op) (aref members id))
+                     (and (eq op :loop) (aref members (first operands))))
+              do (setf conflict (or conflict id))))
+    (values members conflict)))
+
+(defun loop-member-ids (members l)
+  "The ids of the members of loop L, in id order."
+  (loop for id below (length members) when (eql (aref members id) l) collect id))
+
+(defun loop-body-outer-reads (members l ir)
+  "The ids the members of loop L read from outside it, sorted."
+  (let ((nodes (coerce ir 'vector)))
+    (sort (remove-duplicates
+           (loop for id in (loop-member-ids members l)
+                 append (remove-if (lambda (o) (eql (aref members o) l))
+                                   (node-inputs (aref nodes id)))))
+          #'<)))
 
 (defun live-nodes (ir)
   "By id, whether each node of IR can reach an output: an :out node, a node
@@ -84,22 +175,37 @@ that is live."
                           (mapc #'mark (node-inputs node))
                           (when (and (eq op :fb-var) (second operands))
                             (mark (second operands))))
-                        (when (and (eq op :fb) (aref live (first operands)))
+                        (when (and (member op '(:fb :lfb)) (aref live (first operands)))
                           (mark id)))))
     live))
 
 (defun node-rate-classes (ir)
   "A vector of the rate class of each node of IR, by id: :constant, :init,
-:block or :sample (NIL for :out)."
-  (let ((rates (make-array (length ir))))
+:block or :sample (NIL for :out), or :loop for a member of a runtime loop's
+body (computed by the node that runs the loop)."
+  (let* ((rates (make-array (length ir)))
+         (members (ir-loop-members ir))
+         ;; The loops whose body has state.
+         (stateful (let ((table (make-hash-table)))
+                     (dolist (node ir table)
+                       (when (and (aref members (first node)) (feedback-op-p (second node)))
+                         (setf (gethash (aref members (first node)) table) t))))))
     (dolist (node ir rates)
       (destructuring-bind (id op &rest operands) node
         (declare (ignore operands))
         (flet ((input-rates () (mapcar (lambda (i) (aref rates i)) (node-inputs node))))
           (setf (aref rates id)
-                (cond ((eq op :const) :constant)
+                (cond ((aref members id) :loop) ; computed by the node that runs its loop
+                      ((loop-run-op-p op)
+                       ;; At least block rate (it runs in UPDATE), and
+                       ;; sample rate when its body has state.
+                       (if (gethash (loop-run-loop node) stateful)
+                           :sample
+                           (combined-rate (cons :block (input-rates)))))
+                      ((loop-value-op-p op) (combined-rate (input-rates)))
+                      ((eq op :const) :constant)
                       ((eq op :sample-rate) :init)
-                      ((eq op :param) :block)
+                      ((member op '(:param :param-elt :param-len)) :block)
                       ((eq op :input) :sample)
                       ((eq op :out) nil)
                       ((alias-op-p op)
@@ -113,7 +219,7 @@ that is live."
   (let ((deps (make-array (length ir) :initial-element '())))
     (dolist (node ir deps)
       (setf (aref deps (first node))
-            (if (eq (second node) :param)
+            (if (member (second node) '(:param :param-elt :param-len))
                 (list (third node))
                 (reduce #'union (mapcar (lambda (i) (aref deps i)) (node-inputs node))
                         :initial-value '()))))))
@@ -128,7 +234,8 @@ that is live."
 ;;; _, prev.
 ;;;
 ;;; It also holds the layout of the state and of Shared, as Odin field names
-;;; (all f64): the state is p (the parameters), then STATE-FIELDS; Shared is
+;;; (each of its node's element type, LOOP-IR-FIELD-ELEMENT; the parameters
+;;; are f64): the state is p (the parameters), then STATE-FIELDS; Shared is
 ;;; the initial state image (a whole State), sample_rate, then SHARED-FIELDS.
 ;;; A field named n<id> (n<id>c<k>) holds node ID's value (channel k), and
 ;;; n<id>_prev (n<id>c<k>_prev) the state of a :z1 or :fb-var node. The
@@ -148,9 +255,16 @@ that is live."
   (node-state-fields '())               ; the state of the nodes in SEGMENT (NODE-STATE-FIELDS), in order
   (regions '())                         ; LOOP-IR-REGIONS's
   (block-value-fields '())              ; the block values, in the state, in UPDATE order
-  (state-initial-values '()))           ; ((field id k) ...): image fields set to channel K of
-                                        ; node ID (a :constant or :init node) in LOAD: the
-                                        ; initial values of ugen state variables; the rest are 0
+  (state-initial-values '())            ; ((field id k [length]) ...): image fields set to channel K
+                                        ; of node ID (a :constant or :init node) in LOAD: the
+                                        ; initial values of ugen state variables (every
+                                        ; element, for an array field of LENGTH); the rest are 0
+  (field-elements (make-hash-table :test 'equal)) ; field name -> element type
+  ;; Runtime loops (loops.lisp):
+  (members #())                         ; IR-LOOP-MEMBERS
+  (loop-fields '()))                    ; ((field odin-type) ...): state fields after the others,
+                                        ; arrays of a loop's maximum (state per iteration,
+                                        ; COLLECT's elements) and COLLECT's lengths
 
 (defun loop-ir-node (lir id)
   (aref (loop-ir-nodes lir) id))
@@ -160,6 +274,27 @@ that is live."
 
 (defun loop-ir-width (lir id)
   (value-type-width (aref (loop-ir-types lir) id)))
+
+(defun loop-ir-member-p (lir id l)
+  "True when node ID belongs to the body of runtime loop L."
+  (eql (aref (loop-ir-members lir) id) l))
+
+(defun loop-ir-loop-body (lir l)
+  "The members of runtime loop L (its :loop node included), in IR order."
+  (loop-member-ids (loop-ir-members lir) l))
+
+(defun loop-ir-loop-max (lir l)
+  "The maximum count of runtime loop L."
+  (fourth (loop-ir-node lir l)))
+
+(defun loop-ir-element (lir id)
+  "The element type of node ID (types.lisp)."
+  (value-type-element (aref (loop-ir-types lir) id)))
+
+(defun loop-ir-field-element (lir field)
+  "The element type of the state or Shared field FIELD (a name)."
+  (or (gethash field (loop-ir-field-elements lir))
+      (error "No field ~S." field)))
 
 (defun resolve-channel (lir id k)
   "The node and channel that channel K of node ID is, through :pack and
@@ -208,8 +343,8 @@ the nodes IDS reads, through :pack and :chan."
     (resolved-reads
      lir
      ;; (An :fb node reads its variable: it stores its value there.)
-     (cond ((member (second node) '(:input :fb-var)) '())
-           (t (cddr node))))))
+     (cond ((member (second node) '(:input :fb-var :lfb-var)) '())
+           (t (node-inputs node))))))
 
 (defun loop-ir-output-reads (lir)
   "The node ids the :out nodes write."
@@ -224,10 +359,37 @@ the nodes IDS reads, through :pack and :chan."
 
 (defun node-state-fields (lir id)
   "The state fields of the :sample node ID, on every channel: the previous
-value (prev) of a :z1 or :fb-var node, else none. (An :fb node's state is
-its variable's.)"
-  (when (member (second (loop-ir-node lir id)) '(:z1 :fb-var))
-    (channel-fields lir id '("prev"))))
+value (prev) of a :z1 or :fb-var node, the write position (pos, an i64) of
+a :delay node's line, else none; and one for all channels, the position
+n<id>_pos (an i64) of an :lfb-var node's lines. (An :fb or :lfb node's
+state is its variable's; a line's samples follow the state,
+LOOP-IR-DELAY-LINES and LOOP-IR-FEEDBACK-LINES.)"
+  (case (second (loop-ir-node lir id))
+    ((:z1 :fb-var) (channel-fields lir id '("prev")))
+    (:delay (channel-fields lir id '("pos")))
+    (:lfb-var (list (format nil "n~D_pos" id)))))
+
+(defun loop-ir-delay-lines (lir)
+  "The delay lines of LIR (delays.lisp), one per channel of each :delay node
+SEGMENT computes, in IR order: ((base kind max) ...), BASE the channel's
+name (n<id> or n<id>c<k>), KIND :n, :l or :c and MAX the maximum in
+seconds."
+  (loop for id in (loop-ir-segment lir)
+        for node = (loop-ir-node lir id)
+        when (eq (second node) :delay)
+          append (mapcar (lambda (base) (list base (third node) (sixth node)))
+                         (node-channel-bases lir id))))
+
+(defun loop-ir-feedback-lines (lir)
+  "The lines of the local-feedback forms of LIR (delays.lisp), one per
+channel of each :lfb-var node SEGMENT computes, in IR order: ((base id d)
+...), BASE the channel's name, ID the node and D its delay in samples or
+:BLOCK (the block size)."
+  (loop for id in (loop-ir-segment lir)
+        for node = (loop-ir-node lir id)
+        when (eq (second node) :lfb-var)
+          append (mapcar (lambda (base) (list base id (fourth node)))
+                         (node-channel-bases lir id))))
 
 (defun loop-ir-update-steps (lir)
   (loop for (nil steps) in (loop-ir-update lir) append steps))
@@ -267,7 +429,11 @@ a list that is never read), the others in IR order."
         (unless (alias-op-p op)
           (case (aref rates id)
             (:init (push (list :value id) load))
-            (:block (unless (eq op :param) (push (list :value id) block-steps)))
+            ;; A COLLECT's elements that nothing reads are left out (there
+            ;; is one per element of its maximum).
+            (:block (unless (or (param-op-p op)
+                                (and (member op '(:loop-elt :loop-len)) (not (aref live id))))
+                      (push (list :value id) block-steps)))
             (:sample (when (aref live id) (push id segment)))))))
     (flet ((step-deps (step)
              (sort (copy-list (aref deps (second step))) #'<)))
@@ -286,6 +452,7 @@ a list that is never read), the others in IR order."
                                                  (reverse groups))
                                          #'< :key (lambda (g) (length (first g))))
                     :segment (nreverse segment))))
+          (setf (loop-ir-members lir) (ir-loop-members ir))
           ;; Init values read outside LOAD are kept in Shared.
           (setf (loop-ir-shared-values lir)
                 (sort (remove-duplicates
@@ -300,7 +467,8 @@ a list that is never read), the others in IR order."
                 (loop for id in (loop-ir-segment lir) append (node-state-fields lir id))
                 (loop-ir-block-value-fields lir)
                 (loop for (nil id) in (loop-ir-update-steps lir)
-                      append (node-channel-bases lir id))
+                      unless (result-less-p lir id)
+                        append (node-channel-bases lir id))
                 ;; A state variable (:fb-var w init) starts at INIT on every
                 ;; channel: its prev fields in the image.
                 (loop-ir-state-initial-values lir)
@@ -309,8 +477,72 @@ a list that is never read), the others in IR order."
                       when (and (eq (second node) :fb-var) (fourth node))
                         append (multiple-value-bind (init k) (resolve-channel lir (fourth node) 0)
                                  (mapcar (lambda (field) (list field init k))
-                                         (channel-fields lir id '("prev"))))))
+                                         (channel-fields lir id '("prev")))))
+                ;; Runtime loops: the state of their bodies, per iteration,
+                ;; and COLLECT's elements and length.
+                (loop-ir-loop-fields lir) (loop-fields lir))
+          (setf (loop-ir-state-initial-values lir)
+                (append (loop-ir-state-initial-values lir) (loop-initial-values lir)))
+          ;; Each field has its node's element type.
+          (flet ((note (id fields)
+                   (dolist (f fields)
+                     (setf (gethash f (loop-ir-field-elements lir)) (loop-ir-element lir id)))))
+            (dolist (id (loop-ir-segment lir))
+              (if (member (second (loop-ir-node lir id)) '(:delay :lfb-var))
+                  ;; A line's write position.
+                  (dolist (f (node-state-fields lir id))
+                    (setf (gethash f (loop-ir-field-elements lir)) :i64))
+                  (note id (node-state-fields lir id))))
+            (loop for (nil id) in (loop-ir-update-steps lir)
+                  unless (result-less-p lir id)
+                    do (note id (node-channel-bases lir id)))
+            (dolist (id (loop-ir-shared-values lir))
+              (note id (node-channel-bases lir id))))
           lir)))))
+
+(defun result-less-p (lir id)
+  "True when node ID is a COLLECT or DO loop: it has no value of its own to
+keep (COLLECT's are in LOOP-FIELDS)."
+  (member (second (loop-ir-node lir id)) '(:loop-collect :loop-do)))
+
+(defun loop-ir-loop-runs (lir)
+  "The nodes that run runtime loops, in UPDATE or SEGMENT, in IR order."
+  (sort (remove-if-not (lambda (id) (loop-run-op-p (second (loop-ir-node lir id))))
+                       (append (mapcar #'second (loop-ir-update-steps lir)) (loop-ir-segment lir)))
+        #'<))
+
+(defun loop-state-members (lir r)
+  "The members of the body of the runtime loop that R runs with state per
+iteration: :z1 and :fb-var nodes."
+  (remove-if-not (lambda (id) (member (second (loop-ir-node lir id)) '(:z1 :fb-var)))
+                 (loop-ir-loop-body lir (loop-run-loop (loop-ir-node lir r)))))
+
+(defun loop-fields (lir)
+  "The state fields of the runtime loops of LIR, as ((field odin-type) ...)."
+  (loop for r in (loop-ir-loop-runs lir)
+        for node = (loop-ir-node lir r)
+        for max = (loop-ir-loop-max lir (loop-run-loop node))
+        append (loop for m in (loop-state-members lir r)
+                     append (mapcar (lambda (field)
+                                      (list field (format nil "[~D]~A" max
+                                                          (element-odin-type (loop-ir-element lir m)))))
+                                    (channel-fields lir m '("prev"))))
+        when (eq (second node) :loop-collect)
+          append (list (list (format nil "n~D_arr" r)
+                             (format nil "[~D]~A" max (element-odin-type (loop-ir-element lir r))))
+                       (list (format nil "n~D_len" r) "i64"))))
+
+(defun loop-initial-values (lir)
+  "The STATE-INITIAL-VALUES entries of the runtime loops' state variables
+that start at a value: (field init k length), every element."
+  (loop for r in (loop-ir-loop-runs lir)
+        for max = (loop-ir-loop-max lir (loop-run-loop (loop-ir-node lir r)))
+        append (loop for m in (loop-state-members lir r)
+                     for node = (loop-ir-node lir m)
+                     when (and (eq (second node) :fb-var) (fourth node))
+                       append (multiple-value-bind (init k) (resolve-channel lir (fourth node) 0)
+                                (mapcar (lambda (field) (list field init k max))
+                                        (channel-fields lir m '("prev")))))))
 
 ;;; Regions (spec, compiler stage 4). The :sample nodes form regions: the
 ;;; connected components of the graph of :sample nodes and the :sample
@@ -324,12 +556,18 @@ a list that is never read), the others in IR order."
 ;;; or :fb, which an inlined ugen's state is): its samples depend on the one
 ;;; before. Otherwise it is
 ;;; :vector (arithmetic, expression operators, libm calls and audio inputs
-;;; only), and can be computed several samples at a time.
+;;; only), and can be computed several samples at a time; or :chunked when
+;;; its only state is local-feedback lines (delays.lisp): it is computed in
+;;; chunks of at most d samples, several samples at a time within a chunk.
+;;; A region with local-feedback lines also has :chunks t, whatever its
+;;; kind: it runs in chunks (one sample at a time within them when
+;;; :per-sample).
 
 (defun find-regions (lir)
   "The regions of the loop IR LIR, ordered by their first node: each a plist
 (:kind k :nodes (id ...) :width w), nodes in IR order, w the widest node's
-width."
+width, then :loop t when the region runs a runtime loop, :delay t when it
+has a delay line, and :chunks t when it has a local-feedback line."
   (let* ((segment (loop-ir-segment lir))
          (parent (make-hash-table)))
     (labels ((root (id)
@@ -353,12 +591,25 @@ width."
                 (push (list (root id) id) groups))))
         (loop for (nil . ids) in (sort groups #'< :key #'first)
               for nodes = (reverse ids)
-              collect (list :kind (if (some (lambda (id) (feedback-op-p (second (loop-ir-node lir id))))
-                                            nodes)
-                                      :per-sample
-                                      :vector)
-                            :nodes nodes
-                            :width (reduce #'max nodes :key (lambda (id) (loop-ir-width lir id)))))))))
+              for loops = (some (lambda (id) (loop-run-op-p (second (loop-ir-node lir id)))) nodes)
+              for delays = (some (lambda (id) (eq (second (loop-ir-node lir id)) :delay)) nodes)
+              for chunks = (some (lambda (id) (eq (second (loop-ir-node lir id)) :lfb-var)) nodes)
+              for state = (some (lambda (id)
+                                  (let ((op (second (loop-ir-node lir id))))
+                                    (and (feedback-op-p op) (not (member op '(:lfb-var :lfb))))))
+                                nodes)
+              ;; A runtime loop makes its region per-sample, without SIMD
+              ;; across channels: :loop t.
+              collect (list* :kind (cond ((or loops state) :per-sample)
+                                         (chunks :chunked)
+                                         (t :vector))
+                             :nodes nodes
+                             :width (reduce #'max nodes :key (lambda (id) (loop-ir-width lir id)))
+                             (append (and loops (list :loop t))
+                                     ;; Its lines are scalar code, channel by channel.
+                                     (and delays (list :delay t))
+                                     ;; It runs in chunks (emit.lisp).
+                                     (and chunks (list :chunks t)))))))))
 
 (defun region-kind (region) (getf region :kind))
 (defun region-nodes (region) (getf region :nodes))
@@ -367,8 +618,24 @@ width."
   "The regions of synthdef NAME: a list of (:kind k :nodes (id ...) :width
 w), one per connected component of its :sample nodes (graph IR ids, in IR
 order), ordered by first node. K is :per-sample when the region holds a
-node with state (z1, fb or a ugen's state variable), else :vector; W is its widest node's
-width. Each region is emitted as one fused loop; a :vector region is
-vectorised across time (see *VECTORIZE-ACROSS-TIME*), and a :per-sample
-region of width 2 or more across its channels (see *SIMD*)."
+node with state (z1, fb, a delay line or a ugen's state variable), :chunked
+when its only state is that of local-feedback forms, else :vector; W is its
+widest node's width. Each region is emitted as one fused loop; a :vector
+region is vectorised across time (see *VECTORIZE-ACROSS-TIME*), a :chunked
+one too, in chunks of at most the local-feedback's delay, and a :per-sample
+region of width 2 or more across its channels (see *SIMD*). A region with
+a local-feedback has :CHUNKS T beside the others.
+
+Examples:
+(defsynth doc-pair ((freq 220)) (out 0 (list (saw freq) (z1 (saw freq)))))
+(mapcar (lambda (region) (list (getf region :kind) (getf region :width)))
+        (synthdef-regions 'doc-pair))
+=> ((:PER-SAMPLE 1))
+(defsynth doc-gain ((amp 1/2)) (out 0 (* amp 3)))
+(synthdef-regions 'doc-gain)
+=> NIL
+(defsynth doc-ringing ((x 1/4)) (out 0 (local-feedback (y :delay 37) (+ x (* 1/2 y)))))
+(mapcar (lambda (region) (list (getf region :kind) (getf region :chunks)))
+        (synthdef-regions 'doc-ringing))
+=> ((:CHUNKED T))"
   (loop-ir-regions (lower-to-loop-ir (synthdef-ir name))))

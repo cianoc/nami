@@ -19,6 +19,12 @@ import "engine:fpenv"
 //   nami-engine [--shm NAME] [--sample-rate 48000] [--block-size 64]
 //                  [--outputs 2] [--driver null|miniaudio] [--device NAME]
 //                  [--report-latency FRAMES] [--report-period FRAMES|none]
+//                  [--array-pool VALUES]
+//
+// --array-pool sets how many f64 values the array chunk pool holds (default
+// core.DEFAULT_ARRAY_VALUES, 262144 = 2 MiB), from 64 to 2^26, rounded up to
+// whole chunks of 64. Array parameter values wait there between SET_PARAM and
+// the sample they apply at; a SET_PARAM that does not fit is refused.
 //
 // --device (miniaudio only) picks the playback device by a case-insensitive
 // match on its name: a name equal to NAME, else the one name containing it.
@@ -77,6 +83,7 @@ DEFAULT_BLOCK_SIZE :: 64
 DEFAULT_OUTPUTS :: 2
 MAX_BLOCK_SIZE :: 1 << 16
 MAX_OUTPUTS :: 1024
+MAX_ARRAY_POOL :: 1 << 26 // values: 512 MiB
 POLL_TIMEOUT_MS :: 10
 
 Options :: struct {
@@ -90,6 +97,7 @@ Options :: struct {
 	report_period:  int, // null driver: the callback period HELLO_OK reports
 	report_no_period: bool, // null driver: --report-period none
 	report_given:   bool, // either was given
+	array_values:   int, // --array-pool; 0 = core.DEFAULT_ARRAY_VALUES
 }
 
 Server :: struct {
@@ -105,7 +113,7 @@ Server :: struct {
 g_server: ^Server
 g_signal: i32 // atomic; the signal that asked us to stop, or 0
 
-USAGE :: "usage: nami-engine [--shm NAME] [--sample-rate 48000] [--block-size 64] [--outputs 2] [--driver null|miniaudio] [--device NAME] [--report-latency FRAMES] [--report-period FRAMES|none]\n"
+USAGE :: "usage: nami-engine [--shm NAME] [--sample-rate 48000] [--block-size 64] [--outputs 2] [--driver null|miniaudio] [--device NAME] [--report-latency FRAMES] [--report-period FRAMES|none] [--array-pool VALUES]\n"
 
 eprintf :: proc(format: string, args: ..any) {
 	fmt.eprintf("nami-engine: ")
@@ -119,7 +127,7 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 	for i := 0; i < len(args); i += 1 {
 		flag := args[i]
 		switch flag {
-		case "--shm", "--sample-rate", "--block-size", "--outputs", "--driver", "--device", "--report-latency", "--report-period":
+		case "--shm", "--sample-rate", "--block-size", "--outputs", "--driver", "--device", "--report-latency", "--report-period", "--array-pool":
 		case:
 			eprintf("unknown argument %q", flag)
 			fmt.eprint(USAGE)
@@ -160,6 +168,13 @@ parse_options :: proc(args: []string) -> (o: Options, ok: bool) {
 				return
 			}
 			o.outputs = n
+		case "--array-pool":
+			n, pok := strconv.parse_int(v, 10)
+			if !pok || n < core.ARRAY_CHUNK_VALUES || n > MAX_ARRAY_POOL {
+				eprintf("bad --array-pool %q: must be a whole number of values from %d to %d", v, core.ARRAY_CHUNK_VALUES, MAX_ARRAY_POOL)
+				return
+			}
+			o.array_values = n
 		case "--driver":
 			switch v {
 			case "null":
@@ -267,7 +282,7 @@ run :: proc() -> int {
 	s.sock_path = sock_path
 	s.reply_buf = make([]u8, 128 * 1024) // the longest reply: ERROR with a 65535-byte message
 	core.control_init(&s.control, {
-		engine = {sample_rate = opts.sample_rate, block_size = opts.block_size, num_outputs = opts.outputs, output_latency = output_latency},
+		engine = {sample_rate = opts.sample_rate, block_size = opts.block_size, num_outputs = opts.outputs, output_latency = output_latency, array_values = opts.array_values},
 		offline = opts.driver == "null", // only the null driver renders offline
 		device_latency = device_latency,
 		callback_period = callback_period,

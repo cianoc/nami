@@ -54,6 +54,19 @@
     (false (nami:server-alive-p s))
     (false nami:*server*)))
 
+;; A client speaking another protocol version is refused, the message naming both.
+(define-test hello-other-protocol-version-refused
+  (with-null-server (s)
+    (dolist (v (list (1- nami:+protocol-version+) (1+ nami:+protocol-version+)))
+      (let ((c (handler-case (progn (nami:await (nami:send-command s :hello v) :timeout 5) nil)
+                 (nami:engine-error (e) e))))
+        (true c "version ~D accepted" v)
+        (when c
+          (is eq :protocol-version (nami:engine-error-kind c))
+          (true (search (format nil "client speaks ~D, engine speaks ~D" v nami:+protocol-version+)
+                        (nami:engine-error-message c))
+                "~A" (nami:engine-error-message c)))))))
+
 (define-test boot-failure-reports-stderr
   ;; Block size 3 is rejected by the engine: exit 1 with a diagnostic.
   (let* ((before nami:*server*)

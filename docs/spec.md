@@ -148,7 +148,9 @@ Sizes never depend on runtime arguments: a parameter that bounds a size uses its
 - Push notifications when anything grows, and especially when the RT thread had to refuse something (pool exhausted, spawn refused).
 - An optional periodic stats stream for dashboards and meters.
 
-**Errors.** Every error is structured: kind, node ID, synthdef name and version, source location of the Lisp form, and a suggested fix. Over the wire it resolves the request's future as a Lisp condition, or arrives as a notification.
+**Errors.** Every error is structured: kind, node ID, synthdef name and version, source location of the Lisp form, and a suggested fix. Over the wire it resolves the request's future as a Lisp condition, or arrives as a notification. The engine's error kinds (`engine-error-kind`) are `:bad-message`, `:protocol-version`, `:load-failed`, `:unknown-synthdef`, `:unknown-node`, `:bad-param`, `:not-offline`, `:io-error`, `:invalid-argument` and `:array-pool-full` (wire codes 1 to 10, protocol v6).
+
+**Spec note:** synth memory has no budget yet. If the engine cannot allocate a new synth's memory it refuses the synth with `:bad-message`, naming the synth and the bytes requested. The `:out-of-memory` error kind and the memory budget come in plan 3c.
 
 **NaN/inf protection.** A per-synth check of outputs each block (a SIMD max). On NaN or inf the node is muted and reported once; then handled as follows. A NaN from an input clears once the input is valid; a NaN in internal state (filter memory, feedback delays) never clears on its own.
 
@@ -315,7 +317,7 @@ Synthdefs are C-ABI shared libraries that never allocate; the engine owns every 
 **Synthdef ABI**
 
 ```odin
-SYNTH_ABI_VERSION :: 2
+SYNTH_ABI_VERSION :: 4
 
 Synth_Desc :: struct {
     struct_size:   u32,                 // size_of(Synth_Desc) when built; fields are only ever appended
@@ -325,7 +327,7 @@ Synth_Desc :: struct {
     cpu_features:  u64,                 // CPU features the code needs (AVX2, NEON...); checked before loading
     state_size:    proc "c" (sample_rate: f64) -> int,  // bytes per instance at this rate
     state_align: int,  // fixed at build time (power of two, e.g. 64); independent of rate
-    num_params:    int, params: [^]Param_Desc,   // typed, with metadata
+    num_params:    int, params: [^]Param_Desc,   // typed: kind, range and default (see Param_Desc)
     num_in, num_out: int,                        // number of audio input/output channels (each channel its own buffer)
     num_in_ports, num_out_ports: int,
     in_ports, out_ports: [^]Port_Desc,           // how those channels map onto buses
@@ -345,6 +347,20 @@ Port_Desc :: struct {     // a run of consecutive channels read from or written 
     mode:      u8,          // outputs: 0 = sum (out), 1 = replace (replace-out); inputs: 0 = normal, 1 = in-feedback
 }
 
+PARAM_F64 :: 0; PARAM_INT :: 1; PARAM_BOOL :: 2; PARAM_ENUM :: 3; PARAM_ARRAY :: 4   // Param_Desc.kind
+
+Param_Desc :: struct {    // one per parameter, in index order. No struct_size: the array's stride
+                          // is fixed by SYNTH_ABI_VERSION, so changing it bumps the version, and a
+                          // library built for another version is refused (and rebuilt by hash)
+    name:          cstring,
+    default_value: f64,
+    min, max:      f64,   // the range; -inf and +inf for a parameter without one
+    kind:          u32,   // PARAM_*. Every value travels as f64: an INT or ENUM parameter becomes an
+                          // i64 inside the synth by the float-to-integer conversion (see Numeric
+                          // types), an ENUM value is its member's index, a BOOL is 1 or 0
+    max_length:    int,   // PARAM_ARRAY: the most elements it holds; 0 for the other kinds
+}
+
 Process_Ctx :: struct {
     struct_size: u32,  // grows append-only; older synthdefs read only the fields they know
     frames:      int,  // frames to process in this call, from start; the block size except in a node's first or last block
@@ -357,6 +373,14 @@ Process_Ctx :: struct {
     services: ^Engine_Services,                    // engine functions: spawn, release, tap, log, values, jobs
     flags:   u32,                                  // state at block start: gate open, releasing, first block, offline render
                                                    // (gate changes and parameter changes arrive as events)
+}
+
+Start_Args :: struct {    // the start arguments: count parameters, parameter i being index indices[i] with counts[i] values
+    struct_size: u32,
+    count:       int,
+    indices:     [^]u16,
+    values:      [^]f64,  // back to back: parameter i's values start at the sum of the counts before it
+    counts:      [^]u16,  // appended for array parameters (plan 3b): read only when struct_size covers it, else every count is 1
 }
 
 Event_Header :: struct {          // 24 bytes; a typed payload follows
@@ -372,6 +396,14 @@ Event_Header :: struct {          // 24 bytes; a typed payload follows
     node_id: u64,   // target or source node, 0 if none
 }
 
+EVENT_PARAM :: 1                  // header.port is the parameter index
+Param_Event :: struct {           // 32 bytes, then count f64 values: header.size = 32 + 8 × count
+    using header: Event_Header,
+    count: u32,                   // 1 for a scalar parameter; 0 to max_length for an array, all its elements at once
+    _:     u32,
+}
+MAX_ARRAY_LENGTH :: 1024          // the largest max_length
+
 Engine_Services :: struct {
     struct_size:   u32,   // append-only: new functions go at the end, nothing is reordered or removed
     version:       u32,
@@ -384,7 +416,9 @@ Engine_Services :: struct {
 
 - Built with `-default-to-nil-allocator -no-crt -no-thread-local` and linked with -z now. The engine opens libraries with RTLD\_NOW on the control thread, so every symbol is resolved there and the RT thread never enters the dynamic loader or waits on its lock; it then touches every code page, so a new synthdef's first block doesn't page-fault; exported procs are `"c"`/contextless and never touch Odin's `context`.
 
-  **Versioning.** Every ABI struct starts with its size, and fields and service functions are only ever appended, so libraries built against an older ABI keep loading and newer optional features are found through `get_extension`. The engine refuses a library that needs a newer major ABI version or CPU features the machine lacks, with an error naming the synthdef, instead of crashing. Events have a fixed header and a type registry, so new event kinds don't change the struct and readers skip types they don't know; the MIDI payload is a MIDI 2.0 UMP packet. The client protocol is versioned the same way: client and engine exchange protocol versions and capability lists when connecting, so older clients keep working.
+  **Versioning.** Synth_Desc, Process_Ctx, Load_Env, Start_Args and Engine_Services start with their size and are only appended to. Arrays of Param_Desc and Port_Desc have no size: their layout is fixed by SYNTH_ABI_VERSION, so the loader refuses a library built for any other version, and the client rebuilds it by hash. Newer optional features are found through `get_extension`. The engine refuses a library built for another ABI version or needing CPU features the machine lacks, with an error naming the synthdef, instead of crashing. Appending `counts` to Start_Args needed no new SYNTH_ABI_VERSION: Start_Args starts with its size, so a synthdef reads `counts` only when `struct_size` covers it and otherwise takes one value per parameter, and the engine always passes the whole struct. Version 4 changed EVENT_PARAM's payload to `count, pad, values` (a parameter event's value used to follow the header directly), so a library built for version 3 is refused and rebuilt. Events have a fixed header and a type registry, so new event kinds don't change the struct and readers skip types they don't know; the MIDI payload is a MIDI 2.0 UMP packet. The client protocol is versioned the same way: client and engine exchange protocol versions and capability lists when connecting, so older clients keep working.
+
+  **Spec note:** native ugens and Faust libraries cannot be rebuilt by hash, so whether they load across ABI versions is decided in plan 8b.
 - Synthdefs reach the outside world only through `Engine_Services`, and hold no global state. A synth never addresses buses itself: it reads its inputs and writes its outputs, and the engine copies them from and sums them into buses as its ports declare. This is what lets the engine know the bus graph (for ordering checks and delay compensation). This keeps plugin export possible.
 - The engine itself holds no global state, so several engines can live in one process (needed for the engine-as-plugin).
 
@@ -618,8 +652,8 @@ A ugen's external contract is its domain signature; inside, it may use any domai
 | Form | Delay | Compiles to | Depends on block size |
 | --- | --- | --- | --- |
 | `z1`, `(fb (y) ...)` | 1 sample | Per-sample region, created automatically | No |
-| `(local-feedback :delay (samples d))` | d samples | Vectorised in chunks of d (full blocks when d ≥ block) | No |
-| `(local-feedback :block)` | Current block size | Full blocks; lowest-latency block option | Yes, by explicit choice |
+| `(local-feedback (y :delay d) ...)`, d a literal or `(samples d)` | d samples | Vectorised in chunks of at most d samples | No |
+| `(local-feedback (y :block) ...)` | Current block size | Full blocks; lowest-latency block option | Yes, by explicit choice |
 
 In spectral sections the unit of time is a frame, not a sample, so the equivalent of z1 is the previous frame: (z1 spectrum), or a bin's value from the last frame, is legal and is how spectral delays, freezes, smearing and per-bin recursive filters are written. Feedback from a spectral section's audio output back into its own input has to pass through the inverse and forward transforms, so it needs an explicit delay at least as long as that round trip (the compiler computes the minimum and reports it). Illegal cycles are always a compile error with a clear explanation.
 
@@ -670,15 +704,39 @@ In spectral sections the unit of time is a frame, not a sample, so the equivalen
 
 **Arrays and loops**
 
-- A subset of CL `loop`: `for … from/below/to/across`, `sum`, `maximize`, `collect` into fixed-size arrays, `do`, `when`. Anything that would allocate is rejected with a clear message.
-- Constant counts unroll and can vectorise across iterations. Runtime counts (`nharm` as a parameter) need a maximum, inferred from the parameter's range or given with `:max`; memory scales with the maximum, CPU with the current count.
+- A subset of CL `loop`: one or more `for` clauses (`for v below n`, `for v from a below b` or `to b`, `for x across arr`; several run in parallel and stop at the shortest), an optional `:max m` (a literal positive integer, at most 4096) right after the `for` clauses, an optional `when test`, then one of `sum`, `maximize`, `minimize`, `collect` (into a fixed-size array of `max` elements, its length the number collected) or `do` (statements that `setf` state variables or state-array elements). Anything else, `while`, `return`, `into` and named loops included, is a compile error that lists the subset; anything that would allocate is rejected the same way. The loop variable of `below` and `from` is an `i64`; `across` gives the elements.
+- `:max` goes after the `for` clauses: `(loop for i below nharm :max 32 sum (/ (sin-osc (* f (+ i 1))) (+ i 1)))`.
+- A constant count (a literal, or the length of a constant-length array) lowers to multichannel expansion: the body becomes one node of width n, `sum` is `mix`, and SIMD across channels gives SIMD across iterations for free.
+- A runtime count (`nharm` as a parameter) needs a maximum, given with `:max` or inferred from the count's range (its upper bound, rounded down). Either way the maximum is at most 4096: a literal `:max` above it is a compile error naming the loop and the cap, and an inferred maximum above it, or a count with no range, is a compile error that asks for `:max`. It becomes a real loop with state per iteration sized to the maximum, so memory scales with the maximum and CPU with the current count. It runs in groups of SIMD lanes with a scalar tail, once per sample in the region it belongs to (once per block at block rate), and is a fusion barrier like a per-sample region.
+- The count is clamped at run time, always: a count above the maximum runs the maximum, and a negative or NaN count runs 0 iterations.
+- A runtime count is one channel. In a ugen called with a multichannel argument, a count that would differ between channels is a compile error naming the input; declare the input `:expand nil` to share one count.
+- With no term (no iteration, or no `when` test true), `sum`, `maximize` and `minimize` give 0. A `do` loop's value is 0. A `collect` with `when` has a length known only at run time, even when the count is constant. The 0 is a convention for audio safety, not the mathematical maximum or minimum of nothing.
+- Ugen state can be an array: in a `defugen`, `(state (s #(0 0 0 0)))` declares a state array (one state variable per element), `s` reads as an array of their current values, and `(setf (aref s i) x)` sets an element, `i` clamped to the array's indices as `aref` clamps it.
 - Runtime-bounded loops also cover most runtime channel-count needs (compile for 16 channels, run an "active channels" parameter). Channel counts from expansion are otherwise fixed at compile time.
+
+**Spec note:** a runtime loop inside another runtime loop's body (its count or its body depends on the outer loop's iterations) is a compile error. Lift this when it is first needed.
+
+**Spec note:** a runtime `do` loop that carries state from one iteration to the next runs one iteration at a time, without SIMD. Lift this when it is first needed.
 
 **Numeric types.** Besides f64: integers (i32, i64, plus i8 and i16, and unsigned u8 to u64 for logical shifts and unsigned wraparound; (wrap-bits x n) handles odd widths such as a 17-bit LFSR. The widths exist for exact overflow behaviour rather than speed, although 32-bit integers also get twice the SIMD lanes of 64-bit ones) with bitwise operations and defined wraparound (bytebeat, LFSRs, chip emulation, bitcrushing); small fixed-size vectors and matrices up to about 8 × 8 with basic linear algebra; and bounded iterative solvers such as `(solve-newton f x0 :max-iterations 8 :tolerance 1e-9)` for nonlinear physical models and circuit simulation.
 
-**Delay lines** are sized automatically from range analysis (seconds × sample rate × oversampling factor, allocated at init). An unbounded delay time requires `:max`.
+Integer arithmetic wraps on overflow. Division, `mod` or `rem` by a literal zero divisor is a compile error, as for f64; a divisor that is zero at run time gives 0. For every signed width (i8, i16, i32, i64), the most negative value divided by −1 wraps to itself, and its `mod` or `rem` by −1 gives 0 (both trap in hardware on x86). `(ash x n)` shifts left for positive n and right for negative n (arithmetic for signed types, logical for unsigned); a shift of the type's width or more gives 0, or −1 for a negative signed value shifted right. Converting a float to an integer type truncates toward zero and saturates at the type's limits; NaN gives 0. Converting between integer types keeps the low bits; converting an integer to f64 rounds to nearest, ties to even. An integer literal, or a variable bound to one by `let` or `let*`, takes the type of the integer operand it meets, and is a compile error if it does not fit, so naming a constant never changes the arithmetic. An integer and a float combine as floats. Two different integer types combine only through an explicit conversion such as `(i32 x)`. Any value reaching an f64 context (`out`, a ugen input) is converted to f64.
+
+**Spec note:** integer division by a computed zero gives 0 silently. `:debug` builds (plan 3e) should report it, since the safe 0 can hide bugs.
+
+**Spec note:** integer SIMD currently uses the same lane count as f64, not twice the lanes for 32-bit types as claimed above. Division, remainder, conversions, shifts, comparisons and min/max run lane by lane through scalar helpers, so they are exact but not vectorised. Native integer vectors, with twice the lanes for 32-bit types, are expected in plan 3b2.
+
+**Delay lines** are sized automatically from range analysis (seconds × sample rate × oversampling factor, allocated at init). An unbounded delay time requires `:max`. A delay line holds at most 2^22 samples (32 MB). The compiler checks the maximum at 192 kHz and the oversampling factor, and refuses a `:max` that would exceed it; at higher rates the line is capped and the delay time clamped to fit.
 
 A delay time is unbounded when the compiler cannot know its range: read from a bus or a buffer (another synth or a file decides), a parameter declared without a range, a demand stream with no bounds, or arithmetic that can grow without limit (a division, an accumulator). The compile error names the source of the delay time and suggests either `:max` or a ranged parameter type. At runtime a delay time beyond its maximum is clamped and reported once.
+
+**Spec note:** a delay time beyond its maximum is clamped now, but not reported: reporting it ("reported once") waits for plan 3e's synth logging, the first channel from a synth to the client.
+
+**Spec note:** delay-line sizes use oversampling factor k = 1 until plan 4 brings oversampling.
+
+**Spec note:** A delay inside a runtime loop body is a compile error, lifted when first needed.
+
+**Spec note:** A `local-feedback` inside a runtime loop body is a compile error, lifted when first needed.
 
 **Voice pools.** `(voices :max 64 :trigger trig ...)` runs a fixed-size pool of lightweight voices inside one synth: grains and internal polyphony without spawning synths. Voices can write to and read from a pool-wide shared signal (the sum of all voices' contributions from the previous sample), which gives sympathetic resonance, coupled oscillators and shared soundboards without a block of latency.
 
@@ -752,6 +810,43 @@ Grid boundaries are found by comparing integer subdivision indices, so floating-
 ```
 
 Built-in types: freq, db, amp, pan, midinote, ms, seconds, beats, bool, plus enums. Metadata drives GUIs, MIDI mapping, OSC and plugin parameters.
+
+A parameter is `(name default)`, an f64 without a range, or `(name &key type default range curve units description)`, where `type` is a type defined with `defparam-type` or a base (`:f64`, `:int`, `:bool` or `(:enum key ...)`), and the other keys override the type's. A parameter with a range but no type is an f64 with that range. `(defparam-type name &key base range curve units default description convert)`: `base` is `:f64` (the default), `:int`, `:bool` or `(:enum key ...)`; `curve` is `:lin`, `:exp` or `:db`. `:convert` names a ugen of one input (`#'db->amp` names the ugen `db->amp`), inlined at the parameter's input, so the conversion runs only when the parameter changes. Inside the synth an `:int` or `:enum` parameter is an i64 (an enum value is its member's index, and a bool is 1 or 0). A parameter with no default, and no type to take one from, gets 0 if it is an `:f64` or `:int` (the nearer end of its range when 0 is outside it), NIL if it is a `:bool`, and its first member if it is an `:enum`; a type defined without `:default` gets its default the same way. `play` and `set-param` check values by kind before sending anything and signal `param-type-error` for anything but a whole number the synth receives exactly to an `:int`, a non-member to an `:enum` (the message lists the members), or anything but T or NIL to a `:bool`; an f64 value outside its range is sent unchanged. An `:int` takes an integer or a float with no fractional part (60.0 counts as 60) that fits in an i64 and that a double holds exactly, since values travel as doubles; outside the parameter's range it is sent unchanged, just as the same integer is. 60.5, NaN, the infinities, 1e300, 10^300, −10^300 and 2^53 + 1 are refused, each with a `param-type-error` naming the parameter: at the parameter boundary anything not exactly representable is refused, while saturation applies only to arithmetic inside a synth. The same holds for the elements of an array with an integer element type. The built-in types are:
+
+| Type | Base | Range | Curve | Units | Default |
+|---|---|---|---|---|---|
+| freq | f64 | 20 to 20000 | exp | Hz | 440 |
+| db | f64 | −90 to 12 | db | dB | 0, converted by `db->amp` |
+| amp | f64 | 0 to 1 | lin | | 1 |
+| pan | f64 | −1 to 1 | lin | | 0 |
+| midinote | int | 0 to 127 | | | 60 |
+| ms | f64 | 0 to 10000 | | ms | 10 |
+| seconds | f64 | 0 to 3600 | | s | 1 |
+| beats | f64 | 0 to 1024 | | beats | 1 |
+| bool | bool | | | | nil |
+
+`(db->amp x)` is 10^(x/20), and exactly 0 at −90 dB and below. `(amp->db a)` is 20 log10(a), and exactly −90 for an amplitude at or below exp(−90 · ln 10 / 20), the value `db->amp`'s formula gives at −90 dB before its floor to 0 (0 and negative amplitudes included).
+
+**Array parameters.** `(freqs :type (array :max 16) :default #(400 800 1200))`. An array parameter has a fixed maximum length and a current length: the length of the vector last sent (0 to max). A longer vector is an error naming the parameter and the maximum. The element type is f64, or an integer type with `(array :max 16 :element i32)`. On the wire, one parameter carries a count and that many values, set atomically at one sample offset. `(length freqs)` is the current length.
+
+The maximum is 1 to 1024. Array values travel to the engine's real-time thread through a preallocated pool of fixed-size chunks (64 values each, so a 1024-value array takes 16), and arrays are meant for parameter-sized data: a chord, a step sequence, a set of partial amplitudes. Larger data (samples, wavetables, impulse responses) belongs in buffers (plan 3c). The default is a vector of at most the maximum (`#()` when none is given); `synthdef-param-info` shows `:kind :array`, `:max` and `:element`, and the `Param_Desc` holds `PARAM_ARRAY`, the maximum as `max_length` and the default's first element (0 when it is empty) as `default_value`, while the whole default is compiled into the synthdef's initial state. Elements at or past the current length read 0. Every value travels as f64; an integer element is converted like an `:int` parameter. `play` and `set-param` signal `param-type-error` naming the parameter, before anything is sent, for a vector given to a parameter that is not an array, for a number or a list given to an array (the message suggests `#(…)`), and for a vector longer than the maximum. The engine refuses a count above the maximum, or a count other than 1 for any other parameter, with a `bad-param` error.
+
+The values of a `set-param` wait in the array pool from when the engine receives the command until the sample they apply at; a set of one value needs no room there, and `play`'s values go straight to the new node. The pool holds 262144 values (2 MiB) by default, set at boot with `(boot :array-pool n)` (64 to 2^26 values, rounded up to whole chunks). When too few chunks are free for a `set-param`, the engine refuses it, sending nothing on, with an `:array-pool-full` error whose message names the array pool ("array pool full") and gives its size and what is free; this is distinct from a full message queue, which never refuses (the engine holds the message until there is room). Chunks come back once their message has applied, so a refused set succeeds again later. Pending messages themselves sit in a pool of `max_pending` slots (4096), the size of the pending heap, so that pool cannot run out separately.
+
+**Spec note:** the array pool's size is fixed at boot for now; plan 3e's engine configuration and growable limits will make it adjustable at run time.
+
+**Spec note:** event buffers for array parameters reserve the full array size per event (about 526 KB per node at 1024 elements). Plan 3c changes them to hold chunk references, before plan 5's voice pools.
+
+**Arrays.** A vector literal such as `#(400 800 1200)` in a synth body is one constant array, and a list is still a multichannel value. An array never expands: it is one value of up to its maximum elements with a current length, and only these take one: `let` and `let*` bindings, `(aref a i)`, `(length a)`, `(channels a)` and a ugen input declared `:type (array :max n)`. Anywhere else, including a ugen input not declared so, it is a compile error naming the ugen and the input.
+
+- `(aref a i)`: I is an integer literal or an integer value, clamped to \[0, length − 1\]; an empty array gives 0. An f64 index is a compile error. A literal index into a literal array is picked at compile time.
+- `(length a)` is an i64.
+- `(channels a)` is a flat value of the maximum's channels, the elements; those at or past the current length are 0.
+- A ugen input `(xs :type (array :max 8))` receives the array whole: in the body, `xs` is an array of 8 f64 elements and its current length. A call passes an array of at most 8 elements (a longer one is a compile error), padded with zeros.
+
+**Spec note:** `buffer` and `bus` parameter types wait for plan 3c, which creates buffers and buses; until then using one is a compile error naming plan 3c.
+
+**Spec note:** the engine receives each parameter's kind, range, default and maximum length (its `Param_Desc`). Curve, units and description stay in Lisp (`synthdef-param-info`) until plan 9a's schema-generated bindings and OSC need them.
 
 **Parameter ownership.** A parameter is fed from exactly one source at a time. Inside a synth, parameters are read-only inputs (modulating one is just arithmetic on it), so this concerns only the outside sources: a set value (the default), a mapping to a bus (like SuperCollider's n\_map), a MIDI CC mapping, a link group or an OSC address. If a parameter is mapped, an external `set` is a clear error naming the mapping (unmap it first, or use :mod). `:mod` gives the shared case: the outside world (`set`, MIDI, GUI) sets a base value and the mapping is added on top, e.g. (map node :cutoff :bus lfo-bus :mode :mod) lets you keep turning a cutoff knob while an LFO bus wobbles it. The same rule applies to plugin parameters (see Plugin hosting).
 

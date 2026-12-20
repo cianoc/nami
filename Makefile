@@ -23,7 +23,7 @@ ifeq ($(OS),darwin)
 TEST_PKGS    += engine/tests/loopback
 endif
 
-.PHONY: all check-sbcl test-sbcl-guard test-suite-runner engine miniaudio-lib ma-info fpenv client harness fixtures rt-probe loopback-probe bench-build test-odin test-lisp test-realtime test-loopback test clean
+.PHONY: all check-sbcl test-sbcl-guard test-suite-runner docs check-docs engine miniaudio-lib ma-info fpenv client harness fixtures rt-probe loopback-probe bench-build test-odin test-lisp test-realtime test-loopback test clean
 
 all: engine client harness
 
@@ -113,9 +113,11 @@ test-odin: engine client harness fixtures fpenv
 	  $(ODIN) test $$p $(COLLECTION) || exit 1; \
 	done
 
-# Loads lisp/nami-engine.asd and runs (asdf:test-system :nami-engine) and
+# Loads lisp/nami-engine.asd and runs (asdf:test-system :nami-engine),
 # (asdf:test-system :nami-engine/measure), which includes the ugen contract tests
-# (lisp/tests/contract-tests.lisp); any failure or error exits nonzero. The
+# (lisp/tests/contract-tests.lisp), and (asdf:test-system :nami-engine/doc-tests),
+# the docstring examples and the reference pages (lisp/tests/docs-tests.lisp);
+# any failure or error exits nonzero. The
 # tests launch build/nami-engine and load the client and harness libraries.
 SBCL ?= sbcl
 # SBCL is pinned like Odin (tools/sbcl-version): the bit-exact references
@@ -143,7 +145,30 @@ test-lisp: check-sbcl engine client harness fixtures
 	  --eval '(asdf:load-asd (merge-pathnames "lisp/nami-engine.asd" (uiop:getcwd)))' \
 	  --eval '(handler-case (asdf:test-system :nami-engine) (error (e) (format *error-output* "~&test-lisp: ~A~%" e) (uiop:quit 1)))' \
 	  --eval '(handler-case (asdf:test-system :nami-engine/measure) (error (e) (format *error-output* "~&test-lisp: ~A~%" e) (uiop:quit 1)))' \
+	  --eval '(handler-case (asdf:test-system :nami-engine/doc-tests) (error (e) (format *error-output* "~&test-lisp: ~A~%" e) (uiop:quit 1)))' \
 	  --eval '(uiop:quit 0)'
+
+# The engine client's reference pages, docs/reference/nami-engine.md and
+# nami-engine-measure.md, generated from the docstrings of nami-engine and
+# nami-engine/measure (lisp/tests/docs-tests.lisp, lisp/tools/reference.lisp).
+# check-docs (run by CI) writes them into a temporary directory and fails
+# with a diff when the committed pages differ. Neither needs the engine built.
+DOCS_LISP = $(SBCL) --noinform --non-interactive \
+	  --eval '(asdf:load-asd (merge-pathnames "lisp/nami-engine.asd" (uiop:getcwd)))' \
+	  --eval '(handler-case (asdf:load-system :nami-engine/doc-tests) (error (e) (format *error-output* "~&docs: ~A~%" e) (uiop:quit 1)))'
+docs: check-sbcl
+	$(DOCS_LISP) --eval '(progn (uiop:symbol-call :nami-engine/doc-tests :write-engine-reference (merge-pathnames "docs/reference/" (uiop:getcwd))) (uiop:quit 0))'
+
+check-docs: check-sbcl
+	@tmp=`mktemp -d`; \
+	$(DOCS_LISP) --eval "(progn (uiop:symbol-call :nami-engine/doc-tests :write-engine-reference (uiop:ensure-directory-pathname \"$$tmp\")) (uiop:quit 0))" || { rm -rf "$$tmp"; exit 1; }; \
+	status=0; \
+	for f in nami-engine.md nami-engine-measure.md; do \
+	  diff -u "docs/reference/$$f" "$$tmp/$$f" || status=1; \
+	done; \
+	rm -rf "$$tmp"; \
+	if [ $$status -ne 0 ]; then echo "docs/reference is out of date: run 'make docs' and commit." >&2; fi; \
+	exit $$status
 
 # Opens the audio device and plays a tone; not part of `make test`. On Linux,
 # tools/linux-check.sh runs it against a PulseAudio null sink.
@@ -168,7 +193,7 @@ bench-build: check-sbcl engine client
 	tools/bench-build.sh build/bench-synthdefs
 
 # Every suite of test-sbcl-guard, test-suite-runner, test-odin (one per
-# package) and test-lisp (nami-engine/tests, measure, contract), each run even if
+# package) and test-lisp (nami-engine/tests, measure, contract, doc), each run even if
 # an earlier one failed, then a summary listing each as passed, failed or
 # skipped (its build step failed). Each build step runs once; exits nonzero
 # if any suite failed or was skipped (tools/run-tests.sh). The recipe names

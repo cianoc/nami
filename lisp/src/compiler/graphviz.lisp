@@ -17,14 +17,20 @@ escaped, newlines as DOT's \\n."
 
 (defun dot-node-label (lir node)
   "The label of NODE in LIR: its id and op (with the literal operands of an
-:const, :param or :input), then its width and rate class on a second line
+:const, :param, :param-elt, :param-len or :input, the element of a :convert and the bit count of a
+:wrap-bits), then its width and rate class on a second line
 (an :out node has neither)."
   (destructuring-bind (id op &rest operands) node
     (let ((*print-readably* nil) (*print-pretty* nil) (*read-default-float-format* 'double-float)
           (width (and (aref (loop-ir-types lir) id) (loop-ir-width lir id)))
           (rate (loop-ir-rate lir id)))
       (format nil "~D ~S~{ ~S~}~@[~%w~D~]~@[ ~(~A~)~]"
-              id op (and (member op '(:const :param :input)) operands) width rate))))
+              id op
+              (cond ((member op '(:const :param :param-elt :param-len :input)) operands)
+                    ((eq op :convert) (list (first operands)))
+                    ((eq op :wrap-bits) (list (second operands)))
+                    ((eq op :lfb-var) (list (second operands))))
+              width rate))))
 
 (defun dot-edges (node)
   "The ids NODE reads, for edges: its operand nodes, and a state variable's init."
@@ -55,7 +61,15 @@ id order, so the output is the same on every call.
   ;;   ...
   ;;   \"n0\" -> \"n9\";
   ;;   ...
-  ;; }"
+  ;; }
+
+Examples:
+(defsynth doc-gain ((amp 1/2)) (out 0 (* amp 3)))
+(let ((dot (with-output-to-string (s) (synthdef-graphviz 'doc-gain s))))
+  (list (search \"digraph \\\"doc-gain\\\" {\" dot)
+        (and (search \":PARAM 0 \\\\\\\"amp\\\\\\\"\" dot) t)
+        (and (search \" -> \" dot) t)))
+=> (0 T T)"
   (let* ((lir (lower-to-loop-ir (synthdef-ir name)))
          (live (live-nodes (loop-ir-ir lir)))
          (nodes (remove-if-not (lambda (n) (aref live (first n))) (loop-ir-ir lir)))

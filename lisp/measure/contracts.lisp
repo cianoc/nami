@@ -33,7 +33,14 @@ ugen and can be bound by MACROLET (not in a locked package)."
 operator names a ugen, such as (lpf :freq 1000 :q 0.707), evaluates its
 arguments and returns the ugen spec (lpf :freq 1000 :q 0.707), which the
 measurement functions accept (see UGEN-SPEC); this shadows any function of
-that name within BODY. Wrappers are built on demand."
+that name within BODY. Wrappers are built on demand. Returns the test's name.
+
+Examples:
+(deftest-ugen doc-lpf-attenuates
+  (parachute:true (< (magnitude-at (measure-response (lpf :freq 1000) :n 8192) 4000) -20)))
+=> DOC-LPF-ATTENUATES
+(parachute:status (parachute:test 'doc-lpf-attenuates :report 'parachute:quiet))
+=> :PASSED"
   `(parachute:define-test ,name
      (let ((*sample-rate* 48000)
            (*block-size* 64))
@@ -284,14 +291,24 @@ default params, and every ranged parameter moved at sample EVENT-AT."
                   :events (loop for (param value) in (event-params ugen)
                                 collect (list event-at param value))))))
 
+(defun block-size-check-skip-reason (ugen)
+  "Why the block-size check skips UGEN, or NIL: a ugen whose output depends
+on the block size by design, through (local-feedback (y :block) ...)
+(spec, \"Contract tests for every ugen\")."
+  (and (nami::synthdef-block-size-dependent-p (nami:ugen-test-synthdef ugen))
+       "it uses (LOCAL-FEEDBACK (y :BLOCK) ...), whose delay is the block size by design"))
+
 (defun check-block-size (ugen seed)
-  (let* ((min (nami::ugen-min-block-size (nami::find-ugen ugen)))
-         (a (reference-run ugen seed 64))
-         (b (reference-run ugen seed min))
-         (i (first-difference a b)))
-    (record (null i) 3 ugen
-            "white-noise (seed ~D), params moved at sample 1000 to ~A: block 64 and block ~D ~:[are bit-identical~;~:*first differ at sample ~D (~F vs ~F)~]"
-            seed (format-params (reduce #'append (event-params ugen))) min i (and i (aref a i)) (and i (aref b i)))))
+  (let ((reason (block-size-check-skip-reason ugen)))
+    (if reason
+        (record-skip 3 ugen reason)
+        (let* ((min (nami::ugen-min-block-size (nami::find-ugen ugen)))
+               (a (reference-run ugen seed 64))
+               (b (reference-run ugen seed min))
+               (i (first-difference a b)))
+          (record (null i) 3 ugen
+                  "white-noise (seed ~D), params moved at sample 1000 to ~A: block 64 and block ~D ~:[are bit-identical~;~:*first differ at sample ~D (~F vs ~F)~]"
+                  seed (format-params (reduce #'append (event-params ugen))) min i (and i (aref a i)) (and i (aref b i)))))))
 
 (defun check-sample-rate (ugen)
   (let ((characteristic (nami::ugen-characteristic (nami::find-ugen ugen))))
@@ -433,7 +450,12 @@ wrapper at widths 2, 3 (one pad lane) and 4, each lane with its own parameters a
 built with :simd t and :simd nil: bit-equal, and each lane bit-equal to a
 width-1 run with its parameters), (6) determinism. Parameters are drawn with SEED. Each
 failure's message names the check, the ugen, the input signal, the
-parameters and the seed."
+parameters and the seed. UGENS is not evaluated. Returns the number of tests
+defined.
+
+Examples:
+(define-contract-tests :ugens (onepole) :seed 7)
+=> 1"
   (check-type seed integer)
   (let ((names (if (eq ugens :all) (registered-ugen-names) ugens)))
     (dolist (name names)

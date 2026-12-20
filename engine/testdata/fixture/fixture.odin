@@ -92,7 +92,7 @@ level_process :: proc "c" (state: rawptr, shared: rawptr, ctx: ^abi.Process_Ctx)
 			off := clamp(int(h.offset), pos, end)
 			for i in pos ..< off {out[i] = s.level}
 			pos = off
-			s.level = (^f64)(rawptr(uintptr(ev) + size_of(abi.Event_Header)))^
+			s.level = abi.param_event_values((^abi.Param_Event)(ev))[0] // a scalar: count 1
 		}
 		ev = ev[h.size:]
 	}

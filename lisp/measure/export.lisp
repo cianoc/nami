@@ -16,7 +16,16 @@
 
 (defun write-npy (path data)
   "Writes DATA, one vector (shape (n,)) or a list of equal-length vectors
-(shape (channels, n)), as NumPy .npy version 1.0, dtype <f8, C order."
+(shape (channels, n)), as NumPy .npy version 1.0, dtype <f8, C order, to
+PATH, replacing any file there, and returns PATH. Signals HARNESS-ERROR when
+the channels differ in length.
+
+Examples:
+(let ((path (merge-pathnames \"build/doc-example.npy\" (nami:repository-root))))
+  (write-npy path (list (dc 4 1) (dc 4 2)))
+  (with-open-file (s path :element-type '(unsigned-byte 8))
+    (file-length s)))
+=> 192"
   (let* ((multi (and (listp data) (not (null data))))
          (vectors (channel-vectors data))
          (n (length (first vectors)))
@@ -44,7 +53,16 @@
   "Writes planar VECTORS (a vector or a list of equal-length vectors) as an
 interleaved IEEE-float WAV (format tag 3), the engine's layout
 (engine/core/wav.odin): 56-byte header with a fact chunk, then the samples.
-FORMAT is :f64 or :f32."
+FORMAT is :f64 or :f32 and SR the sample rate (an integer). Replaces any
+file at PATH and returns PATH. Signals HARNESS-ERROR when the channels differ
+in length.
+
+Examples:
+(let ((path (merge-pathnames \"build/doc-example.wav\" (nami:repository-root))))
+  (write-wav path (list (dc 4 1) (dc 4 2)) 48000 :format :f32)
+  (with-open-file (s path :element-type '(unsigned-byte 8))
+    (file-length s)))
+=> 88"
   (let* ((vectors (channel-vectors vectors))
          (channels (length vectors))
          (frames (length (first vectors)))

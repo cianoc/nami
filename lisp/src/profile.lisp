@@ -10,13 +10,31 @@
   '(:live         (:compile-jobs :auto :propagate :auto)
     :installation (:compile-jobs :auto :propagate :explicit))
   "A plist from profile name to that profile's settings (a plist). Every
-profile defines every setting.")
+profile defines every setting: :COMPILE-JOBS (:AUTO or a positive integer,
+the parallel Odin builds) and :PROPAGATE (:AUTO rebuilds a redefined ugen's
+dependents at once, :EXPLICIT waits for PROPAGATE-UGEN). BOOT's :PROFILE
+names one.
+
+Examples:
+(getf (getf *server-profiles* :installation) :propagate)
+=> :EXPLICIT")
 
 (defvar *default-profile* :live
-  "The profile PROFILE-SETTING uses when no server is running.")
+  "The profile PROFILE-SETTING uses when no server is running, a key of
+*SERVER-PROFILES*.
+
+Examples:
+(let ((*server* nil) (*default-profile* :installation))
+  (profile-setting :propagate))
+=> :EXPLICIT")
 
 (defvar *profile-overrides* '()
-  "A plist of settings overriding *DEFAULT-PROFILE* when no server is running.")
+  "A plist of settings overriding *DEFAULT-PROFILE* when no server is running.
+
+Examples:
+(let ((*server* nil) (*profile-overrides* '(:compile-jobs 2)))
+  (profile-setting :compile-jobs))
+=> 2")
 
 (defvar *profile-setting-types*
   '(:compile-jobs (or (member :auto) (integer 1))
@@ -62,7 +80,17 @@ with values of the right type."
 *DEFAULT-PROFILE* with *PROFILE-OVERRIDES*. An unknown KEY is an error naming
 the valid settings. With no live server, *PROFILE-OVERRIDES* is checked as
 BOOT checks :overrides: an unknown setting, or a value of the wrong type, is
-an error naming that setting."
+an error naming that setting.
+
+Examples:
+(let ((*server* nil) (*default-profile* :live) (*profile-overrides* '()))
+  (profile-setting :propagate))
+=> :AUTO
+Examples (engine):
+(boot :driver :null :profile :installation :overrides '(:compile-jobs 1))
+(list (profile-setting :propagate) (profile-setting :compile-jobs))
+=> (:EXPLICIT 1)
+(quit)"
   (let* ((server (and server (server-alive-p server) server))
          (profile (if server (server-profile server) *default-profile*))
          (overrides (if server (server-profile-overrides server) *profile-overrides*))

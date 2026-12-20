@@ -66,6 +66,8 @@ The same three forms exist for `-`, `*`, `/` and `%` (mod).
 
 ### 5. Engine
 
+Status: done in plan 3b, Task 5 (2026-12-14): see `docs/spec.md`, "Arrays" and "Array parameters".
+
 No engine work now. When array inputs arrive in plan 3b, synth bodies follow the same rule: a vector is one array value and never expands; a list expands. `[ ]` in a synth body is just `(list …)`.
 
 ## Non-goals

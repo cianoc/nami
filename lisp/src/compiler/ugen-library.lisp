@@ -27,6 +27,7 @@
                      y))))
   :characteristic (:fundamental freq)
   :description "Naive (aliasing) sawtooth from -1 to 1, rising."
+  :output-range (-1 1)
   (state (phase 0d0))
   (let ((y (- (* 2d0 phase) 1d0)))
     (setf phase (+ phase (/ freq (sample-rate))))
@@ -48,6 +49,7 @@
                      y))))
   :characteristic (:fundamental freq)
   :description "Sine oscillator from -1 to 1, starting at phase 0."
+  :output-range (-1 1)
   (state (phase 0d0))
   (let ((y (sin (* (* 2d0 pi) phase))))
     (setf phase (+ phase (/ freq (sample-rate))))
@@ -72,6 +74,7 @@
                          y))))))
   :characteristic (:fundamental freq)
   :description "Naive (aliasing) pulse wave: 1 for the first WIDTH of each period, else -1."
+  :output-range (-1 1)
   (state (phase 0d0))
   (let ((y (if (< phase width) 1d0 -1d0)))
     (setf phase (+ phase (/ freq (sample-rate))))
@@ -197,3 +200,71 @@ of in, k, v1 and v2) and whose reference's output is REFERENCE-OUTPUT, a
          (y (+ (* (- 1d0 b) in) (* b z))))
     (setf z y)
     y))
+
+;;; Decibels and amplitude. With c = log(10) / 20 (computed in LOAD):
+;;; db->amp is 0 when db <= -90, else exp(db * c); amp->db is -90 when amp
+;;; <= exp(-90 * c), the value db->amp's formula gives at -90 dB (before its
+;;; floor to 0), else (20 / log(10)) * log(amp).
+;;; Both branches of an IF are computed (the unused one may be -inf or NaN);
+;;; the references compute only the one chosen. Stateless: on a parameter
+;;; (the db type's :convert) they run in UPDATE, when the parameter changes.
+
+(defugen db->amp ((db :range (-120d0 24d0) :default 0d0 :units "dB"))
+  :reference (lambda (sr)
+               (declare (ignore sr))
+               (lambda (inputs)
+                 (let ((db (coerce (first inputs) 'double-float)))
+                   (declare (type double-float db))
+                   (if (<= db -90d0)
+                       0d0
+                       (exp (* db (/ (log 10d0) 20d0)))))))
+  :description "Decibels to amplitude, 10^(db/20); exactly 0 at -90 dB and below."
+  (if (<= db -90d0)
+      0d0
+      (exp (* db (/ (log 10d0) 20d0)))))
+
+(defugen amp->db ((amp :range (0d0 16d0) :default 1d0))
+  :reference (lambda (sr)
+               (declare (ignore sr))
+               (lambda (inputs)
+                 (let ((amp (coerce (first inputs) 'double-float)))
+                   (declare (type double-float amp))
+                   (if (<= amp (exp (* -90d0 (/ (log 10d0) 20d0))))
+                       -90d0
+                       (* (/ 20d0 (log 10d0)) (log amp))))))
+  :description "Amplitude to decibels, 20 log10(amp); -90 at and below exp(-90 log(10)/20), the
+value db->amp's formula gives at -90 dB before its floor to 0 (0 and negative amplitudes
+included)."
+  (if (<= amp (exp (* -90d0 (/ (log 10d0) 20d0))))
+      -90d0
+      (* (/ 20d0 (log 10d0)) (log amp))))
+
+;;; Delay lines (delays.lisp): (delay-n in time &key max), delay-l and
+;;; delay-c. TIME is in seconds, clamped at run time to [0, max] (NaN 0); the
+;;; line is sized from :MAX or TIME's range. TIME's declared range, (0 1),
+;;; is the test wrapper's (its line, and the reference's, holds 1 s); a
+;;; call's line is sized from its own argument. Their output's range is
+;;; IN's with 0 (ranges.lisp).
+
+(defmacro define-delay-ugen (name kind description)
+  `(defugen ,name ((in) (time :range (0d0 1d0) :default 0d0 :units "s"))
+     :reference (lambda (sr) (make-delay-reference ,kind 1d0 sr))
+     :description ,(concatenate 'string description "
+TIME's declared range, 0 to 1 s, is for the contract tests' wrapper, not a limit: a call's
+line is sized from its own TIME or :MAX, up to 2^22 samples at 192 kHz.")
+     (%delay-line ,kind in time)))
+
+(define-delay-ugen delay-n :n
+  "IN delayed by TIME seconds, rounded down to whole samples (no interpolation); a time of 0
+passes IN through. (delay-n in time :max seconds) sizes the line; without :MAX, TIME's range does.")
+
+(define-delay-ugen delay-l :l
+  "IN delayed by TIME seconds, linearly interpolated between samples; a time of 0 passes IN
+through. (delay-l in time :max seconds) sizes the line; without :MAX, TIME's range does.")
+
+(define-delay-ugen delay-c :c
+  "IN delayed by TIME seconds, with SuperCollider's 4-point Hermite (cubic) interpolation; a
+time of 0 passes IN through. Below one sample of delay the newest sample stands in for the
+not-yet-written one after it (SuperCollider's DelayC reads the line's oldest sample there),
+so the output follows the input exactly at 0. (delay-c in time :max seconds) sizes the line;
+without :MAX, TIME's range does.")

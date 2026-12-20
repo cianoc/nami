@@ -31,14 +31,17 @@ import "engine:abi"
 //   the control side may read (overflow_used, late_reports_dropped) are
 //   updated atomically.
 //
-// Control -> RT ring: fixed-size records, each the raw bytes of one Rt_Msg
-// (in-process, so the ^Node in Rt_Start is fine). If the ring is full when a
-// command posts, the message goes to a control-side backlog (`to_rt_backlog`,
-// allocated) which control_poll and later commands flush first; nothing is
-// dropped and the control side never waits. rt_tick drains the ring into
-// rt_post; when the pending heap is full (or rt_post refuses) it keeps that one
-// message in `rt_carry` and stops draining until the next tick, so nothing is
-// lost and order is kept.
+// Control -> RT ring: 8-byte records, each a slot id (u32) of the engine's
+// message pool. The control side builds each message (engine_make_body; a
+// Set's values go into array chunks then, and a SET_PARAM is refused with an
+// error naming the array pool when too few are free), takes a slot for it
+// (engine_take_slot) and sends the slot id. If no slot is free (max_pending
+// messages in flight) or the ring is full, the body goes to a control-side
+// backlog (`to_rt_backlog`, allocated) which control_poll and later commands
+// flush first, after reclaiming the slots the RT side has returned; nothing is
+// dropped and the control side never waits. rt_tick posts each slot
+// (rt_post_slot); when rt_post_slot refuses it keeps that slot in `rt_carry`
+// and stops draining until the next tick, so nothing is lost and order is kept.
 //
 // RT -> control ring: fixed-size Rt_Report records (FROM_RT_RECORD_BYTES each
 // including the ring's length prefix): garbage (a ^Node) or late reports
@@ -91,6 +94,8 @@ import "engine:abi"
 // side and freed right after the sink returns: a sink that keeps it must copy
 // it. LATE replies (request_id 0) are sent from control_poll.
 
+// A record is a slot id (8 bytes with its length), so 64 KiB holds 8192: more
+// than the default max_pending (4096) messages that can be in flight.
 DEFAULT_TO_RT_RING_BYTES :: 1 << 16
 DEFAULT_FROM_RT_RING_BYTES :: 1 << 16
 
@@ -111,7 +116,8 @@ Rt_Report :: struct {
 // Bytes one report occupies in the RT -> control ring (4-byte length + payload, 8-aligned).
 FROM_RT_RECORD_BYTES :: (size_of(Rt_Report) + 4 + 7) &~ 7
 #assert(FROM_RT_RECORD_BYTES == 32)
-TO_RT_RECORD_BYTES :: (size_of(Rt_Msg) + 4 + 7) &~ 7
+TO_RT_RECORD_BYTES :: (size_of(u32) + 4 + 7) &~ 7
+#assert(TO_RT_RECORD_BYTES == 8)
 
 // Ring sizes are bytes, powers of two (0 = default). Each ring must hold at least two records.
 Control_Config :: struct {
@@ -151,7 +157,7 @@ Control :: struct {
 	// ring, carry) would then apply to the new one. The Lisp client allocates ids
 	// from a counter and never reuses them, so this is accepted for plan 1.
 	nodes:                map[u64]^Node,
-	to_rt_backlog:        [dynamic]Rt_Msg,
+	to_rt_backlog:        [dynamic]Rt_Body, // built (chunks taken), waiting for a slot or ring space
 	nodes_reclaimed:      int,
 	reply:                Reply_Sink,
 	user:                 rawptr,
@@ -177,7 +183,7 @@ Control_Rt :: struct #align (64) {
 	// audio callback in real-time drivers). nil = no timing record. Set before
 	// any RT thread starts; points into the shared region in the engine executable.
 	timing:               ^Timing,
-	rt_carry:             Rt_Msg,
+	rt_carry:             u32, // a slot rt_post_slot refused; defensive: control's max_nodes bound keeps the node list from refusing a Start
 	rt_has_carry:         bool,
 	overflow_head:        ^Node,
 	overflow_tail:        ^Node,
@@ -203,6 +209,7 @@ alloc_ring :: proc(bytes: u64, record: u64) -> ^Ring {
 	p, _ := mem.alloc(ring_bytes_needed(bytes), 64)
 	r := (^Ring)(p)
 	ring_init(r, bytes)
+	pre_touch(r, ring_bytes_needed(bytes))
 	return r
 }
 
@@ -261,6 +268,18 @@ reply_error :: proc(c: ^Control, rid: u64, kind: Error_Kind, node_id: u64, messa
 	delete(message)
 }
 
+// Refuses a NEW_NODE whose `buffer` of `bytes` could not be allocated (no budget
+// yet: plan 3c brings :out-of-memory).
+@(private = "file")
+control_reply_out_of_memory :: proc(c: ^Control, rid: u64, node_id: u64, def_name: string, hash: string, bytes: int, buffer: Node_Buffer) {
+	label := def_label(def_name, hash)
+	defer delete(label)
+	reply_error(c, rid, .bad_message, node_id, fmt.aprintf(
+		"out of memory: node %d (%s) needs %d bytes for its %s; not started",
+		node_id, label, bytes, node_buffer_name(buffer),
+	))
+}
+
 // Drops one reference on `d`; unloads it (and maybe its library) when none is left.
 @(private = "file")
 release_def :: proc(c: ^Control, d: ^Loaded_Def) {
@@ -307,30 +326,43 @@ speaker_to_render :: proc "contextless" (c: ^Control, time: i64) -> i64 {
 	return time - c.engine.cfg.output_latency
 }
 
+// Takes a slot for `b` and sends it. false: no free slot or no ring space
+// (nothing taken).
 @(private = "file")
-write_rt_msg :: proc(c: ^Control, m: Rt_Msg) -> bool {
-	m := m
-	return ring_write(c.to_rt, mem.ptr_to_bytes(&m))
+send_body :: proc(c: ^Control, b: Rt_Body) -> bool {
+	s, ok := engine_take_slot(&c.engine, b)
+	if !ok {return false}
+	if !ring_write(c.to_rt, mem.ptr_to_bytes(&s)) {
+		c.engine.slots[s].first_chunk = NO_CHUNK // the chunks stay with b
+		engine_release_slot(&c.engine, s)
+		return false
+	}
+	return true
 }
 
-// Flushes the backlog in order, as far as the ring allows.
+// Flushes the backlog in order, as far as the slots and the ring allow.
 @(private = "file")
 flush_backlog :: proc(c: ^Control) {
 	sent := 0
-	for m in c.to_rt_backlog {
-		if !write_rt_msg(c, m) {break}
+	for b in c.to_rt_backlog {
+		if !send_body(c, b) {break}
 		sent += 1
 	}
 	if sent > 0 {remove_range(&c.to_rt_backlog, 0, sent)}
 }
 
-// Never drops and never waits: a full ring queues the message on the control side.
+// Never drops and never waits: with no free slot or ring space the message is
+// queued on the control side. false only when a Set's values do not fit in the
+// free array chunks (nothing is queued then).
 @(private = "file")
-post_to_rt :: proc(c: ^Control, m: Rt_Msg) {
+post_to_rt :: proc(c: ^Control, m: Rt_Msg) -> bool {
+	b, ok := engine_make_body(&c.engine, m)
+	if !ok {return false}
 	flush_backlog(c)
-	if len(c.to_rt_backlog) > 0 || !write_rt_msg(c, m) {
-		append(&c.to_rt_backlog, m)
+	if len(c.to_rt_backlog) > 0 || !send_body(c, b) {
+		append(&c.to_rt_backlog, b)
 	}
+	return true
 }
 
 // LOAD_SYNTHDEF: validates every entry, then binds every display name in this
@@ -455,6 +487,27 @@ control_load_entries :: proc(c: ^Control, rid: u64, cmd: Cmd_Load_Synthdef) {
 	reply_ok(c, rid)
 }
 
+// "" when `count` values suit parameter `index` of `d`: an index below
+// num_params, and a count of 1 for a scalar parameter or at most its
+// max_length (and abi.MAX_ARRAY_LENGTH) for an array; else what is wrong,
+// allocated (the caller frees it).
+@(private = "file")
+param_count_problem :: proc(d: ^abi.Synth_Desc, index: u16, count: u16) -> string {
+	if int(index) >= d.num_params {
+		return fmt.aprintf("it has %d parameters; index %d is out of range", d.num_params, index)
+	}
+	p := d.params[index]
+	if p.kind == abi.PARAM_ARRAY {
+		limit := min(p.max_length, abi.MAX_ARRAY_LENGTH)
+		if int(count) > limit {
+			return fmt.aprintf("array parameter %s (index %d) holds at most %d values, got %d", p.name, index, limit, count)
+		}
+	} else if count != 1 {
+		return fmt.aprintf("parameter %s (index %d) is not an array and takes 1 value, got %d", p.name, index, count)
+	}
+	return ""
+}
+
 control_handle_command :: proc(c: ^Control, request_id: u64, cmd: Command) {
 	rid := request_id
 	switch v in cmd {
@@ -475,15 +528,19 @@ control_handle_command :: proc(c: ^Control, request_id: u64, cmd: Command) {
 		}
 		def := c.by_hash[hash]
 		d := def.desc
-		for i in 0 ..< int(v.count) {
-			index, _ := new_node_param(v, i)
-			if int(index) >= d.num_params {
-				label := def_label(v.def_name, hash)
-				defer delete(label)
-				reply_error(c, rid, .bad_param, v.node_id, fmt.aprintf(
-					"synthdef %s has %d parameters; index %d is out of range", label, d.num_params, index,
-				))
-				return
+		total := 0
+		{
+			pos := 0
+			for _ in 0 ..< int(v.count) {
+				e, _ := next_param_entry(v.params_raw, &pos) // decode_command checked the entries
+				if problem := param_count_problem(d, e.index, e.count); problem != "" {
+					label := def_label(v.def_name, hash)
+					defer delete(label)
+					defer delete(problem)
+					reply_error(c, rid, .bad_param, v.node_id, fmt.aprintf("synthdef %s: %s", label, problem))
+					return
+				}
+				total += int(e.count)
 			}
 		}
 		// Bounding the table by max_nodes keeps the RT node list from ever refusing a Start
@@ -496,13 +553,35 @@ control_handle_command :: proc(c: ^Control, request_id: u64, cmd: Command) {
 			))
 			return
 		}
-		params := make([]Param_Value, int(v.count))
-		defer delete(params)
-		for i in 0 ..< int(v.count) {
-			index, value := new_node_param(v, i)
-			params[i] = {index, value}
+		// Refused here, before engine_make_node: nothing is in the table, posted to RT or counted.
+		params, p_err := make([]Param_Value, int(v.count))
+		if p_err != nil {
+			control_reply_out_of_memory(c, rid, v.node_id, v.def_name, hash, int(v.count) * size_of(Param_Value), .Start_Params)
+			return
 		}
-		n := engine_make_node(&c.engine, def, v.node_id, params, speaker_to_render(c, v.time), v.frac)
+		defer delete(params)
+		values, v_err := make([]f64, total)
+		if v_err != nil {
+			control_reply_out_of_memory(c, rid, v.node_id, v.def_name, hash, total * size_of(f64), .Start_Params)
+			return
+		}
+		defer delete(values)
+		{
+			pos, used := 0, 0
+			for i in 0 ..< int(v.count) {
+				e, _ := next_param_entry(v.params_raw, &pos)
+				vs := values[used:][:e.count]
+				for k in 0 ..< int(e.count) {vs[k] = param_entry_value(e.values_raw, k)}
+				params[i] = {index = e.index, values = vs}
+				used += int(e.count)
+			}
+		}
+		n, fail := engine_make_node(&c.engine, def, v.node_id, params, speaker_to_render(c, v.time), v.frac)
+		if fail.buffer != .None {
+			// No budget yet (plan 3c brings :out-of-memory); refuse the synth, leaving nothing behind.
+			control_reply_out_of_memory(c, rid, v.node_id, v.def_name, hash, fail.bytes, fail.buffer)
+			return
+		}
 		n.def_name = strings.clone(v.def_name)
 		c.nodes[v.node_id] = n
 		post_to_rt(c, Rt_Start{node = n})
@@ -514,15 +593,29 @@ control_handle_command :: proc(c: ^Control, request_id: u64, cmd: Command) {
 			reply_error(c, rid, .unknown_node, v.node_id, fmt.aprintf("unknown node %d", v.node_id))
 			return
 		}
-		if np := n.def.desc.num_params; int(v.index) >= np {
+		if problem := param_count_problem(n.def.desc, v.index, v.count); problem != "" {
 			label := def_label(n.def_name, def_hash(n.def))
 			defer delete(label)
-			reply_error(c, rid, .bad_param, v.node_id, fmt.aprintf(
-				"node %d (%s) has %d parameters; index %d is out of range", v.node_id, label, np, v.index,
+			defer delete(problem)
+			reply_error(c, rid, .bad_param, v.node_id, fmt.aprintf("node %d (%s): %s", v.node_id, label, problem))
+			return
+		}
+		if len(v.values_raw) != 8 * int(v.count) {
+			// Not from decode_command (which checks): a caller built the command by hand.
+			reply_error(c, rid, .bad_message, v.node_id, fmt.aprintf("SET_PARAM: %d values but %d bytes", v.count, len(v.values_raw)))
+			return
+		}
+		buf: [abi.MAX_ARRAY_LENGTH]f64 // param_count_problem bounds count by this
+		for k in 0 ..< int(v.count) {buf[k] = param_entry_value(v.values_raw, k)}
+		m := Rt_Set{node_id = v.node_id, time = speaker_to_render(c, v.time), frac = v.frac, index = v.index, values = buf[:v.count]}
+		if !post_to_rt(c, m) {
+			e := &c.engine
+			reply_error(c, rid, .array_pool_full, v.node_id, fmt.aprintf(
+				"array pool full (%d values, %d free); SET_PARAM of %d values to node %d not sent",
+				e.num_chunks * ARRAY_CHUNK_VALUES, e.free_chunk_count * ARRAY_CHUNK_VALUES, v.count, v.node_id,
 			))
 			return
 		}
-		post_to_rt(c, Rt_Set{node_id = v.node_id, time = speaker_to_render(c, v.time), frac = v.frac, index = v.index, value = v.value})
 		reply_ok(c, rid)
 
 	case Cmd_Free_Node:
@@ -662,10 +755,12 @@ offline_render :: proc(c: ^Control, until: i64, path: string, format: Wav_Format
 }
 
 // Control side, called whenever convenient (Task 9: on wake-up and on a timeout).
-// Flushes the control -> RT backlog, then drains the RT -> control ring: garbage
+// Reclaims the message slots the RT side returned, flushes the control -> RT
+// backlog, then drains the RT -> control ring: garbage
 // nodes are removed from the table and their memory freed (nothing in the
 // synthdef is called); late reports become LATE replies (request_id 0).
 control_poll :: proc(c: ^Control) {
+	engine_reclaim(&c.engine)
 	flush_backlog(c)
 	r: Rt_Report
 	for {
@@ -709,11 +804,11 @@ overflow_append :: proc "contextless" (c: ^Control, n: ^Node) {
 	c.overflow_tail = n
 }
 
-// Moves one Rt_Msg into the pending heap. False means "keep it and stop draining".
+// Moves one slot into the pending heap. False means "keep it and stop draining".
 @(private = "file")
-rt_try_post :: #force_inline proc "contextless" (e: ^Engine, m: Rt_Msg) -> bool {
+rt_try_post :: #force_inline proc "contextless" (e: ^Engine, s: u32) -> bool {
 	if e.queue_len == len(e.queue) {return false} // heap full: don't count it as a dropped post
-	return rt_post(e, m)
+	return rt_post_slot(e, s)
 }
 
 // The RT thread's per-block entry. Renders one block into c.engine.outputs.
@@ -730,11 +825,11 @@ rt_tick :: proc "contextless" (c: ^Control) {
 		}
 	}
 	for draining {
-		m: Rt_Msg
+		m: u32
 		n, ok := ring_read(c.to_rt, mem.ptr_to_bytes(&m))
 		if !ok && n == 0 {break}
-		if n != size_of(Rt_Msg) {
-			// Cannot happen: only control_* writes this ring, always size_of(Rt_Msg).
+		if n != size_of(u32) || int(m) >= len(e.slots) {
+			// Cannot happen: only control_* writes this ring, always a slot id.
 			// A shorter record is skipped; a longer one cannot be read and stays (draining stops).
 			sync.atomic_add_explicit(&c.bad_rt_records, 1, .Relaxed)
 			when ODIN_DEBUG {intrinsics.debug_trap()}

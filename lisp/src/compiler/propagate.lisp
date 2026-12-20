@@ -44,7 +44,17 @@ a ugen that calls it, in order) and :ERROR (the SYNTH-COMPILE-ERROR or
 SYNTH-BUILD-ERROR). Ugens first, then synthdefs, each sorted by name."))
   (:documentation "Signalled when a ugen's change (DEFUGEN under :PROPAGATE
 :AUTO, or PROPAGATE-UGEN) breaks a ugen or synthdef that uses it. Nothing
-was changed.")
+was changed. UGEN-PROPAGATION-ERROR-UGEN is the changed ugen and
+UGEN-PROPAGATION-ERROR-FAILURES lists each failure.
+
+Examples:
+(defugen doc-twice (x) (* 2 x))
+(defsynth doc-twice-tone ((freq 100)) (out 0 (doc-twice (sin-osc freq))))
+(handler-case (defugen doc-twice (x y) (* x y))
+  (ugen-propagation-error (c) (ugen-propagation-error-ugen c)))
+=> DOC-TWICE
+(getf (ugen-metadata 'doc-twice) :inputs)
+=> ((X :RANGE NIL :DEFAULT NIL :UNITS NIL :EXPAND T))")
   (:report (lambda (c s)
              (let ((failures (ugen-propagation-error-failures c)))
                (format s "Changing ugen ~S breaks ~D dependent~:P, so nothing was changed (the ~
@@ -66,7 +76,14 @@ more servers' LOAD of the new synthdefs failed (rejected, timed out or
 unreachable). The other servers were loaded. Such a server forgot the names' bindings, so its next PLAY of
 any of them tries the LOAD again, and if that fails too signals an error
 (SYNTHDEF-LOAD-REFUSED for a rejection, else the timeout or connection
-error) and starts no node: never the old version.")
+error) and starts no node: never the old version.
+PROPAGATION-LOAD-FAILED-UGEN and PROPAGATION-LOAD-FAILED-FAILURES read the
+ugen and the failures.
+
+Examples:
+(typep (make-condition 'propagation-load-failed :ugen 'doc-twice :failures '())
+       'warning)
+=> T")
   (:report (lambda (c s)
              (format s "The change to ugen ~S is installed, but the LOAD of its dependents failed on ~
 ~D server~:P (rejected, timed out or unreachable):~{~%~%~A~}"
@@ -74,6 +91,46 @@ error) and starts no node: never the old version.")
                      (length (propagation-load-failed-failures c))
                      (mapcar (lambda (f) (format nil "~A: ~A" (car f) (cdr f)))
                              (propagation-load-failed-failures c))))))
+
+(setf (documentation 'ugen-propagation-error-ugen 'function)
+      "Returns the name (a symbol) of the ugen whose change failed, from the
+UGEN-PROPAGATION-ERROR C.
+
+Examples:
+(ugen-propagation-error-ugen
+ (make-condition 'ugen-propagation-error :ugen 'doc-twice :failures '()))
+=> DOC-TWICE"
+      (documentation 'ugen-propagation-error-failures 'function)
+      "Returns the failures of the UGEN-PROPAGATION-ERROR C: a plist per
+failure with :KIND (:UGEN or :SYNTHDEF), :NAME (a symbol), :FORMS (the
+forms of its body that call the changed ugen or a ugen that calls it) and
+:ERROR (the SYNTH-COMPILE-ERROR or SYNTH-BUILD-ERROR); ugens first, then
+synthdefs, each sorted by name.
+
+Examples:
+(defugen doc-twice (x) (* 2 x))
+(defsynth doc-twice-tone ((freq 100)) (out 0 (doc-twice (sin-osc freq))))
+(handler-case (defugen doc-twice (x y) (* x y))
+  (ugen-propagation-error (c)
+    (mapcar (lambda (f) (list (getf f :kind) (getf f :name) (getf f :forms)))
+            (ugen-propagation-error-failures c))))
+=> ((:SYNTHDEF DOC-TWICE-TONE ((DOC-TWICE (SIN-OSC FREQ)))))"
+      (documentation 'propagation-load-failed-ugen 'function)
+      "Returns the name (a symbol) of the ugen whose change was installed,
+from the PROPAGATION-LOAD-FAILED C.
+
+Examples:
+(propagation-load-failed-ugen
+ (make-condition 'propagation-load-failed :ugen 'doc-twice :failures '()))
+=> DOC-TWICE"
+      (documentation 'propagation-load-failed-failures 'function)
+      "Returns (server . error) for each server whose LOAD failed, in the
+order they were tried, from the PROPAGATION-LOAD-FAILED C.
+
+Examples:
+(propagation-load-failed-failures
+ (make-condition 'propagation-load-failed :ugen 'doc-twice :failures '()))
+=> NIL")
 
 (defun call-sites (forms names)
   "The subforms of FORMS (conses, in order, outer before inner) whose car is
@@ -196,7 +253,15 @@ The :PROPAGATE setting used is that of *SERVER*'s profile (PROFILE-SETTING,
 or *DEFAULT-PROFILE* with no server); a propagation loads the new synthdefs
 on every live server where any of them is loaded, whatever that server's
 profile.
-Returns NAME's symbol."
+Returns NAME's symbol; signals an error when no ugen NAME is defined.
+
+Examples:
+(defugen doc-double (x) (* 2 x))
+(defsynth doc-doubled ((freq 100)) (out 0 (doc-double (sin-osc freq))))
+(let ((*server* nil) (*default-profile* :installation))
+  (defugen doc-double (x) (+ x x))
+  (propagate-ugen 'doc-double))
+=> DOC-DOUBLE"
   (bt2:with-recursive-lock-held (*definition-lock*)
     (let ((ugen (or (find-ugen name) (error "No ugen named ~S is defined." name))))
       (propagate-change ugen))))

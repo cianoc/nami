@@ -38,7 +38,7 @@ test_harness_runs_fixture :: proc(t: ^testing.T) {
 	testing.expect(t, inst != nil)
 	if inst == nil {return}
 	defer ah_free(inst)
-	testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil), 0)
+	testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil, nil), 0)
 
 	FRAMES :: 1000
 	out := make([]f64, FRAMES)
@@ -48,7 +48,7 @@ test_harness_runs_fixture :: proc(t: ^testing.T) {
 	param := [1]u16{0}
 	val := [1]f64{0.25}
 	frac := [1]f32{0}
-	n := ah_run(inst, FRAMES, 64, nil, raw_data(outs[:]), 1, raw_data(pos[:]), raw_data(param[:]), raw_data(val[:]), raw_data(frac[:]))
+	n := ah_run(inst, FRAMES, 64, nil, raw_data(outs[:]), 1, raw_data(pos[:]), raw_data(param[:]), nil, raw_data(val[:]), raw_data(frac[:]))
 	testing.expectf(t, n == FRAMES, "ah_run returned %d: %s", n, ah_last_error())
 	bad := 0
 	for i in 0 ..< FRAMES {
@@ -68,14 +68,14 @@ test_harness_start_offset :: proc(t: ^testing.T) {
 	testing.expect(t, inst != nil)
 	if inst == nil {return}
 	defer ah_free(inst)
-	testing.expect_value(t, ah_start(inst, 10, 0, 0, nil, nil), 0)
+	testing.expect_value(t, ah_start(inst, 10, 0, 0, nil, nil, nil), 0)
 
 	FRAMES :: 200
 	out := make([]f64, FRAMES)
 	defer delete(out)
 	for &x in out {x = 99}
 	outs := [1][^]f64{raw_data(out)}
-	n := ah_run(inst, FRAMES, 64, nil, raw_data(outs[:]), 0, nil, nil, nil, nil)
+	n := ah_run(inst, FRAMES, 64, nil, raw_data(outs[:]), 0, nil, nil, nil, nil, nil)
 	testing.expectf(t, n == FRAMES, "ah_run returned %d: %s", n, ah_last_error())
 	for i in 0 ..< FRAMES {
 		want := i < 10 ? 0.0 : 0.5
@@ -102,14 +102,14 @@ test_harness_errors :: proc(t: ^testing.T) {
 	out := make([]f64, 64)
 	defer delete(out)
 	outs := [1][^]f64{raw_data(out)}
-	testing.expect(t, ah_run(inst, 64, 64, nil, raw_data(outs[:]), 0, nil, nil, nil, nil) < 0)
-	ah_start(inst, 0, 0, 0, nil, nil)
-	testing.expect(t, ah_run(inst, 64, 48, nil, raw_data(outs[:]), 0, nil, nil, nil, nil) < 0)
+	testing.expect(t, ah_run(inst, 64, 64, nil, raw_data(outs[:]), 0, nil, nil, nil, nil, nil) < 0)
+	ah_start(inst, 0, 0, 0, nil, nil, nil)
+	testing.expect(t, ah_run(inst, 64, 48, nil, raw_data(outs[:]), 0, nil, nil, nil, nil, nil) < 0)
 	// Unsorted events are refused.
 	pos := [2]i64{20, 10}
 	param := [2]u16{0, 0}
 	val := [2]f64{1, 2}
-	testing.expect(t, ah_run(inst, 64, 64, nil, raw_data(outs[:]), 2, raw_data(pos[:]), raw_data(param[:]), raw_data(val[:]), nil) < 0)
+	testing.expect(t, ah_run(inst, 64, 64, nil, raw_data(outs[:]), 2, raw_data(pos[:]), raw_data(param[:]), nil, raw_data(val[:]), nil) < 0)
 }
 
 @(test)
@@ -155,10 +155,10 @@ probe_first_sample :: proc(t: ^testing.T, ftz: Maybe(i32), def: i32 = 0) -> (bit
 	if !testing.expect(t, inst != nil) {return}
 	defer ah_free(inst)
 	if v, set := ftz.?; set {testing.expect_value(t, ah_set_ftz(inst, v), 0)}
-	testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil), 0)
+	testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil, nil), 0)
 	out: [64]f64
 	outs := [1][^]f64{raw_data(out[:])}
-	n := ah_run(inst, 64, 64, nil, raw_data(outs[:]), 0, nil, nil, nil, nil)
+	n := ah_run(inst, 64, 64, nil, raw_data(outs[:]), 0, nil, nil, nil, nil, nil)
 	if !testing.expectf(t, n == 64, "ah_run returned %d: %s", n, ah_last_error()) {return}
 	for v in out {testing.expect_value(t, transmute(u64)v, transmute(u64)out[0])}
 	return transmute(u64)out[0], true
@@ -229,14 +229,14 @@ test_run_timed :: proc(t: ^testing.T) {
 	testing.expect(t, inst != nil)
 	if inst == nil {return}
 	defer ah_free(inst)
-	testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil), 0)
+	testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil, nil), 0)
 
 	out := make([]f64, FRAMES)
 	defer delete(out)
 	outs := [1][^]f64{raw_data(out)}
 	block_ns: [BLOCKS]u64
 	t0 := time.tick_now()
-	n := ah_run_timed(inst, FRAMES, BS, nil, raw_data(outs[:]), 0, nil, nil, nil, nil, raw_data(block_ns[:]))
+	n := ah_run_timed(inst, FRAMES, BS, nil, raw_data(outs[:]), 0, nil, nil, nil, nil, nil, raw_data(block_ns[:]))
 	wall := u64(time.tick_diff(t0, time.tick_now()))
 	testing.expectf(t, n == FRAMES, "ah_run_timed returned %d: %s", n, ah_last_error())
 	sum: u64
@@ -253,7 +253,7 @@ test_run_timed :: proc(t: ^testing.T) {
 		}
 	}
 	// A null block_ns is refused.
-	testing.expect(t, ah_run_timed(inst, BS, BS, nil, raw_data(outs[:]), 0, nil, nil, nil, nil, nil) < 0)
+	testing.expect(t, ah_run_timed(inst, BS, BS, nil, raw_data(outs[:]), 0, nil, nil, nil, nil, nil, nil) < 0)
 }
 
 @(test)
@@ -279,9 +279,9 @@ test_run_grouped :: proc(t: ^testing.T) {
 	group_ns: [GROUPS]u64
 	// Not started, or started but not yet running: refused.
 	testing.expect(t, ah_run_grouped(inst, FRAMES, BS, GB, nil, raw_data(outs[:]), raw_data(group_ns[:])) < 0)
-	testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil), 0)
+	testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil, nil), 0)
 	testing.expect(t, ah_run_grouped(inst, FRAMES, BS, GB, nil, raw_data(outs[:]), raw_data(group_ns[:])) < 0)
-	testing.expect_value(t, ah_run(inst, BS, BS, nil, raw_data(outs[:]), 0, nil, nil, nil, nil), i32(BS))
+	testing.expect_value(t, ah_run(inst, BS, BS, nil, raw_data(outs[:]), 0, nil, nil, nil, nil, nil), i32(BS))
 	// Not a whole number of groups, or no group_ns: refused.
 	testing.expect(t, ah_run_grouped(inst, FRAMES + BS, BS, GB, nil, raw_data(outs[:]), raw_data(group_ns[:])) < 0)
 	testing.expect(t, ah_run_grouped(inst, FRAMES, BS, GB, nil, raw_data(outs[:]), nil) < 0)

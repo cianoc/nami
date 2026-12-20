@@ -6,6 +6,8 @@ import "core:sys/info"
 import "core:sys/posix"
 import "engine:abi"
 
+_ :: info // used only on amd64 (host_cpu_features)
+
 // Control-thread only. Opens synthdef libraries, validates every descriptor and
 // instantiates each synthdef's shared data. Never touches the audio thread.
 
@@ -18,6 +20,7 @@ Load_Error :: enum {
 	Cpu_Features_Missing,
 	Missing_Proc,
 	Duplicate_Name,
+	Bad_Param,
 }
 
 // One per opened library. Every Loaded_Def of that library holds a reference;
@@ -129,7 +132,36 @@ validate_desc :: proc(path: string, d: ^abi.Synth_Desc, i: int, host: u64) -> (L
 	if missing_proc != "" {
 		return .Missing_Proc, fmt.aprintf("%s: synthdef %s: required proc '%s' is nil", path, desc_label(d, i), missing_proc)
 	}
+	if problem := param_desc_problem(d); problem != "" {
+		defer delete(problem)
+		return .Bad_Param, fmt.aprintf("%s: synthdef %s: %s", path, desc_label(d, i), problem)
+	}
 	return .None, ""
+}
+
+// "" when every Param_Desc of `d` has a known kind and a max_length that
+// suits it (1 to abi.MAX_ARRAY_LENGTH for an array, 0 otherwise); else what
+// is wrong with the first bad one, allocated. The engine sizes each node's
+// event buffer from max_length (max_event_size), so it must be in range.
+param_desc_problem :: proc(d: ^abi.Synth_Desc) -> string {
+	if d.num_params < 0 || (d.num_params > 0 && d.params == nil) {
+		return fmt.aprintf("num_params %d with params %p", d.num_params, d.params)
+	}
+	for k in 0 ..< d.num_params {
+		p := d.params[k]
+		switch {
+		case p.kind > abi.PARAM_ARRAY:
+			return fmt.aprintf("parameter %s (index %d) has unknown kind %d", p.name, k, p.kind)
+		case p.kind == abi.PARAM_ARRAY && (p.max_length < 1 || p.max_length > abi.MAX_ARRAY_LENGTH):
+			return fmt.aprintf(
+				"array parameter %s (index %d) has max_length %d, outside 1 to %d",
+				p.name, k, p.max_length, abi.MAX_ARRAY_LENGTH,
+			)
+		case p.kind != abi.PARAM_ARRAY && p.max_length != 0:
+			return fmt.aprintf("parameter %s (index %d) is not an array but has max_length %d", p.name, k, p.max_length)
+		}
+	}
+	return ""
 }
 
 // Open `path`, validate every descriptor, then append one def per descriptor to `out`,

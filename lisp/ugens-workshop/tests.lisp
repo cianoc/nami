@@ -263,3 +263,129 @@ output channel; or NIL."
 (define-test filters-stay-stable-under-a-sweep
   (dolist (spec '((w:tpt-1pole) (w:workshop-lowpass)))
     (true (getf (w:measure-filter-sweep spec :seconds 1 :probes '()) :stable) "~A" spec)))
+
+;;; Measured bounds (approved by Cian, December 2026).
+
+(defun sig (xs) (map '(vector double-float) (lambda (x) (float x 1d0)) xs))
+(defun db (x) (* 20 (log (abs x) 10)))
+
+(define-test tanh-fast-error
+  ;; The formula's own error: 0.02352 at x = 1.566.
+  (let* ((xs (loop for i from -50000 to 50000 collect (/ i 10000d0)))
+         (ys (measure:ugen-output '(w:tanh-fast) (length xs) :inputs (list (sig xs))))
+         (worst (loop for x in xs for y across ys maximize (abs (- y (tanh x))))))
+    (true (<= worst 0.025) "largest error ~A" worst)))
+
+(define-test hadamard-8-keeps-energy
+  ;; Rounding only: 8.7e-16 measured.
+  (let* ((sources (matrix-sources 8))
+         (x (progn (eval `(nami:defsynth energy-sources () (out 0 (list ,@sources))))
+                   (measure:run-synthdef 'energy-sources :frames 48000)))
+         (y (progn (eval `(nami:defsynth energy-hadamard () (out 0 (w:hadamard-8 (list ,@sources)))))
+                   (measure:run-synthdef 'energy-hadamard :frames 48000)))
+         (worst 0d0))
+    (dotimes (i 48000)
+      (let ((ex (reduce #'+ x :key (lambda (c) (expt (aref c i) 2))))
+            (ey (reduce #'+ y :key (lambda (c) (expt (aref c i) 2)))))
+        (when (plusp ex) (setf worst (max worst (/ (abs (- ey ex)) ex))))))
+    (true (<= worst 1d-14) "largest relative error ~A" worst)))
+
+(defun tpt-h (hz cutoff sample-rate)
+  "The exact response at HZ of the bilinear one-pole lowpass at CUTOFF."
+  (let ((g (tan (/ (* pi cutoff) sample-rate)))
+        (z1 (cis (/ (* -2 pi hz) sample-rate))))
+    (/ (* g (+ 1 z1)) (+ (+ 1 g) (* (- g 1) z1)))))
+
+(define-test tpt-1pole-response
+  ;; Measured 5.5e-7 dB and 2.6e-8 rad (interpolation between bins).
+  (dolist (cutoff '(1000 5000))
+    (let ((r (measure:measure-response `(w:tpt-1pole :freq ,cutoff))))
+      (dolist (hz '(123.4d0 1234.5d0 5432.1d0 15432.1d0))
+        (let ((h (tpt-h hz cutoff 48000)))
+          (true (<= (abs (- (measure:magnitude-at r hz) (db h))) 1d-4) "~A Hz, cutoff ~A" hz cutoff)
+          (true (<= (abs (- (measure:phase-at r hz) (phase h))) 1d-5) "~A Hz, cutoff ~A" hz cutoff))))))
+
+(define-test allpass-1-is-flat
+  ;; Measured 4.4e-15 dB.
+  (dolist (c '(-0.9d0 0d0 0.5d0 0.95d0))
+    (let ((r (measure:measure-response `(w:allpass-1 :coeff ,c))))
+      (loop for hz from 20.3d0 below 23900 by 97.1d0
+            do (true (<= (abs (measure:magnitude-at r hz)) 1d-9) "coeff ~A at ~A Hz" c hz)))))
+
+(define-test thiran-1-group-delay
+  ;; Measured at most 8.1e-5 samples (at a delay of 1.5).
+  (dolist (d '(0.5d0 0.77d0 1d0 1.3d0 1.5d0))
+    (let ((gd (measure:group-delay-at (measure:measure-response `(w:thiran-1 :delay ,d)) 100.3d0)))
+      (true (<= (abs (- gd d)) 1d-3) "delay ~A: group delay ~A" d gd))))
+
+(define-test env-followers-attack-and-release
+  ;; Peak: measured within 1.6e-5 s, no overshoot. RMS: the smoothed square
+  ;; crosses 1 − 1/e at the time constant, so its level crosses sqrt of that
+  ;; rising and sqrt(1/e) falling; release measured 0.85% short at 0.2 s.
+  (dolist (ar '((1/100 1/20) (1/1000 1/5)))
+    (destructuring-bind (a r) ar
+      (let ((p (w:measure-attack-release `(w:env-follow-ar-peak :attack ,a :release ,r) :seconds 2))
+            (ra (getf (w:measure-attack-release `(w:env-follow-ar-rms :attack ,a :release ,r)
+                                                :seconds 2 :fraction (sqrt (- 1 (exp -1d0))))
+                      :attack))
+            (rr (getf (w:measure-attack-release `(w:env-follow-ar-rms :attack ,a :release ,r)
+                                                :seconds 2 :fraction (- 1 (sqrt (exp -1d0))))
+                      :release)))
+        (true (<= (abs (- (getf p :attack) a)) 1d-4) "peak attack ~A" ar)
+        (true (<= (abs (- (getf p :release) r)) 1d-4) "peak release ~A" ar)
+        (is = 0 (getf p :overshoot))
+        (true (<= (abs (- ra a)) 1d-4) "rms attack ~A: ~A" ar ra)
+        (format t "~&env-follow-ar-rms release ~A s: measured ~,7F s, error ~,3F%~%"
+                r rr (* 100 (/ (- rr r) r)))
+        (true (<= (abs (- rr r)) (* 1/100 r)) "rms release ~A: ~A" ar rr)))))
+
+(define-test adaa-1-reduces-aliasing
+  ;; Measured 5.1 dB (1234.5 Hz) and 6.5 dB (5432.1 Hz) less than tanh.
+  (dolist (hz '(1234.5d0 5432.1d0))
+    (let* ((in (w::sine-signal 16384 hz 4 48000))
+           (adaa (subseq (measure:ugen-output '(w:adaa-1) 16384 :inputs (list in)) 8192))
+           (tanh (subseq (measure:ugen-output '(w::tanh-exp) 16384 :inputs (list in)) 8192))
+           (gain (- (measure:alias-energy tanh 48000 hz) (measure:alias-energy adaa 48000 hz))))
+      (true (>= gain 3) "~A Hz: ~A dB" hz gain))))
+
+(define-test filter-sweep-tracking
+  ;; Measured at most 8.6 cents (tpt-1pole) and 12.0 cents (lpf).
+  (dolist (spec '((w:tpt-1pole) (lpf :q 0.7071067811865476d0)))
+    (let ((r (w:measure-filter-sweep spec)))
+      (true (getf r :stable))
+      (loop for (probe cutoff cents) in (getf r :tracking)
+            do (true (and cents (<= (abs cents) 25)) "~A at ~A Hz: ~A cents" spec probe cents)))))
+
+(nami:defugen test-compressor (in (threshold :range (-60 0) :default -20) (ratio :range (1 20) :default 4))
+  :description "Hard-knee compressor for the gain-curve test."
+  (let* ((level (w:env-follow-ar-rms in 1/10 1/10))
+         (l (amp->db (max level 1/1000000)))
+         (gain (if (> l threshold) (* (- l threshold) (- (/ 1 ratio) 1)) 0)))
+    (* in (db->amp gain))))
+
+(define-test gain-reduction-curve
+  ;; Measured within 0.005 dB of the ideal hard-knee curve.
+  (dolist (row (w:measure-gain-reduction '(test-compressor :threshold -20 :ratio 4)
+                                         :levels-db '(-60 -40 -30 -25 -20 -15 -10 -5 0)))
+    (destructuring-bind (in out gain) row
+      (declare (ignore gain))
+      (let ((ideal (if (> in -20) (+ -20 (/ (- in -20) 4)) in)))
+        (true (<= (abs (- out ideal)) 0.05) "in ~A: out ~A, ideal ~A" in out ideal)))))
+
+(nami:defugen test-comb (in (t60 :range (1/10 10) :default 1))
+  :description "A comb whose decay is set by t60->coeff, for the RT60 test."
+  (local-feedback (y :delay 48) (+ in (* (w:t60->coeff (/ t60 48)) y))))
+
+(define-test rt60
+  (let ((h (make-array 48000 :element-type 'double-float)))
+    (dotimes (i 48000) (setf (aref h i) (expt 10 (/ (* -3 i) 24000d0))))
+    (true (<= (abs (- (w:measure-rt60 h) 0.5)) 1d-3) "exponential"))
+  (let ((h (measure:impulse-response '(test-comb :t60 1) :n 96000)))
+    (true (<= (abs (- (w:measure-rt60 h) 1)) 0.01) "comb")
+    (true (<= (abs (- (w:measure-rt60 h :band 1000) 1)) 0.01) "comb, 1 kHz band"))
+  (let ((noise (measure:white-noise 144000 :seed 5))
+        (h (make-array 144000 :element-type 'double-float)))
+    (dotimes (i 144000)
+      (setf (aref h i) (* (aref noise i) (expt 10 (/ (* -3 i) (* 1.2d0 48000))))))
+    (true (<= (abs (- (w:measure-rt60 h) 1.2)) (* 0.02 1.2)) "noise")
+    (true (<= (abs (- (w:measure-rt60 h :band 1000) 1.2)) (* 0.02 1.2)) "noise, 1 kHz band")))

@@ -143,7 +143,9 @@ Examples:
       "Ugen: an approximation of tanh X, c (27 + c²) / (27 + 9 c²) with c =
 X clamped to [−3, 3]. It is odd, monotonic (its slope, 9 (c² − 9)² / (27 +
 9 c²)², is never negative), exactly ±1 from |X| = 3 on, with zero slope
-there, so it has no corner, and costs no transcendental function.
+there, so it has no corner, and costs no transcendental function. It is
+an approximation: it differs from tanh by up to about 0.024 (near |X| =
+1.57), so use it where shape matters more than exact values.
 
 Examples:
 (measure:ugen-output '(tanh-fast) 3 :inputs (list (map '(vector double-float) (lambda (x) (float x 1d0)) '(0 3 -10))))

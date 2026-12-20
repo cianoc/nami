@@ -720,17 +720,17 @@
                   (3/4 7/8 3/4 7/8 :c) (7/8 1 7/8 1 :d))
           es))
 
-    ;; 7. combine-driven (!>) swings unswung secondary side while not double-warping swung driving side
+    ;; 7. combine-driven (!>) takes swung mark from driving side without double-warping
     (let* ((ctx (make-context :cycle 1 :swing '(:amount 1/2 :every 1)))
-           ;; Driving side: (with-swing 1/3 ...) -> [0, 2/3), [2/3, 1)
-           ;; Secondary side: unswung (seq :amp 1, :amp 1/2) swung by outer 1/2 -> [0, 3/4), [3/4, 1)
-           ;; So event 2 ([2/3, 1)) splits at 3/4 into [2/3, 3/4) (:amp 1) and [3/4, 1) (:amp 1/2)!
+           ;; Driving side: (with-swing 1/3 ...) -> [0, 2/3), [2/3, 1) (marked swung).
+           ;; Secondary side: unswung (seq :amp 1, :amp 1/2) -> [0, 1/2), [1/2, 1).
+           ;; Because the driving side is marked swung, outer swing does not re-warp it.
            (p (!> (with-swing '(:amount 1/3 :every 1) (seq (fields :n 1) (fields :n 2)))
                   (seq (fields :amp 1) (fields :amp 1/2))))
            (es (sigs p 0 1 ctx)))
-      (is evs= (list (list 0 2/3 0 2/3 (fields :n 1 :amp 1))
-                     (list 2/3 1 2/3 3/4 (fields :n 2 :amp 1))
-                     (list 2/3 1 3/4 1 (fields :n 2 :amp 1/2)))
+      (is evs= (list (list 0 2/3 0 1/2 (fields :n 1 :amp 1))
+                     (list 0 2/3 1/2 2/3 (fields :n 1 :amp 1/2))
+                     (list 2/3 1 2/3 1 (fields :n 2 :amp 1/2)))
           es))
 
     ;; 8. parse-swing-level rejects (:scale ... :amount ...) when :scale comes first
@@ -805,9 +805,9 @@
         (check-query-properties :merge-left-mixed m-left ctx-outer 0 1 '(1/2 2/3 3/4) :check-wholes nil)
         (check-query-properties :merge-right-mixed m-right ctx-outer 0 1 '(1/2 2/3 3/4) :check-wholes nil)
         (check-query-properties :merge-both-mixed m-both ctx-outer 0 1 '(1/2 2/3 3/4))
-        (is evs= (list (list 0 2/3 0 2/3 (fields :n 1 :amp 1))
-                       (list 2/3 1 2/3 3/4 (fields :n 2 :amp 1))
-                       (list 2/3 1 3/4 1 (fields :n 2 :amp 1/2)))
+        (is evs= (list (list 0 2/3 0 1/2 (fields :n 1 :amp 1))
+                       (list 0 2/3 1/2 2/3 (fields :n 1 :amp 1/2))
+                       (list 2/3 1 2/3 1 (fields :n 2 :amp 1/2)))
             (sigs m-left 0 1 ctx-outer))))))
 
 (define-test context-swing-clips-phrase-end
@@ -928,11 +928,13 @@
         (is equal exp-plain (sigs p-plain 0 1 ctx-outer))
         (is equal '(0 1/3 5/6) (mapcar #'event-part-start (query p-plain 0 1 ctx-outer)))
         (check-query-properties :repro-3-shift-with-timeline-plain p-plain ctx-outer 0 1 '(1/4 1/3 1/2 5/6)))
-      ;; With tl-sw and player :swing overriding to 1/3
+      ;; With tl-sw and player :swing overriding to 1/3:
+      ;; with-timeline swings inner [0, 1/2) -> [0, 2/3) and marks events swung,
+      ;; then shift 1/4 shifts them to 0 (frag from -1/12), 1/4, 11/12.
       (let* ((p-sw (shift 1/4 (with-timeline tl-sw (seq :a :b) :cycle 1)))
              (onsets (mapcar #'event-part-start (query p-sw 0 1 ctx-outer))))
-        (is equal '(0 1/3 5/6) onsets)
-        (check-query-properties :repro-3-shift-with-timeline-override p-sw ctx-outer 0 1 '(1/4 1/3 1/2 5/6)))
+        (is equal '(0 1/4 11/12) onsets)
+        (check-query-properties :repro-3-shift-with-timeline-override p-sw ctx-outer 0 1 '(1/4 1/3 1/2 5/6 11/12)))
       ;; With tl-sw and player (:scale 1/2) (effective swing 1/4)
       (let* ((ctx-scale (make-context :cycle 1 :swing '(:scale 1/2)))
              (p-sw (shift 1/4 (with-timeline tl-sw (seq :a :b) :cycle 1)))
@@ -968,12 +970,12 @@
                     (sigs p-mixed 0 end ctx-outer)
                     "~A >! must match outer with-swing" tname)
                 (check-query-properties (list tname :merge-right) p-mixed ctx-outer 0 end splits))
-              ;; !>!
-              (let ((p-mixed (funcall tfn (!>! unsw-a amp-sw)))
-                    (p-plain (funcall tfn (!>! unsw-a amp-plain))))
-                (is evs= (sigs (with-swing '(:amount 1/3 :every 1) p-plain) 0 end ctx-plain)
+              ;; !>!: both sides supply structure, so amp-sw's swung mark carries to the
+              ;; merged event and prevents outer swing from re-warping it.
+              (let ((p-mixed (funcall tfn (!>! unsw-a amp-sw))))
+                (is evs= (sigs p-mixed 0 end ctx-plain)
                     (sigs p-mixed 0 end ctx-outer)
-                    "~A !>! must match outer with-swing" tname)
+                    "~A !>! with marked side must not be re-warped by outer swing" tname)
                 (check-query-properties (list tname :merge-both) p-mixed ctx-outer 0 end splits))
               ;; with-timeline
               (let ((p-tl (funcall tfn (with-timeline tl-plain (seq :a :b) :cycle 1))))
@@ -1012,3 +1014,83 @@
       (check-query-properties :zoom-swung-phrase p-zoom ctx-outer 0 3 '(1/2 1 3/2 2 5/2))
       (is equal (sigs p-linger 0 3 ctx-plain) (sigs p-linger 0 3 ctx-outer))
       (check-query-properties :linger-swung-phrase p-linger ctx-outer 0 3 '(1/2 1 3/2 2 5/2) :check-wholes nil))))
+
+(define-test context-swing-group-a-shift-merge-with-swing-zero
+  :parent nami-patterns/tests
+  ;; Group A repro: (shift 1/3 (!> (with-swing 0 kicks) ...)) under outer swing.
+  ;; Kicks are marked straight by (with-swing 0 ...), the mark survives !> and shift,
+  ;; so outer context swing does not warp them: kicks stay at 1/3, 4/3, 7/3.
+  (let* ((ctx-outer (make-context :cycle 1 :swing '(:amount 1/2 :every 1)))
+         (kicks (per-cycle (fields :s :bd)))
+         (amp (per-cycle (fields :amp 1)))
+         (p (shift 1/3 (!> (with-swing 0 kicks) amp)))
+         (es (query p 0 3 ctx-outer))
+         (onsets (mapcar #'event-whole-start (remove-if-not #'event-onset-p es))))
+    (is equal '(1/3 4/3 7/3) onsets)
+    (check-query-properties :group-a-repro p ctx-outer 0 3 '(1/3 1/2 2/3 1 4/3 3/2 2 7/3))))
+
+(define-test context-swing-group-b-no-spurious-events
+  :parent nami-patterns/tests
+  ;; Group B repro: querying mixed/shifted/merged patterns with windows not starting
+  ;; at 0 must never leak a spurious (0 :A) event or any event outside [start, end).
+  (let* ((ctx-outer (make-context :cycle 1 :swing '(:amount 1/2 :every 1)))
+         (p1 (shift 1/4 (!> (with-swing 0 (seq (fields :v :a) (fields :v :b)))
+                            (fields :amp 1))))
+         (p2 (stack (with-swing '(:amount 1/3 :every 1) (seq :a :b)) (seq :c :d)))
+         (p3 (!> (seq (fields :v :a) (fields :v :b))
+                 (with-swing '(:amount 1/3 :every 1) (seq (fields :amp 1) (fields :amp 1/2))))))
+    ;; At [0, 1), the fragment at 0 of p1 is :b (from [-1/4, 1/4)), NEVER a spurious (0 :a)
+    (let ((at-zero (remove-if-not (lambda (e) (= 0 (event-part-start e))) (query p1 0 1 ctx-outer))))
+      (is eql 1 (length at-zero))
+      (is eq :b (field (event-value (first at-zero)) :v)))
+    ;; Non-zero-start query windows stay strictly inside [start, end)
+    (dolist (pat (list p1 p2 p3))
+      (dolist (span '((1/2 1) (2/3 1) (1/3 5/6) (3/4 1)))
+        (destructuring-bind (s e) span
+          (dolist (ev (query pat s e ctx-outer))
+            (true (<= s (event-part-start ev)))
+            (true (< (event-part-start ev) (event-part-end ev)))
+            (true (<= (event-part-end ev) e))))))))
+
+(define-test swung-mark-survives-combinators-and-never-in-fields
+  :parent nami-patterns/tests
+  ;; Verify the internal swung mark survives ratchet, !>, >!, !>!, pflatmap,
+  ;; join, and stack, and NEVER appears as a field key in event-value.
+  (let* ((ctx-plain (make-context :cycle 1))
+         (ctx-outer (make-context :cycle 1 :swing '(:amount 1/2 :every 1)))
+         (sw-f (with-swing '(:amount 1/3 :every 1)
+                           (seq (fields :s :bd) (fields :s :sn))))
+         (amp (per-cycle (fields :amp 1)))
+         (cases
+           (list
+            (cons :ratchet (ratchet 2 sw-f))
+            (cons :merge-left (!> sw-f amp))
+            (cons :merge-right (>! amp sw-f))
+            (cons :merge-both (!>! sw-f amp))
+            (cons :pflatmap-inner (pflatmap (per-cycle :x) (lambda (v) (declare (ignore v)) sw-f) :mode :inner))
+            (cons :pflatmap-outer (pflatmap sw-f (lambda (v) (per-cycle v)) :mode :outer))
+            (cons :pflatmap-mix (pflatmap (per-cycle :x) (lambda (v) (declare (ignore v)) sw-f) :mode :mix))
+            (cons :pflatmap-squeeze (pflatmap (per-cycle :x) (lambda (v) (declare (ignore v)) sw-f) :mode :squeeze))
+            (cons :join-inner (join (per-cycle sw-f) :mode :inner))
+            (cons :join-mix (join (per-cycle sw-f) :mode :mix))
+            (cons :join-squeeze (join (per-cycle sw-f) :mode :squeeze))
+            (cons :stack (stack sw-f (with-swing 0 (per-cycle (fields :s :hh))))))))
+    (dolist (c cases)
+      (destructuring-bind (label . pat) c
+        (let ((es-plain (query pat 0 1 ctx-plain))
+              (es-outer (query pat 0 1 ctx-outer)))
+          (is equal
+              (mapcar (lambda (e) (list (event-whole-start e) (event-whole-end e)
+                                        (event-part-start e) (event-part-end e)))
+                      es-plain)
+              (mapcar (lambda (e) (list (event-whole-start e) (event-whole-end e)
+                                        (event-part-start e) (event-part-end e)))
+                      es-outer)
+              "~A: swung mark must prevent double-warping" label)
+          (dolist (e es-outer)
+            (true (nami-patterns::event-swung e) "~A: event-swung must be T" label)
+            (let ((v (event-value e)))
+              (true (fields-p v))
+              (dolist (k (fields-keys v))
+                (true (member k '(:s :amp) :test #'eq)
+                      "~A: unexpected field key ~S in event value" label k)))))))))

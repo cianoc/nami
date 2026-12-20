@@ -1791,7 +1791,7 @@ Examples:
 
 ### make-event
 
-`(&key whole-start whole-end part-start part-end value)`
+`(&key whole-start whole-end part-start part-end value swung)`
 
 Return an event made from the keywords :WHOLE-START, :WHOLE-END,
 :PART-START, :PART-END and :VALUE. The whole bounds are nil for a continuous
@@ -3843,10 +3843,10 @@ Examples:
 Apply swing SWING-SPEC (resolved across the 4-level hierarchy against the
 context's timeline, optional PART / context-part, and context-swing) to P using
 SWING-WARP/SWING-UNWARP on each bar's grid (partial subdivisions at the end of
-a bar stay straight). Marks the returned pattern as already warped so outer
-context swing or nested WITH-SWING never double-warps it. When swing changes
-partway through a held event, each end of its whole is warped with the swing
-active at that end. A phrase keeps its length.
+a bar stay straight). Marks emitted events as already warped so outer context
+swing or nested WITH-SWING never double-warps them. When swing changes partway
+through a held event, each end of its whole is warped with the swing active at
+that end. A phrase keeps its length.
 
 Examples:
 

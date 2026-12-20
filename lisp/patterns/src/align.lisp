@@ -112,7 +112,6 @@ Examples:
                                 (+ ps delta) (+ pe delta) v))))))
        meta
        (pattern-ordered phrase)
-       (pattern-swing-mode phrase)
        (or (eq target :sam) (pattern-has-land-on-sam phrase))))))
 
 (defun eduppu (offset pattern &key (unit :beats))
@@ -213,7 +212,6 @@ Examples:
                                    (+ ps delta) (+ pe delta) v)))))))
          new-meta
          (and (not endless-nadai-p) (pattern-ordered p))
-         (pattern-swing-mode p)
          (pattern-has-land-on-sam p)))))
 
 (defun tihai (pala &key (gap 0 gap-p) (repeats 3) total-length target (align :last-onset))

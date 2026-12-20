@@ -54,7 +54,6 @@ own cycle n, mapped linearly onto the slot."
          (map-cycles #'on-cycle ctx start end)))
      nil
      (every #'pattern-ordered children)
-     (combine-swing-modes children)
      (any-land-on-sam-p children))))
 
 (defun seq (&rest ps)
@@ -152,7 +151,6 @@ Examples:
                  ctx start end))
               nil
               (every #'pattern-ordered children)
-              (combine-swing-modes children)
               (any-land-on-sam-p children))))))
 
 (defun stack (&rest ps)
@@ -173,7 +171,7 @@ Examples:
           (lambda (start end ctx emit)
             (dolist (c children)
               (%query c start end ctx emit)))
-          nil nil (combine-swing-modes children)
+          nil nil
           (any-land-on-sam-p children))))))
 
 ;;; Phrases
@@ -304,5 +302,5 @@ Examples:
                             (funcall emit
                                      (and ws (back ws)) (and we (back we))
                                      (back ps) (back pe) v))))))
-     nil (pattern-ordered phrase) (pattern-swing-mode phrase)
+     nil (pattern-ordered phrase)
      (pattern-has-land-on-sam phrase))))

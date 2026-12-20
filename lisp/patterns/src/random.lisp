@@ -249,7 +249,7 @@ midpoint of the event's whole (its part, if continuous)."
                                    (rand-at seed pass (/ (+ (or ws ps) (or we pe)) 2)
                                             salt csalt))
                       (funcall emit ws we ps pe v))))))
-      (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p)
+      (preserve-meta p) (pattern-ordered p)
       (pattern-has-land-on-sam p))
      repeat-each-pass)))
 
@@ -373,7 +373,6 @@ Examples:
                       s e ctx emit))
             ctx start end)))
        nil (and (pattern-ordered p) (pattern-ordered q))
-       (combine-swing-modes (list p q))
        (or (pattern-has-land-on-sam p) (pattern-has-land-on-sam q)))
       p)
      repeat-each-pass)))

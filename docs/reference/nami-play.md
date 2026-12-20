@@ -4,16 +4,32 @@ Nami play: plays nami-patterns patterns on the Nami engine.
 
 ## Functions
 
+### cue-handler
+
+`(action)`
+
+Returns the registered live cue handler function for ACTION (compared with
+EQUAL), or NIL if none is registered.
+
+Examples:
+
+```lisp
+(cue-handler :no-such-cue-action)
+=> NIL
+```
+
 ### event-notes
 
-`(event transport &optional pitch-env)`
+`(event transport &optional pitch-env &key (pass 0))`
 
 Turns the onset EVENT into notes for the engine, a list of
 (instrument args onset end) with the times in seconds on TRANSPORT. A field
 whose value is a symbolic pitch (NAMI-SCALES:PITCH-P) is resolved to Hz in
-PITCH-ENV (a NAMI-SCALES:PITCH-ENV; nil means an empty one, in which note
-names and MIDI numbers resolve in 12-EDO at A = 440 Hz); one that cannot be
-resolved signals BAD-EVENT, with a USE-VALUE restart for the field's value.
+PITCH-ENV, which may be NIL (an empty pitch environment, where note names and
+MIDI numbers resolve in 12-EDO at A = 440 Hz), a NAMI-SCALES:PITCH-ENV, or a
+TIMELINE / TIMELINE-SNAPSHOT (resolved at EVENT's whole-start and PASS via
+PITCH-ENV-AT). A pitch that cannot be resolved signals BAD-EVENT, with a
+USE-VALUE restart for the field's value.
 The event's value must be a fields map; tuples in it expand, one note per
 element. Its :instrument is the synthdef's symbol. The fields :instrument,
 :part, :voice, :rest, :legato and :nudge are not sent; every other field must
@@ -43,9 +59,19 @@ Examples:
 => NIL
 (event-notes (make-event :whole-start 0 :whole-end 1
                          :part-start 0 :part-end 1
-                         :value (fields :instrument 'event-notes-doc-tone :freq :a4))
-             (make-transport))
-=> ((EVENT-NOTES-DOC-TONE (:FREQ 440.0d0) 0 1/2))
+                         :value (fields :instrument 'event-notes-doc-tone
+                                        :freq (nami-scales:degree 0)))
+             (make-transport)
+             (nami-scales:make-pitch-env :mode (nami-scales:mode :minor :a3)))
+=> ((EVENT-NOTES-DOC-TONE (:FREQ 220.0d0) 0 1/2))
+(let ((tl (make-timeline)))
+  (timeline-set tl :mode (bar 1) (nami-scales:mode :minor :a3))
+  (event-notes (make-event :whole-start 0 :whole-end 1
+                           :part-start 0 :part-end 1
+                           :value (fields :instrument 'event-notes-doc-tone
+                                          :freq (nami-scales:degree 0)))
+               (make-transport) (timeline-snapshot tl)))
+=> ((EVENT-NOTES-DOC-TONE (:FREQ 220.0d0) 0 1/2))
 ```
 
 ### late-count
@@ -106,14 +132,17 @@ names the kind of error: occurrences under one key share one rate limit, so a
 key should not hold what changes from one occurrence to the next. The player
 uses these shapes: (player condition-type report) for most errors; (player
 BAD-EVENT reason field) for a bad event; (player PATTERN-FUNCTION-ERROR
-cause-type) and (player condition-type detail) for an error in a player's
-query; (player condition-type) for an error
+cause-type), (player TIMELINE-ERROR timeline lane), and (player condition-type
+detail) for an error in a player's query or timeline snapshot refresh; (player
+condition-type) for an error
 sending a note that is neither a PLAY-ERROR nor a build's; (player PLAY-ERROR
 :IN-SCHEDULER-THREAD) for a PLAY-PATTERN in a stopping scheduler's thread;
 (player :EMPTY-TRIAL) for a PLAY-PATTERN whose trial cycle has no notes;
 (:SCHEDULER condition-type report), (:SCHEDULER ENGINE-GONE), (:SCHEDULER
 :QOS), (:SCHEDULER :JOIN-TIMEOUT) and (:SCHEDULER :STALL) for the scheduler
-thread; and (NIL ENGINE-LATE-NOTE) and (NIL ENGINE-NOTIFICATION-ERROR kind)
+thread; (:CUE :INVALID-VALUE timeline), (:CUE :UNREGISTERED action), (:CUE :QUERY
+timeline condition-type) and (:CUE cue-name action condition-type) for live cues;
+and (NIL ENGINE-LATE-NOTE) and (NIL ENGINE-NOTIFICATION-ERROR kind)
 for the engine's notifications. The first occurrence prints a line with the
 player, the condition's type and its report. Later ones within the log's
 interval are only counted; the next one after it prints "(repeated N
@@ -260,11 +289,20 @@ Examples:
 
 ### play-pattern
 
-`(name pattern &key (seed (session-seed)) (salt 0) (from-start :default) pitch-env)`
+`(name pattern &key (seed (session-seed)) (salt 0) (from-start :default) (quant :bar quant-p) at timeline swing part)`
 
-Plays PATTERN as player NAME, from the first cycle boundary (a multiple of
-+CYCLE+ beats) not yet sent; a player already named NAME is replaced there,
-so no onset is played by both versions. SEED is the integer seed of the
+Plays PATTERN as player NAME, from the next quantisation boundary not yet
+sent (or from explicit beat position AT); a player already named NAME is
+replaced there, so no onset is played by both versions. QUANT controls the swap
+boundary: :BAR (the default, next bar boundary on TIMELINE, or a multiple of
++CYCLE+ beats when TIMELINE is NIL), a positive exact rational number of beats
+(as from BEATS), or NIL to swap immediately at the current horizon. A float
+QUANT signals TIME-NOT-RATIONAL; any other invalid QUANT signals PLAY-ERROR.
+AT schedules the swap at an exact non-negative rational beat or (BAR n [beat])
+position on TIMELINE (or the current horizon if later); passing both :AT and an
+explicit :QUANT signals PLAY-ERROR. Inside a live cue handler, passing :AT beats
+starts or replaces the player at the cue's exact beat position even within the
+current lookahead window. SEED is the integer seed of the
 pattern's random choices, defaulting to (SESSION-SEED). SALT is an integer
 player salt (default 0) mixed independently into every random function's own
 salt. Players sharing a seed share random choices unless separated by a
@@ -280,7 +318,8 @@ Called by a pattern function in the scheduler's own thread, it never starts a
 scheduler: with none running (it is shutting down), the call is logged as a
 PLAY-ERROR and the values are :KEPT, NIL and the condition.
 
-First PATTERN is queried over one cycle from the boundary (a trial). If that
+First PATTERN is queried over one bar of TIMELINE (or one cycle when TIMELINE
+is NIL) from the boundary (a trial). If that
 fails, the error is logged, any old player goes on unchanged, and the values
 are :KEPT, NIL and the condition. Otherwise every instrument found in the
 trial is built (in the caller's thread, so the scheduler rarely compiles),
@@ -298,12 +337,18 @@ the scheduler trying the build again. A later PLAY-PATTERN whose trial uses
 the instrument builds it again, so after fixing a synthdef, play the pattern
 again.
 
-PITCH-ENV (a NAMI-SCALES:PITCH-ENV, or nil for an empty one) is what the
-player's symbolic pitches resolve against: each field whose value is a pitch
-(:A4, (NAMI-SCALES:DEGREE 2), ...) is sent as its frequency in Hz. A pitch
-that cannot resolve (a degree with no mode, say) is an error in that event:
-logged, and that note dropped. Any other value signals PLAY-ERROR. Until
-timelines exist this is how a player gets its scale, mode and harmony.
+TIMELINE (a TIMELINE, TIMELINE-SNAPSHOT, or NIL) provides the player's own
+clock (tempo maps, ramps, and loops), meter, swing, scale, mode, harmony, and
+transposition lanes: each field whose value is a symbolic pitch (:A4,
+(NAMI-SCALES:DEGREE 2), ...) is resolved to Hz at the event's onset via
+PITCH-ENV-AT. A pitch that cannot resolve (a degree with no mode, say) is an
+error in that event: logged, and that note dropped. Any other value signals
+PLAY-ERROR.
+
+SWING is an optional player-level swing spec (exact rational in [0, 1),
+(:AMOUNT s [:EVERY sub]), (:SCALE k [:EVERY sub]), or (:EVERY sub)) and PART an
+optional keyword naming a part for timeline :SWING lane lookup (4-level swing,
+warped once per event). SWING works both with and without TIMELINE.
 
 FROM-START T places PATTERN's 0 beats at the swap, so it plays from its
 beginning whenever it is played, and its cycle and pass numbers (and so its
@@ -311,7 +356,10 @@ seeded random choices) count from there. With FROM-START NIL, PATTERN keeps
 absolute beats from the scheduler's start, so players stay in phase with each
 other. The default, :DEFAULT, is T for a phrase (a pattern with a length; see
 PHRASE) and NIL otherwise: a phrase plays once from the swap and ends, and a
-cyclic pattern keeps its phase. A transformed phrase is still a phrase: the
+cyclic pattern keeps its phase. Combining explicit :FROM-START T with a (LAND-ON :SAM ...) pattern signals
+PLAY-ERROR because LAND-ON :SAM places the phrase at an absolute sam relative
+to the swap point (note that a LAND-ON :SAM built dynamically inside a PFLATMAP
+function cannot be checked against :FROM-START T before it is queried). A transformed phrase is still a phrase: the
 ! operators and the other transformations keep its length (see PHRASE), so
 (play-pattern 'x (!> (phrase (euclid 3 8) 4) (fields ...))) plays it from its
 start. With FROM-START NIL a phrase plays only if its beats [0, length) are
@@ -390,33 +438,74 @@ Examples:
 => NIL
 ```
 
+### register-cue-handler
+
+`(action fn)`
+
+Registers FN as the live handler for cues whose CUE-ACTION matches ACTION
+(compared with EQUAL, typically a keyword or symbol). FN must be a function
+taking four arguments (CUE TIMELINE BEATS PASS); passing a non-function signals
+PLAY-ERROR. Returns FN.
+
+Handlers run when their scheduler window is processed — ahead of time, by up to
+*LOOKAHEAD* seconds — NOT at wall-clock time. BEATS is the cue's exact elapsed
+beat position on TIMELINE (monotonic across loop passes), and PASS is the loop
+pass number (0 when not looping). Always schedule actions by BEATS (for
+example, starting or replacing a player with (PLAY-PATTERN name pat :TIMELINE
+timeline :AT beats), or timestamping OSC with BEATS->SECONDS) rather than
+relying on wall-clock or window time. Handlers never run during offline
+RENDER-PATTERN, and errors they signal are contained and logged rate-limited
+without stopping playback. A derived child timeline's own cues fire only when
+something plays on that child (or one of its descendants).
+
+Examples:
+
+```lisp
+(let ((fn (lambda (cue tl beats pass)
+            (declare (ignore cue tl beats pass))
+            nil)))
+  (unwind-protect
+       (eq fn (register-cue-handler :doc-example-cue fn))
+    (unregister-cue-handler :doc-example-cue)))
+=> T
+```
+
 ### render-pattern
 
-`(pattern path &key beats (bpm 120) (tail 1) (seed (session-seed)) (salt 0) (sample-rate 48000) (format :f32) pitch-env)`
+`(pattern path &key beats (bpm 120 bpm-p) timeline swing part (tail 1) (seed (session-seed)) (salt 0) (sample-rate 48000) (format :f32))`
 
-Renders PATTERN from 0 to BEATS beats to the WAV file PATH through the
-engine's offline path (a :null engine that renders faster than real time).
-Returns PATH, or NIL if the render was aborted (see below). The file lasts
-BEATS at BPM beats a minute, plus TAIL seconds (default 1) for the notes' ends
-and any ringing. BEATS, BPM and TAIL are exact rationals (a float signals
+Renders PATTERN from 0 to BEATS elapsed beats to the WAV file PATH through
+the engine's offline path (a :null engine that renders faster than real time).
+Returns PATH, or NIL if the render was aborted (see below).
+
+TIMELINE is a TIMELINE, TIMELINE-SNAPSHOT, or NIL. When TIMELINE is NIL, an
+implicit 4/4 timeline at BPM beats per minute (default 120) is used; passing
+both a non-nil TIMELINE and an explicit :BPM signals PLAY-ERROR. When TIMELINE
+is given, a single immutable snapshot is captured at the start of the render
+and supplies meter, tempo (including ramps), loops, swing, scale, mode,
+harmony, and transposition. Cues on TIMELINE never execute offline. SWING is an
+optional player-level swing spec and PART an optional keyword naming a part for
+timeline :SWING lookup (4-level swing, warped once per event).
+
+The file lasts the exact duration of BEATS elapsed beats on the timeline (across
+tempo maps, ramps, and loops), plus TAIL seconds (default 1) for the notes'
+ends and any ringing. BEATS, BPM and TAIL are exact rationals (a float signals
 TIME-NOT-RATIONAL, before the engine starts); BEATS and BPM are positive and
-TAIL not negative. A missing or non-positive BEATS or a negative TAIL signals
-PLAY-ERROR, and a non-positive BPM signals PATTERN-ERROR (PLAY-ERROR is a kind
-of PATTERN-ERROR, so handling PLAY-ERROR does not catch it). SEED is the
-integer seed of the pattern's random choices (defaulting to (SESSION-SEED)),
-SALT an integer player salt (default 0) mixed independently into every random
-function's own salt, PITCH-ENV the pitch environment
-its symbolic pitches resolve against (see PLAY-PATTERN), SAMPLE-RATE the file's rate in Hz
-and FORMAT the engine's sample format, :F32 or :F64. The duration is computed
-exactly, and becomes frames only as the engine rounds it.
+TAIL not negative. A missing or non-positive BEATS, a negative TAIL, an invalid
+TIMELINE, or passing both :TIMELINE and :BPM signals PLAY-ERROR, and a
+non-positive BPM signals PATTERN-ERROR. SEED is the integer seed of the
+pattern's random choices (defaulting to (SESSION-SEED)), SALT an integer player
+salt (default 0) mixed independently into every random function's own salt,
+SAMPLE-RATE the file's rate in Hz and FORMAT the engine's sample format, :F32
+or :F64.
 
 The pattern is played as PLAY-PATTERN plays it (see EVENT-NOTES): each event's
 value is a fields map with an :INSTRUMENT, the synthdef's symbol, which must be
 defined (DEFSYNTH); it is built as needed. An error in an event is signalled,
 with two restarts (three for a pitch that cannot resolve, which also offers
-USE-VALUE for the field's value): SKIP-EVENT drops that note and goes on (the file is
-written without it), and ABORT abandons the render: no file is written and
-NIL is returned. Leaving by any other non-local exit writes no file either.
+USE-VALUE for the field's value): SKIP-EVENT drops that note and goes on (the
+file is written without it), and ABORT abandons the render: no file is written
+and NIL is returned. Leaving by any other non-local exit writes no file either.
 
 Rendering needs the engine (run `make engine client`). The plain examples show
 what is checked before it starts; the engine example renders one beat.
@@ -450,9 +539,9 @@ Examples:
   (time-not-rational () :not-rational))
 => :NOT-RATIONAL
 (handler-case (render-pattern (per-cycle (fields :instrument 'sine)) "out.wav"
-                              :beats 3.5)
-  (time-not-rational () :not-rational))
-=> :NOT-RATIONAL
+                              :beats 4 :timeline (make-timeline) :bpm 120)
+  (play-error () :conflict))
+=> :CONFLICT
 ```
 
 ### reset-late-count
@@ -571,6 +660,23 @@ Examples:
 ```lisp
 (stop-pattern 'nothing-playing)
 => NIL
+```
+
+### unregister-cue-handler
+
+`(action)`
+
+Removes the registered live cue handler for ACTION (compared with EQUAL).
+Returns T if a handler was removed, or NIL if none was registered.
+
+Examples:
+
+```lisp
+(progn
+  (register-cue-handler :doc-unreg-cue (lambda (c tl b p) (declare (ignore c tl b p))))
+  (list (unregister-cue-handler :doc-unreg-cue)
+        (unregister-cue-handler :doc-unreg-cue)))
+=> (T NIL)
 ```
 
 ## Generic functions

@@ -249,7 +249,9 @@ midpoint of the event's whole (its part, if continuous)."
                                    (rand-at seed pass (/ (+ (or ws ps) (or we pe)) 2)
                                             salt csalt))
                       (funcall emit ws we ps pe v))))))
-      (length-meta (pattern-length p)) (pattern-ordered p))
+      (preserve-meta p) (pattern-ordered p)
+      (pattern-has-land-on-sam p)
+      (pattern-may-contain-swing p))
      repeat-each-pass)))
 
 (defun degrade-by (x p &key (salt 0) repeat-each-pass)
@@ -371,7 +373,9 @@ Examples:
               (%query (if (< (rand-at seed pass (cycle-start ctx n) salt csalt) x) q p)
                       s e ctx emit))
             ctx start end)))
-       nil (and (pattern-ordered p) (pattern-ordered q)))
+       nil (and (pattern-ordered p) (pattern-ordered q))
+       (or (pattern-has-land-on-sam p) (pattern-has-land-on-sam q))
+       (or (pattern-may-contain-swing p) (pattern-may-contain-swing q)))
       p)
      repeat-each-pass)))
 

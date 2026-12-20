@@ -73,7 +73,7 @@ Examples:
 (defstruct (timeline-snapshot
             (:constructor %make-timeline-snapshot
                 (id name beat-unit ratio parent-snapshot version lanes resolved-lanes
-                    loop-spec loop meter-segments tempo-segments))
+                    loop-spec loop meter-segments tempo-segments has-swing))
             (:copier nil))
   (id nil :read-only t)
   (name nil :read-only t)
@@ -87,6 +87,7 @@ Examples:
   (loop nil :read-only t)
   (meter-segments nil :type list :read-only t)
   (tempo-segments nil :type list :read-only t)
+  (has-swing nil :read-only t)
   ;; 2-slot lock-free cache of immutable #(cycle-n cs ce blen) vectors.
   (bar-cache-1 nil)
   (bar-cache-2 nil))
@@ -251,12 +252,14 @@ and pre-resolved lane entries and loop bounds."
                    collect (cons lane (resolve-lane-entries meter-segs entries))))
          (tempo-segs (build-merged-tempo-segments
                       ratio parent-snap (cdr (assoc :tempo resolved-lanes))))
-         (loop-beats (resolve-loop-spec meter-segs loop-spec)))
+         (loop-beats (resolve-loop-spec meter-segs loop-spec))
+         (has-swing (or (not (null (cdr (assoc :swing resolved-lanes))))
+                        (and parent-snap (timeline-snapshot-has-swing parent-snap)))))
     (declare (ignore _))
     (%make-timeline-snapshot
      id name beat-unit ratio parent-snap version
      lanes resolved-lanes loop-spec loop-beats
-     meter-segs tempo-segs)))
+     meter-segs tempo-segs has-swing)))
 
 (defun snapshot-with-lanes (snap lanes &key (loop-spec (timeline-snapshot-loop-spec snap) loop-p)
                                          (parent-snapshot (timeline-snapshot-parent-snapshot snap) parent-p)

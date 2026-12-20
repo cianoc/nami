@@ -17,4 +17,5 @@
            #:play-pattern #:stop-pattern #:stop-all-patterns #:pattern-tempo
            #:session-seed #:new-session-seed
            #:*lookahead* #:*tick* #:late-count #:reset-late-count
-           #:pattern-players #:shutdown-scheduler #:render-pattern))
+           #:pattern-players #:shutdown-scheduler #:render-pattern
+           #:register-cue-handler #:unregister-cue-handler #:cue-handler))

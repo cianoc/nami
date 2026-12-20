@@ -1,0 +1,58 @@
+# Plan: P2d — Player: Timelines, Lanes, Swing, Loops & Cues
+
+Approved by Cian on 2026-12-19. **Full tier**: fresh agent per task, per-task review after every task, live/audio checks with Cian after Tasks 3, 4a, 4b, and 5, and one whole-branch Claude review at the end.
+
+## Phase 1: Spec & Core Pattern Support
+
+- [x] Task 1: Spec amendments
+  - [x] Update `docs/superpowers/specs/2026-12-05-patterns-design.md`: remove P2a `:pitch-env` spec note; add P2d amendment (4-level swing exact-unwarp combination rule, `land-on :sam` anchor & `:from-start t` conflict, `:quant`, ahead-of-time `:cue` handlers, live tempo/loop re-anchoring, and derived-child error containment).
+  - [x] Per-task review.
+
+- [x] Task 2: Query context, exact single-warp 4-level swing, `land-on :sam`, and `cues-in :pass` (`nami-patterns`)
+  - [x] Write failing Parachute tests: 4-level swing + no-double-warp tests for `fast`, `slow`, `shift`, `rotate`, `rotate-each`, `zoom`, `linger`, `stack`, `pmap`, merges, `pflatmap` (including dynamically built `with-swing`), `join` (including dynamically built `with-swing`); `check-query-properties` on mixed stacks; `land-on :sam` (`:end` and `:last-onset`, meter changes, `eduppu :unit :nadai`); `cues-in :pass`.
+  - [x] Implement in `time.lisp`, `lanes.lisp`, `align.lisp`, `pattern.lisp`, `sequence.lisp`, `transform.lisp`, `combine.lisp`, `join.lisp`.
+  - [x] Verify `lisp/patterns/test.sh` and `lisp/patterns/test.sh bench`.
+  - [x] Per-task review (specifically checking dynamic `pflatmap` and `join` with `with-swing`).
+
+## Phase 2: Offline & Live Player Integration
+
+- [x] Task 3: Replace `:pitch-env` with timelines in `event-notes` and offline `render-pattern` (`nami-play`)
+  - [x] Write failing tests: `event-notes` (pitch-env & timeline snapshot), offline `render-pattern` with `:timeline` (meter changes, tempo maps & ramps, loops, pitch resolution at onset/pass), `:swing`, `:part`, `:timeline` + explicit `:bpm` → `play-error`, cues never running offline, `:pitch-env` removal.
+  - [x] Implement loop-aware timeline transport and update `notes.lisp`, `players.lisp`, `render.lisp`, `api.lisp`, `pitch-tests.lisp`.
+  - [x] Verify `lisp/patterns/test.sh` and `lisp/patterns/test.sh engine`.
+  - [x] Per-task review.
+  - [x] Audio check (wait for Cian): give Cian a `render-pattern` command (swing + tempo ramp) and what to listen for; wait for result before Task 4a.
+
+- [x] Task 4a: Live scheduler multi-timeline clock, `:quant`, tempo ramps/live edits, and live loops (`nami-play`)
+  - [x] Write failing recording-backend tests: multiple independent & derived timelines, `:quant` (`:bar` across meter changes, `(beats n)`, `nil`), live tempo ramps, live `:tempo` and `:loop` edits landing inside an already-scheduled window (no jumps, duplicate notes, or dropped bars), live loops (per-pass & `:repeat-each-pass`), stalls across timelines.
+  - [x] Implement multi-timeline scheduler clock & loop-aware live rendering in `scheduler.lisp`, `players.lisp`, `api.lisp`.
+  - [x] Verify `lisp/patterns/test.sh` and `lisp/patterns/test.sh engine`.
+  - [x] Per-task review.
+  - [x] Live check (wait for Cian): give Cian exact REPL commands and what to listen for (quant, loops, tempo ramps); wait for result before Task 4b.
+
+- [x] Task 4b: Live swing, live `land-on :sam`, and derived-child error containment (`nami-play`)
+  - [x] Write failing recording-backend tests: live 4-level `:swing` (with `:part` and inner `with-swing`, no double-warp), live `land-on :sam` (`:end` & `:last-onset`, `:from-start :default` vs explicit `:from-start t` → `play-error`), and parent `:meter` edit breaking a derived child's `(bar n beat)` entry (player skipped for window, rate-limited log naming child timeline and entry, other players continue, clean recovery).
+  - [x] Implement in `api.lisp`, `players.lisp`, `scheduler.lisp`.
+  - [x] Verify `lisp/patterns/test.sh` and `lisp/patterns/test.sh engine`.
+  - [x] Per-task review.
+  - [x] Live check (wait for Cian): give Cian exact REPL commands and what to listen for (live swing); wait for result before Task 5.
+
+- [x] Task 5: Live `:cue` handler registry and once-per-window firing (`nami-play`)
+  - [x] Write failing tests: `register-cue-handler` / `unregister-cue-handler` / `cue-handler`, once-per-window firing with multiple players on one timeline, loop passes, stall skipping, error containment & rate-limited logging, unregistered action warning, cue starting a player at the cue's exact beat position (not window time), never firing offline.
+  - [x] Implement cue registry, beat-targeted swap scheduling for cue-started players, and window cue dispatch in `play/` (exporting new symbols in `package.lisp`).
+  - [x] Verify `lisp/patterns/test.sh` and `lisp/patterns/test.sh engine`.
+  - [x] Per-task review.
+  - [x] Live check (wait for Cian): give Cian exact REPL commands and what to listen for (cues); wait for result before Task 6.
+
+## Phase 3: Documentation, Verification & Gate
+
+- [x] Task 6: Guides, docstrings, and reference docs
+  - [x] Update `docs/guides/scales-and-pitch.md` (`:pitch-env` → `:timeline`).
+  - [x] Add a "Playing with timelines, swing and cues" section (including ahead-of-time cue scheduling by beat position) to `docs/guides/timelines.md`, exercised by `nami-play/engine-tests:guide-examples`.
+  - [x] Audit all new/changed docstrings and runnable examples; regenerate `docs/reference/*.md` (`lisp/patterns/test.sh docs`).
+  - [x] Full macOS pass (`test.sh`, `test.sh engine`, `test.sh bench`, `test.sh docs`).
+  - [x] Per-task review.
+
+- [x] Task 7: Linux VM gate and PR prep
+  - [x] Run full `nami-linux` OrbStack VM check on a fresh clone of `patterns-p2d`.
+  - [x] Note where `server-seed` (engine plan 3b2) plugs in; push branch and prepare PR description for Claude whole-branch review.

@@ -15,7 +15,7 @@ either is continuous. The caller checks start < end."
       (values (max a-start b-start) (min a-end b-end))
       (values nil nil)))
 
-(defun pflatmap-inner (outer fn)
+(defun pflatmap-inner (outer fn &optional extra-sam)
   "Wholes from the inner patterns: each inner pattern is queried over its
 outer event's part, and its events are kept as they are."
   (%make-pattern
@@ -23,10 +23,16 @@ outer event's part, and its events are kept as they are."
      (%query outer start end ctx
              (lambda (ows owe ops ope ov)
                (declare (ignore ows owe))
-               (%query (to-pattern (funcall fn ov)) ops ope ctx emit))))
-   nil nil))
+               (let ((outer-swung *emit-swung*))
+                 (flet ((on-inner (iws iwe ips ipe iv)
+                          (let ((*emit-swung* (or outer-swung *emit-swung*)))
+                            (funcall emit iws iwe ips ipe iv))))
+                   (declare (dynamic-extent #'on-inner))
+                   (let ((*emit-swung* nil))
+                     (%query (to-pattern (funcall fn ov)) ops ope ctx #'on-inner)))))))
+   nil nil (or (pattern-has-land-on-sam outer) extra-sam) t))
 
-(defun pflatmap-outer (outer fn)
+(defun pflatmap-outer (outer fn &optional extra-sam)
   "Wholes from the outer events: each inner pattern is sampled where its
 outer whole starts (where its part starts, for a continuous outer event). Each
 discrete inner event active there gives an event with the outer whole and
@@ -37,34 +43,63 @@ so a signal gives its value at the start, not over the whole."
      (%query outer start end ctx
              (lambda (ows owe ops ope ov)
                (let ((at (or ows ops))
+                     (outer-swung *emit-swung*)
                      (inner (to-pattern (funcall fn ov))))
-                 (%query inner at (or owe ope) ctx
-                         (lambda (iws iwe ips ipe iv)
-                           (declare (ignore iwe ipe))
-                           (when (and iws (= ips at))
-                             (funcall emit ows owe ops ope iv))))
-                 (%query inner at at ctx
-                         (lambda (iws iwe ips ipe iv)
-                           (declare (ignore iwe ips ipe))
-                           (unless iws
-                             (funcall emit ows owe ops ope iv))))))))
-   nil nil))
+                 (flet ((on-disc (iws iwe ips ipe iv)
+                          (declare (ignore iwe ipe))
+                          (when (and iws (= ips at))
+                            (let ((*emit-swung* (or outer-swung *emit-swung*)))
+                              (funcall emit ows owe ops ope iv))))
+                        (on-cont (iws iwe ips ipe iv)
+                          (declare (ignore iwe ips ipe))
+                          (unless iws
+                            (let ((*emit-swung* (or outer-swung *emit-swung*)))
+                              (funcall emit ows owe ops ope iv)))))
+                   (declare (dynamic-extent #'on-disc #'on-cont))
+                   (let ((*emit-swung* nil))
+                     (%query inner at (or owe ope) ctx #'on-disc)
+                     (%query inner at at ctx #'on-cont)))))))
+   nil nil (or (pattern-has-land-on-sam outer) extra-sam) t))
 
-(defun pflatmap-mix (outer fn)
+(defun pflatmap-mix (outer fn &optional extra-sam)
   "Tidal's unwrap: the whole is the intersection of the outer and inner
 wholes (continuous when either is), the part the intersection of the parts."
   (%make-pattern
    (lambda (start end ctx emit)
      (%query outer start end ctx
              (lambda (ows owe ops ope ov)
-               (%query (to-pattern (funcall fn ov)) ops ope ctx
-                       (lambda (iws iwe ips ipe iv)
-                         (multiple-value-bind (ws we) (sect-whole ows owe iws iwe)
-                           (when (or (null ws) (< ws we))
-                             (funcall emit ws we ips ipe iv))))))))
-   nil nil))
+               (let ((outer-swung *emit-swung*)
+                     (inner (to-pattern (funcall fn ov))))
+                 (let ((*emit-swung* nil))
+                   (%query inner ops ope ctx
+                           (lambda (iws iwe ips ipe iv)
+                             (multiple-value-bind (ws we) (sect-whole ows owe iws iwe)
+                               (when (or (null ws) (< ws we))
+                                 (let ((*emit-swung* (or outer-swung *emit-swung*)))
+                                   (funcall emit ws we ips ipe iv)))))))))))
+   nil nil (or (pattern-has-land-on-sam outer) extra-sam) t))
 
-(defun pflatmap-squeeze (outer fn)
+(defun squeeze-query-inner (ows owe ops ope inner ctx emit outer-swung)
+  (let* ((from (or ows ops))
+         (to (or owe ope))
+         (cn (cycle-of ctx from))
+         (len (cycle-length-of ctx cn))
+         (base (cycle-start ctx cn))
+         (scale (/ len (- to from)))) ; inner beats per outer beat
+    (flet ((in (time) (+ base (* (- time from) scale)))
+           (out (time) (+ from (/ (- time base) scale))))
+      (flet ((on-inner (iws iwe ips ipe iv)
+               (multiple-value-bind (ws we)
+                   (if (and ows iws)
+                       (sect-whole ows owe (out iws) (out iwe))
+                       (values nil nil))
+                 (when (or (null ws) (< ws we))
+                   (let ((*emit-swung* (or outer-swung *emit-swung*)))
+                     (funcall emit ws we (out ips) (out ipe) iv))))))
+        (let ((*emit-swung* nil))
+          (%query inner (in ops) (in ope) ctx #'on-inner))))))
+
+(defun pflatmap-squeeze (outer fn &optional extra-sam)
   "Each inner pattern's cycle (the cycle containing the outer whole's start) is
 compressed into the outer whole. An inner whole that leaves its cycle is cut
 to the outer whole."
@@ -72,24 +107,9 @@ to the outer whole."
    (lambda (start end ctx emit)
      (%query outer start end ctx
              (lambda (ows owe ops ope ov)
-               (let* ((from (or ows ops))
-                      (to (or owe ope))
-                      (cn (cycle-of ctx from))
-                      (len (cycle-length-of ctx cn))
-                      (base (cycle-start ctx cn))
-                      (scale (/ len (- to from))) ; inner beats per outer beat
-                      (inner (to-pattern (funcall fn ov))))
-                 (flet ((in (time) (+ base (* (- time from) scale)))
-                        (out (time) (+ from (/ (- time base) scale))))
-                   (%query inner (in ops) (in ope) ctx
-                           (lambda (iws iwe ips ipe iv)
-                             (multiple-value-bind (ws we)
-                                 (if (and ows iws)
-                                     (sect-whole ows owe (out iws) (out iwe))
-                                     (values nil nil))
-                               (when (or (null ws) (< ws we))
-                                 (funcall emit ws we (out ips) (out ipe) iv))))))))))
-   nil nil))
+               (squeeze-query-inner ows owe ops ope (to-pattern (funcall fn ov))
+                                    ctx emit *emit-swung*))))
+   nil nil (or (pattern-has-land-on-sam outer) extra-sam) t))
 
 (defun pflatmap (p fn &key (mode :inner))
   "The events of P with each value v replaced by the events of the pattern
@@ -147,7 +167,8 @@ Examples:
 => 2"
   (if (pattern-p factor)
       (let ((p (to-pattern p)))
-        (pflatmap factor (lambda (f) (%fast f p)) :mode :inner))
+        (pflatmap-inner (to-pattern factor) (lambda (f) (%fast f p))
+                        (pattern-has-land-on-sam p)))
       (%fast factor p)))
 
 (defun slow (factor p)
@@ -163,7 +184,8 @@ Examples:
 => 8"
   (if (pattern-p factor)
       (let ((p (to-pattern p)))
-        (pflatmap factor (lambda (f) (%slow f p)) :mode :inner))
+        (pflatmap-inner (to-pattern factor) (lambda (f) (%slow f p))
+                        (pattern-has-land-on-sam p)))
       (%slow factor p)))
 
 (defun shift (amount p)
@@ -185,5 +207,6 @@ Examples:
 => (2 (#<EVENT :B whole [0, 2) part [0, 2)>))"
   (if (pattern-p amount)
       (let ((p (to-pattern p)))
-        (pflatmap amount (lambda (a) (%shift a p)) :mode :inner))
+        (pflatmap-inner (to-pattern amount) (lambda (a) (%shift a p))
+                        (pattern-has-land-on-sam p)))
       (%shift amount p)))

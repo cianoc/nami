@@ -3,9 +3,10 @@
 (in-package #:nami-patterns)
 
 (defstruct (event (:constructor make-event
-                      (&key whole-start whole-end part-start part-end value))
+                      (&key whole-start whole-end part-start part-end value swung))
                   (:copier nil))
-  whole-start whole-end part-start part-end value)
+  whole-start whole-end part-start part-end value
+  (swung nil :read-only t))
 
 (setf (documentation 'make-event 'function)
       "Return an event made from the keywords :WHOLE-START, :WHOLE-END,

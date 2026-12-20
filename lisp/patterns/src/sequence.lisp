@@ -53,7 +53,9 @@ own cycle n, mapped linearly onto the slot."
          (declare (dynamic-extent #'on-cycle))
          (map-cycles #'on-cycle ctx start end)))
      nil
-     (every #'pattern-ordered children))))
+     (every #'pattern-ordered children)
+     (any-land-on-sam-p children)
+     (any-may-contain-swing-p children))))
 
 (defun seq (&rest ps)
   "Return the patterns PS in equal slots of each cycle. Child i of k plays its
@@ -134,22 +136,24 @@ Examples:
                           (len-m (- me ms)))
                      (if (= len-n len-m)
                          (let ((shift (- ns ms)))
-                           (%query (svref children i) (- s shift) (- e shift) ctx
-                                   (lambda (ws we ps pe v)
-                                     (funcall emit
-                                              (and ws (+ ws shift)) (and we (+ we shift))
-                                              (+ ps shift) (+ pe shift) v))))
+                           (flet ((on-ev (ws we ps pe v)
+                                    (funcall emit
+                                             (and ws (+ ws shift)) (and we (+ we shift))
+                                             (+ ps shift) (+ pe shift) v)))
+                             (%query (svref children i) (- s shift) (- e shift) ctx #'on-ev)))
                          (let ((scale (/ len-n len-m)))
                            (flet ((to-n (t-m) (+ ns (* (- t-m ms) scale)))
                                   (to-m (t-n) (+ ms (/ (- t-n ns) scale))))
-                             (%query (svref children i) (to-m s) (to-m e) ctx
-                                     (lambda (ws we ps pe v)
-                                       (funcall emit
-                                                (and ws (to-n ws)) (and we (to-n we))
-                                                (to-n ps) (to-n pe) v))))))))
+                             (flet ((on-ev (ws we ps pe v)
+                                      (funcall emit
+                                               (and ws (to-n ws)) (and we (to-n we))
+                                               (to-n ps) (to-n pe) v)))
+                               (%query (svref children i) (to-m s) (to-m e) ctx #'on-ev)))))))
                  ctx start end))
               nil
-              (every #'pattern-ordered children))))))
+              (every #'pattern-ordered children)
+              (any-land-on-sam-p children)
+              (any-may-contain-swing-p children))))))
 
 (defun stack (&rest ps)
   "Return all of the patterns PS at once. Events whose parts start together
@@ -169,7 +173,9 @@ Examples:
           (lambda (start end ctx emit)
             (dolist (c children)
               (%query c start end ctx emit)))
-          nil nil)))))
+          nil nil
+          (any-land-on-sam-p children)
+          (any-may-contain-swing-p children))))))
 
 ;;; Phrases
 
@@ -299,4 +305,6 @@ Examples:
                             (funcall emit
                                      (and ws (back ws)) (and we (back we))
                                      (back ps) (back pe) v))))))
-     nil (pattern-ordered phrase))))
+     nil (pattern-ordered phrase)
+     (pattern-has-land-on-sam phrase)
+     (pattern-may-contain-swing phrase))))

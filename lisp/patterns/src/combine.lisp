@@ -20,21 +20,26 @@ roles swapped. The result keeps A's phrase length."
   (%make-pattern
    (lambda (start end ctx emit)
      (flet ((on-a (ws we ps pe va)
-              (flet ((on-b (bws bwe bps bpe vb)
-                       (declare (ignore bws bwe))
-                       (let ((s (sect-start ps bps))
-                             (e (sect-end pe bpe)))
-                         (when (< s e)
-                           (funcall emit ws we s e
-                                    (check-value
-                                     (if a-first
-                                         (funcall fn va vb)
-                                         (funcall fn vb va))))))))
-                (declare (dynamic-extent #'on-b))
-                (%query b (or ws ps) (or we pe) ctx #'on-b))))
+              (let ((a-swung *emit-swung*))
+                (flet ((on-b (bws bwe bps bpe vb)
+                         (declare (ignore bws bwe))
+                         (let ((s (sect-start ps bps))
+                               (e (sect-end pe bpe)))
+                           (when (< s e)
+                             (let ((*emit-swung* a-swung))
+                               (funcall emit ws we s e
+                                        (check-value
+                                         (if a-first
+                                             (funcall fn va vb)
+                                             (funcall fn vb va)))))))))
+                  (declare (dynamic-extent #'on-b))
+                  (let ((*emit-swung* nil))
+                    (%query b (or ws ps) (or we pe) ctx #'on-b))))))
        (declare (dynamic-extent #'on-a))
        (%query a start end ctx #'on-a)))
-   (length-meta (pattern-length a)) nil))
+   (preserve-meta a) nil
+   (or (pattern-has-land-on-sam a) (pattern-has-land-on-sam b))
+   (or (pattern-may-contain-swing a) (pattern-may-contain-swing b))))
 
 (defun combine-both (fn a b)
   "Tidal's appBoth: the whole is the intersection of the wholes (the other
@@ -42,26 +47,35 @@ side's whole when one is continuous), the part the intersection of the parts."
   (%make-pattern
    (lambda (start end ctx emit)
      (let ((others '()))
-       (%query b start end ctx
-               (lambda (ws we ps pe vb) (push (list ws we ps pe vb) others)))
+       (flet ((collect-b (ws we ps pe vb)
+                (push (list ws we ps pe vb *emit-swung*) others)))
+         (declare (dynamic-extent #'collect-b))
+         (let ((*emit-swung* nil))
+           (%query b start end ctx #'collect-b)))
        (setf others (nreverse others))
-       (%query a start end ctx
-               (lambda (aws awe aps ape va)
-                 (dolist (o others)
-                   (destructuring-bind (bws bwe bps bpe vb) o
-                     (let ((ps (sect-start aps bps))
-                           (pe (sect-end ape bpe)))
-                       (when (< ps pe)
-                         (let ((ws (cond ((and aws bws) (sect-start aws bws))
-                                         (aws aws)
-                                         (t bws)))
-                               (we (cond ((and awe bwe) (sect-end awe bwe))
-                                         (awe awe)
-                                         (t bwe))))
-                           (when (or (null ws) (< ws we))
-                             (funcall emit ws we ps pe
-                                      (check-value (funcall fn va vb)))))))))))))
-   nil nil))
+       (flet ((on-a (aws awe aps ape va)
+                (let ((a-swung *emit-swung*))
+                  (dolist (o others)
+                    (destructuring-bind (bws bwe bps bpe vb b-swung) o
+                      (let ((ps (sect-start aps bps))
+                            (pe (sect-end ape bpe)))
+                        (when (< ps pe)
+                          (let ((ws (cond ((and aws bws) (sect-start aws bws))
+                                          (aws aws)
+                                          (t bws)))
+                                (we (cond ((and awe bwe) (sect-end awe bwe))
+                                          (awe awe)
+                                          (t bwe))))
+                            (when (or (null ws) (< ws we))
+                              (let ((*emit-swung* (or a-swung b-swung)))
+                                (funcall emit ws we ps pe
+                                         (check-value (funcall fn va vb)))))))))))))
+         (declare (dynamic-extent #'on-a))
+         (let ((*emit-swung* nil))
+           (%query a start end ctx #'on-a)))))
+   nil nil
+   (or (pattern-has-land-on-sam a) (pattern-has-land-on-sam b))
+   (or (pattern-may-contain-swing a) (pattern-may-contain-swing b))))
 
 (defun combine (fn a b &key (structure :both))
   "Return a pattern of the events of A and B joined by (FN va vb), the
@@ -606,7 +620,9 @@ Examples:
                  (if (needs-expansion-p v)
                      (expand-value v (lambda (x) (funcall emit ws we ps pe x)))
                      (funcall emit ws we ps pe v)))))
-     (length-meta (pattern-length p)) (pattern-ordered p))))
+     (preserve-meta p) (pattern-ordered p)
+     (pattern-has-land-on-sam p)
+     (pattern-may-contain-swing p))))
 
 ;;; Fields helpers
 

@@ -14,7 +14,9 @@
   ;; The agreed garbage target (design doc, "Garbage").
   (true (<= (nth-value 2 (nami-patterns/bench:measure)) 900))
   (true (<= (nth-value 2 (nami-patterns/bench:measure :window 1)) 650))
-  (true (<= (nth-value 2 (nami-patterns/bench:measure-timeline)) 1800)))
+  (true (<= (nth-value 2 (nami-patterns/bench:measure-timeline)) 1800))
+  (true (<= (nth-value 2 (nami-patterns/bench:measure-swing)) 2200))
+  (true (<= (nth-value 2 (nami-patterns/bench:measure-swing-mixed)) 4000)))
 
 ;;; The agreed limit on bytes per resolved pitch, once its scale has seen it.
 (define-test pitch-resolution-garbage

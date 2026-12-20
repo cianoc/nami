@@ -209,26 +209,38 @@ the tune by degree follows the mode.
 ## Play it
 
 Playing needs the engine (see the [getting-started tutorial](getting-started.md)
-for building and booting it). `play-pattern` and `render-pattern` take a
-`:pitch-env`. Each field whose value is a pitch is sent to the synth as its
-frequency in Hz:
+for building and booting it). A timeline carries the scale, mode, harmony and
+transposition over time — put `*dorian-31*` (and optionally `*g7*`) on a
+timeline, and pass `:timeline` to `play-pattern` or `render-pattern`:
+
+```lisp
+(defparameter *tl* (make-timeline :name :dorian-demo))
+(timeline-set *tl* :mode (bar 1) *dorian-31*)
+(timeline-set *tl* :harmony (bar 1) *g7*)
+(resolve-pitch-at *tl* (bar 1) (degree 2))
+=> 351.840821691297d0
+```
+
+Each field whose value is a pitch is resolved at the event's onset and sent to
+the synth as its frequency in Hz:
 
 ```lisp no-run
 (nami-play:play-pattern 'tune
                         (!> (as-field :freq *tune*) (fields :instrument 'sine :amp 1/4))
-                        :pitch-env (make-pitch-env :mode *dorian-31*))
+                        :timeline *tl*)
 ```
 
-A pitch that cannot resolve, such as a degree played with no mode, is an error
-in that event only: while playing live it is logged and the note dropped; in
-`render-pattern` it is signalled with a `use-value` restart as well as
-`skip-event` and `abort`.
-
-The `:pitch-env` argument is interim: when timelines arrive, a timeline will
-carry the scale, mode and harmony, and change them over time.
+A pitch that cannot resolve, such as a degree played with no mode on the
+timeline, is an error in that event only: while playing live it is logged and
+the note dropped; in `render-pattern` it is signalled with a `use-value`
+restart as well as `skip-event` and `abort`.
 
 ## Where to go next
 
+- [Timelines, meters, swing and lanes](timelines.md) and
+  [playing with timelines, swing and cues](playing-with-timelines.md) show how
+  to change modes, harmony, meters and tempo over time while playing or
+  rendering.
 - `nearest-note` and `nearest-degree` find the note or degree closest to a
   frequency, with the error in cents.
 - Fractional degrees, such as `(degree 1/2)`, fall between two degrees,

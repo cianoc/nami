@@ -22,7 +22,7 @@ Dates are estimates from progress so far (2026-12-12; status updated 2026-12-20)
 | Client | S2 | Sound: spectral | Spectral analysis and resynthesis, blur, freeze, stretch, morph (CDP-style) | Spectral sound manipulation | Jan 10 |
 | Server | 3c | Runtime | Envelopes, release, NaN protection, groups, buses, buffers, recording, value channels; the synth memory budget; event buffers for array parameters hold chunk references (about 526 KB per node now; 3b's slot pools changed only the control side); `:out-of-memory` at protocol v8 | First usable as an instrument | Jan 13 |
 | Client | S3 | Sound: wavesets, granular, radical | Wavesets, granular, radical reshaping (CDP-style) | More offline manipulation | Jan 17 |
-| Server | 3d | Proxies | Crossfading replacement of playing synths | Comfortable live coding | Jan 17 |
+| Server | 3d | Proxies | Ndef-style source replacement: a named proxy given a new source crossfades to it, carrying parameters by name; redefining a synthdef applies the same primitive to every proxy using it; `:static` channels plus a one-off `:channels n` | Comfortable live coding | Jan 17 |
 | Client | P3 | Scores and MIDI files | Neutral score, Standard MIDI File writer | MIDI files from patterns | Jan 22 |
 | Server | 3e | Engine hardening | Debug builds, memory locking, the rest of `engine-status`, logging, pause/run | Safer live performance, diagnostics | Jan 22 |
 | Client | P4 | Notation | Notation model, quantiser, MusicXML and LilyPond | Scores from patterns | Jan 31 |
@@ -36,11 +36,12 @@ Dates are estimates from progress so far (2026-12-12; status updated 2026-12-20)
 | Server | 9a | Clients and resilience | Multiple clients, OSC, crash recovery, device-loss handling | External controllers over OSC | Mar 26 |
 | Server | 8c | Ugen library | Ugens from SuperCollider extensions, Csound, Pd, Max and Faust, tested against the originals (design to be written before it starts) | A large ugen library | Apr 9 |
 | Server | 9b2 | Real-time sound stretching | Rubber Band as a real-time ugen (shares S1's binding) | Live stretching and pitch shifting | Apr 12 |
-| Server | 6 | Step sequencing | Step-seq node, sequence and event buffers, MIDI file playback in the engine | Hardware-style sequencing | Apr 18 |
-| Client | P5b | Step-sequencer interplay | Patterns driving and reading engine step sequencers | Patterns and sequencers together | Apr 21 |
-| Server | 9b | MIDI output | MIDI out, MIDI clock output, MIDI and OSC ugens | Drive external gear | Apr 22 |
-| Server | 10 | Plugin hosting | CLAP, then VST3 | Plugins inside Nami | May 5 |
-| Server | 11 | Windows and release | WASAPI, then ASIO; release images per platform | Release | May 22 |
+| Server | 3d2 | Proxy reshaping | `:expanding` and `:elastic` channel reshaping for proxies; `:orphans :keep` for width changes with plain-node readers (Medium, about 3 days) | Proxies that follow their sources' width | Apr 15 |
+| Server | 6 | Step sequencing | Step-seq node, sequence and event buffers, MIDI file playback in the engine | Hardware-style sequencing | Apr 21 |
+| Client | P5b | Step-sequencer interplay | Patterns driving and reading engine step sequencers | Patterns and sequencers together | Apr 24 |
+| Server | 9b | MIDI output | MIDI out, MIDI clock output, MIDI and OSC ugens | Drive external gear | Apr 25 |
+| Server | 10 | Plugin hosting | CLAP, then VST3 | Plugins inside Nami | May 8 |
+| Server | 11 | Windows and release | WASAPI, then ASIO; release images per platform | Release | May 25 |
 
 ## Changes from the previous draft
 
@@ -63,4 +64,5 @@ Dates are estimates from progress so far (2026-12-12; status updated 2026-12-20)
 - **Client order** (2026-12-20): P3 moves after S3, so the client track runs S1 → S2 → S3 → P3 → P4 → P5 → P5b. No sound plan depends on P3, and P4 still follows it. MIDI files from patterns arrive about three weeks later.
 - **Extra windows** (2026-12-20): moved to straight after 3b2, before 3c, so S2 doesn't wait for it.
 - **3b2 split** (2026-12-20): 3b2 takes the 3b carry-over, seeds and contract checks (10 tasks); time values, stability checks, matrices, `solve-newton`, band-limited oscillators, intermodulation and zipper measurements and native integer SIMD become **3b3**, after Extra windows. 3b2 takes protocol v7, so 3c's `:out-of-memory` error moves to v8. Server dates after 3b3 move about 5 days later; release about May 22. 3b2 also settles the beat names in the spec: `beat` is the beat within a bar, numbered from 1 like bars; positions on a clock are counted in `beats` from 0 (the synth value `(beat-position :main)` becomes `(clock-beats :main)`).
+- **Proxies** (2026-12-20): 3d widens to Ndef-style source replacement (a named proxy given a new source crossfades to it, carrying parameters by name), and redefining a synthdef applies the same primitive to every proxy using it. 3d ships only `:static` channels plus a one-off `:channels n`; a new Medium plan, **3d2** (about 3 days, just before plan 6), adds `:expanding` and `:elastic` reshaping and `:orphans :keep`. Plan 6 and the rows after it move 3 days later; release about May 25.
 - **S1 split** (2026-12-20): S1 splits into **S1a** (core model, lazy evaluator, `libsndfile` I/O + TPDF dither, regions, editing, channels, basic levels/fades, envelopes, analysis, stream processes, auditioning; 10 tasks) and **S1b** (EBU R128 loudness, true-peak look-ahead limiter, noise-shaped dither, `libsamplerate` SRC, Rubber Band + bad stretch/pitch; 8 tasks). Auditioning before engine 3c uses macOS `afplay` only (write-WAV restart elsewhere); `(beats n)` waits for engine plan 5. Client rows after S1b move 1 day later.

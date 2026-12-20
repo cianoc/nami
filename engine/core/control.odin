@@ -268,6 +268,18 @@ reply_error :: proc(c: ^Control, rid: u64, kind: Error_Kind, node_id: u64, messa
 	delete(message)
 }
 
+// Refuses a NEW_NODE whose `buffer` of `bytes` could not be allocated (no budget
+// yet: plan 3c brings :out-of-memory).
+@(private = "file")
+control_reply_out_of_memory :: proc(c: ^Control, rid: u64, node_id: u64, def_name: string, hash: string, bytes: int, buffer: Node_Buffer) {
+	label := def_label(def_name, hash)
+	defer delete(label)
+	reply_error(c, rid, .bad_message, node_id, fmt.aprintf(
+		"out of memory: node %d (%s) needs %d bytes for its %s; not started",
+		node_id, label, bytes, node_buffer_name(buffer),
+	))
+}
+
 // Drops one reference on `d`; unloads it (and maybe its library) when none is left.
 @(private = "file")
 release_def :: proc(c: ^Control, d: ^Loaded_Def) {
@@ -541,9 +553,18 @@ control_handle_command :: proc(c: ^Control, request_id: u64, cmd: Command) {
 			))
 			return
 		}
-		params := make([]Param_Value, int(v.count))
+		// Refused here, before engine_make_node: nothing is in the table, posted to RT or counted.
+		params, p_err := make([]Param_Value, int(v.count))
+		if p_err != nil {
+			control_reply_out_of_memory(c, rid, v.node_id, v.def_name, hash, int(v.count) * size_of(Param_Value), .Start_Params)
+			return
+		}
 		defer delete(params)
-		values := make([]f64, total)
+		values, v_err := make([]f64, total)
+		if v_err != nil {
+			control_reply_out_of_memory(c, rid, v.node_id, v.def_name, hash, total * size_of(f64), .Start_Params)
+			return
+		}
 		defer delete(values)
 		{
 			pos, used := 0, 0
@@ -558,12 +579,7 @@ control_handle_command :: proc(c: ^Control, request_id: u64, cmd: Command) {
 		n, fail := engine_make_node(&c.engine, def, v.node_id, params, speaker_to_render(c, v.time), v.frac)
 		if fail.buffer != .None {
 			// No budget yet (plan 3c brings :out-of-memory); refuse the synth, leaving nothing behind.
-			label := def_label(v.def_name, hash)
-			defer delete(label)
-			reply_error(c, rid, .bad_message, v.node_id, fmt.aprintf(
-				"out of memory: node %d (%s) needs %d bytes for its %s; not started",
-				v.node_id, label, fail.bytes, node_buffer_name(fail.buffer),
-			))
+			control_reply_out_of_memory(c, rid, v.node_id, v.def_name, hash, fail.bytes, fail.buffer)
 			return
 		}
 		n.def_name = strings.clone(v.def_name)

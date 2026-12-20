@@ -346,6 +346,7 @@ test_new_node_out_of_memory :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(msg, label), "message %q does not name %s", msg, label)
 		testing.expectf(t, strings.contains(msg, bytes), "message %q does not give %s", msg, bytes)
 		testing.expectf(t, strings.contains(msg, "out of memory"), "message %q", msg)
+		testing.expectf(t, strings.contains(msg, "state"), "message %q does not name the state", msg)
 	}
 	testing.expect(t, 1 not_in h.c.nodes)
 	testing.expect_value(t, len(h.c.to_rt_backlog), 0)
@@ -362,6 +363,68 @@ test_new_node_out_of_memory :: proc(t: ^testing.T) {
 	rt_tick(&h.c)
 	testing.expect_value(t, h.c.engine.num_nodes, 1)
 	testing.expect_value(t, h.c.engine.outputs[0][0], 0.5)
+}
+
+@(test)
+test_new_node_start_params_out_of_memory :: proc(t: ^testing.T) {
+	// A NEW_NODE whose start-parameter arrays (params, then values) cannot be
+	// allocated is refused with bad_message naming the synth, the buffer and the
+	// bytes; nothing is kept or posted, and the id can be used again.
+	tr: mem.Tracking_Allocator
+	context.allocator = track_begin(&tr)
+	defer track_end(t, &tr)
+	h: Harness
+	harness_init(&h)
+	defer harness_destroy(&h)
+	if !load_fixture(t, &h) {return}
+
+	hash := h.c.names["fixture_level"]
+	def := h.c.by_hash[hash]
+	// One scalar parameter: params is 1 Param_Value (24 B), values is 1 f64 (8 B).
+	cases := [2]struct {
+		what:  string,
+		bytes: int,
+		align: int,
+	}{{"params", 1 * size_of(Param_Value), align_of(Param_Value)}, {"values", 1 * size_of(f64), align_of(f64)}}
+	for tc, i in cases {
+		id := u64(10 + i)
+		rid := u64(100 + 10 * i)
+		refcount := def.refcount
+		free_slots := h.c.engine.free_slot_count
+		touched := h.c.engine.node_bytes_touched
+		num_nodes := h.c.engine.num_nodes
+		fa := Fail_Allocator{backing = context.allocator, fail_size = tc.bytes, fail_align = tc.align}
+		{
+			context.allocator = fail_allocator(&fa)
+			control_handle_command(&h.c, rid, Cmd_New_Node{node_id = id, def_name = "fixture_level", time = -1, count = 1, params_raw = scalar_entry(0, 0.25)})
+		}
+		testing.expectf(t, fa.failed == 1, "%s: %d allocations refused, want 1", tc.what, fa.failed)
+		msg, ok := expect_error(t, &h, rid, .bad_message, id)
+		if ok {
+			label := def_label("fixture_level", hash)
+			defer delete(label)
+			bytes := fmt.tprintf("%d bytes", tc.bytes)
+			testing.expectf(t, strings.contains(msg, "out of memory"), "%s: message %q", tc.what, msg)
+			testing.expectf(t, strings.contains(msg, label), "%s: message %q does not name %s", tc.what, msg, label)
+			testing.expectf(t, strings.contains(msg, "start parameters"), "%s: message %q does not name the start parameters", tc.what, msg)
+			testing.expectf(t, strings.contains(msg, bytes), "%s: message %q does not give %s", tc.what, msg, bytes)
+		}
+		testing.expectf(t, id not_in h.c.nodes, "%s: node %d kept", tc.what, id)
+		testing.expect_value(t, len(h.c.to_rt_backlog), 0)
+		testing.expect_value(t, h.c.engine.free_slot_count, free_slots) // no Start body taken
+		testing.expect_value(t, def.refcount, refcount)
+		testing.expect_value(t, h.c.engine.node_bytes_touched, touched)
+		rt_tick(&h.c)
+		testing.expect_value(t, h.c.engine.num_nodes, num_nodes)
+
+		// The same id starts normally once memory is there.
+		control_handle_command(&h.c, rid + 1, Cmd_New_Node{node_id = id, def_name = "fixture_level", time = -1, count = 1, params_raw = scalar_entry(0, 0.25)})
+		expect_ok(t, &h, rid + 1)
+		testing.expect(t, id in h.c.nodes)
+		rt_tick(&h.c)
+		testing.expect_value(t, h.c.engine.num_nodes, num_nodes + 1)
+	}
+	testing.expect_value(t, h.c.engine.outputs[0][0], 0.5) // two nodes at level 0.25
 }
 
 @(test)

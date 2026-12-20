@@ -50,7 +50,7 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
 - **Lives in the pattern track's area,** `lisp/sound/`, with its own `.asd` (`nami-sound`), never editing engine files. It may depend on the engine track's Lisp systems for the harness bindings (read-only use).
 - **Error rules from the pattern design:** offline work signals a condition with restarts and stops; there is no live mode in this library.
 - **Licence:** GPL-3.0-or-later, as for the whole project.
-- **Exact positions:** sample positions are integers. Times can be given in seconds, `(samples n)` or `(beats n)` (when a tempo is known), as in the engine.
+- **Exact positions:** sample positions are integers. Times can be given in seconds or `(samples n)` (from `nami`); `(beats n)` arrives with engine plan 5.
 
 ## Approaches considered
 
@@ -96,7 +96,7 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
 - **Pull-based.** A request for a range travels back through the chain, so a later local operation on top of a whole-buffer one only recomputes its own part, using the cached whole result beneath it.
 - **Large files are not loaded whole.** A file root reads on demand through libsndfile's seeking.
 - **Storage** is f32 by default (as the engine stores loaded files); processing is f64. `:format :f64` keeps f64 storage when wanted.
-- **Long operations run in the background** and return a future, with progress reporting and cancellation, so the REPL stays usable. `(await …)` waits as with engine futures.
+- **Long operations run in the background** and return a `sound-future`, with progress reporting (`future-progress`) and cancellation (`cancel-future`), so the REPL stays usable. `(await-sound …)` waits for it (distinct from `nami:await` so both packages can be used together without conflict).
 
 ### Selections, regions, marks and labels
 
@@ -171,7 +171,7 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
   - onsets.
 - **Auditioning:**
   - `(audition s :region … :loop t)` plays a version, or part of it, through the engine once engine plan 3c provides buffers;
-  - until then, it renders to a temporary file and plays it with an external player (`afplay` on macOS, `paplay` or `aplay` on Linux, or one the user configures).
+  - until then, on macOS it renders to a temporary WAV file and plays it with macOS's built-in `afplay`; on other platforms, `audition` signals a clear error with a restart that writes a WAV file and returns its path.
 
 **2. Spectral (S2):** analysis and resynthesis, blur, freeze, time-stretch (phase vocoder, and Paulstretch and NessStretch-style multi-resolution stretching), morph and cross-synthesis, spectral averaging, tracing (keeping the strongest partials), spectral transposition and pitch manipulation, and spectral filtering and editing. The extra window functions of the ExtraWindows quark are added to the engine's window set when this plan needs them (proposed to the engine track, not done here).
 
@@ -190,8 +190,9 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
 
 | Plan | Contents |
 |---|---|
-| **S1. Editing, envelopes, mastering basics** | Versions and evaluation, named sounds, selections and regions, I/O, editing, channels, levels, loudness, limiter, dither, sample-rate conversion (interim), length and pitch changes (good and bad methods), envelopes, analysis, auditioning (external player; engine when 3c exists), stream processes through the harness |
-| **S2. Spectral** | Spectral analysis objects, the spectral families above |
+| **S1a. Sound core: versions, I/O, regions, editing, envelopes, analysis & audition** | Versions and pull-based lazy evaluation (with position maps, LRU cache, `sound-future`), named sounds (`defsound`), selections/regions/marks/labels, `libsndfile` I/O with TPDF dither on bit-depth reduction, editing, channels, basic levels/fades/silence, envelopes, analysis (`stat`, peak overviews, onsets), auditioning (macOS `afplay` / write-WAV restart until 3c), stream processes through the harness and offline render |
+| **S1b. Mastering basics, SRC, stretch & pitch** | EBU R128 loudness and 4× oversampled true-peak, true-peak look-ahead limiter, noise-shaped dither, sample-rate conversion (`libsamplerate` interim + crude methods), length and pitch changes (Rubber Band offline + characterful bad methods) |
+| **S2. Sound: spectral** | Spectral analysis objects, the spectral families above |
 | **S3. Wavesets, granular, radical** | As listed |
 | *Later* | The visual editor, building on goal 6 |
 
@@ -210,6 +211,6 @@ All of them have been confirmed by the user.
 2. Storage is f32 by default, with f64 processing; f64 storage on request. *(Confirmed.)*
 3. Long operations run in the background and return futures with progress and cancellation. *(Confirmed.)*
 4. Until engine plan 4's resampler is exported, sample-rate conversion uses libsamplerate at its best quality, reported in the result's metadata. *(Confirmed.)*
-5. Before engine plan 3c, auditioning plays a temporary file through an external player. *(Confirmed.)*
+5. Before engine plan 3c, auditioning plays a temporary WAV via macOS's built-in `afplay`; on other platforms it signals an error with a restart that writes a WAV file and returns its path. *(Amended 2026-12-20.)*
 6. Loudness follows EBU R128, with true-peak measured by oversampling. *(Confirmed.)*
 7. Operations on a region splice back with a short crossfade by default. *(Confirmed.)*

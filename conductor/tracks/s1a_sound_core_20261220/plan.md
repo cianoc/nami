@@ -4,13 +4,13 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
 
 ## Phase 1: Spec, Scaffolding & Core Model
 
-- [ ] Task 1: Spec/roadmap updates, system scaffolding, conditions & `libsndfile` loader
-  - [ ] Update `docs/superpowers/specs/2026-12-05-sound-design.md` (macOS `afplay`-only auditioning + write-a-WAV restart elsewhere; `(beats n)` arrives with engine plan 5; S1a/S1b split), `docs/roadmap-patterns.md`, and `roadmap.md` (re-date client rows after S1b).
-  - [ ] Write failing Parachute tests for condition hierarchy & restarts, lazy `libsndfile` discovery/error handling, and a package-conflict test defining a package using `cl`, `nami`, `nami-patterns`, and `nami-sound` together with no conflicts (plus checking against `nami-play` and `nami-scales`).
-  - [ ] Create `lisp/sound/nami-sound.asd`, `package.lisp`, `conditions.lisp`, `ffi-sndfile.lisp`, `lisp/sound/test.sh`, and `.github/workflows/sound.yml`.
-  - [ ] Verify `lisp/sound/test.sh`.
+- [x] Task 1: Spec/roadmap updates, system scaffolding, conditions & `libsndfile` loader
+  - [x] Update `docs/superpowers/specs/2026-12-05-sound-design.md` (macOS `afplay`-only auditioning + write-a-WAV restart elsewhere; `(beats n)` arrives with engine plan 5; S1a/S1b split), `docs/roadmap-patterns.md`, and `roadmap.md` (re-date client rows after S1b).
+  - [x] Write failing Parachute tests for condition hierarchy & restarts, lazy `libsndfile` discovery/error handling, and a package-conflict test defining a package using `cl`, `nami`, `nami-patterns`, and `nami-sound` together with no conflicts (plus checking against `nami-play` and `nami-scales`).
+  - [x] Create `lisp/sound/nami-sound.asd`, `package.lisp`, `conditions.lisp`, `ffi-sndfile.lisp`, `lisp/sound/test.sh`, and `.github/workflows/sound.yml`.
+  - [x] Verify `lisp/sound/test.sh`.
 
-- [ ] Task 2: Versions, metadata, history, change hooks, `defsound` & time units
+- [~] Task 2: Versions, metadata, history, change hooks, `defsound` & time units
   - [ ] Write failing tests for immutable `sound` versions, metadata, `undo`, `history`, `snapshot`, version comparison, change-notification hooks, `defsound` (path + mtime cache, re-evaluable without reload), and time conversion (seconds and `nami:samples` only).
   - [ ] Implement `time.lisp`, `version.lisp`, `registry.lisp`.
   - [ ] Verify `lisp/sound/test.sh`.
@@ -38,11 +38,11 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
   - [ ] **Per-task review** (position-map region tracking and edge-case boundary math).
 
 - [ ] Task 6: Editing & channel operations
-  - [ ] Write failing tests for `trim`, `cut`, `copy`, `paste`, `insert`, `splice`, `join-sounds` (with crossfades), `mix`/`overlay`, `repeat`, `sound-loop`, `sound-reverse`, `zigzag`, `iterate`, and `split-channels`, `merge-channels`, `remix`, `pan`, `to-mono`, `to-stereo`.
+  - [ ] Write failing tests for `trim`, `cut`, `copy`, `paste`, `insert`, `splice`, `join-sounds` (with crossfades), `mix`/`overlay`, `repeat`, `loop-sound`, `reverse-sound`, `zigzag`, `iterate`, and `split-channels`, `merge-channels`, `remix`, `pan`, `to-mono`, `to-stereo`.
   - [ ] Add a "regions follow this edit" test for every editing operation, plus a property test verifying that regions after a random chain of edits match where the samples actually went.
   - [ ] Implement `edit.lisp`, `channels.lisp`.
   - [ ] Verify `lisp/sound/test.sh`.
-  - [ ] **Listening check (wait for Cian):** provide exact SBCL command exercising splice/join crossfade, `sound-reverse`, `pan`, `zigzag`/`iterate`, and region-scoped edit; wait for Cian's confirmation before Task 7.
+  - [ ] **Listening check (wait for Cian):** provide exact SBCL command exercising splice/join crossfade, `reverse-sound`, `pan`, `zigzag`/`iterate`, and region-scoped edit; wait for Cian's confirmation before Task 7.
 
 - [ ] Task 7: Basic levels, fades, silence & envelopes
   - [ ] Write failing tests for `gain`, peak & RMS normalisation, fades with curve shapes, silence detection/trimming/truncation, breakpoint envelope struct `(levels times curves)`, `extract-envelope` (peak/RMS/AR), `impose-envelope`, and `warp-envelope` (scale, invert, exaggerate, smooth).

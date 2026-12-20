@@ -18,7 +18,9 @@
                (:file "futures")
                (:file "eval")
                (:file "dither")
-               (:file "io"))
+               (:file "io")
+               (:file "regions")
+               (:file "splice"))
   :in-order-to ((test-op (test-op "nami-sound/tests"))))
 
 (defsystem "nami-sound/tests"
@@ -33,6 +35,7 @@
                (:file "version-tests")
                (:file "eval-tests")
                (:file "io-tests")
+               (:file "regions-tests")
                (:file "doc-tests"))
   :perform (test-op (o c)
              (let ((report (uiop:symbol-call :parachute :test :nami-sound/tests)))

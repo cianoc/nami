@@ -21,6 +21,75 @@ Examples:
 => 1
 ```
 
+### add-label
+
+`(sound name start &key (end start) (text ""))`
+
+Returns a new SOUND version with a SOUND-LABEL spanning [START, END) attached.
+
+Examples:
+
+```lisp
+(let ((s (add-label (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                    :l (nami:samples 5) :text "click")))
+  (length (sound-labels s)))
+=> 1
+```
+
+### add-mark
+
+`(sound name position &key text)`
+
+Returns a new SOUND version with a named MARK at POSITION (seconds or NAMI:SAMPLES).
+
+Examples:
+
+```lisp
+(let ((s (add-mark (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                   :hit (nami:samples 12))))
+  (length (sound-marks s)))
+=> 1
+```
+
+### add-region
+
+`(sound name start end &key channels text)`
+
+Returns a new SOUND version with a named REGION [START, END) attached.
+START and END may be seconds or (NAMI:SAMPLES n).
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays (make-array 100 :initial-element 0.0)))
+       (s2 (add-region s :hit (nami:samples 10) (nami:samples 40))))
+  (length (sound-regions s2)))
+=> 1
+```
+
+### apply-to-region
+
+`(sound region-spec fn &key (crossfade *default-crossfade*))`
+
+Applies FN (a function taking a SOUND and returning a SOUND) to the region
+specified by REGION-SPEC on SOUND, splicing the processed result back into SOUND
+with a raised-cosine crossfade of CROSSFADE seconds (or NAMI:SAMPLES; default
+*DEFAULT-CROSSFADE* = 10 ms; 0 for no crossfade). When REGION-SPEC is NIL,
+applies FN to the whole SOUND.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(1.0d0 1.0d0 1.0d0 1.0d0) :format :f64))
+       (s2 (apply-to-region s (list (nami:samples 1) (nami:samples 3))
+                            (lambda (sub)
+                              (declare (ignore sub))
+                              (make-sound-from-arrays #(0.0d0 0.0d0) :format :f64))
+                            :crossfade 0)))
+  (aref (sound-samples s2) 0))
+=> #(1.0d0 0.0d0 0.0d0 1.0d0)
+```
+
 ### await-sound
 
 `(future &key timeout)`
@@ -151,6 +220,73 @@ Examples:
 => #(0.25d0 0.75d0)
 ```
 
+### export-audacity-labels
+
+`(sound path &key (include :all))`
+
+Exports SOUND's regions, marks, and/or labels to PATH in Audacity
+tab-separated format (start_sec<TAB>end_sec<TAB>text) and returns PATH.
+INCLUDE may be :ALL (default), :REGIONS, :MARKS, or :LABELS.
+
+Examples:
+
+```lisp
+(let* ((tmp (merge-pathnames "nami-sound-doc-export-labels.txt" (uiop:temporary-directory)))
+       (s (add-region (make-sound-from-arrays (make-array 48000 :initial-element 0.0) :sample-rate 48000)
+                      "intro" 0 1/2)))
+  (unwind-protect
+       (progn
+         (export-audacity-labels s tmp :include :regions)
+         (and (probe-file tmp) t))
+    (when (probe-file tmp) (delete-file tmp))))
+=> T
+```
+
+### find-label
+
+`(sound name)`
+
+Returns the first SOUND-LABEL named NAME in SOUND, or NIL if not found.
+
+Examples:
+
+```lisp
+(let ((s (add-label (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                    :l (nami:samples 10) :end (nami:samples 30) :text "part")))
+  (label-text (find-label s :l)))
+=> "part"
+```
+
+### find-mark
+
+`(sound name)`
+
+Returns the first MARK named NAME in SOUND, or NIL if not found.
+
+Examples:
+
+```lisp
+(let* ((s (add-mark (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                    :m (nami:samples 25))))
+  (mark-position (find-mark s :m)))
+=> 25
+```
+
+### find-region
+
+`(sound name)`
+
+Returns the first REGION named NAME in SOUND, or NIL if not found.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays (make-array 100 :initial-element 0.0)))
+       (s2 (add-region s :a (nami:samples 10) (nami:samples 50))))
+  (region-end (find-region s2 :a)))
+=> 50
+```
+
 ### find-snapshot
 
 `(sound name)`
@@ -228,6 +364,94 @@ Examples:
 => 2
 ```
 
+### import-audacity-labels
+
+`(sound path)`
+
+Imports an Audacity tab-separated label file (start<TAB>end<TAB>text in
+seconds) from PATH and returns a new SOUND version with the imported regions,
+marks, and labels attached.
+
+Examples:
+
+```lisp
+(let* ((tmp (merge-pathnames "nami-sound-doc-labels.txt" (uiop:temporary-directory)))
+       (s (make-sound-from-arrays (make-array 48000 :initial-element 0.0) :sample-rate 48000)))
+  (unwind-protect
+       (progn
+         (with-open-file (out tmp :direction :output :if-exists :supersede)
+           (format out "0.100000~C0.500000~Cverse~%" #\Tab #\Tab))
+         (let ((s2 (import-audacity-labels s tmp)))
+           (region-name (first (sound-regions s2)))))
+    (when (probe-file tmp) (delete-file tmp))))
+=> "verse"
+```
+
+### label-end
+
+`(instance)`
+
+Returns the end frame (integer) of SOUND-LABEL.
+
+Examples:
+
+```lisp
+(label-end (make-label :a 10 :end 20))
+=> 20
+```
+
+### label-name
+
+`(instance)`
+
+Returns the name of SOUND-LABEL.
+
+Examples:
+
+```lisp
+(label-name (make-label :a 0))
+=> :A
+```
+
+### label-p
+
+`(object)`
+
+Returns T if OBJECT is a SOUND-LABEL, else NIL.
+
+Examples:
+
+```lisp
+(label-p (make-label :l 0 :text "hi"))
+=> T
+```
+
+### label-start
+
+`(instance)`
+
+Returns the start frame (integer) of SOUND-LABEL.
+
+Examples:
+
+```lisp
+(label-start (make-label :a 10 :end 20))
+=> 10
+```
+
+### label-text
+
+`(instance)`
+
+Returns the text string of SOUND-LABEL.
+
+Examples:
+
+```lisp
+(label-text (make-label :a 10 :text "downbeat"))
+=> "downbeat"
+```
+
 ### list-sounds
 
 `nil`
@@ -257,6 +481,59 @@ Examples:
 => T
 ```
 
+### make-label
+
+`(name start &key (end start) (text ""))`
+
+Constructs a SOUND-LABEL from integer frame START to END (default START) with TEXT.
+
+Examples:
+
+```lisp
+(label-text (make-label :p 100 :text "drop"))
+=> "drop"
+```
+
+### make-mark
+
+`(name position &key text)`
+
+Constructs a named MARK at integer frame POSITION.
+
+Examples:
+
+```lisp
+(mark-position (make-mark :onset 440))
+=> 440
+```
+
+### make-region
+
+`(name start end &key channels text)`
+
+Constructs a named REGION over integer frames [START, END).
+
+Examples:
+
+```lisp
+(region-name (make-region :chorus 100 200))
+=> :CHORUS
+```
+
+### make-selection
+
+`(start end &key channels)`
+
+Constructs a SELECTION over integer frames [START, END) with optional CHANNELS.
+Signals INVALID-REGION if START > END or any index is negative.
+
+Examples:
+
+```lisp
+(selection-end (make-selection 100 500 :channels '(0 1)))
+=> 500
+```
+
 ### make-sound-from-arrays
 
 `(channels &key (sample-rate 48000) (format :f32) metadata regions marks labels)`
@@ -272,6 +549,58 @@ Examples:
 (let ((s (make-sound-from-arrays (list #(0.0 0.5) #(0.5 0.0)) :sample-rate 48000)))
   (list (sound-channels s) (sound-frames s) (sound-rate s)))
 => (2 2 48000)
+```
+
+### mark-name
+
+`(instance)`
+
+Returns the name of MARK.
+
+Examples:
+
+```lisp
+(mark-name (make-mark :hit 10))
+=> :HIT
+```
+
+### mark-p
+
+`(object)`
+
+Returns T if OBJECT is a MARK, else NIL.
+
+Examples:
+
+```lisp
+(mark-p (make-mark :m 0))
+=> T
+```
+
+### mark-position
+
+`(instance)`
+
+Returns the integer frame position of MARK.
+
+Examples:
+
+```lisp
+(mark-position (make-mark :hit 10))
+=> 10
+```
+
+### mark-text
+
+`(instance)`
+
+Returns the optional text of MARK, or NIL.
+
+Examples:
+
+```lisp
+(mark-text (make-mark :hit 10 :text "kick"))
+=> "kick"
 ```
 
 ### read-sound
@@ -293,6 +622,121 @@ Examples:
          (sound-frames (read-sound tmp :format :f64)))
     (when (probe-file tmp) (delete-file tmp))))
 => 4
+```
+
+### region-channels
+
+`(instance)`
+
+Returns the channel list of REGION, or NIL for all channels.
+
+Examples:
+
+```lisp
+(region-channels (make-region :intro 0 10 :channels '(1)))
+=> (1)
+```
+
+### region-end
+
+`(instance)`
+
+Returns the end frame (integer) of REGION.
+
+Examples:
+
+```lisp
+(region-end (make-region :intro 50 100))
+=> 100
+```
+
+### region-name
+
+`(instance)`
+
+Returns the name (symbol or string) of REGION.
+
+Examples:
+
+```lisp
+(region-name (make-region :intro 0 100))
+=> :INTRO
+```
+
+### region-p
+
+`(object)`
+
+Returns T if OBJECT is a REGION, else NIL.
+
+Examples:
+
+```lisp
+(region-p (make-region :a 0 10))
+=> T
+```
+
+### region-start
+
+`(instance)`
+
+Returns the start frame (integer) of REGION.
+
+Examples:
+
+```lisp
+(region-start (make-region :intro 50 100))
+=> 50
+```
+
+### region-text
+
+`(instance)`
+
+Returns the optional descriptive text of REGION, or NIL.
+
+Examples:
+
+```lisp
+(region-text (make-region :intro 0 10 :text "opening"))
+=> "opening"
+```
+
+### regions-from-markers
+
+`(sound)`
+
+Converts file cue/BWF markers in (SOUND-METADATA SOUND) into marks and
+labels on a new SOUND version.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays (make-array 100 :initial-element 0.0)
+                                  :metadata '(:markers ((:position 20 :name "m1")))))
+       (s2 (regions-from-markers s)))
+  (mark-position (first (sound-marks s2))))
+=> 20
+```
+
+### regions-from-silence
+
+`(sound &key (threshold-db -50.0d0) (min-silence 0.1d0) (min-region 0.05d0) (prefix "region-"))`
+
+Detects non-silent segments separated by silences below THRESHOLD-DB lasting
+at least MIN-SILENCE seconds, keeping segments at least MIN-REGION seconds long.
+Returns a new SOUND version with those regions attached.
+
+Examples:
+
+```lisp
+(let* ((arr (make-array 4800 :element-type 'double-float :initial-element 0.0d0)))
+  (loop for i from 500 below 1500 do (setf (aref arr i) 0.5d0))
+  (loop for i from 3000 below 4000 do (setf (aref arr i) 0.5d0))
+  (let* ((s (make-sound-from-arrays arr :sample-rate 48000 :format :f64))
+         (s2 (regions-from-silence s :min-silence 0.01d0 :min-region 0.01d0)))
+    (length (sound-regions s2))))
+=> 2
 ```
 
 ### register-sound
@@ -330,6 +774,54 @@ Examples:
 => (T 0)
 ```
 
+### remove-label
+
+`(sound name)`
+
+Returns a new SOUND version with all labels named NAME removed.
+
+Examples:
+
+```lisp
+(let* ((s (add-label (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                     :l (nami:samples 5) :text "x"))
+       (s2 (remove-label s :l)))
+  (length (sound-labels s2)))
+=> 0
+```
+
+### remove-mark
+
+`(sound name)`
+
+Returns a new SOUND version with all marks named NAME removed.
+
+Examples:
+
+```lisp
+(let* ((s (add-mark (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                    :m (nami:samples 10)))
+       (s2 (remove-mark s :m)))
+  (length (sound-marks s2)))
+=> 0
+```
+
+### remove-region
+
+`(sound name)`
+
+Returns a new SOUND version with all regions named NAME removed.
+
+Examples:
+
+```lisp
+(let* ((s (add-region (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                      :a (nami:samples 0) (nami:samples 10)))
+       (s2 (remove-region s :a)))
+  (length (sound-regions s2)))
+=> 0
+```
+
 ### remove-sound
 
 `(name)`
@@ -343,6 +835,78 @@ Examples:
   (defsound :doc-rm-ex (make-sound-from-arrays #(0 1)))
   (remove-sound :doc-rm-ex))
 => T
+```
+
+### resolve-region
+
+`(sound region-spec)`
+
+Resolves REGION-SPEC against SOUND and returns (VALUES START-FRAME END-FRAME CHANNELS).
+REGION-SPEC may be:
+- NIL (the whole sound);
+- a SELECTION or REGION struct;
+- a 2-element list (START END) where each element is seconds or (NAMI:SAMPLES n);
+- a symbol or string naming a region in (SOUND-REGIONS SOUND).
+Signals INVALID-REGION with a USE-VALUE restart if invalid or not found.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays (make-array 48000 :initial-element 0.0) :sample-rate 48000)))
+  (multiple-value-list (resolve-region s '(0 1/2))))
+=> (0 24000 NIL)
+```
+
+### selection-channels
+
+`(instance)`
+
+Returns the channel index list of SELECTION, or NIL for all channels.
+
+Examples:
+
+```lisp
+(selection-channels (make-selection 0 10 :channels '(0)))
+=> (0)
+```
+
+### selection-end
+
+`(instance)`
+
+Returns the end frame (integer) of SELECTION.
+
+Examples:
+
+```lisp
+(selection-end (make-selection 10 20))
+=> 20
+```
+
+### selection-p
+
+`(object)`
+
+Returns T if OBJECT is a SELECTION, else NIL.
+
+Examples:
+
+```lisp
+(selection-p (make-selection 0 100))
+=> T
+```
+
+### selection-start
+
+`(instance)`
+
+Returns the start frame (integer) of SELECTION.
+
+Examples:
+
+```lisp
+(selection-start (make-selection 10 20))
+=> 10
 ```
 
 ### snapshot
@@ -919,6 +1483,18 @@ Examples:
 => T
 ```
 
+### *default-crossfade*
+
+Default raised-cosine crossfade duration in seconds (10 ms) at region splice
+edges. Pass :CROSSFADE 0 to disable crossfading.
+
+Examples:
+
+```lisp
+(= *default-crossfade* 0.01d0)
+=> T
+```
+
 ### *libsndfile-path*
 
 Explicit path or soname for libsndfile loaded by LOAD-SNDFILE-LIBRARY.
@@ -1026,6 +1602,42 @@ Examples:
 
 ## Classes and types
 
+### mark
+
+A named single-frame position stored with a SOUND.
+
+Examples:
+
+```lisp
+(let ((m (make-mark :hit 1200 :text "snare")))
+  (list (mark-name m) (mark-position m)))
+=> (:HIT 1200)
+```
+
+### region
+
+A named frame span [START, END) stored with a SOUND, with optional CHANNELS and TEXT.
+
+Examples:
+
+```lisp
+(let ((r (make-region :verse 0 48000 :text "Verse 1")))
+  (list (region-name r) (region-start r) (region-end r)))
+=> (:VERSE 0 48000)
+```
+
+### selection
+
+A frame span [START, END) with optional CHANNELS list (NIL means all channels).
+
+Examples:
+
+```lisp
+(let ((sel (make-selection 0 48000)))
+  (list (selection-start sel) (selection-end sel)))
+=> (0 48000)
+```
+
 ### sound
 
 An immutable version of an audio sound. Each operation returns a new SOUND
@@ -1051,6 +1663,19 @@ Examples:
   (prog1 (sound-future-p f)
     (await-sound f)))
 => T
+```
+
+### sound-label
+
+A named label attached to a SOUND, spanning [START, END) (point label when
+START = END) with descriptive TEXT.
+
+Examples:
+
+```lisp
+(let ((l (make-label :note 100 :end 200 :text "A4")))
+  (list (label-name l) (label-start l) (label-end l) (label-text l)))
+=> (:NOTE 100 200 "A4")
 ```
 
 ---

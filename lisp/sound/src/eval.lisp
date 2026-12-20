@@ -84,16 +84,19 @@
                               (metadata (sound-metadata parent))
                               (regions (sound-regions parent))
                               (marks (sound-marks parent))
-                              (labels (sound-labels parent)))
-  "Creates a lazy :LOCAL sound derived from PARENT. OP-FN is called as
-(FUNCALL OP-FN IN-CHANNELS START END) and returns a vector of f64 channels."
+                              (labels (sound-labels parent))
+                              (pull-parent-p t))
+  "Creates a lazy :LOCAL sound derived from PARENT. When PULL-PARENT-P is true
+(default), OP-FN is called as (FUNCALL OP-FN IN-CHANNELS START END) with the
+matching slice of PARENT; when NIL, IN-CHANNELS is NIL and OP-FN pulls its own
+inputs."
   (let ((s (%make-sound :frames frames :rate rate :channels channels :format format
                         :parent parent :operation operation
                         :metadata (copy-plist metadata)
                         :regions (copy-list regions)
                         :marks (copy-list marks)
                         :labels (copy-list labels)
-                        :op-kind :local :op-fn op-fn)))
+                        :op-kind :local :pull-parent-p pull-parent-p :op-fn op-fn)))
     (notify-change :created s :detail operation)
     s))
 
@@ -259,7 +262,7 @@ can be cancelled cleanly without leaving partial analysis state."
             (:root
              (%pull-root sound chunk-start chunk-end))
             (:local
-             (let ((in (if (sound-parent sound)
+             (let ((in (if (and (sound-parent sound) (sound-pull-parent-p sound))
                            (pull-frames (sound-parent sound) chunk-start chunk-end
                                         :cancel-check-fn cancel-check-fn)
                            nil)))

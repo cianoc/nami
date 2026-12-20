@@ -79,4 +79,48 @@
    #:dither-tpdf
    #:sound-file-info
    #:read-sound
-   #:write-sound))
+   #:write-sound
+   ;; Selections, regions, marks, labels & splicing (regions.lisp, splice.lisp)
+   #:selection
+   #:make-selection
+   #:selection-p
+   #:selection-start
+   #:selection-end
+   #:selection-channels
+   #:region
+   #:make-region
+   #:region-p
+   #:region-name
+   #:region-start
+   #:region-end
+   #:region-channels
+   #:region-text
+   #:mark
+   #:make-mark
+   #:mark-p
+   #:mark-name
+   #:mark-position
+   #:mark-text
+   #:sound-label
+   #:make-label
+   #:label-p
+   #:label-name
+   #:label-start
+   #:label-end
+   #:label-text
+   #:resolve-region
+   #:add-region
+   #:remove-region
+   #:find-region
+   #:add-mark
+   #:remove-mark
+   #:find-mark
+   #:add-label
+   #:remove-label
+   #:find-label
+   #:regions-from-markers
+   #:regions-from-silence
+   #:import-audacity-labels
+   #:export-audacity-labels
+   #:*default-crossfade*
+   #:apply-to-region))

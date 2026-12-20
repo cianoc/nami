@@ -99,6 +99,7 @@ Examples:
   (snapshot-name nil :read-only t)
   ;; Internal evaluation fields (used by Task 3's lazy evaluator)
   (op-kind :root :type (member :root :local :analyse-local :remap :whole-buffer) :read-only t)
+  (pull-parent-p t :type boolean :read-only t)
   (source nil :read-only t)
   (op-fn nil :read-only t)
   (position-map nil :read-only t)

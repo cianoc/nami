@@ -31,13 +31,13 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
   - [x] Implement `dither.lisp`, `io.lisp`.
   - [x] Verify `lisp/sound/test.sh`.
 
-- [~] Task 5: Selections, regions, marks, labels & region-scoped splicing
-  - [ ] Write failing tests for selections, hand-created and silence-based regions, file-marker import, Audacity label import/export, marks & labels (`sound-regions`, `sound-marks`, `sound-labels`), position-map-driven region tracking on simple remaps (shift, slice, reverse, concatenate), and `:region` splicing with 10 ms raised-cosine crossfade (`:crossfade 0` disables).
-  - [ ] Implement `regions.lisp`, `splice.lisp`.
-  - [ ] Verify `lisp/sound/test.sh`.
-  - [ ] **Per-task review** (position-map region tracking and edge-case boundary math).
+- [x] Task 5: Selections, regions, marks, labels & region-scoped splicing
+  - [x] Write failing tests for selections, hand-created and silence-based regions, file-marker import, Audacity label import/export, marks & labels (`sound-regions`, `sound-marks`, `sound-labels`), position-map-driven region tracking on simple remaps (shift, slice, reverse, concatenate), and `:region` splicing with 10 ms raised-cosine crossfade (`:crossfade 0` disables).
+  - [x] Implement `regions.lisp`, `splice.lisp`.
+  - [x] Verify `lisp/sound/test.sh`.
+  - [x] **Per-task review** (position-map region tracking and edge-case boundary math).
 
-- [ ] Task 6: Editing & channel operations
+- [~] Task 6: Editing & channel operations
   - [ ] Write failing tests for `trim`, `cut`, `copy`, `paste`, `insert`, `splice`, `join-sounds` (with crossfades), `mix`/`overlay`, `repeat`, `loop-sound`, `reverse-sound`, `zigzag`, `iterate`, and `split-channels`, `merge-channels`, `remix`, `pan`, `to-mono`, `to-stereo`.
   - [ ] Add a "regions follow this edit" test for every editing operation, plus a property test verifying that regions after a random chain of edits match where the samples actually went.
   - [ ] Implement `edit.lisp`, `channels.lisp`.

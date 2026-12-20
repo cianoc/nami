@@ -188,7 +188,7 @@ The engine's sample counter is the only source of time; seconds, beats and host 
 (play 'pad :dur (bars 1))                  ; uses the default clock's quantum
 (play 'pad :dur (bars 1 :clock :seven))   ; another clock's quantum (polymeter)
 (play 'pad :dur (samples 4800))
-(at (beats 16) (play 'pad))                ; beat 16 on the default clock (absolute)
+(at (beats 16) (play 'pad))                ; 16 beats on the default clock (absolute)
 
 ;; at = an absolute position, in = relative to now, next = the next boundary
 (at (bar 5) (play 'pad))                   ; downbeat of bar 5 (follows the meter map)
@@ -214,7 +214,7 @@ Clock sources implement a small C-ABI clock-source interface, so Link, MIDI cloc
 
 **Client time sync.** Each client keeps a clock mirror so it can schedule without round trips.
 
-- **Shared-memory clients** (Lisp, anything using the C client library): every block the engine publishes a timing record (sample time, the monotonic host time at which that block reaches the speakers, each clock's current tempo segment and beat position, and a tempo-map version) behind a seqlock, so reading never blocks. The client library smooths it with a DLL filter and answers "what sample, second or beat is it at host time t?" locally. Tempo-map changes also arrive as notifications, so the mirror holds the same map as the engine.
+- **Shared-memory clients** (Lisp, anything using the C client library): every block the engine publishes a timing record (sample time, the monotonic host time at which that block reaches the speakers, each clock's current tempo segment and position in beats, and a tempo-map version) behind a seqlock, so reading never blocks. The client library smooths it with a DLL filter and answers "what sample, second or beat is it at host time t?" locally. Tempo-map changes also arrive as notifications, so the mirror holds the same map as the engine.
 - **A Lisp scheduling thread** converts each target (beat or second) to speaker time through the mirror, wakes at that time minus its latency on the monotonic clock, and sends the event timestamped. It never drifts, because the mapping is re-anchored every block.
 - **OSC clients** get the same record as a periodic `/clock` bundle (rate configurable, e.g. 20 Hz, plus on every tempo change) with NTP timestamps, and can request a one-shot `/time`. The same filter applies.
 
@@ -223,7 +223,7 @@ Clock sources implement a small C-ABI clock-source interface, so Link, MIDI cloc
 ```lisp
 (now)                              ; seconds on the session timeline
 (now :beats :clock :drums)         ; or :samples, :bars
-(beats->seconds 16 :clock :main)   ; when beat 16 reaches the speakers
+(beats->seconds 16 :clock :main)   ; when 16 beats reaches the speakers
 (seconds->beats 42.0)
 (elapsed node :seconds)            ; time since a node started (or :samples, :beats, :bars)
 ```
@@ -241,7 +241,7 @@ Conversions of future times use the current tempo map and return its version; a 
 - If T has already passed when the map arrives, the whole map starts from its first point at the current position in beats, shifted later by how late it was, and a late notification is sent; no part of the curve is skipped. Maps whose points are pinned to absolute positions in beats (:anchor :absolute) keep those positions instead and skip the part already passed. Either way tempo may jump, beats never do.
 - Synths cannot change tempo. Only clients and clock sources can.
 
-**Beat-scheduled events stay in beats** inside the engine and are converted to a sample offset only in the block where they fall, so tempo changes, ramps and Link adjustments after scheduling are always honoured. Note durations given in beats follow tempo changes too: (play 'pad :dur (beats 2)) schedules the node's release event at start beat + 2 on its clock, held in beats like any other beat event, so the release lands on the right beat whatever the tempo does in between (if the transport stops or jumps, the remaining time switches to seconds; see Transport). (note-duration) is an init-time estimate in seconds at the tempo when the note starts; envelopes that must stretch with later tempo changes use :fit :beats, which drives them from the clock's beat position instead.
+**Beat-scheduled events stay in beats** inside the engine and are converted to a sample offset only in the block where they fall, so tempo changes, ramps and Link adjustments after scheduling are always honoured. Note durations given in beats follow tempo changes too: (play 'pad :dur (beats 2)) schedules the node's release event at start beat + 2 on its clock, held in beats like any other beat event, so the release lands on the right beat whatever the tempo does in between (if the transport stops or jumps, the remaining time switches to seconds; see Transport). (note-duration) is an init-time estimate in seconds at the tempo when the note starts; envelopes that must stretch with later tempo changes use :fit :beats, which drives them from the clock's position in beats instead.
 
 **Where future events wait.** The control thread keeps every event further ahead than a short horizon (default 4 blocks before it must be rendered, counting pre-roll; adjustable) in its own time-ordered queue and forwards it to the RT thread as it comes within the horizon; beat events keep their positions in beats when forwarded. The RT thread's queue therefore holds only a few blocks of events, however far ahead clients schedule and however large a score is.
 
@@ -433,7 +433,7 @@ Engine_Services :: struct {
 - A node is done when every lifecycle-bound envelope has finished. No `doneAction`.
 - `(release n)` ends a note; `(free n)` stops immediately, optionally `(free n :fade 0.01)`.
 - The client remembers each node's synthdef, so that `set-param` can check parameter names before anything is sent. The rules use scheduled times, not the time a command is sent. A node's free time is the time its `free` is scheduled for (the earliest, if it was freed more than once); a `free` with no time is scheduled for now. A `set-param` scheduled at or after the node's free time is refused with `unknown-node` before anything is sent, and so is any `set-param` sent once that free time has passed. A `free` scheduled at or after the node's free time, or sent once that time has passed, does nothing and returns nil: its goal is already met. `set-param` or `free` on a node `play` never started is refused with `unknown-node`. The client drops a node's entry once its free time has passed, so the table holds only nodes that are running and not yet past their free time. A node that ends on its own (its envelopes finish, or `:dur` releases it) stays in the table until the engine reports node ends (plan 3c).
-- `:dur` at start makes the engine release the node itself, sample-accurately. It takes any time value: seconds (a bare number), (beats 2), (bars 1) or (samples n); beats and bars follow tempo changes during the note. `(note-duration)` is available as an init-time value, and `(env '(0 1 0) '(1/2 1/2) :fit :duration)` stretches an envelope to it, as fixed at note start; :fit :beats instead follows the clock's beat position, so the envelope stretches with tempo changes during the note (see Time, scheduling and clocks).
+- `:dur` at start makes the engine release the node itself, sample-accurately. It takes any time value: seconds (a bare number), (beats 2), (bars 1) or (samples n); beats and bars follow tempo changes during the note. `(note-duration)` is available as an init-time value, and `(env '(0 1 0) '(1/2 1/2) :fit :duration)` stretches an envelope to it, as fixed at note start; :fit :beats instead follows the clock's position in beats, so the envelope stretches with tempo changes during the note (see Time, scheduling and clocks).
 - MIDI: note-on spawns, note-off releases (delayed while the sustain pedal is down); `(release-velocity)` is available.
 - Percussive envelopes end on their own; an early release either does nothing or shortens the tail (per synthdef).
 - `(node-state n)` returns `:running`, `:releasing` or `:done`.

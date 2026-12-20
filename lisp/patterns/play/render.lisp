@@ -5,9 +5,10 @@
 ;;; seconds, to an engine started by the client's RENDER-OFFLINE, which then
 ;;; renders them faster than real time.
 
-(defun render-pattern (pattern path &key beats (bpm 120) (tail 1) (seed 0)
+(defun render-pattern (pattern path &key beats (bpm 120) (tail 1)
+                                         (seed (session-seed)) (salt 0)
                                          (sample-rate 48000) (format :f32) pitch-env)
-  "Renders PATTERN from beat 0 to beat BEATS to the WAV file PATH through the
+  "Renders PATTERN from 0 to BEATS beats to the WAV file PATH through the
 engine's offline path (a :null engine that renders faster than real time).
 Returns PATH, or NIL if the render was aborted (see below). The file lasts
 BEATS at BPM beats a minute, plus TAIL seconds (default 1) for the notes' ends
@@ -16,7 +17,9 @@ TIME-NOT-RATIONAL, before the engine starts); BEATS and BPM are positive and
 TAIL not negative. A missing or non-positive BEATS or a negative TAIL signals
 PLAY-ERROR, and a non-positive BPM signals PATTERN-ERROR (PLAY-ERROR is a kind
 of PATTERN-ERROR, so handling PLAY-ERROR does not catch it). SEED is the
-integer seed of the pattern's random choices, PITCH-ENV the pitch environment
+integer seed of the pattern's random choices (defaulting to (SESSION-SEED)),
+SALT an integer player salt (default 0) mixed independently into every random
+function's own salt, PITCH-ENV the pitch environment
 its symbolic pitches resolve against (see PLAY-PATTERN), SAMPLE-RATE the file's rate in Hz
 and FORMAT the engine's sample format, :F32 or :F64. The duration is computed
 exactly, and becomes frames only as the engine rounds it.
@@ -41,7 +44,7 @@ Examples (engine):
       (out 0 (* 1/4 (sin-osc freq))))
     (unwind-protect
          (and (equal (render-pattern
-                      (pure (fields :instrument 'render-doc-tone :freq 440))
+                      (per-cycle (fields :instrument 'render-doc-tone :freq 440))
                       path :beats 1)
                      path)
               (probe-file path)
@@ -51,11 +54,11 @@ Examples (engine):
   => T
 
 Examples:
-  (handler-case (render-pattern (pure (fields :instrument 'sine)) \"out.wav\"
+  (handler-case (render-pattern (per-cycle (fields :instrument 'sine)) \"out.wav\"
                                 :beats 4 :bpm 120.0)
     (time-not-rational () :not-rational))
   => :NOT-RATIONAL
-  (handler-case (render-pattern (pure (fields :instrument 'sine)) \"out.wav\"
+  (handler-case (render-pattern (per-cycle (fields :instrument 'sine)) \"out.wav\"
                                 :beats 3.5)
     (time-not-rational () :not-rational))
   => :NOT-RATIONAL"
@@ -71,7 +74,7 @@ Examples:
                        :detail (format nil "tail must not be negative, got ~S" tail)))
   (let ((duration (+ (* beats (/ 60 bpm)) tail))
         (transport (make-transport :bpm bpm))
-        (context (make-context :seed seed))
+        (context (make-context :seed seed :salt salt))
         (players (make-player-table)))
     (publish-player players 'render pattern 0 context pitch-env)
     ;; ABORT unwinds through RENDER-OFFLINE before it sends the render command,

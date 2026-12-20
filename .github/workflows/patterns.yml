@@ -3,9 +3,9 @@ name: patterns
 on:
   push:
     branches: [main, 'patterns-*']
-    paths: ['lisp/**', 'engine/**', 'harness/**', 'client/**', 'Makefile', 'tools/odin-version', 'docs/guides/**', 'docs/reference/**', '.github/workflows/patterns.yml']
+    paths: ['lisp/**', 'engine/**', 'harness/**', 'client/**', 'Makefile', 'tools/odin-version', 'tools/sbcl-version', 'docs/guides/**', 'docs/reference/**', '.github/workflows/patterns.yml']
   pull_request:
-    paths: ['lisp/**', 'engine/**', 'harness/**', 'client/**', 'Makefile', 'tools/odin-version', 'docs/guides/**', 'docs/reference/**', '.github/workflows/patterns.yml']
+    paths: ['lisp/**', 'engine/**', 'harness/**', 'client/**', 'Makefile', 'tools/odin-version', 'tools/sbcl-version', 'docs/guides/**', 'docs/reference/**', '.github/workflows/patterns.yml']
 
 jobs:
   test:
@@ -15,7 +15,7 @@ jobs:
       - name: Read the pinned SBCL and Odin versions
         id: pins
         run: |
-          echo "sbcl=$(cat lisp/patterns/sbcl-version)" >> "$GITHUB_OUTPUT"
+          echo "sbcl=$(cat tools/sbcl-version)" >> "$GITHUB_OUTPUT"
           echo "odin=$(cat tools/odin-version)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         with:

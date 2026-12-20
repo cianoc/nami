@@ -12,16 +12,22 @@
 (defun leaves-pattern (leaves length meta)
   "A pattern for the list LEAVES of (start-fraction end-fraction value). Without
 LENGTH the leaves fill each cycle; with it they fill [0, LENGTH) once, and the
-pattern is a passage. META is extra meta plist content."
+pattern is a phrase. META is extra meta plist content."
   (let ((vec (coerce leaves 'simple-vector)))
     (flet ((play (base size s e emit)
-             (loop for leaf across vec
-                   for ws = (+ base (* size (first leaf)))
-                   for we = (+ base (* size (second leaf)))
-                   for ps = (max ws s)
-                   for pe = (min we e)
-                   when (< ps pe)
-                     do (funcall emit ws we ps pe (third leaf)))))
+             (let ((rel-s (/ (- s base) size))
+                   (rel-e (/ (- e base) size)))
+               (loop for leaf across vec
+                     for lf0 = (first leaf)
+                     for lf1 = (second leaf)
+                     until (>= lf0 rel-e)
+                     when (> lf1 rel-s)
+                       do (let* ((ws (+ base (* size lf0)))
+                                 (we (+ base (* size lf1)))
+                                 (ps (max ws s))
+                                 (pe (min we e)))
+                            (when (< ps pe)
+                              (funcall emit ws we ps pe (third leaf))))))))
       (declare (inline play))
       (if length
           (%make-pattern
@@ -35,10 +41,10 @@ pattern is a passage. META is extra meta plist content."
            t)
           (%make-pattern
            (lambda (start end ctx emit)
-             (map-cycles (lambda (n s e)
-                           (let ((cs (cycle-start ctx n)))
-                             (play cs (- (cycle-end ctx n) cs) s e emit)))
-                         ctx start end))
+             (flet ((on-cycle (n s e)
+                      (play (cycle-start ctx n) (cycle-length-of ctx n) s e emit)))
+               (declare (dynamic-extent #'on-cycle))
+               (map-cycles #'on-cycle ctx start end)))
            meta
            t)))))
 
@@ -127,7 +133,7 @@ the list of new leaves and the leaf a following tie may extend."
 
 (defun steps (string &key length)
   "Return a pattern from the step string STRING, one cycle long (or, with
-LENGTH, a passage of LENGTH beats), divided equally among its steps. `_` is a
+LENGTH, a phrase of LENGTH beats), divided equally among its steps. `_` is a
 rest; `-` extends the previous note by one step (after a group, or at the
 start, it is a rest); spaces, tabs, newlines and `|` are ignored; `( ... )`
 subdivides one step; digits with an optional `/digits` are a number; any other
@@ -155,7 +161,7 @@ Examples:
   (when length (check-length length))
   (let ((items (parse-steps string)))
     (if (null items)
-        (if length (passage silence length) silence)
+        (if length (phrase silence length) silence)
         (leaves-pattern (lay-out (mapcar (lambda (x) (cons 1 x)) items)
                                  0 1 #'resolve-step)
                         length nil))))
@@ -222,7 +228,7 @@ Examples:
 
 (defun rhythm-tree (tree &key length (value (fields)))
   "Return a pattern from the rhythm tree TREE, a list of elements, one cycle
-long (or, with LENGTH, a passage of LENGTH beats). Elements: a positive
+long (or, with LENGTH, a phrase of LENGTH beats). Elements: a positive
 integer n is a note of proportion n; a negative one a rest of proportion |n|;
 (:tie n) extends the previous note by proportion n; (n (children...)) is a
 group of proportion n, divided among its children. Notes have the value
@@ -248,7 +254,7 @@ Examples:
   (let* ((items (tree-items tree '()))
          (meta (list :rhythm-tree (copy-tree tree))))
     (if (null items)
-        (let ((p (if length (passage silence length) silence)))
+        (let ((p (if length (phrase silence length) silence)))
           (%make-pattern (pattern-fn p) (append (pattern-meta p) meta) t))
         (leaves-pattern (lay-out items 0 1 (tree-resolver value)) length meta))))
 

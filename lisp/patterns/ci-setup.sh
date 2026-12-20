@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install the tools the nami-patterns tests need (Linux amd64): the pinned SBCL
-# (lisp/patterns/sbcl-version), Quicklisp with Parachute, cffi and
+# (tools/sbcl-version), Quicklisp with Parachute, cffi and
 # bordeaux-threads, and Odin (tools/odin-version).
 # Usage: lisp/patterns/ci-setup.sh <install-dir>
 # Skips anything already in <install-dir> (CI caches it), writes ~/.sbclrc on
@@ -9,7 +9,8 @@ set -eu
 
 [ $# -eq 1 ] || { echo "usage: $0 <install-dir>" >&2; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
-version=$(cat "$here/sbcl-version")
+root=$(cd "$here/../.." && pwd)
+version=$(cat "$root/tools/sbcl-version")
 mkdir -p "$1"
 dir=$(cd "$1" && pwd)
 sbcl_root="$dir/sbcl-$version"

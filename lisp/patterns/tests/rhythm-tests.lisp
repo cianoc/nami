@@ -39,7 +39,7 @@
 
 (define-test steps-length
   :parent nami-patterns/tests
-  (is = 2 (passage-length (steps "x-x_" :length 2)))
+  (is = 2 (phrase-length (steps "x-x_" :length 2)))
   (dolist (cycle '(1 7/2 4))
     (is equal '((0 1) (1 3/2))
         (wholes (evs (steps "x-x_" :length 2) 0 2 :cycle cycle)))))
@@ -67,7 +67,7 @@
   (is equal '(1 2) (rhythm-tree-of (rhythm-tree '(1 2))))
   (let ((p (rhythm-tree '(1 2) :length 3)))
     (is equal '(1 2) (rhythm-tree-of p))
-    (is = 3 (passage-length p))
+    (is = 3 (phrase-length p))
     (is equal '((0 1) (1 3)) (wholes (evs p 0 3)))))
 
 (define-test tree-errors

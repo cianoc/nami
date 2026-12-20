@@ -1,6 +1,6 @@
 (in-package #:nami-play/tests)
 
-;;; A fixed transport: 120 bpm, beat 0 at 10 s, so a beat is 1/2 s.
+;;; A fixed transport: 120 bpm, 0 beats at 10 s, so a beat is 1/2 s.
 
 (defun test-transport ()
   (make-transport :bpm 120 :origin 10))
@@ -16,15 +16,15 @@
 (define-test beat-seconds
   :parent nami-play/tests
   (let ((tr (test-transport)))
-    (is = 10 (beat->seconds tr 0))
-    (is = 21/2 (beat->seconds tr 1))
-    (is = 43/4 (beat->seconds tr 3/2))
-    (is = 12 (beat->seconds (make-transport :bpm 60 :origin 10) 2))
-    (is = 10 (beat->seconds (make-transport :bpm 120) 20))
+    (is = 10 (beats->seconds tr 0))
+    (is = 21/2 (beats->seconds tr 1))
+    (is = 43/4 (beats->seconds tr 3/2))
+    (is = 12 (beats->seconds (make-transport :bpm 60 :origin 10) 2))
+    (is = 10 (beats->seconds (make-transport :bpm 120) 20))
     (fail (make-transport :bpm 120.0) 'nami-patterns:time-not-rational)
     (fail (make-transport :bpm 120 :origin 0.5) 'nami-patterns:time-not-rational)
     (fail (make-transport :bpm 0) 'nami-patterns:pattern-error)
-    (fail (beat->seconds tr 0.5) 'nami-patterns:time-not-rational)))
+    (fail (beats->seconds tr 0.5) 'nami-patterns:time-not-rational)))
 
 (define-test simple-note
   :parent nami-play/tests
@@ -143,6 +143,6 @@
   :parent nami-play/tests
   (let ((note (first (event-notes (test-event (nami-patterns:fields :instrument 'sine :nudge -1/4))
                                   (test-transport)))))
-    ;; Whole [1, 3/2), nudged to beat 3/4: 10 + 3/8 s; length 1/2 beat = 1/4 s.
+    ;; Whole [1, 3/2), nudged to 3/4 beats: 10 + 3/8 s; length 1/2 beat = 1/4 s.
     (is = 83/8 (third note))
     (is = 85/8 (fourth note))))

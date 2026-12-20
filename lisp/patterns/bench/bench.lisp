@@ -4,7 +4,7 @@
 
 (defpackage #:nami-patterns/bench
   (:use #:cl #:nami-patterns)
-  (:export #:reference-loop #:measure #:measure-pitches #:+pitch-byte-limit+ #:run))
+  (:export #:reference-loop #:measure #:measure-timeline #:measure-pitches #:+pitch-byte-limit+ #:run))
 
 (in-package #:nami-patterns/bench)
 
@@ -107,14 +107,40 @@ first, so a step past them is computed on every call. Returns a list of
                     (dotimes (i count) (nami-scales:resolve-pitch pitch env))
                     (list label (/ (- (sb-ext:get-bytes-consed) before) (float count)))))))
 
+(defun measure-timeline (&key (bars 256) (window 1/8))
+  "Warm up, then query a timeline-bound pattern (4/4 -> 7/8 meter change and
+intensity/section/harmony lanes) over BARS bars in WINDOW-beat windows.
+Returns (values events bytes bytes-per-event)."
+  (let ((tl (make-timeline :name :bench)))
+    (timeline-set tl :meter (bar 2) (meter '(7 8)))
+    (timeline-set tl :section (bar 1) :a)
+    (timeline-set tl :intensity 0 0 :kind :ramp :curve :linear)
+    (timeline-set tl :intensity 64 1)
+    (timeline-set tl :harmony (bar 1) (nami-scales:chord :cmaj :octave 4))
+    (let* ((pattern (stack
+                     (!> (as-field :s (steps "x-x_ |x--x"))
+                         (as-field :sec (lane :section)))
+                     (!> (as-field :note (seq 60 62 64 67))
+                         (as-field :amp (segment 4 (lane :intensity))))))
+           (ctx (make-context :timeline tl)))
+      (query-windows pattern ctx 0 +warmup-bars+ window)
+      (sb-ext:gc :full t)
+      (let* ((before (sb-ext:get-bytes-consed))
+             (events (query-windows pattern ctx +warmup-bars+ bars window))
+             (bytes (- (sb-ext:get-bytes-consed) before)))
+        (values events bytes (if (plusp events) (/ bytes events) 0))))))
+
 (defun run ()
-  "Print one line for window 1/8 and one for window 1, then one per kind of
-pitch. Signals an error when a pitch conses more than +PITCH-BYTE-LIMIT+
-bytes."
+  "Print one line for window 1/8 and one for window 1, then timeline bench,
+then one per kind of pitch. Signals an error when a pitch conses more than
++PITCH-BYTE-LIMIT+ bytes."
   (dolist (window '(1/8 1))
     (multiple-value-bind (events bytes per-event) (measure :window window)
       (format t "nami-patterns bench: ~D events, ~D bytes, ~,1F bytes/event (window ~A beats)~%"
               events bytes (float per-event) window)))
+  (multiple-value-bind (events bytes per-event) (measure-timeline)
+    (format t "nami-patterns timeline bench: ~D events, ~D bytes, ~,1F bytes/event (window 1/8 beats)~%"
+            events bytes (float per-event)))
   (let ((over '()))
     (loop for (label bytes) in (measure-pitches)
           do (format t "nami-scales bench: ~,1F bytes/pitch (~A; limit ~D)~%"

@@ -142,6 +142,27 @@ note's end (half a beat after its onset) to the next onset."
       (is eq :refused (refused :beats 4 :bpm -120)))
     (false (probe-file path))))
 
+(define-test render-pattern-seed-and-salt
+  :parent nami-play/engine-tests
+  (nami-play::build-test-sine)
+  (let ((old-seed nami-play::*session-seed*))
+    (unwind-protect
+         (with-temp-wav (p1)
+           (with-temp-wav (p2)
+             (with-temp-wav (p3)
+               (setf nami-play::*session-seed* 42)
+               (let ((pat (nami-patterns:pmap
+                           (lambda (r) (nami-patterns:fields :instrument 'nami-play::nami-test-sine
+                                                             :freq (+ 220 (floor (* 440 r)))
+                                                             :amp 0.2))
+                           (nami-patterns:segment 4 (nami-patterns:rand)))))
+                 (nami-play::render-pattern pat p1 :beats 4 :tail 1/4)
+                 (nami-play::render-pattern pat p2 :beats 4 :tail 1/4 :seed 42 :salt 0)
+                 (nami-play::render-pattern pat p3 :beats 4 :tail 1/4 :salt 1)
+                 (is equalp (first (wav-data (read-wav p1))) (first (wav-data (read-wav p2))))
+                 (false (equalp (first (wav-data (read-wav p1))) (first (wav-data (read-wav p3)))))))))
+      (setf nami-play::*session-seed* old-seed))))
+
 (define-test live-on-null-driver
   :parent nami-play/engine-tests
   (nami-play::build-test-sine)
@@ -168,7 +189,7 @@ note's end (half a beat after its onset) to the next onset."
                                                               'nami-play::nami-test-sine)))))
                 (is eq :scheduled (nami-play:play-pattern 'lead (four-notes)))
                 ;; A :null engine's clock stands still, so move the backend's by
-                ;; hand: beat 0 is at 1/5 s, the notes are sent as the horizon
+                ;; hand: 0 beats is at 1/5 s, the notes are sent as the horizon
                 ;; (the clock plus 1/5 s) passes their onsets.
                 (loop for tenth from 0 to 20
                       do (setf (nami-play::backend-offset backend) (/ tenth 10))

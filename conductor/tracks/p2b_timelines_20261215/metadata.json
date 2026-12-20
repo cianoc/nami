@@ -1,0 +1,10 @@
+{
+  "track_id": "p2b_timelines_20261215",
+  "type": "feature",
+  "status": "in_progress",
+  "tier": "medium",
+  "branch": "patterns-p2b-timelines",
+  "created_at": "2026-12-15T13:05:00-05:00",
+  "updated_at": "2026-12-15T13:05:00-05:00",
+  "description": "P2b: Timelines (lanes, meters/talas/nadai, tempo, swing warp & hierarchy, harmony, loops, queries, cycle choice, :over, session seed & player :salt)"
+}

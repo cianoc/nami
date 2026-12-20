@@ -123,7 +123,7 @@ a function giving the number of step calls so far."
 (define-test checkpoints-free-cycle
   :parent nami-patterns/tests
   ;; with :free the grid is every 16 beats; values match a cycle-length query
-  (let ((p (counter (with-cycle (seq :x :x) 1))))
+  (let ((p (counter (with-cycle 1 (seq :x :x)))))
     (is equal '(80 81) (gen-values p 40 41 :cycle :free))
     (is equal '(0 1 2 3) (gen-values p 0 2 :cycle :free))))
 
@@ -251,7 +251,7 @@ a function giving the number of step calls so far."
     (is evs= '((0 2 1 2 0) (0 2 1 2 0)) (evs (slow-first) 1 2))
     (is evs= '((0 2 0 2 0) (0 1 0 1 1) (0 2 1 2 0)) (evs (slow-first) 0 2))
     (is evs= '((0 2 1 2 1) (0 2 1 2 1)) (evs (slow-last) 1 2))
-    ;; the real onset at beat 0 is kept in either order
+    ;; the real onset at 0 beats is kept in either order
     (is evs= '((0 1 0 1 0) (0 2 0 2 1) (0 2 1 2 1)) (evs (slow-last) 0 2))
     (dolist (mk (list #'slow-first #'slow-last))
       (let ((c (funcall mk)))
@@ -476,3 +476,32 @@ a function giving the number of step calls so far."
   :parent nami-patterns/tests
   (check-dropped-pass-exact nil)
   (check-dropped-pass-exact t))
+
+(define-test generators-respect-context-salt
+  :parent nami-patterns/tests
+  (let ((c0 (make-context :seed 7 :salt 0))
+        (c1 (make-context :seed 7 :salt 1)))
+    (dolist (p (list (walk (fast 16 :x))
+                     (markov (fast 16 :x) '((0 0 1 2) (1 0 1 2) (2 0 1 2)) :start 0)
+                     (unfold (fast 16 :x) 0 (lambda (s v r) (declare (ignore v)) (values r (+ s r))))))
+      (let ((a (mapcar #'event-value (query p 0 4 c0)))
+            (b (mapcar #'event-value (query p 0 4 c1))))
+        (false (equal a b))
+        ;; Re-querying c0 and c1 stays deterministic (run cache keys on salt).
+        (is equal a (mapcar #'event-value (query p 0 4 c0)))
+        (is equal b (mapcar #'event-value (query p 0 4 c1)))))
+    ;; (player-salt 1, fn-salt 0) differs from (player-salt 0, fn-salt 1).
+    (false (equal (mapcar #'event-value (query (walk (fast 16 :x) :salt 0) 0 4 c1))
+                  (mapcar #'event-value (query (walk (fast 16 :x) :salt 1) 0 4 c0))))))
+
+(define-test unfolding-runs-evicts-stale-timeline-versions
+  :parent nami-patterns/tests
+  (let* ((tl (make-timeline :name :evict))
+         (inner (seq :a :b :c :d))
+         (w (walk inner)))
+    (dotimes (i 200)
+      (timeline-set tl :intensity 0 i)
+      (query w 0 4 (make-context :timeline tl)))
+    (let ((u (find-unfolding inner)))
+      (true (not (null u)))
+      (true (<= (hash-table-count (nami-patterns::unfolding-runs u)) 5)))))

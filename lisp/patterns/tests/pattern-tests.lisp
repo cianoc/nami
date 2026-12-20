@@ -1,14 +1,21 @@
 (in-package #:nami-patterns/tests)
 
-(define-test pure-whole-cycles
+(define-test per-cycle-whole-cycles
   :parent nami-patterns/tests
-  (is evs= '((0 1 0 1 :a) (1 2 1 2 :a)) (evs (pure :a) 0 2))
-  (is evs= '((0 1 1/2 1 :a) (1 2 1 3/2 :a)) (evs (pure :a) 1/2 3/2))
-  (is evs= '((0 4 0 4 :a) (4 8 4 8 :a)) (evs (pure :a) 0 8 :cycle 4)))
+  (is evs= '((0 1 0 1 :a) (1 2 1 2 :a)) (evs (per-cycle :a) 0 2))
+  (is evs= '((0 1 1/2 1 :a) (1 2 1 3/2 :a)) (evs (per-cycle :a) 1/2 3/2))
+  (is evs= '((0 4 0 4 :a) (4 8 4 8 :a)) (evs (per-cycle :a) 0 8 :cycle 4)))
 
-(define-test pure-negative-time
+(define-test per-cycle-negative-time
   :parent nami-patterns/tests
-  (is evs= '((-1 0 -1 0 :a)) (evs (pure :a) -1 0)))
+  (is evs= '((-1 0 -1 0 :a)) (evs (per-cycle :a) -1 0)))
+
+(define-test removed-old-names
+  :parent nami-patterns/tests
+  (dolist (name '("PURE" "PLY" "BIND" "ITER" "ITER-BACK" "FASTCAT"))
+    (multiple-value-bind (sym status) (find-symbol name :nami-patterns)
+      (false (eq status :external) "~A should not be exported" name)
+      (false (and sym (fboundp sym)) "~A should not be fbound" name))))
 
 (define-test fast-slow-shift
   :parent nami-patterns/tests
@@ -28,13 +35,13 @@
   :parent nami-patterns/tests
   (fail (query (fast 1.5 :a) 0 1) 'time-not-rational)
   (fail (shift 0.25 :a) 'time-not-rational)
-  (fail (query (pure :a) 0 1.0) 'time-not-rational)
-  (fail (query (pure :a) 1 1) 'bad-span))
+  (fail (query (per-cycle :a) 0 1.0) 'time-not-rational)
+  (fail (query (per-cycle :a) 1 1) 'bad-span))
 
 (define-test with-cycle-overrides
   :parent nami-patterns/tests
-  (is evs= '((0 5 0 5 :a) (5 10 5 10 :a)) (evs (with-cycle :a 5) 0 10 :cycle 4))
-  (fail (query (with-cycle :a :free) 0 1) 'no-cycle))
+  (is evs= '((0 5 0 5 :a) (5 10 5 10 :a)) (evs (with-cycle 5 :a) 0 10 :cycle 4))
+  (fail (query (with-cycle :free :a) 0 1) 'no-cycle))
 
 (define-test cycle-and-pass-number
   :parent nami-patterns/tests
@@ -115,7 +122,7 @@
 (define-test functions-are-not-values
   :parent nami-patterns/tests
   (fail (to-pattern #'car) 'fields-error)
-  (let ((p (pure :a)))
+  (let ((p (per-cycle :a)))
     (is eq p (to-pattern p))))
 
 (defun do-events-list (pattern start end &optional (ctx (make-context :cycle 1)))

@@ -307,8 +307,8 @@ the field's value instead; the pitch is its offending value."
              (end (+ start (* (- (event-whole-end event) (event-whole-start event))
                               legato))))
         (list (list instrument (nreverse args)
-                    (beat->seconds transport start)
-                    (beat->seconds transport end)))))))
+                    (beats->seconds transport start)
+                    (beats->seconds transport end)))))))
 
 (defun event-notes (event transport &optional pitch-env)
   "Turns the onset EVENT into notes for the engine, a list of
@@ -348,7 +348,7 @@ Examples:
                (make-transport))
   => ((EVENT-NOTES-DOC-TONE (:FREQ 440.0d0) 0 1/2))"
   (let ((pitch-env (or pitch-env *empty-pitch-env*)))
-    (loop for e in (query (expand-tuples (pure (event-value event))) 0 1)
+    (loop for e in (query (expand-tuples (per-cycle (event-value event))) 0 1)
           append (value-notes event (event-value e) transport pitch-env))))
 
 (defmacro define-test-synth (name params)

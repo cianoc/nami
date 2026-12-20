@@ -9,8 +9,7 @@
 (define-test seq-thirds
   :parent nami-patterns/tests
   (is evs= '((0 1/3 0 1/3 :a) (1/3 2/3 1/3 2/3 :b) (2/3 1 2/3 1 :c))
-      (evs (seq :a :b :c) 0 1))
-  (is evs= (evs (seq :a :b :c) 0 1) (evs (fastcat :a :b :c) 0 1)))
+      (evs (seq :a :b :c) 0 1)))
 
 (define-test seq-at-cycle-7/2
   :parent nami-patterns/tests
@@ -54,46 +53,46 @@
       (evs (stack :a (seq :b :c)) 0 1))
   (is evs= '() (evs (stack) 0 1)))
 
-(define-test passage-bounds
+(define-test phrase-bounds
   :parent nami-patterns/tests
   (is evs= '((0 1/2 0 1/2 :a) (1/2 1 1/2 1 :b) (1 3/2 1 3/2 :a))
-      (evs (passage (seq :a :b) 3/2) -1 3))
-  (is evs= '((0 1 1/2 1 :a)) (evs (passage (pure :a) 1) 1/2 5 :cycle 2))
-  (is eql 3/2 (passage-length (passage (seq :a :b) 3/2)))
-  (true (pattern-p (passage :a 1)))
-  (fail (passage :a 0) 'bad-span)
-  (fail (passage :a 1.5) 'time-not-rational))
+      (evs (phrase (seq :a :b) 3/2) -1 3))
+  (is evs= '((0 1 1/2 1 :a)) (evs (phrase (per-cycle :a) 1) 1/2 5 :cycle 2))
+  (is eql 3/2 (phrase-length (phrase (seq :a :b) 3/2)))
+  (true (pattern-p (phrase :a 1)))
+  (fail (phrase :a 0) 'bad-span)
+  (fail (phrase :a 1.5) 'time-not-rational))
 
-(define-test passage-clips-whole
+(define-test phrase-clips-whole
   :parent nami-patterns/tests
   (is evs= '((0 1/2 1/4 1/2 :a))
-      (evs (passage (shift -1/2 :a) 1/2) 1/4 1)))
+      (evs (phrase (shift -1/2 :a) 1/2) 1/4 1)))
 
 (define-test then-par-fit
   :parent nami-patterns/tests
-  (let ((th (then (passage :a 1) (passage :b 2))))
-    (is eql 3 (passage-length th))
+  (let ((th (then (phrase :a 1) (phrase :b 2))))
+    (is eql 3 (phrase-length th))
     (is evs= '((0 1 0 1 :a) (1 2 1 2 :b) (2 3 2 3 :b)) (evs th 0 3)))
-  (is eql 2 (passage-length (par (passage :a 1) (passage :b 2))))
+  (is eql 2 (phrase-length (par (phrase :a 1) (phrase :b 2))))
   (is evs= '((0 1 0 1 :a) (0 1 0 1 :b) (1 2 1 2 :b))
-      (evs (par (passage :a 1) (passage :b 2)) 0 2))
-  (let ((f (fit 4 (passage (seq :a :b) 2))))
-    (is eql 4 (passage-length f))
+      (evs (par (phrase :a 1) (phrase :b 2)) 0 2))
+  (let ((f (fit 4 (phrase (seq :a :b) 2))))
+    (is eql 4 (phrase-length f))
     (is equal '(0 1 2 3) (onsets (evs f 0 4)))))
 
-(define-test passage-functions-reject-non-passages
+(define-test phrase-functions-reject-non-phrases
   :parent nami-patterns/tests
-  (fail (then (passage :a 1) (pure :b)) 'pattern-error)
-  (fail (par :a (passage :b 1)) 'pattern-error)
-  (fail (fit 2 (pure :a)) 'pattern-error)
-  (fail (loop-passage (pure :a)) 'pattern-error)
-  (fail (passage-length 3) 'pattern-error)
+  (fail (then (phrase :a 1) (per-cycle :b)) 'pattern-error)
+  (fail (par :a (phrase :b 1)) 'pattern-error)
+  (fail (fit 2 (per-cycle :a)) 'pattern-error)
+  (fail (loop-phrase (per-cycle :a)) 'pattern-error)
+  (fail (phrase-length 3) 'pattern-error)
   (fail (then) 'pattern-error))
 
-(define-test loop-passage-repeats
+(define-test loop-phrase-repeats
   :parent nami-patterns/tests
   (is equal '(-3/4 -1/4 0 1/2 3/4 5/4)
-      (onsets (evs (loop-passage (then (passage :a 1/2) (passage :b 1/4)))
+      (onsets (evs (loop-phrase (then (phrase :a 1/2) (phrase :b 1/4)))
                    -3/4 3/2))))
 
 (define-test far-future-exact
@@ -129,6 +128,6 @@
                      (cat (cycle-number) :b (seq :c :d))
                      (timecat 1 :a 3 :b)
                      (stack :a (seq :b :c))
-                     (loop-passage (then (passage :a 1/2) (passage :b 1/4)))))
+                     (loop-phrase (then (phrase :a 1/2) (phrase :b 1/4)))))
       (true (split-consistent-p p 0 7 5/7 :cycle cycle))
       (true (split-consistent-p p -3 5 5/7 :cycle cycle)))))

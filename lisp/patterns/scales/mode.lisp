@@ -2,12 +2,13 @@
 
 (in-package #:nami-scales)
 
-(defstruct (mode (:constructor %make-mode (name scale root-step degrees))
+(defstruct (mode (:constructor %make-mode (name scale root-step degrees &optional root-note))
                  (:copier nil))
   (name nil :read-only t)
   (scale nil :read-only t)
   (root-step 0 :read-only t)
-  (degrees #() :type simple-vector :read-only t))
+  (degrees #() :type simple-vector :read-only t)
+  (root-note nil :read-only t))
 
 (defmethod print-object ((mode mode) stream)
   (print-unreadable-object (mode stream :type t)
@@ -58,7 +59,14 @@ starting with 0, ascending, within one period.
 
 Examples:
 (mode-degrees (mode :major :c4))
-=> #(0 2 4 5 7 9 11)")
+=> #(0 2 4 5 7 9 11)"
+      (documentation 'mode-root-note 'function)
+      "Return the keyword note spelling given for MODE's root, or NIL when
+constructed from an integer step or rotated.
+
+Examples:
+(mode-root-note (mode :major :g-4))
+=> :G-4")
 
 (defun mode-size (mode)
   "Return the number of degrees in one period of MODE.
@@ -100,7 +108,8 @@ Examples:
                               sum i into acc
                               collect acc into ds
                               finally (return (cons 0 ds)))
-                        'simple-vector))))
+                        'simple-vector)
+                (and (keywordp root) root))))
 
 (defparameter *mode-templates*
   '((:chromatic 1 1 1 1 1 1 1 1 1 1 1 1)

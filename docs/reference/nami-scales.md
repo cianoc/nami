@@ -762,6 +762,20 @@ Examples:
 => T
 ```
 
+### mode-root-note
+
+`(instance)`
+
+Return the keyword note spelling given for MODE's root, or NIL when
+constructed from an integer step or rotated.
+
+Examples:
+
+```lisp
+(mode-root-note (mode :major :g-4))
+=> :G-4
+```
+
 ### mode-root-step
 
 `(instance)`

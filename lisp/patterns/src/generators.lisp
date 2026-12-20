@@ -125,8 +125,8 @@ end of the nearest pass before it whose start is in PASSES."
 (defstruct (unfolding (:constructor make-unfolding
                           (structure init step salt region-start repeat)))
   "What an unfold pattern closes over: its arguments, its cache and the mutex
-guarding the cache. RUNS maps (seed cycle loop) to an unfold-run; LAST-RUN
-is the run used most recently, checked first. DEPTH counts the queries of
+guarding the cache. RUNS maps (seed cycle loop salt timeline) to an unfold-run;
+LAST-RUN is the run used most recently, checked first. DEPTH counts the queries of
 this unfolding running in this thread (a nested query re-enters the lock);
 passes are trimmed only at depth 1, so no outer query loses its pass."
   (structure nil :read-only t)
@@ -188,25 +188,96 @@ checkpoints of each full pass, and the start state of each trimmed pass."
 
 ;;; Runs and passes
 
+(defun same-timeline-p (a b)
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    (t (and (eql (timeline-snapshot-id a) (timeline-snapshot-id b))
+            (eql (timeline-snapshot-version a) (timeline-snapshot-version b))
+            (same-timeline-p (timeline-snapshot-parent-snapshot a)
+                             (timeline-snapshot-parent-snapshot b))))))
+
+(defun timeline-key (snap)
+  (when snap
+    (list* (timeline-snapshot-id snap)
+           (timeline-snapshot-version snap)
+           (timeline-key (timeline-snapshot-parent-snapshot snap)))))
+
 (defun same-run-p (run ctx)
   (let ((rc (unfold-run-ctx run))
         (loop (context-loop ctx)))
     (and (eql (context-seed rc) (context-seed ctx))
          (eql (context-cycle rc) (context-cycle ctx))
+         (eql (context-salt rc) (context-salt ctx))
+         (same-timeline-p (context-timeline rc) (context-timeline ctx))
          (let ((rl (context-loop rc)))
            (if rl
                (and loop (eql (car rl) (car loop)) (eql (cdr rl) (cdr loop)))
                (null loop))))))
 
+(defconstant +max-timeline-versions-per-run+ 4
+  "Maximum distinct snapshot versions retained per (seed cycle loop salt
+timeline-id) so concurrent players holding different versions of the same
+timeline do not thrash each other's cached generator runs.")
+
+(defun timeline-key< (a b)
+  "Compare two TIMELINE-KEYs lexicographically across all version slots
+(child-to-root) so derived timelines whose parent version advances evict oldest
+versions first."
+  (loop for ta = a then (cddr ta)
+        for tb = b then (cddr tb)
+        while (and (consp ta) (consp (cdr ta))
+                   (consp tb) (consp (cdr tb)))
+        for va = (second ta)
+        for vb = (second tb)
+        do (cond ((< va vb) (return t))
+                 ((> va vb) (return nil)))
+        finally (return nil)))
+
+(defun evict-stale-timeline-runs (runs seed cycle loop salt snap)
+  "When RUNS already holds at least +MAX-TIMELINE-VERSIONS-PER-RUN+ cached runs
+for the same SEED/CYCLE/LOOP/SALT and timeline ID with keys differing from SNAP,
+evict the oldest versions to keep the cache bounded without thrashing when
+multiple players hold different snapshots of the same timeline."
+  (when snap
+    (let ((id (timeline-snapshot-id snap))
+          (cur-key (timeline-key snap))
+          (others '()))
+      (maphash (lambda (k v)
+                 (declare (ignore v))
+                 (when (and (eql (first k) seed)
+                            (eql (second k) cycle)
+                            (equal (third k) loop)
+                            (eql (fourth k) salt)
+                            (consp (fifth k))
+                            (eql (car (fifth k)) id)
+                            (not (equal (fifth k) cur-key)))
+                   (push k others)))
+               runs)
+      (when (>= (length others) +max-timeline-versions-per-run+)
+        (setf others (sort others #'timeline-key< :key #'fifth))
+        (let ((to-drop (1+ (- (length others) +max-timeline-versions-per-run+))))
+          (loop repeat to-drop
+                for k in others
+                do (remhash k runs)))))))
+
 (defun find-run (u ctx)
-  "The run for CTX's seed, cycle and loop. The last run is checked slot by
-slot first, so a warm query conses no key."
+  "The run for CTX's seed, cycle, loop, salt and timeline. The last run is
+checked slot by slot first, so a warm query conses no key."
   (let ((last (unfolding-last-run u)))
     (if (and last (same-run-p last ctx))
         last
-        (let* ((key (list (context-seed ctx) (context-cycle ctx) (context-loop ctx)))
-               (run (or (gethash key (unfolding-runs u))
-                        (setf (gethash key (unfolding-runs u)) (new-run u ctx)))))
+        (let* ((snap (context-timeline ctx))
+               (runs (unfolding-runs u))
+               (key (list (context-seed ctx) (context-cycle ctx)
+                          (context-loop ctx) (context-salt ctx)
+                          (timeline-key snap)))
+               (run (or (gethash key runs)
+                        (progn
+                          (evict-stale-timeline-runs
+                           runs (context-seed ctx) (context-cycle ctx)
+                           (context-loop ctx) (context-salt ctx) snap)
+                          (setf (gethash key runs) (new-run u ctx))))))
           (setf (unfolding-last-run u) run)))))
 
 (defun new-run (u ctx)
@@ -324,6 +395,7 @@ segment's output vector and the state after it."
          (step (unfolding-step u))
          (seed (context-seed ctx))
          (pass (context-pass ctx))
+         (csalt (context-salt ctx))
          (salt (unfolding-salt u))
          (*step-context* ctx)
          (*step-onset* nil))
@@ -331,7 +403,7 @@ segment's output vector and the state after it."
           for i from 0 by +entry-size+
           do (setf *step-onset* ws)
              (multiple-value-bind (output new)
-                 (funcall step state v (rand-at seed pass ws salt))
+                 (funcall step state v (rand-at seed pass ws salt csalt))
                (setf (svref out i) ws
                      (svref out (+ i 1)) we
                      (svref out (+ i 2)) v
@@ -586,7 +658,7 @@ Examples:
              (incf (unfolding-depth u))
              (unwind-protect (unfold-query u start end ctx emit)
                (decf (unfolding-depth u))))))
-       ;; The events are the structure's, so a passage keeps its length.
+       ;; The events are the structure's, so a phrase keeps its length.
        (length-meta (pattern-length structure)) nil))))
 
 (defun counter (structure &key (from 0) (by 1) (region-start 0) (salt 0)

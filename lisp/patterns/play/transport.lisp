@@ -28,13 +28,13 @@ Examples:
                           :detail (format nil "bpm must be positive, got ~S" bpm))))
 
 (defun make-transport (&key (bpm 120) (origin 0))
-  "Makes a transport with tempo BPM (beats per minute) whose beat 0 falls at
-ORIGIN seconds. BPM and ORIGIN must be exact rationals, and BPM positive; a
+  "Makes a transport with tempo BPM (beats per minute) whose 0-beats point falls
+at ORIGIN seconds. BPM and ORIGIN must be exact rationals, and BPM positive; a
 float signals TIME-NOT-RATIONAL and a non-positive BPM signals PATTERN-ERROR.
 Returns the transport.
 
 Examples:
-  (beat->seconds (make-transport :bpm 120 :origin 10) 1)
+  (beats->seconds (make-transport :bpm 120 :origin 10) 1)
   => 21/2
   (handler-case (make-transport :bpm 120.0) (time-not-rational () :signalled))
   => :SIGNALLED"
@@ -42,34 +42,34 @@ Examples:
   (check-time origin)
   (%make-transport bpm 0 origin))
 
-(defun beat->seconds (transport beat)
-  "Returns the time in seconds, an exact rational, of BEAT (an exact
-rational) on TRANSPORT. Beats before a tempo change keep the times they had.
-A float BEAT signals TIME-NOT-RATIONAL.
+(defmethod beats->seconds ((transport transport) beats)
+  "Returns the time in seconds, an exact rational, of BEATS (an exact
+rational count from the start) on TRANSPORT. Beats before a tempo change keep
+the times they had. A float BEATS signals TIME-NOT-RATIONAL.
 
 Examples:
-  (beat->seconds (make-transport :bpm 120 :origin 10) 3/2)
+  (beats->seconds (make-transport :bpm 120 :origin 10) 3/2)
   => 43/4
-  (beat->seconds (make-transport :bpm 60) 2)
+  (beats->seconds (make-transport :bpm 60) 2)
   => 2"
-  (check-time beat)
+  (check-time beats)
   (let ((b (transport-anchor-beat transport))
         (s (transport-anchor-seconds transport))
         (bpm (transport-bpm transport)))
-    (when (< beat b)
-      (let ((seg (or (find-if (lambda (seg) (<= (first seg) beat)) (transport-past transport))
+    (when (< beats b)
+      (let ((seg (or (find-if (lambda (seg) (<= (first seg) beats)) (transport-past transport))
                      (car (last (transport-past transport))))))
         (when seg (setf b (first seg) s (second seg) bpm (third seg)))))
-    (+ s (* (- beat b) (/ 60 bpm)))))
+    (+ s (* (- beats b) (/ 60 bpm)))))
 
-(defun seconds->beat (transport seconds)
-  "Returns the beat, an exact rational, that falls at SECONDS on TRANSPORT:
-the inverse of BEAT->SECONDS. A float SECONDS signals TIME-NOT-RATIONAL.
+(defmethod seconds->beats ((transport transport) seconds)
+  "Returns the beats from the start, an exact rational, that fall at SECONDS on
+TRANSPORT: the inverse of BEATS->SECONDS. A float SECONDS signals TIME-NOT-RATIONAL.
 
 Examples:
-  (seconds->beat (make-transport :bpm 120 :origin 10) 21/2)
+  (seconds->beats (make-transport :bpm 120 :origin 10) 21/2)
   => 1
-  (seconds->beat (make-transport :bpm 60) 5/2)
+  (seconds->beats (make-transport :bpm 60) 5/2)
   => 5/2"
   (check-time seconds)
   (let ((b (transport-anchor-beat transport))
@@ -81,29 +81,29 @@ Examples:
         (when seg (setf b (first seg) s (second seg) bpm (third seg)))))
     (+ b (* (- seconds s) (/ bpm 60)))))
 
-(defun set-transport-bpm (transport bpm at-beat)
-  "Changes the tempo of TRANSPORT to BPM from AT-BEAT on, re-anchoring there:
-beats before AT-BEAT keep their times, and later beats run at the new tempo.
-AT-BEAT must not be before the last tempo change. BPM must be a positive exact
+(defun set-transport-bpm (transport bpm at-beats)
+  "Changes the tempo of TRANSPORT to BPM from AT-BEATS on, re-anchoring there:
+beats before AT-BEATS keep their times, and later beats run at the new tempo.
+AT-BEATS must not be before the last tempo change. BPM must be a positive exact
 rational (a float signals TIME-NOT-RATIONAL). Returns TRANSPORT.
 
 Examples:
   (let ((tr (make-transport :bpm 120 :origin 2)))
     (set-transport-bpm tr 60 4)
-    (list (beat->seconds tr 3) (beat->seconds tr 6)))
+    (list (beats->seconds tr 3) (beats->seconds tr 6)))
   => (7/2 6)"
   (check-bpm bpm)
-  (check-time at-beat)
-  (when (< at-beat (transport-anchor-beat transport))
-    (error 'pattern-error :value at-beat
-                          :detail (format nil "tempo change at beat ~A is before the last one at beat ~A"
-                                          at-beat (transport-anchor-beat transport))))
-  (let ((seconds (beat->seconds transport at-beat)))
+  (check-time at-beats)
+  (when (< at-beats (transport-anchor-beat transport))
+    (error 'pattern-error :value at-beats
+                          :detail (format nil "tempo change at ~A beats is before the last one at ~A beats"
+                                          at-beats (transport-anchor-beat transport))))
+  (let ((seconds (beats->seconds transport at-beats)))
     (push (list (transport-anchor-beat transport) (transport-anchor-seconds transport)
                 (transport-bpm transport))
           (transport-past transport))
     (setf (transport-bpm transport) bpm
-          (transport-anchor-beat transport) at-beat
+          (transport-anchor-beat transport) at-beats
           (transport-anchor-seconds transport) seconds)
     transport))
 
@@ -117,14 +117,14 @@ SET-TRANSPORT-BPM only pushes onto it."
     (setf (transport-past new) (transport-past transport))
     new))
 
-(defun next-boundary (beat)
+(defun next-boundary (beats)
   "Returns the smallest cycle boundary (a multiple of +CYCLE+ beats) that is
-at least BEAT, an exact rational.
+at least BEATS, an exact rational.
 
 Examples:
   (next-boundary 5)
   => 8
   (next-boundary 8)
   => 8"
-  (check-time beat)
-  (* +cycle+ (ceiling beat +cycle+)))
+  (check-time beats)
+  (* +cycle+ (ceiling beats +cycle+)))

@@ -110,12 +110,15 @@ From here on the blocks use it: `{a b c}` reads as `(seq a b c)`, `#{a b}` as
 tuple, which plays as a chord. Where a function takes a pattern, a list that
 holds patterns is a stack; inside `fields` a list is always a tuple, so a field
 that changes over time is made with `as-field` and merged in, as the tune does.
-A `_` at the top level of braces is silence. Here is the tune again:
+A `_` at the top level of braces is silence. `#f(…)` reads as `(fields …)`;
+its values are evaluated as usual, but a bare symbol after `:instrument` is
+quoted for you, so `#f(:instrument sine-tone)` names the instrument (call
+`fields` if the instrument is in a variable). Here is the tune again:
 
 ```lisp
 (defparameter *tune*
   (!> (as-field :freq {220 330 440 330})
-      (fields :instrument 'sine-tone :amp 1/4)))
+      #f(:instrument sine-tone :amp 1/4)))
 ```
 
 ```lisp
@@ -158,7 +161,7 @@ the old version plays out its cycle and no note is played by both:
 ```lisp
 (play-pattern 'lead
               (!> (as-field :freq {220 330 440 550 660 550 440 330})
-                  (fields :instrument 'sine-tone :amp 1/4)))
+                  #f(:instrument sine-tone :amp 1/4)))
 => :SCHEDULED
 ```
 
@@ -201,7 +204,7 @@ finish rather than cut off. The scheduler keeps running with no players;
 `(shutdown-scheduler)` stops it, and `(engine:quit engine:*server*)` stops the
 engine.
 
-## Rhythms and passages
+## Rhythms and phrases
 
 `euclid` makes a rhythm: its notes are empty `fields` maps, so you merge the
 values in with `!>`. The `!` marks the side whose rhythm is kept, so here the
@@ -211,7 +214,7 @@ position is a chord:
 ```lisp
 (defparameter *hits*
   (!> (euclid 3 8)
-      (fields :instrument 'sine-tone :freq [110 165] :amp 1/8)))
+      #f(:instrument sine-tone :freq [110 165] :amp 1/8)))
 ```
 
 ```lisp
@@ -219,24 +222,24 @@ position is a chord:
 => (0 3/2 3)
 ```
 
-A pattern repeats for ever. `passage` gives it a length, and a passage plays
-once. `play-pattern` starts a passage at its beat 0 at the swap beat
-(`:from-start` is true by default for a passage), so it plays from its
+A pattern repeats for ever. `phrase` gives it a length, and a phrase plays
+once. `play-pattern` starts a phrase at its start (0 beats) at the swap
+(`:from-start` is true by default for a phrase), so it plays from its
 beginning whenever you play it, and then ends. The length survives the `!`
-operators and the other transformations, so the passage can be inside the
+operators and the other transformations, so the phrase can be inside the
 merge, as here, or outside it:
 
 ```lisp
 (play-pattern 'hits
-              (!> (passage (euclid 3 8) 4)
-                  (fields :instrument 'sine-tone :freq [110 165] :amp 1/8)))
+              (!> (phrase (euclid 3 8) 4)
+                  #f(:instrument sine-tone :freq [110 165] :amp 1/8)))
 => :SCHEDULED
 ```
 
 `fast` and `slow` scale the length, and `shift` moves its end:
 
 ```lisp
-(passage-length (fast 2 (passage *hits* 4)))
+(phrase-length (fast 2 (phrase *hits* 4)))
 => 2
 ```
 
@@ -246,15 +249,49 @@ merge, as here, or outside it:
 ```
 
 Pass `:from-start t` to play a repeating pattern from its beginning too. With
-`:from-start nil` a passage keeps absolute beats, so it plays only if its beats
+`:from-start nil` a phrase keeps absolute beats, so it plays only if its beats
 are still ahead of the scheduler, which in practice means right after the
-scheduler starts; use it to line a passage up with absolute beats at the start
-of a session. A passage whose beats have gone by plays nothing, and
+scheduler starts; use it to line a phrase up with absolute beats at the start
+of a session. A phrase whose beats have gone by plays nothing, and
 `play-pattern` logs a warning suggesting `:from-start t`.
+
+## Bracket modifiers
+
+Inside `{ }` and `#{ }`, Tidal-style modifiers attach directly (with no
+whitespace) to atoms and compound forms:
+
+- `*r` speeds up (`fast`), `/r` slows down (`slow`). Numeric literals such as
+  `1/2` or `1.5` are never split at `/` or `.`, so `{1/2/2}` slows `1/2` by 2.
+- `?` (or `?p`) thins events (`degrade-by`, default `1/2`). Note that any
+  symbol ending in `?` inside braces is read as a degrade modifier, not as a
+  Lisp predicate name.
+- `(k n)` or `(k n r)` right after an element (no space before `(`) spreads it
+  over a Euclidean rhythm (`euclid`).
+- `!n` repeats the element `n` times in the enclosing braces.
+- `@w` sets a `timecat` weight inside `{ }` (unweighted siblings default to 1;
+  `@w` inside `#{ }` signals a `reader-error`).
+
+Pattern modifiers (`*`, `/`, `?`, `(k n [r])`) chain left-to-right, followed by
+`!n` and `@w`:
+
+```lisp
+(mapcar #'event-value (query {:a*2 :b} 0 4))
+=> (:A :A :B)
+```
+
+```lisp
+(mapcar #'event-part-end (query {:a@3 :b} 0 4))
+=> (3 4)
+```
+
+```lisp
+(mapcar #'event-whole-start (query {:bd(3 8)} 0 4))
+=> (0 3/2 3)
+```
 
 ## Render to a file
 
-`render-pattern` renders a pattern from beat 0 through a fixed number of beats
+`render-pattern` renders a pattern from 0 beats through a fixed number of beats
 to a WAV file, faster than real time and with no audio device. It starts its
 own offline engine for the render and does not touch the live one. `:beats` is
 required; the file lasts that many beats plus a tail (1 second by default) for

@@ -1,9 +1,9 @@
-;;;; Nami syntax: a named readtable with [ ], { }, #{ } and _ for nami-patterns.
+;;;; Nami syntax: a named readtable with [ ], { }, #{ }, _ and #f( ) for nami-patterns.
 ;;;; It depends on nothing but named-readtables; it finds nami-patterns symbols
 ;;;; at read time, by package name, and nothing depends on it.
 
 (defsystem "nami-syntax"
-  :description "Nami syntax: the NAMI-SYNTAX:SYNTAX readtable, with [ ], { }, #{ } and _ for nami-patterns."
+  :description "Nami syntax: the NAMI-SYNTAX:SYNTAX readtable, with [ ], { }, #{ }, _ and #f( ) for nami-patterns."
   :version "0.1.0"
   :license "GPL-3.0-or-later"
   :depends-on ("named-readtables")

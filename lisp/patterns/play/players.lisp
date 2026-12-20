@@ -1,20 +1,20 @@
 (in-package #:nami-play)
 
 ;;; A player is a named pattern being played. PENDING replaces CURRENT at
-;;; SWAP-BEAT, a cycle boundary. A player that is new has no CURRENT: it
-;;; starts at SWAP-BEAT. PENDING-CONTEXT is the context the pending pattern
+;;; SWAP-BEATS, a cycle boundary. A player that is new has no CURRENT: it
+;;; starts at SWAP-BEATS. PENDING-CONTEXT is the context the pending pattern
 ;;; is queried with.
 
-(defstruct (player (:constructor make-player (name current pending swap-beat context
+(defstruct (player (:constructor make-player (name current pending swap-beats context
                                               &optional (pending-context context)
                                                 pitch-env (pending-pitch-env pitch-env)))
                    (:copier nil))
-  name current pending swap-beat context pending-context pitch-env pending-pitch-env)
+  name current pending swap-beats context pending-context pitch-env pending-pitch-env)
 
 (defun snapshot-player (player)
   "A copy of PLAYER, for rendering outside the lock that guards the table."
   (make-player (player-name player) (player-current player) (player-pending player)
-               (player-swap-beat player) (player-context player)
+               (player-swap-beats player) (player-context player)
                (player-pending-context player) (player-pitch-env player)
                (player-pending-pitch-env player)))
 
@@ -101,9 +101,9 @@ again, so it is logged once and its report says what failed."
 
 (defun render-segments (player from to)
   "The (pattern from to context pitch-env) segments of PLAYER's window
-[FROM, TO): CURRENT before the swap beat and PENDING from it on."
+[FROM, TO): CURRENT before the swap and PENDING from it on."
   (let ((pending (player-pending player))
-        (swap (player-swap-beat player))
+        (swap (player-swap-beats player))
         (current (list (player-current player) (player-context player)
                        (player-pitch-env player)))
         (next (list (player-pending player) (player-pending-context player)
@@ -147,7 +147,7 @@ many were sent."
 (defun render-window (players from-beat to-beat transport backend log &key live (abort-restart t))
   "Queries every player over [FROM-BEAT, TO-BEAT) and sends the onsets to
 BACKEND as notes, returning the number of notes sent. PLAYERS is the player
-table. A player's current pattern is used before its swap beat and its
+table. A player's current pattern is used before its swap and its
 pending one from it on (the pending one then becomes current). Only onsets
 make notes, so a note whose whole crosses the window edge is sent once, with
 the window it starts in. When LIVE, an error in a player's query is logged on
@@ -180,7 +180,7 @@ live or not."
                        (when (event-onset-p event)
                          (incf count (send-event player event transport backend log live
                                                  pitch-env)))))))
-               (when (and (player-pending player) (< (player-swap-beat player) to-beat))
+               (when (and (player-pending player) (< (player-swap-beats player) to-beat))
                  (promote-player player)))))
       (if (or live (not abort-restart))
           (render)
@@ -196,22 +196,22 @@ live or not."
 signals. It touches no player table, so it needs no lock."
   (query (expand-tuples pattern) start (+ start *trial-beats*) context))
 
-(defun publish-player (table name pattern swap-beat context &optional pitch-env)
+(defun publish-player (table name pattern swap-beats context &optional pitch-env)
   "Makes PATTERN, with CONTEXT and PITCH-ENV, the pending pattern of player NAME in TABLE,
-swapping in at SWAP-BEAT (a new player starts there). A swap of the old
-player that is already due, before SWAP-BEAT, takes effect first. Returns
-SWAP-BEAT."
+swapping in at SWAP-BEATS (a new player starts there). A swap of the old
+player that is already due, before SWAP-BEATS, takes effect first. Returns
+SWAP-BEATS."
   (let ((old (gethash name table)))
     (cond (old
-           ;; A swap that is already due lies before SWAP-BEAT, so before the
+           ;; A swap that is already due lies before SWAP-BEATS, so before the
            ;; horizon: it takes effect before the new one is pending.
-           (when (and (player-pending old) (< (player-swap-beat old) swap-beat))
+           (when (and (player-pending old) (< (player-swap-beats old) swap-beats))
              (promote-player old))
            (setf (player-pending old) pattern
                  (player-pending-context old) context
                  (player-pending-pitch-env old) pitch-env
-                 (player-swap-beat old) swap-beat))
+                 (player-swap-beats old) swap-beats))
           (t (setf (gethash name table)
-                   (make-player name nil pattern swap-beat context context
+                   (make-player name nil pattern swap-beats context context
                                 pitch-env pitch-env))))
-    swap-beat))
+    swap-beats))

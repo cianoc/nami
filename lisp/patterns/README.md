@@ -23,7 +23,7 @@ The systems are not in Quicklisp. Clone the repository and build the engine
 first; see the top-level `README.md` for the Odin and C toolchain it needs.
 
 - SBCL 2.6.11 exactly. `lisp/patterns/test.sh` refuses any other version, and
-  the version is pinned in `lisp/patterns/sbcl-version`.
+  the version is pinned in `tools/sbcl-version`.
 - Quicklisp, with `cffi`, `bordeaux-threads`, `named-readtables` and
   `parachute` available.
 - From the repository root, build the engine and the client library:
@@ -84,21 +84,21 @@ pattern whose values are `fields` maps with an `:instrument`. The getting
 started guide walks through this, and through `render-pattern` for offline
 renders.
 
-A pattern repeats for ever; `passage` gives it a length in beats, and
-`play-pattern` plays a passage once, from its start. The length survives the
+A pattern repeats for ever; `phrase` gives it a length in beats, and
+`play-pattern` plays a phrase once, from its start. The length survives the
 `!` operators and the other transformations (`fast` and `slow` scale it, and
-`shift` moves its end), so a passage can sit anywhere in an expression:
+`shift` moves its end), so a phrase can sit anywhere in an expression:
 
 ```lisp
-(passage-length (!> (passage (euclid 3 8) 4) (fields :freq 48)))
+(phrase-length (!> (phrase (euclid 3 8) 4) (fields :freq 48)))
 => 4
-(passage-length (fast 2 (!> (passage (euclid 3 8) 4) (fields :freq 48))))
+(phrase-length (fast 2 (!> (phrase (euclid 3 8) 4) (fields :freq 48))))
 => 2
 ```
 
-`(play-pattern 'hits (!> (passage (euclid 3 8) 4) ...))` therefore plays the
-hits from their start. Pass `:from-start nil` only to line a passage up with
-absolute beats right after the scheduler starts: a passage whose beats have
+`(play-pattern 'hits (!> (phrase (euclid 3 8) 4) ...))` therefore plays the
+hits from their start. Pass `:from-start nil` only to line a phrase up with
+absolute beats right after the scheduler starts: a phrase whose beats have
 gone by plays nothing, and `play-pattern` logs a warning.
 
 ## Shorter syntax
@@ -120,6 +120,10 @@ equivalent.
 - `[]` reads as `(list)`, which is nil: the empty `fields` map, not silence.
 - `{a b}` reads as `(seq a b)`, and `#{a b}` as `(cat a b)`.
 - `_` at the top level of braces is silence. `{}` is silence too.
+- `#f(:freq 440 :amp 0.2)` reads as `(fields :freq 440 :amp 0.2)`. The values
+  are evaluated, except that a bare symbol after `:instrument` is quoted:
+  `#f(:instrument tone)` is `(fields :instrument 'tone)`. Call `fields` to take
+  the instrument from a variable.
 
 A vector `#(a b)` is not a list: it stays one value. Evaluate the
 `in-readtable` form (or compile the file) once, and SLIME and Sly then read the
@@ -135,8 +139,9 @@ From the repository root:
 
 ## Documentation
 
-- [Getting started](../../docs/guides/getting-started.md): play a pattern, change it while it plays, stop it, play a passage once and render it to a file.
+- [Getting started](../../docs/guides/getting-started.md): play a pattern, change it while it plays, stop it, play a phrase once and render it to a file.
 - [Scales and pitch](../../docs/guides/scales-and-pitch.md): write a tune by scale degree and hear it in three tunings.
+- [Timelines, meters, swing and lanes](../../docs/guides/timelines.md): meters, Suladi Sapta Talas, tempo ramps, 4-level swing, lanes, derived timelines, loops, and pitch resolution.
 - [nami-scales reference](../../docs/reference/nami-scales.md)
 - [nami-patterns reference](../../docs/reference/nami-patterns.md)
 - [nami-play reference](../../docs/reference/nami-play.md)

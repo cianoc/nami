@@ -1,0 +1,15 @@
+# Tracks Registry
+
+---
+
+- [x] **Track: P2b — Timelines**
+  *Link: [./tracks/p2b_timelines_20261215/index.md](./tracks/p2b_timelines_20261215/index.md)*
+
+- [~] **Track: P2b-fixes**
+  *Link: [./tracks/p2b_fixes_20261219/index.md](./tracks/p2b_fixes_20261219/index.md)*
+
+- [x] **Track: P2-names**
+  *Link: [./tracks/p2_names_20261219/index.md](./tracks/p2_names_20261219/index.md)*
+
+- [x] **Track: P2c — Alignment, Bracket Modifiers & Timeline Internals**
+  *Link: [./tracks/p2c_alignment_20261219/index.md](./tracks/p2c_alignment_20261219/index.md)*

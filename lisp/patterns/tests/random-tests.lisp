@@ -158,7 +158,7 @@
   (is equal '(10.5d0 11.5d0 12.5d0 13.5d0) (seg-values 4 (range 10 14 saw)))
   (is equal '((nil nil 1 1 10d0)) (sample-at (range 10 14 saw) 1))
   (is equal '(10.5d0 11.5d0 12.5d0 13.5d0)
-      (seg-values 4 (range (pure 10) (pure 14) saw))))
+      (seg-values 4 (range (per-cycle 10) (per-cycle 14) saw))))
 
 (define-test random-split-consistency
   :parent nami-patterns/tests
@@ -172,3 +172,35 @@
   :parent nami-patterns/tests
   (fail (rand-at 0 0 0.5 0) 'time-not-rational)
   (fail (rand-at 0 0 :a 0) 'time-not-rational))
+
+(define-test context-salt-mixing
+  :parent nami-patterns/tests
+  ;; Default salt is 0, non-integer signals pattern-error, context-with keeps/updates :salt.
+  (is eql 0 (context-salt (make-context)))
+  (is eql 7 (context-salt (make-context :salt 7)))
+  (is eql 7 (context-salt (context-with (make-context :salt 7) :cycle 2)))
+  (is eql 9 (context-salt (context-with (make-context :salt 7) :salt 9)))
+  (fail (make-context :salt 1.5) 'pattern-error)
+  (fail (make-context :salt :bad) 'pattern-error)
+  ;; salt = 0 matches omitting context-salt.
+  (is eql (rand-at 0 0 1/2 0) (rand-at 0 0 1/2 0 0))
+  (is equal (mapcar #'event-value (query (choose '(:a :b :c :d)) 0 4 (make-context :seed 1)))
+      (mapcar #'event-value (query (choose '(:a :b :c :d)) 0 4 (make-context :seed 1 :salt 0))))
+  ;; (player-salt 1, fn-salt 0) differs from (player-salt 0, fn-salt 1) across all random fns.
+  (let ((c0 (make-context :salt 0))
+        (c1 (make-context :salt 1)))
+    (false (eql (rand-at 0 0 1/2 0 1) (rand-at 0 0 1/2 1 0)))
+    (false (equal (mapcar #'event-value (query (segment 8 (rand)) 0 4 c1))
+                  (mapcar #'event-value (query (segment 8 (rand :salt 1)) 0 4 c0))))
+    (false (equal (mapcar #'event-value (query (segment 16 (irand 1000)) 0 4 c1))
+                  (mapcar #'event-value (query (segment 16 (irand 1000 :salt 1)) 0 4 c0))))
+    (false (equal (mapcar #'event-value (query (segment 16 (choose '(:a :b :c :d :e :f :g :h))) 0 4 c1))
+                  (mapcar #'event-value (query (segment 16 (choose '(:a :b :c :d :e :f :g :h) :salt 1)) 0 4 c0))))
+    (false (equal (mapcar #'event-value (query (segment 8 (perlin)) 0 4 c1))
+                  (mapcar #'event-value (query (segment 8 (perlin :salt 1)) 0 4 c0))))
+    (false (equal (mapcar #'event-value (query (degrade-by 1/2 (fast 16 :x)) 0 4 c1))
+                  (mapcar #'event-value (query (degrade-by 1/2 (fast 16 :x) :salt 1) 0 4 c0))))
+    (false (equal (mapcar #'event-value (query (sometimes-by 1/2 (lambda (p) (!+! p 100)) (fast 16 1)) 0 4 c1))
+                  (mapcar #'event-value (query (sometimes-by 1/2 (lambda (p) (!+! p 100)) (fast 16 1) :salt 1) 0 4 c0))))
+    (false (equal (mapcar #'event-value (query (some-cycles-by 1/2 (lambda (p) (!+! p 100)) (per-cycle 1)) 0 32 c1))
+                  (mapcar #'event-value (query (some-cycles-by 1/2 (lambda (p) (!+! p 100)) (per-cycle 1) :salt 1) 0 32 c0))))))

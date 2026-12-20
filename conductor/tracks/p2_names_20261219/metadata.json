@@ -1,0 +1,10 @@
+{
+  "track_id": "p2_names_20261219",
+  "type": "feature",
+  "status": "completed",
+  "tier": "Medium",
+  "branch": "patterns-p2-names",
+  "created_at": "2026-12-19T01:35:00-05:00",
+  "updated_at": "2026-12-19T01:35:00-05:00",
+  "description": "P2-names: pattern API renames/removals, rotate-each & linger enhancements, rotate & zoom, shared split-invariance property helper"
+}

@@ -34,18 +34,18 @@ logged and not sent until a later PLAY-PATTERN builds it."
 
 (defun warn-empty-trial (log name events start)
   "Logs a warning on LOG under (NAME :EMPTY-TRIAL) when the trial EVENTS, from
-beat START, hold no onset, so no note: most often a passage played at beats
+START beats, hold no onset, so no note: most often a phrase played at beats
 that have already gone by. Never signals."
   (unless (some #'event-onset-p events)
     (safe-log log (list name :empty-trial)
               (make-condition
                'simple-warning
-               :format-control "the trial cycle, beats ~A–~A, has no notes; a passage whose beats have gone by plays nothing: make PASSAGE the outermost function, or play it with :FROM-START T"
+               :format-control "the trial cycle, beats ~A–~A, has no notes; a phrase whose beats have gone by plays nothing: make PHRASE the outermost function, or play it with :FROM-START T"
                :format-arguments (list start (+ start *trial-beats*)))
               name)))
 
-(defun passage-pattern-p (pattern)
-  "True when PATTERN is a passage: a pattern whose meta holds a :LENGTH."
+(defun phrase-pattern-p (pattern)
+  "True when PATTERN is a phrase: a pattern whose meta holds a :LENGTH."
   (and (pattern-p pattern) (getf (pattern-meta pattern) :length) t))
 
 (defun check-pitch-env (pitch-env)
@@ -53,17 +53,70 @@ that have already gone by. Never signals."
     (error 'play-error :value pitch-env
                        :detail ":pitch-env must be a pitch environment (NAMI-SCALES:MAKE-PITCH-ENV) or nil")))
 
-(defun play-on (scheduler name pattern &key (seed 0) (from-start :default) launch pitch-env)
+(defvar *session-seed* 0
+  "Fallback session random seed when no engine server is booted or the engine
+client does not yet provide NAMI:SERVER-SEED (engine plan 3b2).")
+
+(defvar *warned-missing-server-seed* nil
+  "Non-nil once we have warned that the booted engine lacks NAMI:SERVER-SEED / NAMI:SET-RANDOM-SEED.")
+
+(defun maybe-warn-missing-server-seed ()
+  (unless *warned-missing-server-seed*
+    (setf *warned-missing-server-seed* t)
+    (warn "Engine server is booted, but NAMI:SERVER-SEED / NAMI:SET-RANDOM-SEED are unavailable (arriving in engine plan 3b2); falling back to Lisp *session-seed*.")))
+
+(defun session-seed ()
+  "Returns the current session random seed, an (unsigned-byte 64).
+When an engine server is booted and NAMI:SERVER-SEED is available, reads the
+server's global seed; otherwise returns the Lisp session seed (default 0).
+
+Examples:
+  (let ((engine:*server* nil) (nami-play::*session-seed* 0))
+    (session-seed))
+  => 0"
+  (let ((server engine:*server*)
+        (sym (find-symbol "SERVER-SEED" "NAMI")))
+    (cond
+      ((and server sym (fboundp sym))
+       (funcall sym server))
+      (server
+       (maybe-warn-missing-server-seed)
+       *session-seed*)
+      (t *session-seed*))))
+
+(defun new-session-seed ()
+  "Draws a fresh 64-bit random seed from (MAKE-RANDOM-STATE T), sets it as the
+session seed (and on the engine server via NAMI:SET-RANDOM-SEED when booted and
+available), logs \"session seed: N\", and returns N.
+
+Examples:
+  (let ((engine:*server* nil) (nami-play::*session-seed* 0))
+    (let ((n (with-output-to-string (*standard-output*) (new-session-seed))))
+      (not (null (search \"session seed:\" n)))))
+  => T"
+  (let ((n (random (ash 1 64) (make-random-state t)))
+        (server engine:*server*)
+        (sym (find-symbol "SET-RANDOM-SEED" "NAMI")))
+    (setf *session-seed* n)
+    (cond
+      ((and server sym (fboundp sym))
+       (funcall sym n :server server))
+      (server
+       (maybe-warn-missing-server-seed)))
+    (format t "~&session seed: ~D~%" n)
+    n))
+
+(defun play-on (scheduler name pattern &key (seed (session-seed)) (salt 0) (from-start :default) launch pitch-env)
   "PLAY-PATTERN's work on SCHEDULER, and the only way a player is added or
 replaced live (the tests drive it on a manual scheduler). The trial runs
 outside the scheduler's lock, so a slow trial never stalls the loop and a
 pattern function may call the public API. The trial's instruments are built
 before the player is published, so the scheduler thread does not build them
-at the same time. The swap beat is the boundary the trial assumed, or a later
+at the same time. The swap position is the boundary the trial assumed, or a later
 one if the horizon has passed it meanwhile. FROM-START (:DEFAULT means T for
-a passage) plays PATTERN shifted so that its beat 0 is the swap beat: the
+a phrase) plays PATTERN shifted so that its start (0 beats) is at the swap: the
 trial queries it shifted to the boundary it assumes, and the player gets it
-shifted to the swap beat actually used, chosen under the scheduler's lock at
+shifted to the swap actually used, chosen under the scheduler's lock at
 publication. When LAUNCH, the scheduler's thread is started, but only if the
 trial succeeded and no scheduler became active during the trial (a pattern
 function may itself call PLAY-PATTERN, which starts one): then the player goes
@@ -71,9 +124,9 @@ to that scheduler instead, and SCHEDULER, never launched, is dropped with no
 hook installed and no thread. Returns PLAY-PATTERN's values."
   (check-pitch-env pitch-env)
   (let* ((from-start (if (eq from-start :default)
-                         (passage-pattern-p pattern)
+                         (phrase-pattern-p pattern)
                          from-start))
-         (context (make-context :seed seed))
+         (context (make-context :seed seed :salt salt))
          (log (scheduler-log scheduler)))
     (flet ((placed (beat)
              ;; SHIFT queries PATTERN at beat - BEAT, so its own cycles,
@@ -104,14 +157,18 @@ hook installed and no thread. Returns PLAY-PATTERN's values."
             (launch-scheduler scheduler))
           (values :scheduled swap))))))
 
-(defun play-pattern (name pattern &key (seed 0) (from-start :default) pitch-env)
+(defun play-pattern (name pattern &key (seed (session-seed)) (salt 0) (from-start :default) pitch-env)
   "Plays PATTERN as player NAME, from the first cycle boundary (a multiple of
 +CYCLE+ beats) not yet sent; a player already named NAME is replaced there,
 so no onset is played by both versions. SEED is the integer seed of the
-pattern's random choices. The scheduler starts on the engine client's current
-server if it is not running; with no server, PLAY-ERROR is signalled. A
+pattern's random choices, defaulting to (SESSION-SEED). SALT is an integer
+player salt (default 0) mixed independently into every random function's own
+salt. Players sharing a seed share random choices unless separated by a
+different SEED or SALT; player names never affect randomness. The scheduler
+starts on the engine client's current server if it is not running; with no
+server, PLAY-ERROR is signalled. A
 scheduler started this way runs the trial and the builds first, and its
-beat 0 is the engine's time when its thread starts plus *LOOKAHEAD*. The
+0 beats is the engine's time when its thread starts plus *LOOKAHEAD*. The
 scheduler keeps the server it started on: after the engine client boots
 another server, PLAY-PATTERN goes on sending to the old one until
 SHUTDOWN-SCHEDULER, and the next PLAY-PATTERN then starts on the new one.
@@ -125,12 +182,12 @@ are :KEPT, NIL and the condition. Otherwise every instrument found in the
 trial is built (in the caller's thread, so the scheduler rarely compiles),
 then the player is published, and the values are :SCHEDULED and the swap
 beat: the boundary the trial assumed, or a later one if the scheduler has
-sent past it meanwhile. A new name starts at the swap beat; a replaced
+sent past it meanwhile. A new name starts at the swap; a replaced
 player plays the old pattern up to it. The trial runs outside the scheduler's
 lock, so a pattern function may call this API. A failed trial does not start
 the scheduler. A trial that succeeds with no notes logs one warning for the
-call, under (NAME :EMPTY-TRIAL), suggesting PASSAGE outermost or :FROM-START
-T, since the usual cause is a passage played at beats that have gone by; the
+call, under (NAME :EMPTY-TRIAL), suggesting PHRASE outermost or :FROM-START
+T, since the usual cause is a phrase played at beats that have gone by; the
 player is still published. An instrument whose build fails is only logged: the status is
 still :SCHEDULED, and the notes that use it are not sent but logged, without
 the scheduler trying the build again. A later PLAY-PATTERN whose trial uses
@@ -144,34 +201,34 @@ that cannot resolve (a degree with no mode, say) is an error in that event:
 logged, and that note dropped. Any other value signals PLAY-ERROR. Until
 timelines exist this is how a player gets its scale, mode and harmony.
 
-FROM-START T places PATTERN's beat 0 at the swap beat, so it plays from its
+FROM-START T places PATTERN's 0 beats at the swap, so it plays from its
 beginning whenever it is played, and its cycle and pass numbers (and so its
 seeded random choices) count from there. With FROM-START NIL, PATTERN keeps
 absolute beats from the scheduler's start, so players stay in phase with each
-other. The default, :DEFAULT, is T for a passage (a pattern with a length; see
-PASSAGE) and NIL otherwise: a passage plays once from the swap and ends, and a
-cyclic pattern keeps its phase. A transformed passage is still a passage: the
-! operators and the other transformations keep its length (see PASSAGE), so
-(play-pattern 'x (!> (passage (euclid 3 8) 4) (fields ...))) plays it from its
-start. With FROM-START NIL a passage plays only if its beats [0, length) are
+other. The default, :DEFAULT, is T for a phrase (a pattern with a length; see
+PHRASE) and NIL otherwise: a phrase plays once from the swap and ends, and a
+cyclic pattern keeps its phase. A transformed phrase is still a phrase: the
+! operators and the other transformations keep its length (see PHRASE), so
+(play-pattern 'x (!> (phrase (euclid 3 8) 4) (fields ...))) plays it from its
+start. With FROM-START NIL a phrase plays only if its beats [0, length) are
 still ahead of the scheduler, which in practice means right after the
-scheduler starts: use it to line a passage up with absolute beats at the
-start of a session. The swap beat is the one actually used: when the
-scheduler has sent past the trial's boundary, PATTERN's beat 0 is the later
-beat, and the trial queried it placed at the boundary it assumed.
+scheduler starts: use it to line a phrase up with absolute beats at the
+start of a session. The swap is the one actually used: when the
+scheduler has sent past the trial's boundary, PATTERN's 0 beats is the later
+position, and the trial queried it placed at the boundary it assumed.
 
 Each pattern event's value must be a fields map with an :INSTRUMENT, the
 synthdef's symbol; see EVENT-NOTES. An error in a later event is logged and
 that note is skipped.
 
 The engine example boots a :NULL engine (no audio device) and plays a tone;
-a new scheduler's first swap beat is 0. The first plain one stops any
+a new scheduler's first swap is at 0 beats. The first plain one stops any
 scheduler, then shows the error with no engine. The second defines a
-synthdef (on the Lisp side only) and plays a passage on a scheduler stepped
-by hand with a recording backend (no engine): at 120 bpm beat B is at
-1/5 + B/2 s. The scheduler has sent up to beat 2 when the passage is played,
-so the swap is at beat 4, and the passage's notes, on its beats 0 and 2,
-sound at beats 4 and 6.
+synthdef (on the Lisp side only) and plays a phrase on a scheduler stepped
+by hand with a recording backend (no engine): at 120 bpm B beats is at
+1/5 + B/2 s. The scheduler has sent up to 2 beats when the phrase is played,
+so the swap is at 4 beats, and the phrase's notes, at 0 and 2 beats,
+sound at 4 and 6 beats.
 
 Examples (engine):
   (progn
@@ -180,7 +237,7 @@ Examples (engine):
     (let ((server (engine:boot :driver :null)))
       (unwind-protect
            (multiple-value-list
-            (play-pattern 'doc-tone (pure (fields :instrument 'play-doc-tone :freq 440))))
+            (play-pattern 'doc-tone (per-cycle (fields :instrument 'play-doc-tone :freq 440))))
         (shutdown-scheduler)
         (engine:quit server))))
   => (:SCHEDULED 0)
@@ -205,16 +262,16 @@ Examples:
                         (nami-play::scheduler-step s))))
         (run-to 1)
         (let ((played (multiple-value-list
-                       (play-pattern 'intro (passage (seq tone tone) 4)))))
+                       (play-pattern 'intro (phrase (seq tone tone) 4)))))
           (run-to 5)
           (list played (mapcar #'third (recording-notes backend)))))))
   => ((:SCHEDULED 4) (11/5 16/5))"
   (sb-thread:with-recursive-lock (*api-lock*)
     ;; A new scheduler runs the trial and the builds with horizon 0 before its
-    ;; thread starts, so the first player starts at beat 0.
+    ;; thread starts, so the first player starts at 0 beats.
     (let ((running (active-scheduler)))
       (cond (running
-             (play-on running name pattern :seed seed :from-start from-start :pitch-env pitch-env))
+             (play-on running name pattern :seed seed :salt salt :from-start from-start :pitch-env pitch-env))
             (*in-scheduler-thread*
              ;; A pattern function in a scheduler thread that is stopping:
              ;; starting a scheduler here would outlive the shutdown.
@@ -226,7 +283,7 @@ Examples:
                          (list name 'play-error :in-scheduler-thread) c name)
                (values :kept nil c)))
             (t
-             (play-on (engine-scheduler) name pattern :seed seed :from-start from-start :pitch-env pitch-env
+             (play-on (engine-scheduler) name pattern :seed seed :salt salt :from-start from-start :pitch-env pitch-env
                       :launch t))))))
 
 (defun stop-pattern (name)

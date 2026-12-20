@@ -4,23 +4,6 @@ Nami play: plays nami-patterns patterns on the Nami engine.
 
 ## Functions
 
-### beat->seconds
-
-`(transport beat)`
-
-Returns the time in seconds, an exact rational, of BEAT (an exact
-rational) on TRANSPORT. Beats before a tempo change keep the times they had.
-A float BEAT signals TIME-NOT-RATIONAL.
-
-Examples:
-
-```lisp
-(beat->seconds (make-transport :bpm 120 :origin 10) 3/2)
-=> 43/4
-(beat->seconds (make-transport :bpm 60) 2)
-=> 2
-```
-
 ### event-notes
 
 `(event transport &optional pitch-env)`
@@ -195,26 +178,43 @@ Examples:
 
 `(&key (bpm 120) (origin 0))`
 
-Makes a transport with tempo BPM (beats per minute) whose beat 0 falls at
-ORIGIN seconds. BPM and ORIGIN must be exact rationals, and BPM positive; a
+Makes a transport with tempo BPM (beats per minute) whose 0-beats point falls
+at ORIGIN seconds. BPM and ORIGIN must be exact rationals, and BPM positive; a
 float signals TIME-NOT-RATIONAL and a non-positive BPM signals PATTERN-ERROR.
 Returns the transport.
 
 Examples:
 
 ```lisp
-(beat->seconds (make-transport :bpm 120 :origin 10) 1)
+(beats->seconds (make-transport :bpm 120 :origin 10) 1)
 => 21/2
 (handler-case (make-transport :bpm 120.0) (time-not-rational () :signalled))
 => :SIGNALLED
 ```
 
+### new-session-seed
+
+`nil`
+
+Draws a fresh 64-bit random seed from (MAKE-RANDOM-STATE T), sets it as the
+session seed (and on the engine server via NAMI:SET-RANDOM-SEED when booted and
+available), logs "session seed: N", and returns N.
+
+Examples:
+
+```lisp
+(let ((engine:*server* nil) (nami-play::*session-seed* 0))
+  (let ((n (with-output-to-string (*standard-output*) (new-session-seed))))
+    (not (null (search "session seed:" n)))))
+=> T
+```
+
 ### next-boundary
 
-`(beat)`
+`(beats)`
 
 Returns the smallest cycle boundary (a multiple of +CYCLE+ beats) that is
-at least BEAT, an exact rational.
+at least BEATS, an exact rational.
 
 Examples:
 
@@ -260,15 +260,19 @@ Examples:
 
 ### play-pattern
 
-`(name pattern &key (seed 0) (from-start :default) pitch-env)`
+`(name pattern &key (seed (session-seed)) (salt 0) (from-start :default) pitch-env)`
 
 Plays PATTERN as player NAME, from the first cycle boundary (a multiple of
 +CYCLE+ beats) not yet sent; a player already named NAME is replaced there,
 so no onset is played by both versions. SEED is the integer seed of the
-pattern's random choices. The scheduler starts on the engine client's current
-server if it is not running; with no server, PLAY-ERROR is signalled. A
+pattern's random choices, defaulting to (SESSION-SEED). SALT is an integer
+player salt (default 0) mixed independently into every random function's own
+salt. Players sharing a seed share random choices unless separated by a
+different SEED or SALT; player names never affect randomness. The scheduler
+starts on the engine client's current server if it is not running; with no
+server, PLAY-ERROR is signalled. A
 scheduler started this way runs the trial and the builds first, and its
-beat 0 is the engine's time when its thread starts plus *LOOKAHEAD*. The
+0 beats is the engine's time when its thread starts plus *LOOKAHEAD*. The
 scheduler keeps the server it started on: after the engine client boots
 another server, PLAY-PATTERN goes on sending to the old one until
 SHUTDOWN-SCHEDULER, and the next PLAY-PATTERN then starts on the new one.
@@ -282,12 +286,12 @@ are :KEPT, NIL and the condition. Otherwise every instrument found in the
 trial is built (in the caller's thread, so the scheduler rarely compiles),
 then the player is published, and the values are :SCHEDULED and the swap
 beat: the boundary the trial assumed, or a later one if the scheduler has
-sent past it meanwhile. A new name starts at the swap beat; a replaced
+sent past it meanwhile. A new name starts at the swap; a replaced
 player plays the old pattern up to it. The trial runs outside the scheduler's
 lock, so a pattern function may call this API. A failed trial does not start
 the scheduler. A trial that succeeds with no notes logs one warning for the
-call, under (NAME :EMPTY-TRIAL), suggesting PASSAGE outermost or :FROM-START
-T, since the usual cause is a passage played at beats that have gone by; the
+call, under (NAME :EMPTY-TRIAL), suggesting PHRASE outermost or :FROM-START
+T, since the usual cause is a phrase played at beats that have gone by; the
 player is still published. An instrument whose build fails is only logged: the status is
 still :SCHEDULED, and the notes that use it are not sent but logged, without
 the scheduler trying the build again. A later PLAY-PATTERN whose trial uses
@@ -301,34 +305,34 @@ that cannot resolve (a degree with no mode, say) is an error in that event:
 logged, and that note dropped. Any other value signals PLAY-ERROR. Until
 timelines exist this is how a player gets its scale, mode and harmony.
 
-FROM-START T places PATTERN's beat 0 at the swap beat, so it plays from its
+FROM-START T places PATTERN's 0 beats at the swap, so it plays from its
 beginning whenever it is played, and its cycle and pass numbers (and so its
 seeded random choices) count from there. With FROM-START NIL, PATTERN keeps
 absolute beats from the scheduler's start, so players stay in phase with each
-other. The default, :DEFAULT, is T for a passage (a pattern with a length; see
-PASSAGE) and NIL otherwise: a passage plays once from the swap and ends, and a
-cyclic pattern keeps its phase. A transformed passage is still a passage: the
-! operators and the other transformations keep its length (see PASSAGE), so
-(play-pattern 'x (!> (passage (euclid 3 8) 4) (fields ...))) plays it from its
-start. With FROM-START NIL a passage plays only if its beats [0, length) are
+other. The default, :DEFAULT, is T for a phrase (a pattern with a length; see
+PHRASE) and NIL otherwise: a phrase plays once from the swap and ends, and a
+cyclic pattern keeps its phase. A transformed phrase is still a phrase: the
+! operators and the other transformations keep its length (see PHRASE), so
+(play-pattern 'x (!> (phrase (euclid 3 8) 4) (fields ...))) plays it from its
+start. With FROM-START NIL a phrase plays only if its beats [0, length) are
 still ahead of the scheduler, which in practice means right after the
-scheduler starts: use it to line a passage up with absolute beats at the
-start of a session. The swap beat is the one actually used: when the
-scheduler has sent past the trial's boundary, PATTERN's beat 0 is the later
-beat, and the trial queried it placed at the boundary it assumed.
+scheduler starts: use it to line a phrase up with absolute beats at the
+start of a session. The swap is the one actually used: when the
+scheduler has sent past the trial's boundary, PATTERN's 0 beats is the later
+position, and the trial queried it placed at the boundary it assumed.
 
 Each pattern event's value must be a fields map with an :INSTRUMENT, the
 synthdef's symbol; see EVENT-NOTES. An error in a later event is logged and
 that note is skipped.
 
 The engine example boots a :NULL engine (no audio device) and plays a tone;
-a new scheduler's first swap beat is 0. The first plain one stops any
+a new scheduler's first swap is at 0 beats. The first plain one stops any
 scheduler, then shows the error with no engine. The second defines a
-synthdef (on the Lisp side only) and plays a passage on a scheduler stepped
-by hand with a recording backend (no engine): at 120 bpm beat B is at
-1/5 + B/2 s. The scheduler has sent up to beat 2 when the passage is played,
-so the swap is at beat 4, and the passage's notes, on its beats 0 and 2,
-sound at beats 4 and 6.
+synthdef (on the Lisp side only) and plays a phrase on a scheduler stepped
+by hand with a recording backend (no engine): at 120 bpm B beats is at
+1/5 + B/2 s. The scheduler has sent up to 2 beats when the phrase is played,
+so the swap is at 4 beats, and the phrase's notes, at 0 and 2 beats,
+sound at 4 and 6 beats.
 
 Examples (engine):
 
@@ -339,7 +343,7 @@ Examples (engine):
   (let ((server (engine:boot :driver :null)))
     (unwind-protect
          (multiple-value-list
-          (play-pattern 'doc-tone (pure (fields :instrument 'play-doc-tone :freq 440))))
+          (play-pattern 'doc-tone (per-cycle (fields :instrument 'play-doc-tone :freq 440))))
       (shutdown-scheduler)
       (engine:quit server))))
 => (:SCHEDULED 0)
@@ -367,7 +371,7 @@ Examples:
                       (nami-play::scheduler-step s))))
       (run-to 1)
       (let ((played (multiple-value-list
-                     (play-pattern 'intro (passage (seq tone tone) 4)))))
+                     (play-pattern 'intro (phrase (seq tone tone) 4)))))
         (run-to 5)
         (list played (mapcar #'third (recording-notes backend)))))))
 => ((:SCHEDULED 4) (11/5 16/5))
@@ -388,9 +392,9 @@ Examples:
 
 ### render-pattern
 
-`(pattern path &key beats (bpm 120) (tail 1) (seed 0) (sample-rate 48000) (format :f32) pitch-env)`
+`(pattern path &key beats (bpm 120) (tail 1) (seed (session-seed)) (salt 0) (sample-rate 48000) (format :f32) pitch-env)`
 
-Renders PATTERN from beat 0 to beat BEATS to the WAV file PATH through the
+Renders PATTERN from 0 to BEATS beats to the WAV file PATH through the
 engine's offline path (a :null engine that renders faster than real time).
 Returns PATH, or NIL if the render was aborted (see below). The file lasts
 BEATS at BPM beats a minute, plus TAIL seconds (default 1) for the notes' ends
@@ -399,7 +403,9 @@ TIME-NOT-RATIONAL, before the engine starts); BEATS and BPM are positive and
 TAIL not negative. A missing or non-positive BEATS or a negative TAIL signals
 PLAY-ERROR, and a non-positive BPM signals PATTERN-ERROR (PLAY-ERROR is a kind
 of PATTERN-ERROR, so handling PLAY-ERROR does not catch it). SEED is the
-integer seed of the pattern's random choices, PITCH-ENV the pitch environment
+integer seed of the pattern's random choices (defaulting to (SESSION-SEED)),
+SALT an integer player salt (default 0) mixed independently into every random
+function's own salt, PITCH-ENV the pitch environment
 its symbolic pitches resolve against (see PLAY-PATTERN), SAMPLE-RATE the file's rate in Hz
 and FORMAT the engine's sample format, :F32 or :F64. The duration is computed
 exactly, and becomes frames only as the engine rounds it.
@@ -426,7 +432,7 @@ Examples (engine):
     (out 0 (* 1/4 (sin-osc freq))))
   (unwind-protect
        (and (equal (render-pattern
-                    (pure (fields :instrument 'render-doc-tone :freq 440))
+                    (per-cycle (fields :instrument 'render-doc-tone :freq 440))
                     path :beats 1)
                    path)
             (probe-file path)
@@ -439,11 +445,11 @@ Examples (engine):
 Examples:
 
 ```lisp
-(handler-case (render-pattern (pure (fields :instrument 'sine)) "out.wav"
+(handler-case (render-pattern (per-cycle (fields :instrument 'sine)) "out.wav"
                               :beats 4 :bpm 120.0)
   (time-not-rational () :not-rational))
 => :NOT-RATIONAL
-(handler-case (render-pattern (pure (fields :instrument 'sine)) "out.wav"
+(handler-case (render-pattern (per-cycle (fields :instrument 'sine)) "out.wav"
                               :beats 3.5)
   (time-not-rational () :not-rational))
 => :NOT-RATIONAL
@@ -467,29 +473,29 @@ Examples:
 => (0 0 0 NIL 0 0)
 ```
 
-### seconds->beat
+### session-seed
 
-`(transport seconds)`
+`nil`
 
-Returns the beat, an exact rational, that falls at SECONDS on TRANSPORT:
-the inverse of BEAT->SECONDS. A float SECONDS signals TIME-NOT-RATIONAL.
+Returns the current session random seed, an (unsigned-byte 64).
+When an engine server is booted and NAMI:SERVER-SEED is available, reads the
+server's global seed; otherwise returns the Lisp session seed (default 0).
 
 Examples:
 
 ```lisp
-(seconds->beat (make-transport :bpm 120 :origin 10) 21/2)
-=> 1
-(seconds->beat (make-transport :bpm 60) 5/2)
-=> 5/2
+(let ((engine:*server* nil) (nami-play::*session-seed* 0))
+  (session-seed))
+=> 0
 ```
 
 ### set-transport-bpm
 
-`(transport bpm at-beat)`
+`(transport bpm at-beats)`
 
-Changes the tempo of TRANSPORT to BPM from AT-BEAT on, re-anchoring there:
-beats before AT-BEAT keep their times, and later beats run at the new tempo.
-AT-BEAT must not be before the last tempo change. BPM must be a positive exact
+Changes the tempo of TRANSPORT to BPM from AT-BEATS on, re-anchoring there:
+beats before AT-BEATS keep their times, and later beats run at the new tempo.
+AT-BEATS must not be before the last tempo change. BPM must be a positive exact
 rational (a float signals TIME-NOT-RATIONAL). Returns TRANSPORT.
 
 Examples:
@@ -497,7 +503,7 @@ Examples:
 ```lisp
 (let ((tr (make-transport :bpm 120 :origin 2)))
   (set-transport-bpm tr 60 4)
-  (list (beat->seconds tr 3) (beat->seconds tr 6)))
+  (list (beats->seconds tr 3) (beats->seconds tr 6)))
 => (7/2 6)
 ```
 
@@ -710,6 +716,20 @@ Examples:
 => "bad event"
 ```
 
+### beats->seconds
+
+`(nami-patterns::object beats)`
+
+Convert BEATS (an exact rational count of beats from the
+start) to seconds on OBJECT (a TIMELINE, TIMELINE-SNAPSHOT, or TRANSPORT).
+
+Examples:
+
+```lisp
+(beats->seconds (make-timeline :tempo 120) 2)
+=> 1
+```
+
 ### engine-late-note-late-by
 
 `(condition)`
@@ -777,6 +797,20 @@ Examples:
 (engine-notification-error-node-id
  (make-condition 'engine-notification-error :node-id 7))
 => 7
+```
+
+### seconds->beats
+
+`(nami-patterns::object nami-patterns::seconds)`
+
+Convert SECONDS (an exact rational or real) to beats from the
+start on OBJECT (a TIMELINE, TIMELINE-SNAPSHOT, or TRANSPORT).
+
+Examples:
+
+```lisp
+(seconds->beats (make-timeline :tempo 120) 1)
+=> 2
 ```
 
 ### unknown-parameter-cause

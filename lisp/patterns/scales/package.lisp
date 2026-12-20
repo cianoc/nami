@@ -21,7 +21,7 @@
    #:step-freq #:note-step #:step-names #:kbm-key-step #:scale-from-kbm
    #:find-scale #:register-scale
    ;; modes
-   #:mode #:mode-p #:make-mode #:mode-name #:mode-scale #:mode-root-step
+   #:mode #:mode-p #:make-mode #:mode-name #:mode-scale #:mode-root-step #:mode-root-note
    #:mode-degrees #:mode-size #:degree-step #:mode-subset #:mode-rotate
    #:nearest-note #:nearest-degree
    ;; pitch types and resolution

@@ -91,7 +91,7 @@ PLAY-ON's values."
         ;; Everything already sent remains.
         (is equal sent (subseq notes 0 (length sent)))
         ;; A plays at beats 0 2 4 6 (0 1 2 3 s); B, with onsets every half
-        ;; beat, plays from beat 8 (4 s), though the window [15/2, 33/4) holds
+        ;; beat, plays from 8 beats (4 s), though the window [15/2, 33/4) holds
         ;; both the seam and onsets of B at 15/2, which must not sound.
         (is equal '(0 1 2 3 4 17/4 9/2 19/4 5 21/4 11/2 23/4) (onsets backend))
         (is equal '(1 1 1 1 2 2 2 2 2 2 2 2) (freqs backend))
@@ -208,7 +208,7 @@ PLAY-ON's values."
                     (handler-case (nami-patterns:query (nami-patterns:!> (tone 1) 5) 0 1)
                       (nami-patterns:fields-error (c) c)))))
     ;; Arithmetic on values that differ in each cycle.
-    (one-key (nami-patterns:!+ (nami-patterns:pure "x")
+    (one-key (nami-patterns:!+ (nami-patterns:per-cycle "x")
                                (nami-patterns:pmap #'1+ (nami-patterns:cycle-number)))
              16
              (list 'p 'nami-patterns:fields-error
@@ -315,3 +315,67 @@ a fresh request number, as the engine client's send errors do."))
     (is = 0 (nami-play::render-window table 0 4 (make-transport) backend log :live t))
     (is = 2 (failure-count backend))
     (is equal '(((p simple-error) . 2)) (log-counts log))))
+
+(define-test session-seed-and-player-salt
+  :parent nami-play/tests
+  (let ((old-seed nami-play::*session-seed*))
+    (unwind-protect
+         (progn
+           (setf nami-play::*session-seed* 0)
+           (is = 0 (session-seed))
+           ;; new-session-seed picks u64, logs "session seed: N", updates session-seed.
+           (let* ((out (make-string-output-stream))
+                  (n (let ((*standard-output* out)) (new-session-seed)))
+                  (logged (get-output-stream-string out)))
+             (true (typep n '(unsigned-byte 64)))
+             (is = n (session-seed))
+             (true (search (format nil "session seed: ~D" n) logged)))
+           ;; Same pattern under two players: equal salts match, different salts differ,
+           ;; player names never affect randomness, fn :salt separates streams, explicit :seed wins.
+           (flet ((play-freqs (name &key seed salt (pat-salt 0))
+                    (let* ((backend (make-recording-backend))
+                           (s (nami-play::make-scheduler backend :log (quiet-log)))
+                           (pat (nami-patterns:pmap
+                                 (lambda (r) (nami-patterns:fields :instrument 'sine :freq (floor (* 1000 r))))
+                                 (nami-patterns:segment 8 (nami-patterns:rand :salt pat-salt)))))
+                      (if seed
+                          (nami-play::play-on s name pat :seed seed :salt (or salt 0))
+                          (nami-play::play-on s name pat :salt (or salt 0)))
+                      (loop for now from 0 to 2 by 1/10
+                            do (setf (backend-now backend) now)
+                               (nami-play::scheduler-step s))
+                      (freqs backend))))
+             (let ((a (play-freqs 'alpha :salt 2))
+                   (b (play-freqs 'beta :salt 2))
+                   (c (play-freqs 'alpha :salt 5))
+                   (d (play-freqs 'alpha :salt 2 :pat-salt 1))
+                   (e (play-freqs 'alpha :seed 12345 :salt 2)))
+               (is equal a b)
+               (false (equal a c))
+               (false (equal a d))
+               (false (equal a e)))))
+      (setf nami-play::*session-seed* old-seed))))
+
+(define-test session-seed-warns-once-when-server-lacks-seed-api
+  :parent nami-play/tests
+  (let ((old-seed nami-play::*session-seed*)
+        (old-server nami:*server*)
+        (old-warned nami-play::*warned-missing-server-seed*)
+        (warnings 0))
+    (unwind-protect
+         (progn
+           (setf nami-play::*session-seed* 0
+                 nami:*server* :mock-server
+                 nami-play::*warned-missing-server-seed* nil)
+           (handler-bind ((warning (lambda (w)
+                                     (declare (ignore w))
+                                     (incf warnings)
+                                     (muffle-warning))))
+             (session-seed)
+             (session-seed)
+             (let ((*standard-output* (make-broadcast-stream)))
+               (new-session-seed)))
+           (is = 1 warnings))
+      (setf nami-play::*session-seed* old-seed
+            nami:*server* old-server
+            nami-play::*warned-missing-server-seed* old-warned))))

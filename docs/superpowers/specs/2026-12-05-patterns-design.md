@@ -64,7 +64,7 @@ Why: SuperCollider's pattern system becomes inconsistent and hard to reason abou
 Within the core, three pattern models were considered:
 - **Functions of time (as in TidalCycles):** chosen as the core.
 - **Lazy streams** (SuperCollider, cl-patterns, `sc-sequencers`): rejected as the core because of the friction above, but kept as a kind of pattern; see "Generators".
-- **Score algebra** (Euterpea): its sequential and parallel combinators are included for composed passages.
+- **Score algebra** (Euterpea): its sequential and parallel combinators are included for composed phrases.
 
 ## Design
 
@@ -79,18 +79,19 @@ Within the core, three pattern models were considered:
 ### Beats, bars and cycles
 
 - **A beat** is the timeline's tempo unit: a quarter note unless the timeline says otherwise. A meter n/d gives a bar of n × (4/d) beats, so 6/8 is 3 beats and 7/8 is 3½ beats. This matches the engine's clocks, where quantum is bar length in beats.
+- **Numbering.** Cycles are numbered from 0, as in Tidal (`cycle-number`, `every-n`, `whenmod`, `when-cycle`, `chunk`, `rotate-each`). Bars and beats within a bar are numbered from 1, matching DAWs and notation: `(bar 5 1)` is the downbeat of bar 5, `(bar 5 3/2)` is "the and of 1", and sam is beat 1 of a tala. Positions on the timeline are counted in beats from 0, so `(bar 1 1)` is 0 beats in; `beat` (singular) always means the 1-based beat within a bar. *(Amendment 2026-12-19: `beat` (singular) is always the 1-based beat within a bar; `beats` (plural) is the 0-based count of beats from the start, so `bar->beats`, `beats->seconds`, `seconds->beats`.)* When a pattern's cycle is the bar, cycle `c` is bar `c + 1` (following meter changes, so each cycle takes its bar's length); with a fixed cycle length (`:cycle (beats n)`), cycles count fixed `n`-beat spans from 0 beats independently of bar boundaries.
 - **A cycle** is the unit that `cat`, `<>` alternation and the `{ }` and `#{ }` brackets fit into. A pattern chooses its cycle, as one of:
   - **the bar** (default): one bar of the pattern's timeline, so it follows the time signature. A four-step string in a 7/8 bar gives four even steps over 3½ beats.
   - **a fixed length** in beats (`:cycle (beats 5)`), regardless of meter.
-  - **free**: no cycle at all. A finite passage has its own natural length and runs across bar or tala boundaries; a korvai spanning several tala cycles is the typical case.
+  - **free**: no cycle at all. A finite phrase has its own natural length and runs across bar or tala boundaries; a korvai spanning several tala cycles is the typical case.
 - **Meters are general cycles,** not only Western bars:
   - **Additive groupings,** such as 2+2+3 for a Balkan 7/8.
   - **Named talas** with their angas: Adi (4+2+2), Rupaka, Misra chapu (3+2+2), Khanda chapu, and the 35-tala system's structures. A tala is a meter with grouping; sam is beat 1 of its cycle; position queries report the anga and beat within it.
   - **Nadai (gati)**, the subdivision of the beat (tisra 3, chatusra 4, khanda 5, misra 7, sankeerna 9), is a timeline property like swing, which patterns and step strings can follow, and which can change mid-cycle.
-- **Alignment operators** place passages relative to the cycle rather than by start time:
-  - `land-on`: end a finite passage exactly on a target (the next sam, or bar 5 beat 1), working out its start.
-  - **Offsets** from sam (eduppu): start a passage a given number of beats or subdivisions after or before the cycle start.
-  - **Tihai and korvai helpers:** a phrase repeated three times with a gap, sized so the last note lands on the target. Gaps and phrase lengths are exact rationals, so the landing is exact.
+- **Alignment operators** place phrases relative to the cycle rather than by start time *(Amendment 2026-12-19, P2c)*:
+  - `land-on`: `(land-on target phrase &key (align :end))` places a finite `phrase` so it lands on a fixed `target` — a `(bar n [beat])` or `(beats b)` — resolving `(bar n [beat])` at query time against the context's timeline. `:align :end` (default) lands the phrase's end (`phrase-length`) on `target`; `:align :last-onset` lands the onset of the phrase's last discrete event on `target`. Drops phrase length on the returned pattern (it is now positioned in absolute timeline beats). `:sam` as a target is deferred to P2d (it means the next sam after the phrase starts playing, which depends on the player's swap point).
+  - **Offsets from sam (`eduppu`):** `(eduppu offset pattern &key (unit :beats))` shifts `pattern` by a signed exact rational `offset` (positive = *anagata* / after sam, negative = *atita* / before sam), in beats (`:unit :beats`, default) or in nadai subdivisions (`:unit :nadai`: on an endless pattern each sam uses its own nadai; on a fixed `land-on` target it uses the nadai at that target; on a phrase it uses bar 1 beat 1). Negative offsets are never clipped at beat 0 and drop phrase length (`then` on a negative `eduppu` signals `pattern-error` stating that a negative offset has no phrase length).
+  - **Tihai and korvai helpers:** `(tihai pala &key gap (repeats 3) total-length target (align :last-onset))` repeats finite phrase `pala` `repeats` times with `gap` beats between repetitions (or solves `gap` from `:total-length`; giving both `:gap` and `:total-length` is an error unless they agree). Without `:target` it returns a finite phrase; with `:target` it lands via `land-on` (defaulting `:align` to `:last-onset`). `(korvai purvanga uttaranga &key target (align :last-onset))` concatenates finite phrases `purvanga` and `uttaranga` with `then`, optionally landing on `:target`. Gaps and phrase lengths are exact rationals, so the landing is exact.
 
 ### From events to synths
 
@@ -109,22 +110,35 @@ Within the core, three pattern models were considered:
   This replaces `pat-with-beats`. The `!` operators of the syntax design (`docs/superpowers/specs/2026-12-11-nami-syntax-design.md`) are these three forms, for merging and for arithmetic.
 - **Time combinators:**
   - `cat` (sequence one pattern per cycle or bar);
-  - `fastcat`/`seq` (fit into one span);
+  - `seq` (fit into one span);
   - `stack` (parallel);
   - `fast`, `slow`, `shift`, `every`, `when`;
   - `fit` to a number of bars;
-  - Euterpea-style sequential and parallel composition of finite passages, for composed forms.
-- **Passage length.** A passage's length survives transformation:
+  - Euterpea-style sequential and parallel composition of finite phrases, for composed forms.
+  - When a pattern's cycle is `:bar` and meters change between bars, `seq`, `steps`, `euclid`, `rhythm-tree` and signals divide each bar proportionally to its length, and `cat` scales child cycle `m` linearly to fit target bar `n` when their bar lengths differ. Use `(with-cycle (beats n) p)` to keep a fixed `n`-beat grid across meter changes. *(Amendment 2026-12-19: the `with-*` functions take the pattern last, to match `with-timeline` and `with-swing`.)*
+- **Phrase length.** A phrase's length survives transformation:
   - The `!` operators, `pmap`, `as-field`, `structure-only` and `nudge` keep the length of the side whose structure is kept. With structure from both sides (`!+!` and the like), the result has the shorter of the two lengths.
-  - `fast` and `slow` by a plain number scale the length by the same factor: `(fast 2 p)` on a 4-beat passage is a 2-beat passage.
+  - `fast` and `slow` by a plain number scale the length by the same factor: `(fast 2 p)` on a 4-beat phrase is a 2-beat phrase.
   - `shift` by a plain amount changes the length by that amount; a negative shift cuts the start. If no length remains, the result is silence.
   - Other transformations keep the length.
   - A patterned amount, such as `(fast (seq 1 2) p)`, drops the length: the result is endless.
-- **`rev`** on a passage reverses the whole passage. On an endless pattern it reverses each cycle, and takes an optional `:over n` to reverse each n-beat span instead: `(rev (slow 2 (seq 1 2 3 4)) :over 8)` gives 4 3 2 1. The result stays endless.
-- **Bar-by-bar functions stay bar by bar on a passage.**
-  - `palindrome` on a passage plays it forwards, then the whole passage backwards, as one passage of twice the length. On an endless pattern it stays per cycle: forwards in even cycles, `rev` in odd ones.
-  - The functions that choose cycles (`every-n`, `whenmod`, `when-cycle`, `chunk`, `within`, `some-cycles-by`, `iter`) give their function an endless view of a passage, so `(every-n 2 #'rev passage)` reverses each chosen bar in place. The passage length is restored on the result.
-- **Tidal's standard transformations,** with the same meanings: `rev`, `every`, `whenmod`, `sometimesBy` and its family, `degradeBy`, `iter`, `palindrome`, `off`, `superimpose`, `jux` (once panning exists), `ply`, `linger`, `chunk`, `segment`, `range`, `swingBy`, `nudge`, and continuous signals (`sine`, `saw`, `tri`, `square`, `rand`, `perlin`) sampled at event times. Sample-slicing ones (`chop`, `striate`, `slice`) come once samples exist (engine plan 7).
+- **`:over` on cycle-dividing functions.** `(f ... :over n)`, with `n` a positive rational number of beats, makes the function work on each `n`-beat span counted from 0 beats instead of on each cycle. The cycle itself is unchanged for everything else.
+  - `:over` applies to `rev`, `rotate`, `rotate-each`, `palindrome`, `linger`, `zoom`, and `chunk`.
+  - **On phrases.** The span defaults to the phrase's length. `:over` on a phrase splits it in place and keeps its length. The phrase length must be a whole multiple of `n`; otherwise it is an error (except `linger` with `|n| > 1`, where a short final group is clipped to the phrase end).
+  - **How each function uses the spans.** `rev`, `rotate`, `linger`, and `zoom` transform each span on its own. `rotate-each`, `chunk`, and `palindrome` step from span to span: span `j` gets step `(mod j |n|)`.
+  - **Default span on a phrase.** With the default span on a phrase of length `L`, `rev`, `rotate`, `zoom`, and `linger` (for `|n| <= 1`) transform `[0, L)` keeping length `L`, while `rotate-each`, `chunk`, and `palindrome` play once per step, yielding a phrase of `|n|·L` (`2·L` for `palindrome`). Otherwise `rotate-each` on a phrase would rotate by 0 and change nothing. A rotation or zoom read wraps within the phrase; on an endless pattern `rotate`, `rotate-each`, and `zoom` reach into neighbouring cycles, as now.
+  - **Cycle-by-cycle functions** (`every-n`, `whenmod`, `when-cycle`, `some-cycles-by`, `within`) give their function an endless view of a phrase, so `(every-n 2 #'rev phrase)` reverses each chosen bar in place, and the phrase length is restored on the result. (`within` gets `:over` when it is first needed.)
+- **Tidal's standard transformations,** with the same meanings: `rev`, `every`, `whenmod`, `sometimesBy` and its family, `degradeBy`, `rotate`, `rotate-each`, `palindrome`, `off`, `superimpose`, `jux` (once panning exists), `ratchet`, `linger`, `zoom`, `chunk`, `segment`, `range`, `swingBy`, `nudge`, and continuous signals (`sine`, `saw`, `tri`, `square`, `rand`, `perlin`) sampled at event times. Sample-slicing ones (`chop`, `striate`, `slice`) come once samples exist (engine plan 7).
+- **Amendment (2026-12-19, P2-names):**
+  - **Renames and removals** (old names removed, not aliased): `pure` → `per-cycle`, `ply` → `ratchet` (`slice` stays reserved for sample slicing), `bind` → `pflatmap`, `iter` → `rotate-each`; `fastcat` removed (use `seq`); `iter-back` removed (use `rotate-each` with a negative `n`).
+  - **`rotate-each`:** `n` may be a nonzero integer or a pattern of them; negative `n` rotates backwards (replacing `iter-back`); keeps `:over` and the phrase behaviour above (a patterned `n` drops phrase length). Rotations are cycle-aware across meter changes: cycle `c` at fraction `f` reads from cycle coordinate `c + f + amount`, with each cycle at its own bar length.
+  - **`rotate`:** `(rotate amount p &key over)` shifts every cycle by `amount` (a rational fraction of a cycle or a pattern of them; negative allowed) in the same direction as `rotate-each`, following bar lengths across meter changes in cycle coordinates (so spillover reads from neighbouring cycles as fractions of their own lengths). Supports `:over` and phrases (wraps within `[0, L)` or each `:over` span keeping length `L`; patterned `amount` drops length).
+  - **`linger`:** the amount may be a nonzero rational or a pattern of them (`0` is still an error; patterned amount drops phrase length). For `|n| <= 1`, every case behaves unchanged. For `|n| > 1` with `m = ⌈|n|⌉`:
+    - *Endless, no `:over`:* works on spans of `m` cycles, repeating the first `n` cycles (negative `n` takes from the end) to fill each span. Under meter changes this is cycle-aware: `⌊|n|⌋` whole cycles at their own lengths plus `|n| - ⌊|n|⌋` of the next (or previous, for negative `n`) cycle.
+    - *Endless, with `:over`:* works on spans of `m · over` beats, repeating the first (or last) `|n| · over` beats.
+    - *Phrase of length `L`, no `:over`:* yields a phrase of length `m · L`, playing the phrase's first `n` phrase-lengths wrapping within `[0, L)` repeated to fill (negative `n` takes from the end in the same way).
+    - *Phrase of length `L`, with `:over`:* groups `m` `:over`-beat spans in place keeping length `L`; a short final group is clipped to `L`, so `:over` does not have to divide `L`.
+  - **`zoom`:** `(zoom s e p &key over)` plays `[s, e)` of each cycle stretched to fill the cycle (Tidal's meaning). `s` and `e` are rationals or patterns of them with any `s < e`; only `s >= e` signals `bad-span`. On endless patterns without `:over`, `[s, e)` may reach into neighbouring cycles, measured cycle-aware at their own lengths (like `linger`). On a phrase of length `L`, read positions wrap within `[0, L)` (or within each `:over` span) and length stays `L`. Patterned `s` or `e` drops phrase length.
 - **Multichannel tuples** for chords are kept from `sc-sequencers`: a tuple value expands into simultaneous events. The wrap rule is SuperCollider's, as in the engine's language.
 
 ### Rhythm
@@ -147,7 +161,7 @@ The notes of `euclid` and `rhythm-tree` are empty fields maps by default (their 
 
 ### Pitch and scales
 
-The `music-scales` model is ported into `nami-scales` and extended: *(Spec note, P2a: until timelines exist (P2b), `play-pattern` and `render` take `:pitch-env`, an explicit scale, mode, harmony and transposition, and resolve pitches against it. P2b replaces it with the timeline.)*
+The `music-scales` model is ported into `nami-scales` and extended: *(Spec note, P2a: until timelines exist (P2b), `play-pattern` and `render` take `:pitch-env`, an explicit scale, mode, harmony and transposition, and resolve pitches against it. P2b adds timeline-based pitch resolution (`pitch-env-at`); P2c extends the player to timelines and replaces `:pitch-env`.)*
 - **Layers.** A **tuning** (ratios as exact rationals where given, cents, EDO, Scala `.scl`/`.kbm`, any period) underlies a **scale** (a tuning plus a root frequency, note names with alternative spellings and offsets), which underlies a **mode** (a subset of degrees with a root).
 - **Fractional degrees** interpolate in cents, as in the sketch.
 - **To add:** scale subsets, frequency → nearest note, and Scala import. The Scala parser is shared with the engine's tuning loader, or matches it.
@@ -180,7 +194,7 @@ The `music-scales` model is ported into `nami-scales` and extended: *(Spec note,
     - harmony;
     - scale, mode or tuning;
     - the loop region.
-  - **User lanes,** any name you choose, holding any value: a sample, a number, a list, a function, a pattern. `(timeline-set tl :kick-sample (bar 5) buf)` sets one; `(lane-at tl :kick-sample pos)`, or `(ctx :kick-sample)` inside a pattern, reads it. A pattern asks a user lane exactly as it asks for the harmony.
+  - **User lanes,** any name you choose, holding any value: a sample, a number, a list, a function, a pattern. `(timeline-set tl :kick-sample (bar 5) buf)` sets one; `(lane-at tl :kick-sample pos)`, or `(lane :kick-sample)` inside a pattern, reads it. A pattern asks a user lane exactly as it asks for the harmony.
   - **How a lane's value changes over time,** chosen per entry:
     - **held** until the next entry (the default, and the only kind for non-numbers);
     - **ramped** to the next entry, linear, exponential or along a named curve (for numbers);
@@ -205,17 +219,16 @@ The `music-scales` model is ported into `nami-scales` and extended: *(Spec note,
   - `meter-at`, `tempo-at`, `harmony-at`, `scale-at`;
   - beats ↔ bars ↔ seconds conversion.
 
-  Bars are numbered from 1, as in the engine spec.
+  Bars are numbered from 1, as in the engine spec (see "Numbering" under *Beats, bars and cycles*). Queries capture a single immutable timeline snapshot so a query is a pure function of `(pattern, span, context)` even if the timeline is edited mid-query. *(Amendment 2026-12-19, P2c: lane entries and loop bounds are stored as written — `(bar n [beat])` or rational beats — so a later `:meter` change keeps `(bar n)` positions; any `:meter` change (`timeline-set`, `timeline-remove`, or `timeline-clear`) that would leave an existing `(bar n beat)` entry beyond its bar's end signals `timeline-error` naming the entry without applying the change. For derived timelines, taking a `timeline-snapshot` inherits the parent's `:meter` or `:tempo` lane (scaled by ratio) only up to the child's first own entry for that lane, whether set at creation or later; from that entry onward only the child's entries apply, and the child's as-written entries are validated strictly against that merged map, signalling `timeline-error` naming the child and entry if a parent meter edit pushed a child entry past its bar's end.)*
 - **Loops:** a region `[bar a, bar b)` that repeats.
   - Creating a loop of n bars with no position means bars 1 to n.
-  - `(locate tl (bar 9))` and similar set the position explicitly.
   - Entries inside the region repeat each pass.
   - Two counts exist, as in the engine change below: **elapsed beats** (monotonic) and **position** (bar and beat, wrapping).
-- **Swing** is a time warp. Within each subdivision, the second half's onset moves later by the swing amount. The warp is the same function the engine's `beat-trig :swing` uses, so engine-side triggers and patterns agree.
+- **Swing** is a time warp, defined in `docs/spec.md` under "Swing". The warp is the same function the engine's `beat-trig :swing` uses, so engine-side triggers and patterns agree. In `nami-patterns`, swing amounts are exact rationals `0 <= s < 1`, so warped beat positions remain exact rationals.
   - **Levels, as in a DAW.** Different parts can swing by different amounts. Each event's swing is resolved from the most specific setting that exists:
     1. the pattern's own swing;
-    2. the player's setting (`(play-pattern … :swing 0.6)`, like a channel's swing in a DAW);
-    3. the part's entry in the timeline's swing lane, which can hold a single value or a value per part (`'(:drums 0.6 :bass 0.3)`);
+    2. the player's setting (`(play-pattern … :swing 1/3)`, like a channel's swing in a DAW);
+    3. the part's entry in the timeline's swing lane, which can hold a single value or a value per part (`'(:drums 1/3 :bass 1/6)`);
     4. the timeline's overall swing.
 
     Any of these can also scale the level above it rather than replace it (`:swing (:scale 0.5)`, half the timeline's swing), so one swing change in the timeline still moves every part.
@@ -226,8 +239,9 @@ The `music-scales` model is ported into `nami-scales` and extended: *(Spec note,
 ### Live use
 
 - **Named players.** `(play-pattern :name pattern :timeline tl :quant :bar)` starts or replaces a pattern. A replacement takes effect at the next quantisation boundary, not mid-note, and only once it has passed its trial query (see "Errors").
-- **From start.** `play-pattern` takes `:from-start`. With `:from-start t`, the pattern's beat 0 is placed at the swap beat. A passage, or anything that begins at beat 0, then plays from its beginning whenever it is played, and its cycle and pass numbers (and so its seeded random choices) count from there. With `:from-start nil`, the pattern keeps absolute beats from the scheduler's start, so players stay in phase with each other. The default is `t` for a passage (a pattern with a length) and `nil` otherwise: a passage plays once from the swap and ends, and a cyclic pattern keeps its phase. A pattern counts as a passage when it carries a length; see "Passage length" for how transformations keep it.
-- **Empty trial.** When a new player's trial cycle has no notes, `play-pattern` logs a warning once for that call, suggesting `passage` outermost or `:from-start t`, since the usual cause is a passage played at beats that have already gone by.
+- **From start.** `play-pattern` takes `:from-start`. With `:from-start t`, the pattern's start (0 beats) is placed at the swap position. A phrase, or anything that begins at 0 beats, then plays from its beginning whenever it is played, and its cycle and pass numbers (and so its seeded random choices) count from there. With `:from-start nil`, the pattern keeps absolute beats from the scheduler's start, so players stay in phase with each other. The default is `t` for a phrase (a pattern with a length) and `nil` otherwise: a phrase plays once from the swap and ends, and a cyclic pattern keeps its phase. A pattern counts as a phrase when it carries a length; see "Phrase length" for how transformations keep it.
+- **Empty trial.** When a new player's trial cycle has no notes, `play-pattern` logs a warning once for that call, suggesting `phrase` outermost or `:from-start t`, since the usual cause is a phrase played at beats that have already gone by.
+- **Session seed and player `:salt`.** `play-pattern` and `render-pattern` default `:seed` to the session seed — the engine's global seed when a server is booted, and `0` otherwise (an explicit `:seed` still wins) — and accept an integer `:salt` (default `0`) carried in the query context and mixed independently into every random function's own salt. Players sharing a seed share random choices unless separated by a different `:seed` or `:salt`; player names never affect randomness. `(new-session-seed)` draws a fresh 64-bit random seed from `(make-random-state t)`, sets it for both the engine (when booted) and patterns, logs `session seed: N`, and returns `N`. *(Spec note, P2b: `server-seed` and `set-random-seed` arrive with engine plan 3b2; until then `nami-play` falls back to `0` and its own `*session-seed*`.)*
 - **Changes to a timeline** (harmony, tempo, loop) take effect for everything not yet rendered.
 - **Query window.** The live renderer queries a short window ahead of the clock (the scheduler lookahead) and sends events. Redefinitions therefore become audible within one window.
 - **Stalls.** If the scheduler finds itself more than four lookaheads behind its clock (0.8 s at the default lookahead of 1/5 s), as after the computer sleeps or a pattern function stops in the debugger, it skips ahead: it resumes from now on the same beat grid, so every player stays in phase, and it does not query the missed span. Every note in that span would be dropped, or sent late, anyway. It logs one line (`stalled X s; skipped beats A–B`; rate-limited like other live-play log lines; the totals stay exact) and adds the span, in beats and in seconds, to the stall totals of `late-count`; no note in it counts as late or dropped. Below the threshold, nothing is skipped, and the late and dropped counts stay exact. A generator still steps through the skipped beats when it is next queried, because its state depends on every step.
@@ -267,7 +281,7 @@ Steady-state rendering of a loop must allocate little:
 - the query path avoids building intermediate lists where it can;
 - a benchmark reports bytes consed per event (`sb-ext:get-bytes-consed`) for a reference loop, and the number is tracked across plans.
 
-**Target (agreed in P1, 2026-12-06):** the reference loop in `nami-patterns/bench` (cycle 4, `do-events` over consecutive windows) conses at most 1300 bytes per event with 1/8-beat windows and 950 with 1-beat windows, on the pinned SBCL. A later plan may lower these numbers; raising them needs approval.
+**Target (agreed in P1, 2026-12-06; tightened in P2c, 2026-12-19):** the reference loop in `nami-patterns/bench` (cycle 4, `do-events` over consecutive windows) conses at most 900 bytes per event with 1/8-beat windows and 650 with 1-beat windows (down from 1300 / 950), and `measure-timeline` (4/4 → 7/8 meter change with lanes) conses at most 1800 bytes per event with 1/8-beat windows (down from 3600), on the pinned SBCL. A later plan may lower these numbers; raising them needs approval.
 
 **Pitch resolution (agreed in P2a, 2026-12-12):** once a scale has resolved a pitch, resolving it again conses at most 32 bytes (`nami-patterns/bench`, `test.sh bench`, one line per kind of pitch); the scales cache parsed note names, note steps, spellings and the frequencies of up to 4096 integer steps per scale. A frequency that is not cached (a fractional step or degree, as from a glide or a signal, or a step past that limit) is computed with typed double-float arithmetic and conses only the double-float it returns, 16 bytes. An integer step's frequency is the same whether cached or not: the step's frequency in the reference's period times a power of the period. With an octave period that power of two is exact, so octaves are exact multiples, and a tuning of exact ratios gives the reference frequency times the exact ratio, rounded once; another period (Bohlen–Pierce's 3/1) is within a few units in the last place of it.
 
@@ -299,7 +313,8 @@ These go into `docs/spec.md` (Time, scheduling and clocks; Transport) when the u
 | **P1. Core** | Rational time, spans, events with whole/part, `!>`, query patterns, structure operators, time combinators, tuples, rhythm inputs (step strings, trees, Euclid), generators with seeding and checkpoints, the garbage benchmark | No |
 | **P2a. Scales and pitch** | Port and extend `music-scales` (exact ratios, Scala, subsets, frequency → note), pitch types, chords | No |
 | **P2b. Timelines** | Timelines as lanes (built-in and user lanes; held, ramped, computed and patterned values; the suggested standard lanes) with meter (including additive groupings and talas with nadai), tempo, swing, harmony, loops and queries, cycle choice | No |
-| **P2c. Alignment, bracket modifiers and playback** | Alignment operators (`land-on`, eduppu offsets, tihai and korvai); modifiers inside `{ }` and `#{ }` (`*`, `/`, `@`, `?`, `(k n)`, `!`; see the syntax design's amendment) in place of mini-notation strings; the player extended to timelines, lanes and swing, live and offline (moved from P3) | Uses the current client only |
+| **P2c. Alignment, bracket modifiers and timeline internals** | Alignment operators (`land-on`, `eduppu`, `tihai`, `korvai`); modifiers inside `{ }` and `#{ }` (`*`, `/`, `@`, `?`, `(k n)`, `!`; see the syntax design's amendment) in place of mini-notation strings; timeline lane/loop entries stored as written, derived `:meter`/`:tempo` snapshot merge, and timeline query optimisation | No |
+| **P2d. Player: timelines, lanes, swing and cues** | The player extended to timelines, lanes, 4-level swing (one warp per event in query context), live loops, `:quant` and live `:cue` actions, live and offline (replacing `:pitch-env`); `:sam` target for `land-on` | Uses the current client only |
 | **P3. Scores and MIDI files** | Neutral score, SMF writer | No |
 | **P4. Notation** | Notation model, quantiser, MusicXML and LilyPond writers with microtonal accidentals | No |
 | **P5. Patterns on engine clocks** | After engine plans 5 and 5b: timelines on engine clocks with loop regions, beat scheduling, live MIDI input | Yes |

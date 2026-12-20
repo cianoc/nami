@@ -289,7 +289,7 @@ Like hardware sequencers (Elektron, Push, Eurorack step sequencers), a step sequ
 
 - **A node, not a special object.** The built-in `step-seq` synthdef reads pattern data from a sequence buffer and sends events to an event bus or spawns synths directly. Several can run at once. It runs on any clock and follows the transport (stop, play, locate with `:chase`). It is written with the same parts available to users (buffers, event output, beat triggers, spawn), so users can write their own sequencers in the DSL.
 - **Pattern data.** A sequence buffer holds tracks of steps. Each step has a trigger, note, velocity, length, a micro-timing offset from the grid, and parameter locks: per-step values for any parameter of the target, applied sample-accurately with the note.
-- **Per track:** length and step resolution (polymeter, such as 16 steps against 12), swing, mute and solo, and a target (an event bus, or a synthdef and group).
+- **Per track:** length and step resolution (polymeter, such as 16 steps against 12), swing (in the unit defined under "Swing"; the subdivision is two steps by default, so every second step is the offbeat, as on drum machines, or `:swing-every` beats when given; a step's length is warped with it), mute and solo, and a target (an event bus, or a synthdef and group).
 - **Conditional triggers:** probability, and every n-th loop (Elektron's 1:4 style).
 - **Editing.** `(set-step ...)` changes one step while the pattern plays. Larger edits are written into a new pattern and swapped in at the next step or pattern boundary. Pattern switches are quantised to the end of the current pattern.
 - **Song mode is driven from Lisp.** A list of patterns in order is just a sequence of quantised pattern switches, which Lisp can send well ahead with no timing risk.
@@ -298,7 +298,8 @@ Like hardware sequencers (Elektron, Push, Eurorack step sequencers), a step sequ
 ```lisp
 (defseq drums (:clock :main :resolution 1/16)
   (:track kick :target 'kick :length 16 :steps "x...x...x...x...")
-  (:track hat  :target 'hat  :length 12 :swing 0.56 :steps "..x...x...x."))
+  (:track hat  :target 'hat  :length 12 :swing 0.12  ; a drum machine's 56%
+               :steps "..x...x...x."))
 
 (set-step 'drums :track 'hat :step 3 :prob 0.5 :lock '(:decay 0.05))
 (play-seq 'drums :quant :bar)
@@ -789,12 +790,16 @@ Inputs to a demand ugen can themselves be demand streams; they are pulled lazily
 
 ```lisp
 (demand (beat-trig :main 1/4) (dseq '(60 63 67 70) :inf))
-(beat-trig :main 1/3 :swing 0.1 :offset 1/8)
+(beat-trig :main 1/4 :swing 1/3 :offset 1/8)
 (bar-trig :main)
 (beat-phase :main 4)
 ```
 
+`:swing` takes the unit defined under "Swing". The subdivision is two trigger intervals by default, so every second trigger is the offbeat, or `:swing-every` beats when given. `(beat-trig :main 1/4 :swing 1/3)` fires at 0, 1/3, 1/2, 5/6 … beats.
+
 Grid boundaries are found by comparing integer subdivision indices, so floating-point rounding cannot drop or double a trigger.
+
+**Swing.** A swing amount s, with 0 ≤ s < 1, warps time within each swing subdivision. The subdivision's start and end stay fixed. Its first half is stretched and its second half compressed, so the midpoint, where the offbeat falls, moves to (1 + s)/2 of the subdivision. s is a fraction of the offbeat's own slot (half the subdivision): 0 is straight, 1/3 puts the offbeat at 2/3 of the subdivision (the triplet feel), and 1/2 puts it at 3/4. An event's start and its end both go through the warp, so swung notes keep no gaps and no overlaps. This is the only definition of swing: the step sequencer's per-track `:swing`, `beat-trig :swing`, and the pattern layer's swing and `swing-by` all use this warp and this unit. Drum machines give swing as the offbeat's position within a pair of steps, as a percentage p from 50% to 75%; in this unit that is s = 2p − 1, so 56% is 0.12. Tidal's `swingBy` counts the shift as a fraction of the whole subdivision, which is half of s.
 
 **Parameters** are typed (f64, int, bool, enum, buffer, bus, array) and carry metadata: range, curve, units, default, description. Types can be defined globally, and conversions compile into the synth's input at no cost:
 

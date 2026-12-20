@@ -20,10 +20,10 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 SBCL=${SBCL:-sbcl}
-pinned=$(cat "$here/sbcl-version")
+pinned=$(cat "$root/tools/sbcl-version")
 have=$($SBCL --version | awk '{print $2}')
 if [ "$have" != "$pinned" ]; then
-  echo "SBCL version mismatch: $SBCL is '$have', but nami-patterns requires exactly $pinned (lisp/patterns/sbcl-version)." >&2
+  echo "SBCL version mismatch: $SBCL is '$have', but nami-patterns requires exactly $pinned (tools/sbcl-version)." >&2
   exit 1
 fi
 cd "$root" || exit 1

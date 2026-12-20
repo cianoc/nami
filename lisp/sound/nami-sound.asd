@@ -22,7 +22,9 @@
                (:file "regions")
                (:file "splice")
                (:file "edit")
-               (:file "channels"))
+               (:file "channels")
+               (:file "levels")
+               (:file "envelopes"))
   :in-order-to ((test-op (test-op "nami-sound/tests"))))
 
 (defsystem "nami-sound/tests"
@@ -39,6 +41,7 @@
                (:file "io-tests")
                (:file "regions-tests")
                (:file "edit-tests")
+               (:file "levels-envelopes-tests")
                (:file "doc-tests"))
   :perform (test-op (o c)
              (let ((report (uiop:symbol-call :parachute :test :nami-sound/tests)))

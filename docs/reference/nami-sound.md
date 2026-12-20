@@ -203,6 +203,24 @@ Examples:
 => #(10.0d0 40.0d0)
 ```
 
+### detect-silence
+
+`(sound &key (threshold-db -50.0d0) (min-duration 0.1d0))`
+
+Detects spans of silence in SOUND where all channels stay below
+THRESHOLD-DB (default -50 dBFS) for at least MIN-DURATION (seconds or
+NAMI:SAMPLES). Returns a list of (START-FRAME END-FRAME) pairs.
+
+Examples:
+
+```lisp
+(let ((arr (make-array 100 :element-type 'double-float :initial-element 0.0d0)))
+  (loop for i from 30 below 60 do (setf (aref arr i) 0.5d0))
+  (detect-silence (make-sound-from-arrays arr :sample-rate 1000 :format :f64)
+                  :min-duration (nami:samples 10)))
+=> ((0 30) (60 100))
+```
+
 ### dither
 
 `(sound &key (method :tpdf) (bits 16) (seed 20261220))`
@@ -233,6 +251,84 @@ Examples:
        (d (dither-tpdf s :bits 16)))
   (list (sound-frames d) (first (sound-operation d))))
 => (3 :DITHER)
+```
+
+### envelope-at
+
+`(env time)`
+
+Evaluates ENVELOPE at TIME seconds (double-float), clamping outside [0, duration].
+
+Examples:
+
+```lisp
+(envelope-at (make-envelope '(0 1 0) '(0.5 0.5)) 0.25d0)
+=> 0.5d0
+```
+
+### envelope-curves
+
+`(instance)`
+
+Returns the vector of per-segment curve descriptors of ENVELOPE.
+
+Examples:
+
+```lisp
+(envelope-curves (make-envelope '(0 1 0) '(0.5 0.5) :curves :cosine))
+=> #(:COSINE :COSINE)
+```
+
+### envelope-duration
+
+`(env)`
+
+Returns the total duration of ENVELOPE in seconds as a double-float.
+
+Examples:
+
+```lisp
+(envelope-duration (make-envelope '(0 1 0) '(0.25 0.75)))
+=> 1.0d0
+```
+
+### envelope-levels
+
+`(instance)`
+
+Returns the vector of breakpoint levels of ENVELOPE.
+
+Examples:
+
+```lisp
+(envelope-levels (make-envelope '(0 1 0) '(0.5 0.5)))
+=> #(0.0d0 1.0d0 0.0d0)
+```
+
+### envelope-p
+
+`(object)`
+
+Returns T if OBJECT is an ENVELOPE, else NIL.
+
+Examples:
+
+```lisp
+(envelope-p (make-envelope '(0 1) '(1)))
+=> T
+```
+
+### envelope-times
+
+`(instance)`
+
+Returns the vector of segment durations (in seconds) of ENVELOPE.
+
+Examples:
+
+```lisp
+(envelope-times (make-envelope '(0 1 0) '(0.25 0.75)))
+=> #(0.25d0 0.75d0)
 ```
 
 ### eval-async
@@ -272,6 +368,71 @@ Examples:
          (and (probe-file tmp) t))
     (when (probe-file tmp) (delete-file tmp))))
 => T
+```
+
+### extract-envelope
+
+`(sound &key (follower :rms) (window 0.02d0) (hop 0.01d0) (attack 0.005d0) (release 0.05d0))`
+
+Extracts an amplitude ENVELOPE from SOUND. FOLLOWER may be :RMS (default),
+:PEAK, or :AR (attack/release follower). WINDOW, HOP, ATTACK, and RELEASE are
+in seconds (or NAMI:SAMPLES).
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays (make-array 4800 :element-type 'double-float :initial-element 0.5d0)
+                                  :sample-rate 48000 :format :f64))
+       (e (extract-envelope s :follower :peak :window 0.01d0 :hop 0.01d0)))
+  (envelope-at e 0.05d0))
+=> 0.5d0
+```
+
+### fade
+
+`(sound &key (in 0) (out 0) (curve :cosine) region (crossfade 0))`
+
+Applies a fade-in of IN and/or fade-out of OUT (seconds or NAMI:SAMPLES)
+to SOUND (or REGION) using CURVE (:LINEAR, :COSINE, :EXP, :LOG, :EQUAL-POWER,
+or a numeric curvature).
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(1.0d0 1.0d0 1.0d0 1.0d0) :format :f64))
+       (f (fade s :in (nami:samples 2) :curve :linear)))
+  (aref (aref (sound-samples f) 0) 0))
+=> 0.0d0
+```
+
+### fade-in
+
+`(sound duration &key (curve :cosine) region (crossfade 0))`
+
+Applies a fade-in of DURATION (seconds or NAMI:SAMPLES) to SOUND (or REGION).
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(1.0d0 1.0d0 1.0d0 1.0d0) :format :f64))
+       (f (fade-in s (nami:samples 4) :curve :linear)))
+  (aref (aref (sound-samples f) 0) 0))
+=> 0.0d0
+```
+
+### fade-out
+
+`(sound duration &key (curve :cosine) region (crossfade 0))`
+
+Applies a fade-out of DURATION (seconds or NAMI:SAMPLES) to SOUND (or REGION).
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(1.0d0 1.0d0 1.0d0 1.0d0) :format :f64))
+       (f (fade-out s (nami:samples 4) :curve :linear)))
+  (aref (aref (sound-samples f) 0) 3))
+=> 0.0d0
 ```
 
 ### find-label
@@ -381,6 +542,20 @@ Examples:
 => 1.0d0
 ```
 
+### gain
+
+`(sound amount &key (unit :db) region (crossfade *default-crossfade*))`
+
+Scales SOUND (or REGION) by AMOUNT. UNIT is :DB (default) or :LINEAR.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(0.5d0 -0.5d0) :format :f64)))
+  (aref (sound-samples (gain s 2.0d0 :unit :linear)) 0))
+=> #(1.0d0 -1.0d0)
+```
+
 ### history
 
 `(sound)`
@@ -417,6 +592,24 @@ Examples:
            (region-name (first (sound-regions s2)))))
     (when (probe-file tmp) (delete-file tmp))))
 => "verse"
+```
+
+### impose-envelope
+
+`(sound env &key region (crossfade *default-crossfade*))`
+
+Multiplies SOUND (or REGION) sample-by-sample by ENVELOPE evaluated at each
+frame's time in seconds. Evaluated lazily as :LOCAL.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays (make-array 1000 :element-type 'double-float :initial-element 1.0d0)
+                                  :sample-rate 1000 :format :f64))
+       (e (make-envelope '(0 1) '(1)))
+       (res (impose-envelope s e)))
+  (aref (aref (sound-samples res) 0) 500))
+=> 0.5d0
 ```
 
 ### insert
@@ -577,6 +770,21 @@ Examples:
 => #(1.0d0 2.0d0 3.0d0 1.0d0 2.0d0)
 ```
 
+### make-envelope
+
+`(levels times &key (curves :linear))`
+
+Constructs an ENVELOPE from LEVELS (sequence of N+1 reals), TIMES (sequence
+of N non-negative durations in seconds), and CURVES (a single curve descriptor
+or sequence of N curve descriptors; default :LINEAR).
+
+Examples:
+
+```lisp
+(envelope-at (make-envelope '(0 1 0) '(1 1)) 0.5d0)
+=> 0.5d0
+```
+
 ### make-label
 
 `(name start &key (end start) (text ""))`
@@ -628,6 +836,20 @@ Examples:
 ```lisp
 (selection-end (make-selection 100 500 :channels '(0 1)))
 => 500
+```
+
+### make-silence
+
+`(duration &key (sample-rate 48000) (channels 1) (format :f32))`
+
+Creates a lazy root SOUND of silence lasting DURATION (seconds or NAMI:SAMPLES).
+
+Examples:
+
+```lisp
+(let ((s (make-silence (nami:samples 4) :sample-rate 48000 :format :f64)))
+  (aref (sound-samples s) 0))
+=> #(0.0d0 0.0d0 0.0d0 0.0d0)
 ```
 
 ### make-sound-from-arrays
@@ -730,6 +952,39 @@ Examples:
       (b (make-sound-from-arrays #(0.5d0 -0.25d0) :format :f64)))
   (aref (sound-samples (mix (list a b))) 0))
 => #(0.75d0 0.25d0)
+```
+
+### normalize-peak
+
+`(sound &key (target-db 0.0d0) region (crossfade *default-crossfade*))`
+
+Peak-normalises SOUND (or REGION) so its maximum absolute sample equals
+TARGET-DB (default 0.0 dBFS). Silent sounds are left unchanged. Evaluated as
+:ANALYSE-LOCAL (one cached scan, then piecewise pull).
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(0.25d0 -0.5d0) :format :f64)))
+  (aref (sound-samples (normalize-peak s :target-db 0.0d0)) 0))
+=> #(0.5d0 -1.0d0)
+```
+
+### normalize-rms
+
+`(sound &key (target-db -18.0d0) region (crossfade *default-crossfade*))`
+
+RMS-normalises SOUND (or REGION) so its overall RMS (relative to 1.0)
+equals TARGET-DB (default -18.0 dBFS). Silent sounds are left unchanged.
+Evaluated as :ANALYSE-LOCAL.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.5d0 0.5d0 0.5d0 0.5d0) :format :f64))
+       (n (normalize-rms s :target-db 0.0d0)))
+  (aref (sound-samples n) 0))
+=> #(1.0d0 1.0d0 1.0d0 1.0d0)
 ```
 
 ### overlay
@@ -1525,6 +1780,41 @@ Examples:
 => #(20.0d0 30.0d0)
 ```
 
+### trim-silence
+
+`(sound &key (threshold-db -50.0d0) (start t) (end t))`
+
+Trims leading (when START is true) and/or trailing (when END is true)
+silence below THRESHOLD-DB from SOUND. Regions follow via TRIM.
+
+Examples:
+
+```lisp
+(let ((arr (make-array 10 :element-type 'double-float :initial-element 0.0d0)))
+  (setf (aref arr 3) 0.5d0 (aref arr 6) 0.5d0)
+  (sound-frames (trim-silence (make-sound-from-arrays arr :format :f64))))
+=> 4
+```
+
+### truncate-silence
+
+`(sound &key (threshold-db -50.0d0) (min-duration 0.2d0) (keep 0.05d0))`
+
+Shortens any silent span below THRESHOLD-DB lasting longer than MIN-DURATION
+down to KEEP (seconds or NAMI:SAMPLES). Regions follow through the position map.
+
+Examples:
+
+```lisp
+(let ((arr (make-array 100 :element-type 'double-float :initial-element 0.0d0)))
+  (loop for i from 0 below 20 do (setf (aref arr i) 0.5d0))
+  (loop for i from 80 below 100 do (setf (aref arr i) 0.5d0))
+  (sound-frames (truncate-silence (make-sound-from-arrays arr :sample-rate 1000 :format :f64)
+                                  :min-duration (nami:samples 20)
+                                  :keep (nami:samples 10))))
+=> 50
+```
+
 ### undo
 
 `(sound &optional (steps 1))`
@@ -1569,6 +1859,24 @@ Examples:
   (restart-case (error 'sound-error :message "missing")
     (use-library-path (p) p)))
 => "/opt/lib/libsndfile.dylib"
+```
+
+### warp-envelope
+
+`(env &key (scale 1.0d0) (offset 0.0d0) invert (exaggerate 1.0d0) (smooth 0) (time-scale 1.0d0))`
+
+Returns a new transformed ENVELOPE:
+- INVERT (boolean): reflects levels around (max 1.0 max-level).
+- EXAGGERATE (positive real): raises normalised levels to power EXAGGERATE.
+- SMOOTH (non-negative integer): moving-average radius over breakpoints.
+- SCALE / OFFSET: linear amplitude scaling and offset.
+- TIME-SCALE (positive real): scales all segment durations.
+
+Examples:
+
+```lisp
+(envelope-levels (warp-envelope (make-envelope '(0 0.5 1) '(1 1)) :invert t))
+=> #(1.0d0 0.5d0 0.0d0)
 ```
 
 ### write-sound
@@ -1921,6 +2229,20 @@ Examples:
 ```
 
 ## Classes and types
+
+### envelope
+
+A breakpoint envelope represented by LEVELS (N+1 reals), TIMES (N segment
+durations in seconds), and CURVES (N curve descriptors: :LINEAR, :COSINE,
+:EXP, :LOG, :STEP, or numeric curvature).
+
+Examples:
+
+```lisp
+(let ((e (make-envelope '(0 1 0) '(0.5 0.5))))
+  (list (envelope-p e) (envelope-duration e)))
+=> (T 1.0d0)
+```
 
 ### mark
 

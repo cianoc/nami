@@ -37,21 +37,21 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
   - [x] Verify `lisp/sound/test.sh`.
   - [x] **Per-task review** (position-map region tracking and edge-case boundary math).
 
-- [~] Task 6: Editing & channel operations
+- [x] Task 6: Editing & channel operations
   - [x] Write failing tests for `trim`, `cut`, `copy`, `paste`, `insert`, `splice`, `join-sounds` (with crossfades), `mix`/`overlay`, `repeat`, `loop-sound`, `reverse-sound`, `zigzag`, `iterate`, and `split-channels`, `merge-channels`, `remix`, `pan`, `to-mono`, `to-stereo`.
   - [x] Add a "regions follow this edit" test for every editing operation, plus a property test verifying that regions after a random chain of edits match where the samples actually went.
   - [x] Implement `edit.lisp`, `channels.lisp`.
   - [x] Verify `lisp/sound/test.sh`.
-  - [ ] **Listening check (wait for Cian):** provide exact SBCL command exercising splice/join crossfade, `reverse-sound`, `pan`, `zigzag`/`iterate`, and region-scoped edit; wait for Cian's confirmation before Task 7.
+  - [x] **Listening check (wait for Cian):** Cian confirmed clean playback (only `iterate` snippet's untrimmed 0.2s chirp had end clicks, expected without fade).
 
-- [ ] Task 7: Basic levels, fades, silence & envelopes
-  - [ ] Write failing tests for `gain`, peak & RMS normalisation, fades with curve shapes, silence detection/trimming/truncation, breakpoint envelope struct `(levels times curves)`, `extract-envelope` (peak/RMS/AR), `impose-envelope`, and `warp-envelope` (scale, invert, exaggerate, smooth).
-  - [ ] Implement `levels.lisp`, `envelopes.lisp`.
-  - [ ] Verify `lisp/sound/test.sh`.
+- [x] Task 7: Basic levels, fades, silence & envelopes
+  - [x] Write failing tests for `gain`, peak & RMS normalisation, fades with curve shapes, silence detection/trimming/truncation, breakpoint envelope struct `(levels times curves)`, `extract-envelope` (peak/RMS/AR), `impose-envelope`, and `warp-envelope` (scale, invert, exaggerate, smooth).
+  - [x] Implement `levels.lisp`, `envelopes.lisp`.
+  - [x] Verify `lisp/sound/test.sh`.
 
 ## Phase 3: Analysis, Stream Processes, Audition & Gate
 
-- [ ] Task 8: Analysis (`stat`, peak overviews & spectral-flux onsets)
+- [~] Task 8: Analysis (`stat`, peak overviews & spectral-flux onsets)
   - [ ] Write failing tests for `stat` (peak, RMS, DC offset, crest factor, clipping count/locations), multi-zoom peak overviews, and spectral-flux `onset-detect` via `nami-engine/measure:fft-real` and `window`.
   - [ ] Measure `stat` and `onset-detect` accuracy on synthetic non-bin-centred sine/DC and click-train signals; propose final assertion bounds to Cian before committing them.
   - [ ] Implement `analysis.lisp`.

@@ -145,4 +145,27 @@
    #:remix
    #:pan
    #:to-mono
-   #:to-stereo))
+   #:to-stereo
+   ;; Levels, fades & silence (levels.lisp)
+   #:gain
+   #:normalize-peak
+   #:normalize-rms
+   #:fade
+   #:fade-in
+   #:fade-out
+   #:make-silence
+   #:detect-silence
+   #:trim-silence
+   #:truncate-silence
+   ;; Envelopes (envelopes.lisp)
+   #:envelope
+   #:make-envelope
+   #:envelope-p
+   #:envelope-levels
+   #:envelope-times
+   #:envelope-curves
+   #:envelope-duration
+   #:envelope-at
+   #:extract-envelope
+   #:impose-envelope
+   #:warp-envelope))

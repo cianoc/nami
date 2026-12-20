@@ -627,3 +627,28 @@
       (nami-patterns:timeline-set child :meter (nami-patterns:bar 2) (nami-patterns:meter '(4 4)))
       (loop for now from 16/10 to 5/2 by 1/10 do (step-at s backend now))
       (is equal '(1/5 17/10 11/5) (onsets-for-freq backend 200)))))
+
+(define-test from-start-land-on-sam-conflict-before-engine-and-through-combinators
+  :parent nami-play/tests
+  ;; With no engine booted (nami:*server* = nil) and no active scheduler,
+  ;; :from-start t + (land-on :sam ...) must signal PLAY-ERROR about the conflict
+  ;; (NOT "no engine is running"), including through stack and other combinators.
+  (let ((nami:*server* nil)
+        (nami-play::*scheduler* nil)
+        (sam (nami-patterns:land-on :sam (nami-patterns:phrase (tone 440) 2))))
+    (flet ((check-conflict (pat)
+             (let ((msg (handler-case
+                            (progn (play-pattern 'x pat :from-start t) nil)
+                          (play-error (c) (princ-to-string c)))))
+               (true msg "expected PLAY-ERROR for ~S" pat)
+               (true (search "land-on :sam" (string-downcase msg))
+                     "expected land-on :sam conflict message, got: ~S" msg)
+               (false (search "no engine" (string-downcase msg))
+                      "must check conflict before engine check, got: ~S" msg))))
+      (check-conflict sam)
+      (check-conflict (nami-patterns:stack (tone 220) sam))
+      (check-conflict (nami-patterns:fast 2 sam))
+      (check-conflict (nami-patterns:shift 1 sam))
+      (check-conflict (nami-patterns:pmap #'identity sam))
+      (check-conflict (nami-patterns:!> sam (nami-patterns:fields :amp 1/2)))
+      (check-conflict (nami-patterns:with-swing 1/4 sam)))))

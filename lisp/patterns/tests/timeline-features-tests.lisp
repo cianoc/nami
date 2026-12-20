@@ -736,3 +736,153 @@
     ;; 8. parse-swing-level rejects (:scale ... :amount ...) when :scale comes first
     (fail (resolve-swing nil 0 :pattern-swing '(:scale 1/2 :amount 1/3)) 'pattern-error)
     (fail (make-context :swing '(:scale 1/2 :amount 1/3)) 'pattern-error)))
+
+(define-test context-swing-non-affine-combinators
+  :parent nami-patterns/tests
+  ;; Fix 1: Context swing over mixed stacks under every combinator gives
+  ;; exactly the result of warping unswung material once on the outer grid
+  ;; while never double-warping the with-swing branch.
+  (flet ((sigs (p s e ctx)
+           (mapcar (lambda (ev)
+                     (list (event-whole-start ev) (event-whole-end ev)
+                           (event-part-start ev) (event-part-end ev)
+                           (event-value ev)))
+                   (query p s e ctx))))
+    (let* ((ctx-plain (make-context :cycle 1))
+           (ctx-outer (make-context :cycle 1 :swing '(:amount 1/2 :every 1)))
+           (sw (with-swing '(:amount 1/3 :every 1) (seq :a :b)))
+           (unsw (seq :c :d))
+           (mixed (stack sw unsw)))
+      (flet ((check-combinator (label fn s e splits &key (check-wholes t))
+               (let* ((p-mixed (funcall fn mixed))
+                      (p-sw (funcall fn sw))
+                      (p-unsw (funcall fn unsw))
+                      (got (sigs p-mixed s e ctx-outer))
+                      (got-sw (remove-if-not (lambda (x) (member (fifth x) '(:a :b))) got))
+                      (got-unsw (remove-if-not (lambda (x) (member (fifth x) '(:c :d))) got))
+                      (exp-sw (remove-if-not (lambda (x) (member (fifth x) '(:a :b)))
+                                             (sigs p-sw s e ctx-plain)))
+                      (exp-unsw (remove-if-not (lambda (x) (member (fifth x) '(:c :d)))
+                                               (sigs (with-swing '(:amount 1/2 :every 1) p-unsw) s e ctx-plain))))
+                 (is equal exp-sw got-sw "~A: swung branch must not double-warp" label)
+                 (is equal exp-unsw got-unsw "~A: unswung branch must match outer with-swing" label)
+                 (check-query-properties label p-mixed ctx-outer s e splits :check-wholes check-wholes))))
+        ;; Reviewer's ratchet 2 repro
+        (check-combinator :ratchet-2 (lambda (p) (ratchet 2 p)) 0 1 '(1/4 1/3 3/8 1/2 2/3 3/4 7/8))
+        ;; linger (cuts :a [0, 2/3) at 1/2 by design, so :check-wholes nil)
+        (check-combinator :linger-1/2 (lambda (p) (linger 1/2 p)) 0 1 '(1/4 1/3 1/2 2/3 3/4) :check-wholes nil)
+        ;; timecat
+        (check-combinator :timecat (lambda (p) (timecat 1 p 1 :z)) 0 1 '(1/4 1/3 1/2 2/3 3/4))
+        ;; squeeze join
+        (check-combinator :squeeze-join
+                          (lambda (p) (pflatmap (seq :x :y) (lambda (v) (declare (ignore v)) p) :mode :squeeze))
+                          0 1 '(1/4 3/8 1/2 3/4 7/8))
+        ;; swing-by
+        (check-combinator :swing-by (lambda (p) (swing-by 1/4 2 p)) 0 1 '(1/4 1/2 2/3 3/4))
+        ;; degrade-by & sometimes
+        (check-combinator :degrade-by (lambda (p) (degrade-by 1/2 p)) 0 2 '(1/2 2/3 3/4 1 3/2))
+        (check-combinator :sometimes (lambda (p) (sometimes (lambda (q) (fast 2 q)) p)) 0 2 '(1/4 1/2 2/3 3/4 1 3/2))
+        ;; fast, shift, rotate, zoom, stack
+        (check-combinator :fast-2 (lambda (p) (fast 2 p)) 0 1 '(1/4 3/8 1/2 3/4 7/8))
+        (check-combinator :shift-1/4 (lambda (p) (shift 1/4 p)) 0 1 '(1/4 1/2 2/3 3/4))
+        (check-combinator :rotate-1/4 (lambda (p) (rotate 1/4 p)) 0 1 '(1/4 1/2 2/3 3/4))
+        (check-combinator :zoom-0-1/2 (lambda (p) (zoom 0 1/2 p)) 0 1 '(1/4 1/2 2/3 3/4))
+        (check-combinator :stack (lambda (p) (stack p (per-cycle :z))) 0 1 '(1/2 2/3 3/4))
+        ;; pflatmap :inner and join :inner
+        (check-combinator :pflatmap-inner
+                          (lambda (p) (pflatmap (cat 1 2) (lambda (k) (fast k p)) :mode :inner))
+                          0 2 '(1/2 2/3 3/4 1 5/4 7/4))
+        (check-combinator :join-inner
+                          (lambda (p) (join (cat (per-cycle p) (per-cycle (fast 2 p))) :mode :inner))
+                          0 2 '(1/2 2/3 3/4 1 5/4 7/4)))
+      ;; Merges (!>, >!, !>!) over mixed swung/unswung
+      (let* ((sw-f (with-swing '(:amount 1/3 :every 1) (seq (fields :n 1) (fields :n 2))))
+             (unsw-f (seq (fields :amp 1) (fields :amp 1/2)))
+             (m-left (!> sw-f unsw-f))
+             (m-right (>! unsw-f sw-f))
+             (m-both (!>! sw-f unsw-f)))
+        ;; !> and >! fragment driving events at secondary boundaries by design (:check-wholes nil)
+        (check-query-properties :merge-left-mixed m-left ctx-outer 0 1 '(1/2 2/3 3/4) :check-wholes nil)
+        (check-query-properties :merge-right-mixed m-right ctx-outer 0 1 '(1/2 2/3 3/4) :check-wholes nil)
+        (check-query-properties :merge-both-mixed m-both ctx-outer 0 1 '(1/2 2/3 3/4))
+        (is evs= (list (list 0 2/3 0 2/3 (fields :n 1 :amp 1))
+                       (list 2/3 1 2/3 3/4 (fields :n 2 :amp 1))
+                       (list 2/3 1 3/4 1 (fields :n 2 :amp 1/2)))
+            (sigs m-left 0 1 ctx-outer))))))
+
+(define-test context-swing-clips-phrase-end
+  :parent nami-patterns/tests
+  ;; Fix 2: Under context swing, a phrase of length L clips the last whole and part at L,
+  ;; matching with-swing.
+  (flet ((sigs (p s e ctx)
+           (mapcar (lambda (ev)
+                     (list (event-whole-start ev) (event-whole-end ev)
+                           (event-part-start ev) (event-part-end ev)
+                           (event-value ev)))
+                   (query p s e ctx))))
+    (let* ((ph (then (phrase :a 1/2) (phrase :b 1/2) (phrase :c 1/2))) ; length 3/2
+           (ctx-sw (make-context :cycle 4 :swing '(:amount 1/3 :every 1)))
+           (ctx-plain (make-context :cycle 4))
+           (got (sigs ph 0 2 ctx-sw))
+           (expected (sigs (with-swing '(:amount 1/3 :every 1) ph) 0 2 ctx-plain)))
+      ;; :a [0, 2/3), :b [2/3, 1), :c [1, 3/2) — NOT [1, 5/3)!
+      (is equal '((0 2/3 0 2/3 :a) (2/3 1 2/3 1 :b) (1 3/2 1 3/2 :c)) got)
+      (is equal expected got)
+      (is equal '() (sigs ph 3/2 2 ctx-sw))
+      (check-query-properties :context-swing-phrase-clip ph ctx-sw 0 2 '(1/2 2/3 1 5/4 3/2)))))
+
+(define-test swing-grid-bar-aligned-and-partial-tail-straight
+  :parent nami-patterns/tests
+  ;; Fix 3: Timeline and player swing subdivisions start at each bar start,
+  ;; and a partial subdivision at the end of a bar stays straight.
+  (let ((tl (make-timeline :meter '(7 8)))) ; bar 1 = [0, 7/2), bar 2 = [7/2, 7)
+    (timeline-set tl :swing (bar 1) '(:amount 1/3 :every 1))
+    ;; 7 eighth notes per bar = 1/2 beat each:
+    ;; Bar 1: [0,1/2),[1/2,1) -> [0,2/3),[2/3,1)
+    ;;        [1,3/2),[3/2,2) -> [1,5/3),[5/3,2)
+    ;;        [2,5/2),[5/2,3) -> [2,8/3),[8/3,3)
+    ;;        [3,7/2) is partial (3 + 1 = 4 > 7/2) -> stays straight [3, 7/2)!
+    ;; Bar 2 starts fresh at 7/2:
+    ;;        [7/2,4),[4,9/2) -> [7/2, 25/6),[25/6, 9/2)
+    ;;        [9/2,5),[5,11/2) -> [9/2, 31/6),[31/6, 11/2)
+    ;;        [11/2,6),[6,13/2) -> [11/2, 37/6),[37/6, 13/2)
+    ;;        [13/2,7) is partial -> stays straight [13/2, 7)!
+    (let* ((ctx (make-context :timeline tl))
+           (p (seq :n1 :n2 :n3 :n4 :n5 :n6 :n7))
+           (expected-starts '(0 2/3 1 5/3 2 8/3 3
+                              7/2 25/6 9/2 31/6 11/2 37/6 13/2))
+           (expected-ends '(2/3 1 5/3 2 8/3 3 7/2
+                            25/6 9/2 31/6 11/2 37/6 13/2 7)))
+      ;; Context (timeline) swing
+      (let ((es (query p 0 7 ctx)))
+        (is equal expected-starts (mapcar #'event-whole-start es))
+        (is equal expected-ends (mapcar #'event-whole-end es)))
+      ;; Pattern with-swing
+      (let ((es (query (with-swing nil p) 0 7 ctx)))
+        (is equal expected-starts (mapcar #'event-whole-start es))
+        (is equal expected-ends (mapcar #'event-whole-end es)))
+      (check-query-properties :swing-7/8-ctx p ctx 0 7 '(1/2 2/3 1 2 3 13/4 7/2 4 25/6 5 13/2))
+      (check-query-properties :swing-7/8-with-swing (with-swing nil p) ctx 0 7 '(1/2 2/3 1 2 3 13/4 7/2 4 25/6 5 13/2))))
+  ;; Across a 4/4 -> 7/8 meter change
+  (let ((tl (make-timeline :meter '(4 4))))
+    (timeline-set tl :meter (bar 2) (meter '(7 8)))
+    (timeline-set tl :swing (bar 1) '(:amount 1/3 :every 1))
+    (let ((ctx (make-context :timeline tl))
+          (p (seq :a :b :c :d :e :f :g :h)))
+      (check-query-properties :swing-4/4-to-7/8 p ctx 0 15/2 '(1/2 2/3 1 3 4 9/2 5 7 29/4)))))
+
+(define-test cues-in-local-only
+  :parent nami-patterns/tests
+  ;; Fix 4 helper: :local-only t returns only the timeline's own cues without recursing into parent.
+  (let* ((parent (make-timeline :name :cue-parent))
+         (child (derive-timeline parent :name :cue-child :ratio 2))
+         (cp (make-cue :from-parent :go))
+         (cc (make-cue :from-child :stop)))
+    (timeline-set parent :cue 4 cp)
+    ;; Default inherits parent cue (scaled to beat 8)
+    (is equal (list (cons 8 cp)) (cues-in child 0 12))
+    ;; :local-only t returns nil when child has no own cues
+    (is equal '() (cues-in child 0 12 :local-only t))
+    ;; When child has its own cue, :local-only t returns it
+    (timeline-set child :cue 6 cc)
+    (is equal (list (cons 6 cc)) (cues-in child 0 12 :local-only t))))

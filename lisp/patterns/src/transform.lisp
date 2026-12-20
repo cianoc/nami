@@ -72,14 +72,12 @@ its length."
     (lambda (start end ctx emit)
       (each-cycle-piece
        (lambda (n s e)
-         (let ((chosen (if (funcall chooser n) q p)))
-           (if (context-swing-pending ctx)
-               (apply-context-swing chosen s e ctx emit)
-               (%query chosen s e ctx emit))))
+         (%query (if (funcall chooser n) q p) s e ctx emit))
        ctx start end))
     nil
     (and (pattern-ordered p) (pattern-ordered q))
-    (combine-swing-modes (list p q)))
+    (combine-swing-modes (list p q))
+    (or (pattern-has-land-on-sam p) (pattern-has-land-on-sam q)))
    p))
 
 (defun with-source-shift (p amount start end ctx emit)
@@ -90,10 +88,7 @@ its length."
                     (and ws (- ws amount)) (and we (- we amount))
                     (- ps amount) (- pe amount) v)))
     (declare (dynamic-extent #'on-ev))
-    (if (context-swing-pending ctx)
-        (apply-context-swing p (+ start amount) (+ end amount)
-                             (compose-swing-pending ctx 1 amount) #'on-ev)
-        (%query p (+ start amount) (+ end amount) ctx #'on-ev))))
+    (%query p (+ start amount) (+ end amount) ctx #'on-ev)))
 
 (defun event-position (ctx ws ps)
   "(values n pos): the cycle containing an event's whole start (its part
@@ -111,23 +106,18 @@ A phrase P keeps its length."
   (keep-length
    (%make-pattern
     (lambda (start end ctx emit)
-      (let ((pending (context-swing-pending ctx)))
-        (flet ((on-q (ws we ps pe v)
-                 (multiple-value-bind (n pos) (event-position ctx ws ps)
-                   (when (funcall pred n pos)
-                     (funcall emit ws we ps pe v))))
-               (on-p (ws we ps pe v)
-                 (multiple-value-bind (n pos) (event-position ctx ws ps)
-                   (unless (funcall pred n pos)
-                     (funcall emit ws we ps pe v)))))
-          (if pending
-              (progn
-                (apply-context-swing q start end ctx #'on-q)
-                (apply-context-swing p start end ctx #'on-p))
-              (progn
-                (%query q start end ctx #'on-q)
-                (%query p start end ctx #'on-p))))))
-    nil nil (combine-swing-modes (list p q)))
+      (%query q start end ctx
+              (lambda (ws we ps pe v)
+                (multiple-value-bind (n pos) (event-position ctx ws ps)
+                  (when (funcall pred n pos)
+                    (funcall emit ws we ps pe v)))))
+      (%query p start end ctx
+              (lambda (ws we ps pe v)
+                (multiple-value-bind (n pos) (event-position ctx ws ps)
+                  (unless (funcall pred n pos)
+                    (funcall emit ws we ps pe v))))))
+    nil nil (combine-swing-modes (list p q))
+    (or (pattern-has-land-on-sam p) (pattern-has-land-on-sam q)))
    p))
 
 ;;; Reflection and rotation
@@ -135,7 +125,7 @@ A phrase P keeps its length."
 (defun mirrored (p sum s e ctx emit)
   "Query P over [SUM - E, SUM - S) and emit its events mirrored about SUM/2:
 a time t becomes SUM - t, so a whole or part [a, b) becomes [SUM - b, SUM - a)."
-  (%query p (- sum e) (- sum s) (compose-swing-pending ctx -1 sum)
+  (%query p (- sum e) (- sum s) ctx
           (lambda (ws we ps pe v)
             (funcall emit
                      (and we (- sum we)) (and ws (- sum ws))
@@ -182,7 +172,7 @@ Examples:
                  (declare (ignore j))
                  (mirrored p (+ from to) s e ctx emit))
                over qs qe))))
-        (length-meta length) nil (pattern-swing-mode p)))
+        (length-meta length) nil (pattern-swing-mode p) (pattern-has-land-on-sam p)))
       (length
        (%make-pattern
         (lambda (start end ctx emit)
@@ -190,7 +180,7 @@ Examples:
                 (qe (min end length)))
             (when (< qs qe)
               (mirrored p length qs qe ctx emit))))
-        (length-meta length) nil (pattern-swing-mode p)))
+        (length-meta length) nil (pattern-swing-mode p) (pattern-has-land-on-sam p)))
       (over
        (%make-pattern
         (lambda (start end ctx emit)
@@ -199,7 +189,7 @@ Examples:
              (declare (ignore j))
              (mirrored p (+ from to) s e ctx emit))
            over start end))
-        nil nil (pattern-swing-mode p)))
+        nil nil (pattern-swing-mode p) (pattern-has-land-on-sam p)))
       (t
        (%make-pattern
         (lambda (start end ctx emit)
@@ -207,7 +197,7 @@ Examples:
            (lambda (n s e)
              (mirrored p (+ (cycle-start ctx n) (cycle-end ctx n)) s e ctx emit))
            ctx start end))
-        nil nil (pattern-swing-mode p))))))
+        nil nil (pattern-swing-mode p) (pattern-has-land-on-sam p))))))
 
 (defun wrap-rotate-span (p from len shift-amt s e ctx emit)
   "Query P within [FROM, FROM + LEN) rotated by SHIFT-AMT (0 <= SHIFT-AMT < LEN)
@@ -232,8 +222,7 @@ onto [SRC-FROM, SRC-TO), and map events back to [OUT-FROM, OUT-TO)."
     (flet ((in (t0) (+ src-from (* (- t0 out-from) scale)))
            (out (t0) (+ out-from (/ (- t0 src-from) scale))))
       (declare (inline in out))
-      (%query p (in qs) (in qe)
-              (compose-swing-pending ctx scale (- src-from (* scale out-from)))
+      (%query p (in qs) (in qe) ctx
               (lambda (ws we ps pe v)
                 (funcall emit
                          (and ws (out ws)) (and we (out we))
@@ -309,7 +298,8 @@ Examples:
     (when over (check-over over length "rotate"))
     (when (pattern-p amount)
       (return-from rotate
-        (pflatmap amount (lambda (a) (rotate a p :over over)) :mode :inner)))
+        (pflatmap-inner (to-pattern amount) (lambda (a) (rotate a p :over over))
+                        (pattern-has-land-on-sam p))))
     (check-time amount)
     (cond
       ((and length over)
@@ -324,7 +314,7 @@ Examples:
                    (declare (ignore j to))
                    (wrap-rotate-span p from over shift-amt s e ctx emit))
                  over qs qe))))
-          (length-meta length) nil (pattern-swing-mode p))))
+          (length-meta length) nil (pattern-swing-mode p) (pattern-has-land-on-sam p))))
       (length
        (let ((shift-amt (mod (* amount length) length)))
          (%make-pattern
@@ -333,7 +323,7 @@ Examples:
                   (qe (min end length)))
               (when (or (< qs qe) (and (= start end) (<= 0 start) (< start length)))
                 (wrap-rotate-span p 0 length shift-amt qs qe ctx emit))))
-          (length-meta length) nil (pattern-swing-mode p))))
+          (length-meta length) nil (pattern-swing-mode p) (pattern-has-land-on-sam p))))
       (over
        (let ((shift-amt (* amount over)))
          (%make-pattern
@@ -343,7 +333,7 @@ Examples:
                (declare (ignore j from to))
                (with-source-shift p shift-amt s e ctx emit))
              over start end))
-          nil (pattern-ordered p) (pattern-swing-mode p))))
+          nil (pattern-ordered p) (pattern-swing-mode p) (pattern-has-land-on-sam p))))
       (t
        (%make-pattern
         (lambda (start end ctx emit)
@@ -351,7 +341,7 @@ Examples:
            (lambda (c s e)
              (rotate-cycle-span p ctx c amount s e emit))
            ctx start end))
-        nil (pattern-ordered p) (pattern-swing-mode p))))))
+        nil (pattern-ordered p) (pattern-swing-mode p) (pattern-has-land-on-sam p))))))
 
 (defun rotate-each-by (n p direction what over)
   (check-count n what)
@@ -371,7 +361,7 @@ Examples:
                  (let ((shift-amt (mod (* direction over (/ (mod j n) n)) over)))
                    (wrap-rotate-span p from over shift-amt s e ctx emit)))
                over qs qe))))
-        (length-meta length) nil (pattern-swing-mode p)))
+        (length-meta length) nil (pattern-swing-mode p) (pattern-has-land-on-sam p)))
       (length
        (let ((total (* n length)))
          (%make-pattern
@@ -397,7 +387,7 @@ Examples:
                                (when (< split e)
                                  (with-source-shift p (+ base-shift (- shift-amt length)) (max s split) e ctx emit)))))))
                  length qs qe))))
-          (length-meta total) nil (pattern-swing-mode p))))
+          (length-meta total) nil (pattern-swing-mode p) (pattern-has-land-on-sam p))))
       (over
        (%make-pattern
         (lambda (start end ctx emit)
@@ -406,7 +396,7 @@ Examples:
              (declare (ignore from to))
              (with-source-shift p (* direction over (/ (mod j n) n)) s e ctx emit))
            over start end))
-        nil (pattern-ordered p) (pattern-swing-mode p)))
+        nil (pattern-ordered p) (pattern-swing-mode p) (pattern-has-land-on-sam p)))
       (t
        (%make-pattern
         (lambda (start end ctx emit)
@@ -414,7 +404,7 @@ Examples:
            (lambda (c s e)
              (rotate-cycle-span p ctx c (* direction (/ (mod c n) n)) s e emit))
            ctx start end))
-        nil (pattern-ordered p) (pattern-swing-mode p))))))
+        nil (pattern-ordered p) (pattern-swing-mode p) (pattern-has-land-on-sam p))))))
 
 (defun rotate-each (n p &key over)
   "Return P with cycle c (numbered from 0) starting (mod c |N|)/|N| of a cycle
@@ -436,7 +426,8 @@ Examples:
   (let ((p (to-pattern p)))
     (when over (check-over over (pattern-length p) "rotate-each"))
     (if (pattern-p n)
-        (pflatmap n (lambda (k) (rotate-each k p :over over)) :mode :inner)
+        (pflatmap-inner (to-pattern n) (lambda (k) (rotate-each k p :over over))
+                        (pattern-has-land-on-sam p))
         (progn
           (unless (and (integerp n) (not (zerop n)))
             (error 'pattern-error :value n
@@ -522,7 +513,7 @@ Examples:
                      (mirrored p (+ from to) s e ctx emit)
                      (%query p s e ctx emit)))
                over qs qe))))
-        (length-meta length) nil (pattern-swing-mode p)))
+        (length-meta length) nil (pattern-swing-mode p) (pattern-has-land-on-sam p)))
       (length
        (then p (rev p)))
       (over
@@ -534,7 +525,7 @@ Examples:
                  (mirrored p (+ from to) s e ctx emit)
                  (%query p s e ctx emit)))
            over start end))
-        nil nil (pattern-swing-mode p)))
+        nil nil (pattern-swing-mode p) (pattern-has-land-on-sam p)))
       (t
        (choose-per-cycle p (rev p) #'oddp)))))
 
@@ -586,7 +577,8 @@ Examples:
 => (#<EVENT 0.5d0 continuous part [0, 4)>)"
   (if (pattern-p n)
       (let ((p (to-pattern p)))
-        (pflatmap n (lambda (k) (ratchet k p)) :mode :inner))
+        (pflatmap-inner (to-pattern n) (lambda (k) (ratchet k p))
+                        (pattern-has-land-on-sam p)))
       (ratchet-by n p)))
 
 (defun ratchet-by (n p)
@@ -610,7 +602,7 @@ Examples:
                                          (and (= ps pe) (<= sub-start ps)
                                               (< ps sub-end)))
                                  (funcall emit sub-start sub-end lo hi v)))))))))
-         (preserve-meta p) nil (pattern-swing-mode p)))))
+         (preserve-meta p) nil (pattern-swing-mode p) (pattern-has-land-on-sam p)))))
 
 (defun query-wrapped-phrase (p length start end ctx emit)
   "Query phrase P of length LENGTH repeated every LENGTH beats over [START, END)."
@@ -717,7 +709,8 @@ Examples:
     (when (pattern-p fraction)
       (when over (check-over over (pattern-length p) "linger"))
       (return-from linger
-        (pflatmap fraction (lambda (f) (linger f p :over over)) :mode :inner)))
+        (pflatmap-inner (to-pattern fraction) (lambda (f) (linger f p :over over))
+                        (pattern-has-land-on-sam p))))
     (check-time fraction)
     (when (zerop fraction)
       (error 'bad-span :value fraction
@@ -739,7 +732,7 @@ Examples:
                    (declare (ignore j))
                    (linger-span p fraction from to s e ctx emit))
                  over qs qe))))
-          (length-meta length) nil (pattern-swing-mode p)))
+          (length-meta length) nil (pattern-swing-mode p) (pattern-has-land-on-sam p)))
         ((and length over)
          (let ((group-len (* m over))
                (rep-len (* an over)))
@@ -756,7 +749,7 @@ Examples:
                             (src-from (if (minusp fraction) (- gto-eff eff-rep) gfrom)))
                        (linger-region p gfrom src-from eff-rep s e ctx emit)))
                    group-len qs qe))))
-            (length-meta length) nil (pattern-swing-mode p))))
+            (length-meta length) nil (pattern-swing-mode p) (pattern-has-land-on-sam p))))
         ((and length (<= an 1))
          (%make-pattern
           (lambda (start end ctx emit)
@@ -764,7 +757,7 @@ Examples:
                   (qe (min end length)))
               (when (or (< qs qe) (and (= start end) (<= 0 start) (< start length)))
                 (linger-span p fraction 0 length qs qe ctx emit))))
-          (length-meta length) nil (pattern-swing-mode p)))
+          (length-meta length) nil (pattern-swing-mode p) (pattern-has-land-on-sam p)))
         (length
          (let* ((total (* m length))
                 (rep-len (* an length))
@@ -775,7 +768,7 @@ Examples:
                     (qe (min end total)))
                 (when (or (< qs qe) (and (= start end) (<= 0 start) (< start total)))
                   (linger-wrapped-region p length 0 src-from rep-len qs qe ctx emit))))
-            (length-meta total) nil (pattern-swing-mode p))))
+            (length-meta total) nil (pattern-swing-mode p) (pattern-has-land-on-sam p))))
         (over
          (let ((group-len (* m over))
                (rep-len (* an over)))
@@ -787,7 +780,7 @@ Examples:
                  (let ((src-from (if (minusp fraction) (- gto rep-len) gfrom)))
                    (linger-region p gfrom src-from rep-len s e ctx emit)))
                group-len start end))
-            nil nil (pattern-swing-mode p))))
+            nil nil (pattern-swing-mode p) (pattern-has-land-on-sam p))))
         ((<= an 1)
          (%make-pattern
           (lambda (start end ctx emit)
@@ -795,7 +788,7 @@ Examples:
              (lambda (n s e)
                (linger-span p fraction (cycle-start ctx n) (cycle-end ctx n) s e ctx emit))
              ctx start end))
-          nil nil (pattern-swing-mode p)))
+          nil nil (pattern-swing-mode p) (pattern-has-land-on-sam p)))
         (t
          (multiple-value-bind (k frac) (floor an)
            (%make-pattern
@@ -818,7 +811,7 @@ Examples:
                            (values src-from (- ce src-from))))
                    (linger-region p cs from len s e ctx emit)))
                m ctx start end))
-            nil nil (pattern-swing-mode p))))))))
+            nil nil (pattern-swing-mode p) (pattern-has-land-on-sam p))))))))
 
 (defun zoom-cycle-point (ctx c frac)
   "Beat position of cycle fraction FRAC relative to cycle C, measured
@@ -846,8 +839,7 @@ with read positions wrapping within [SPAN-FROM, SPAN-FROM + SPAN-LEN)."
     (flet ((in (t0) (+ src-from (* (- t0 span-from) scale)))
            (out (t0) (+ span-from (/ (- t0 src-from) scale))))
       (declare (inline in out))
-      (query-wrapped-span p span-from span-len (in qs) (in qe)
-                          (compose-swing-pending ctx scale (- src-from (* scale span-from)))
+      (query-wrapped-span p span-from span-len (in qs) (in qe) ctx
                           (lambda (ws we ps pe v)
                             (funcall emit
                                      (and ws (out ws)) (and we (out we))
@@ -888,14 +880,18 @@ Examples:
       (return-from zoom
         (cond
           ((and s-pat e-pat)
-           (pflatmap s (lambda (sv)
-                         (pflatmap e (lambda (ev) (zoom sv ev p :over over))
-                                   :mode :inner))
-                     :mode :inner))
+           (pflatmap-inner (to-pattern s)
+                           (lambda (sv)
+                             (pflatmap-inner (to-pattern e)
+                                             (lambda (ev) (zoom sv ev p :over over))
+                                             (pattern-has-land-on-sam p)))
+                           (or (pattern-has-land-on-sam e) (pattern-has-land-on-sam p))))
           (s-pat
-           (pflatmap s (lambda (sv) (zoom sv e p :over over)) :mode :inner))
+           (pflatmap-inner (to-pattern s) (lambda (sv) (zoom sv e p :over over))
+                           (pattern-has-land-on-sam p)))
           (t
-           (pflatmap e (lambda (ev) (zoom s ev p :over over)) :mode :inner)))))
+           (pflatmap-inner (to-pattern e) (lambda (ev) (zoom s ev p :over over))
+                           (pattern-has-land-on-sam p))))))
     (check-time s)
     (check-time e)
     (unless (< s e)
@@ -913,7 +909,7 @@ Examples:
                  (declare (ignore j to))
                  (zoom-wrapped-span p from over s e ps pe ctx emit))
                over qs qe))))
-        (length-meta length) nil (pattern-swing-mode p)))
+        (length-meta length) nil (pattern-swing-mode p) (pattern-has-land-on-sam p)))
       (length
        (%make-pattern
         (lambda (start end ctx emit)
@@ -921,7 +917,7 @@ Examples:
                 (qe (min end length)))
             (when (or (< qs qe) (and (= start end) (<= 0 start) (< start length)))
               (zoom-wrapped-span p 0 length s e qs qe ctx emit))))
-        (length-meta length) nil (pattern-swing-mode p)))
+        (length-meta length) nil (pattern-swing-mode p) (pattern-has-land-on-sam p)))
       (over
        (%make-pattern
         (lambda (start end ctx emit)
@@ -931,7 +927,7 @@ Examples:
              (zoom-span p from to (+ from (* s over)) (+ from (* e over))
                         ps pe ctx emit))
            over start end))
-        nil nil (pattern-swing-mode p)))
+        nil nil (pattern-swing-mode p) (pattern-has-land-on-sam p)))
       (t
        (%make-pattern
         (lambda (start end ctx emit)
@@ -943,7 +939,7 @@ Examples:
                             (zoom-cycle-point ctx c s) (zoom-cycle-point ctx c e)
                             ps pe ctx emit)))
            ctx start end))
-        nil nil (pattern-swing-mode p))))))
+        nil nil (pattern-swing-mode p) (pattern-has-land-on-sam p))))))
 
 ;;; Applying a function to part of a cycle
 
@@ -992,28 +988,23 @@ Examples:
        (%make-pattern
         (lambda (start end ctx emit)
           (let ((qs (max start 0))
-                (qe (min end length))
-                (pending (context-swing-pending ctx)))
+                (qe (min end length)))
             (when (or (< qs qe) (and (= start end) (<= 0 start) (< start length)))
               (flet ((chunk-idx (ws ps)
                        (let* ((time (or ws ps))
                               (j (floor time over))
                               (pos (/ (- time (* j over)) over)))
                          (values j (= (floor (* pos n)) (mod j n))))))
-                (flet ((on-q (ws we ps pe v)
-                         (when (nth-value 1 (chunk-idx ws ps))
-                           (funcall emit ws we ps pe v)))
-                       (on-p (ws we ps pe v)
-                         (unless (nth-value 1 (chunk-idx ws ps))
-                           (funcall emit ws we ps pe v))))
-                  (if pending
-                      (progn
-                        (apply-context-swing q qs qe ctx #'on-q)
-                        (apply-context-swing p qs qe ctx #'on-p))
-                      (progn
-                        (%query q qs qe ctx #'on-q)
-                        (%query p qs qe ctx #'on-p))))))))
-        (length-meta length) nil (combine-swing-modes (list p q))))
+                (%query q qs qe ctx
+                        (lambda (ws we ps pe v)
+                          (when (nth-value 1 (chunk-idx ws ps))
+                            (funcall emit ws we ps pe v))))
+                (%query p qs qe ctx
+                        (lambda (ws we ps pe v)
+                          (unless (nth-value 1 (chunk-idx ws ps))
+                            (funcall emit ws we ps pe v))))))))
+        (length-meta length) nil (combine-swing-modes (list p q))
+        (or (pattern-has-land-on-sam p) (pattern-has-land-on-sam q))))
       (length
        (let ((total (* n length)))
          (%make-pattern
@@ -1036,30 +1027,26 @@ Examples:
                                           (unless (in-chunk-p ws ps)
                                             (funcall emit ws we ps pe v))))))
                  length qs qe))))
-          (length-meta total) nil (combine-swing-modes (list p q)))))
+          (length-meta total) nil (combine-swing-modes (list p q))
+          (or (pattern-has-land-on-sam p) (pattern-has-land-on-sam q)))))
       (over
        (%make-pattern
         (lambda (start end ctx emit)
-          (let ((pending (context-swing-pending ctx)))
-            (flet ((in-chunk-p (ws ps)
-                     (let* ((time (or ws ps))
-                            (j (floor time over))
-                            (pos (/ (- time (* j over)) over)))
-                       (= (floor (* pos n)) (mod j n)))))
-              (flet ((on-q (ws we ps pe v)
-                       (when (in-chunk-p ws ps)
-                         (funcall emit ws we ps pe v)))
-                     (on-p (ws we ps pe v)
-                       (unless (in-chunk-p ws ps)
-                         (funcall emit ws we ps pe v))))
-                (if pending
-                    (progn
-                      (apply-context-swing q start end ctx #'on-q)
-                      (apply-context-swing p start end ctx #'on-p))
-                    (progn
-                      (%query q start end ctx #'on-q)
-                      (%query p start end ctx #'on-p)))))))
-        nil nil (combine-swing-modes (list p q))))
+          (flet ((in-chunk-p (ws ps)
+                   (let* ((time (or ws ps))
+                          (j (floor time over))
+                          (pos (/ (- time (* j over)) over)))
+                     (= (floor (* pos n)) (mod j n)))))
+            (%query q start end ctx
+                    (lambda (ws we ps pe v)
+                      (when (in-chunk-p ws ps)
+                        (funcall emit ws we ps pe v))))
+            (%query p start end ctx
+                    (lambda (ws we ps pe v)
+                      (unless (in-chunk-p ws ps)
+                        (funcall emit ws we ps pe v))))))
+        nil nil (combine-swing-modes (list p q))
+        (or (pattern-has-land-on-sam p) (pattern-has-land-on-sam q))))
       (t
        (select-by-position p q
                            (lambda (c pos)
@@ -1247,7 +1234,8 @@ Examples:
                                         (swing-subdivision p 0 sub cs qs qe ctx emit amount n sub-start)))
                                     (swing-subdivision p amount sub cs qs qe ctx emit nil n))))))
                ctx start end))
-            nil nil (pattern-swing-mode p))))
+            nil nil (pattern-swing-mode p)
+            (or (pattern-has-land-on-sam p) (pattern-has-land-on-sam-p amount)))))
     (if (pattern-p amount) result (keep-length result p))))
 
 ;;; Fields

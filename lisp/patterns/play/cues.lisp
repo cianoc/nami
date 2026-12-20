@@ -17,9 +17,10 @@
 (defvar *active-cue-context* nil
   "Dynamically bound while a live cue handler is running inside SCHEDULER-STEP:
 a plist (:SCHEDULER s :TIMELINE tl :CUE-BEATS cb :WIN-FROM f :WIN-TO t
-:DEF-BEATS db :TL-BEATS alist). Allows PLAY-ON with :AT (or :QUANT) on any
-active timeline or the default transport to schedule at the cue's sliced beat
-position rather than clamping up to the already-claimed window end.")
+:DEF-BEATS db :TL-BEATS alist :CUE-SECONDS cs :TO-SECONDS ts). Allows PLAY-ON
+with :AT (or :QUANT) on any timeline (active or idle) or the default transport
+to schedule at the cue's sliced beat position rather than clamping up to the
+already-claimed window end.")
 
 (defun register-cue-handler (action fn)
   "Registers FN as the live handler for cues whose CUE-ACTION matches ACTION
@@ -87,7 +88,7 @@ logged rate-limited on LOG under (:CUE :QUERY timeline-name condition-type)."
           (dolist (seg (split-loop-segments snap tl-from tl-to))
             (destructuring-bind (e0 e1 p0 p1 pass) seg
               (declare (ignore e1))
-              (let ((pairs (handler-case (cues-in snap p0 p1 :pass pass)
+              (let ((pairs (handler-case (cues-in snap p0 p1 :pass pass :local-only t)
                              (contained-error (c)
                                (safe-log log (list :cue :query (timeline-name snap) (type-of c))
                                          c :cue)
@@ -102,7 +103,7 @@ logged rate-limited on LOG under (:CUE :QUERY timeline-name condition-type)."
       (stable-sort (nreverse out) #'< :key #'first))))
 
 (defun fire-cue (scheduler log val tl elapsed-beats pass snap win-from win-to
-                 &key def-beats tl-beats)
+                 &key def-beats tl-beats cue-seconds to-seconds)
   "Dispatches a single live :CUE entry VAL at ELAPSED-BEATS (loop PASS) on TL.
 Non-CUE values, unregistered actions, and CONTAINED-ERRORs from handlers are
 logged rate-limited on LOG and never stop playback.
@@ -129,7 +130,9 @@ ENGINE:ENGINE-GONE is not contained and propagates."
                                              :win-from win-from
                                              :win-to win-to
                                              :def-beats def-beats
-                                             :tl-beats tl-beats)))
+                                             :tl-beats tl-beats
+                                             :cue-seconds cue-seconds
+                                             :to-seconds to-seconds)))
              (handler-case (funcall handler val tl elapsed-beats pass)
                (contained-error (c)
                  (safe-log log (list :cue (cue-name val) action (type-of c))

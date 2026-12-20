@@ -1032,11 +1032,13 @@ Examples:
 
 ### cues-in
 
-`(tl start end &key (pass 0))`
+`(tl start end &key (pass 0) local-only)`
 
 Return a list of (BEATS . CUE) pairs for all :CUE entries on TL whose
 position in beats lies in [START, END). PASS (default 0) is passed to
-:COMPUTED cue functions. Never executes any action.
+:COMPUTED cue functions. When LOCAL-ONLY is true, only TL's own :CUE entries
+are returned without inheriting from parent timelines. Never executes any
+action.
 
 Examples:
 
@@ -3838,7 +3840,8 @@ Examples:
 
 Apply swing SWING-SPEC (resolved across the 4-level hierarchy against the
 context's timeline, optional PART / context-part, and context-swing) to P using
-SWING-WARP/SWING-UNWARP. Marks the returned pattern as already warped so outer
+SWING-WARP/SWING-UNWARP on each bar's grid (partial subdivisions at the end of
+a bar stay straight). Marks the returned pattern as already warped so outer
 context swing or nested WITH-SWING never double-warps it. When swing changes
 partway through a held event, each end of its whole is warped with the swing
 active at that end. A phrase keeps its length.

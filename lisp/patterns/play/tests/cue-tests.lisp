@@ -285,7 +285,8 @@
          (child (nami-patterns:derive-timeline parent :ratio 3/2 :name :child-cue-tl))
          (action :test-derived-cue)
          (fired '()))
-    ;; Parent cue at beat 2 -> child beat 3 (1 s after origin).
+    ;; Parent cue at beat 2 fires once on PARENT in parent's beats, even when
+    ;; only a player on CHILD is running.
     (nami-patterns:timeline-set parent :cue 2 (nami-patterns:make-cue :hit action))
     (unwind-protect
          (progn
@@ -294,10 +295,160 @@
                                    (push (list (nami-patterns:cue-name cue) timeline beats pass) fired)))
            (with-scheduler (s backend :lookahead 1/5)
              (play-pattern 'c (nami-patterns:fast 4 (tone 200)) :timeline child)
-             ;; Step to 2 s (child reaches 6 beats, passing beat 3).
+             ;; Step to 2 s (parent reaches 4 beats, passing beat 2).
              (loop for now from 0 to 2 by 1/10
                    do (step-at s backend now))
-             (is equal (list (list :hit child 3 0)) fired)))
+             (is equal (list (list :hit parent 2 0)) fired)))
+      (unregister-cue-handler action))))
+
+(define-test cue-ownership-parent-and-derived-child
+  :parent nami-play/tests
+  ;; 1. Players on BOTH parent P and derived ratio-2 child C, cue ONLY on P at beat 4:
+  ;;    P's cue MUST fire ONCE on P at beat 4 (never twice, never on C).
+  (let* ((backend (make-recording-backend))
+         (parent (nami-patterns:make-timeline :tempo 120 :name :own-parent-both))
+         (child (nami-patterns:derive-timeline parent :ratio 2 :name :own-child-both))
+         (action :test-cue-ownership-both)
+         (fired '()))
+    (nami-patterns:timeline-set parent :cue 4 (nami-patterns:make-cue :p-cue action))
+    (unwind-protect
+         (progn
+           (register-cue-handler action
+                                 (lambda (cue timeline beats pass)
+                                   (push (list (nami-patterns:cue-name cue) timeline beats pass) fired)))
+           (with-scheduler (s backend :lookahead 1/5)
+             (play-pattern 'p (nami-patterns:fast 4 (tone 100)) :timeline parent)
+             (play-pattern 'c (nami-patterns:fast 4 (tone 200)) :timeline child)
+             (loop for now from 0 to 3 by 1/10
+                   do (step-at s backend now))
+             (is = 1 (length fired))
+             (is eq parent (second (first fired)))
+             (is equal (list :p-cue parent 4 0) (first fired))))
+      (unregister-cue-handler action)))
+  ;; 2. Players on BOTH parent P and derived ratio-2 child C, cue on P at beat 4
+  ;;    AND local cue on C at beat 10:
+  ;;    P's cue fires ONCE on P at beat 4; C's local cue fires ONCE on C at beat 10.
+  (let* ((backend (make-recording-backend))
+         (parent (nami-patterns:make-timeline :tempo 120 :name :own-parent))
+         (child (nami-patterns:derive-timeline parent :ratio 2 :name :own-child))
+         (action :test-cue-ownership)
+         (fired '()))
+    (nami-patterns:timeline-set parent :cue 4 (nami-patterns:make-cue :p-cue action))
+    (nami-patterns:timeline-set child :cue 10 (nami-patterns:make-cue :c-cue action))
+    (unwind-protect
+         (progn
+           (register-cue-handler action
+                                 (lambda (cue timeline beats pass)
+                                   (push (list (nami-patterns:cue-name cue) timeline beats pass) fired)))
+           (with-scheduler (s backend :lookahead 1/5)
+             (play-pattern 'p (nami-patterns:fast 4 (tone 100)) :timeline parent)
+             (play-pattern 'c (nami-patterns:fast 4 (tone 200)) :timeline child)
+             ;; Step to 3 s: parent reaches 6 beats (passes 4 at 2 s),
+             ;; child reaches 12 beats (passes 8 at 2 s and 10 at 5/2 s).
+             (loop for now from 0 to 3 by 1/10
+                   do (step-at s backend now))
+             ;; P's cue at beat 4 = 2 s; C's cue at beat 10 = 5/2 s.
+             (is equal (list (list :p-cue parent 4 0)
+                             (list :c-cue child 10 0))
+                 (nreverse fired))))
+      (unregister-cue-handler action)))
+  ;; 3. Parent P has NO players of its own; player runs ONLY on derived ratio-2 child C:
+  ;;    P's cue at beat 4 still fires ONCE on P at beat 4 (never on C).
+  (let* ((backend (make-recording-backend))
+         (parent (nami-patterns:make-timeline :tempo 120 :name :own-parent-idle))
+         (child (nami-patterns:derive-timeline parent :ratio 2 :name :own-child-only))
+         (action :test-cue-ownership-idle-parent)
+         (fired '()))
+    (nami-patterns:timeline-set parent :cue 4 (nami-patterns:make-cue :p-cue action))
+    (unwind-protect
+         (progn
+           (register-cue-handler action
+                                 (lambda (cue timeline beats pass)
+                                   (push (list (nami-patterns:cue-name cue) timeline beats pass) fired)))
+           (with-scheduler (s backend :lookahead 1/5)
+             (play-pattern 'c (nami-patterns:fast 4 (tone 200)) :timeline child)
+             (loop for now from 0 to 3 by 1/10
+                   do (step-at s backend now))
+             (is = 1 (length fired))
+             (is eq parent (second (first fired)))
+             (is equal (list :p-cue parent 4 0) (first fired))))
+      (unregister-cue-handler action))))
+
+(define-test cue-starts-player-on-idle-timeline
+  :parent nami-play/tests
+  ;; 1. Cue on active tl1 (60 bpm) at beat 2 (= 3 s with lookahead 1 s) starts a
+  ;;    34-note phrase on an IDLE derived ratio-2 child tl2 (120 bpm, 8-beat bar)
+  ;;    using :at (convert-position tl1 tl2 beats) = beat 4.
+  ;;    Cue lands strictly inside window [3/2, 5/2) (time [5/2, 7/2) s).
+  ;;    All 34 notes MUST arrive, first note on time at 3 s, 0 late, 0 dropped!
+  (let* ((backend (make-recording-backend))
+         (tl1 (nami-patterns:make-timeline :tempo 60 :name :idle-src-tl))
+         (tl2 (nami-patterns:derive-timeline tl1 :ratio 2 :name :idle-dst-tl))
+         (action :test-cue-idle-tl)
+         (sched-res nil))
+    (nami-patterns:timeline-set tl1 :cue 2 (nami-patterns:make-cue :enter-tl2 action))
+    (unwind-protect
+         (progn
+           (register-cue-handler
+            action
+            (lambda (cue timeline beats pass)
+              (declare (ignore cue pass))
+              (setf sched-res
+                    (multiple-value-list
+                     (play-pattern 'b
+                                   (nami-patterns:phrase (nami-patterns:fast 8 (tone 200)) 34)
+                                   :timeline tl2
+                                   :at (nami-patterns:convert-position timeline tl2 beats))))))
+           (with-scheduler (s backend :lookahead 1)
+             (play-pattern 'a (nami-patterns:fast 4 (tone 100)) :timeline tl1)
+             (step-at s backend 0)   ; to = 1 s: tl1 [0, 0)
+             (step-at s backend 1)   ; to = 2 s: tl1 [0, 1)
+             (step-at s backend 3/2) ; to = 5/2 s: tl1 [1, 3/2)
+             ;; Window [3/2, 5/2) on tl1 (time [5/2, 7/2) s): cue at beat 2 = 3 s!
+             (step-at s backend 5/2)
+             (is equal '(:scheduled 4) sched-res)
+             ;; Step through the rest of the 34-beat phrase on tl2 (34 beats at 120 bpm = 17 s -> ends at 20 s).
+             (loop for now from 3 to 21 by 1/2
+                   do (step-at s backend now))
+             (let ((b-onsets (onsets-for-freq backend 200)))
+               (is = 34 (length b-onsets))
+               (is = 3 (first b-onsets))
+               (is equal (loop for k from 0 below 34 collect (+ 3 (/ k 2))) b-onsets)
+               (is equal '(0 0 0) (subseq (multiple-value-list (late-count)) 0 3)))))
+      (unregister-cue-handler action)))
+  ;; 2. Same scenario with an independent (non-derived) idle timeline tl2 at 120 bpm.
+  (let* ((backend (make-recording-backend))
+         (tl1 (nami-patterns:make-timeline :tempo 60 :name :idle-indep-src))
+         (tl2 (nami-patterns:make-timeline :tempo 120 :name :idle-indep-dst))
+         (action :test-cue-idle-indep-tl)
+         (sched-res nil))
+    (nami-patterns:timeline-set tl1 :cue 2 (nami-patterns:make-cue :enter-indep action))
+    (unwind-protect
+         (progn
+           (register-cue-handler
+            action
+            (lambda (cue timeline beats pass)
+              (declare (ignore cue timeline beats pass))
+              (setf sched-res
+                    (multiple-value-list
+                     (play-pattern 'b
+                                   (nami-patterns:phrase (nami-patterns:fast 4 (tone 200)) 34)
+                                   :timeline tl2
+                                   :at 4)))))
+           (with-scheduler (s backend :lookahead 1)
+             (play-pattern 'a (nami-patterns:fast 4 (tone 100)) :timeline tl1)
+             (step-at s backend 0)
+             (step-at s backend 1)
+             (step-at s backend 3/2)
+             (step-at s backend 5/2)
+             (is equal '(:scheduled 4) sched-res)
+             (loop for now from 3 to 21 by 1/2
+                   do (step-at s backend now))
+             (let ((b-onsets (onsets-for-freq backend 200)))
+               (is = 34 (length b-onsets))
+               (is = 3 (first b-onsets))
+               (is equal (loop for k from 0 below 34 collect (+ 3 (/ k 2))) b-onsets)
+               (is equal '(0 0 0) (subseq (multiple-value-list (late-count)) 0 3)))))
       (unregister-cue-handler action))))
 
 (define-test cue-stop-all-then-play-preserves-reanchored-clock

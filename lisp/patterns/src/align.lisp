@@ -103,15 +103,15 @@ Examples:
                              len
                              (phrase-last-onset phrase len ctx))))
            (let ((delta (- target-beats anchor)))
-             (%query phrase (- start delta) (- end delta)
-                     (compose-swing-pending ctx 1 (- delta))
+             (%query phrase (- start delta) (- end delta) ctx
                      (lambda (ws we ps pe v)
                        (funcall emit
                                 (and ws (+ ws delta)) (and we (+ we delta))
                                 (+ ps delta) (+ pe delta) v))))))
        meta
        (pattern-ordered phrase)
-       (pattern-swing-mode phrase)))))
+       (pattern-swing-mode phrase)
+       (or (eq target :sam) (pattern-has-land-on-sam phrase))))))
 
 (defun eduppu (offset pattern &key (unit :beats))
   "Offset PATTERN relative to sam by OFFSET, a signed exact rational (positive
@@ -158,8 +158,7 @@ Examples:
          (lambda (start end ctx emit)
            (cond
              ((eq unit :beats)
-              (%query p (- start offset) (- end offset)
-                      (compose-swing-pending ctx 1 (- offset))
+              (%query p (- start offset) (- end offset) ctx
                       (lambda (ws we ps pe v)
                         (funcall emit
                                  (and ws (+ ws offset)) (and we (+ we offset))
@@ -180,8 +179,7 @@ Examples:
                       for sc-e = (+ ce delta)
                       do (if (= start end)
                              (when (and (<= sc-s start) (< start sc-e))
-                               (%query p (- start delta) (- start delta)
-                                       (compose-swing-pending ctx 1 (- delta))
+                               (%query p (- start delta) (- start delta) ctx
                                        (lambda (ws we ps pe v)
                                          (funcall emit
                                                   (and ws (+ ws delta)) (and we (+ we delta))
@@ -189,8 +187,7 @@ Examples:
                              (let ((qs (max start sc-s))
                                    (qe (min end sc-e)))
                                (when (< qs qe)
-                                 (%query p (- qs delta) (- qe delta)
-                                         (compose-swing-pending ctx 1 (- delta))
+                                 (%query p (- qs delta) (- qe delta) ctx
                                          (lambda (ws we ps pe v)
                                            (funcall emit
                                                     (and ws (+ ws delta)) (and we (+ we delta))
@@ -207,15 +204,15 @@ Examples:
                                 (nadai-at snap sam-pos :pass (context-pass ctx))
                                 4))
                      (delta (/ offset nadai)))
-                (%query p (- start delta) (- end delta)
-                        (compose-swing-pending ctx 1 (- delta))
+                (%query p (- start delta) (- end delta) ctx
                         (lambda (ws we ps pe v)
                           (funcall emit
                                    (and ws (+ ws delta)) (and we (+ we delta))
                                    (+ ps delta) (+ pe delta) v)))))))
          new-meta
          (and (not endless-nadai-p) (pattern-ordered p))
-         (pattern-swing-mode p)))))
+         (pattern-swing-mode p)
+         (pattern-has-land-on-sam p)))))
 
 (defun tihai (pala &key (gap 0 gap-p) (repeats 3) total-length target (align :last-onset))
   "Build a tihai by repeating finite phrase PALA REPEATS times (default 3) with

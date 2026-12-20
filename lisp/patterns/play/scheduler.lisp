@@ -216,42 +216,64 @@ caller holds SCHEDULER's lock."
                      (tr (make-timeline-transport snap :origin origin)))
                 (exact-beats (seconds->beats tr h-sec))))))))
 
+(defun add-timeline-with-ancestors (tl list)
+  "Adds TL and every TIMELINE-PARENT ancestor of TL to LIST (deduplicated by EQ)."
+  (loop for cur = tl then (timeline-parent cur)
+        while cur
+        do (pushnew cur list :test #'eq))
+  list)
+
 (defun ensure-timeline-clock (scheduler timeline snap)
   "Returns the TIMELINE-CLOCK for TIMELINE on SCHEDULER, creating and anchoring
-it to the scheduler's origin and current horizon if not yet registered. Caller
-holds SCHEDULER's lock."
+it (and any parent timelines) to the scheduler's origin and current horizon if
+not yet registered. Caller holds SCHEDULER's lock."
   (let ((table (scheduler-timeline-clocks scheduler)))
     (or (gethash timeline table)
         (let* ((def-tr (scheduler-transport scheduler))
                (def-horizon (scheduler-horizon scheduler))
-               (origin (beats->seconds def-tr 0)))
-          (if (zerop def-horizon)
-              (setf (gethash timeline table)
+               (origin (beats->seconds def-tr 0))
+               (to-sec (and *active-cue-context*
+                            (eq scheduler (getf *active-cue-context* :scheduler))
+                            (getf *active-cue-context* :to-seconds)))
+               (clock
+                 (cond
+                   (to-sec
+                    (let* ((tr (make-timeline-transport snap :origin origin))
+                           (hb (exact-beats (seconds->beats tr to-sec)))
+                           (hs (beats->seconds tr hb)))
+                      (make-timeline-clock timeline origin hb hs snap)))
+                   ((zerop def-horizon)
                     (make-timeline-clock timeline origin 0 origin snap))
-              (let* ((h-sec (beats->seconds def-tr def-horizon))
-                     (tr (make-timeline-transport snap :origin origin))
-                     (hb (exact-beats (seconds->beats tr h-sec)))
-                     (hs (beats->seconds tr hb)))
-                (setf (gethash timeline table)
-                      (make-timeline-clock timeline origin hb hs snap))))))))
+                   (t
+                    (let* ((h-sec (beats->seconds def-tr def-horizon))
+                           (tr (make-timeline-transport snap :origin origin))
+                           (hb (exact-beats (seconds->beats tr h-sec)))
+                           (hs (beats->seconds tr hb)))
+                      (make-timeline-clock timeline origin hb hs snap))))))
+          (setf (gethash timeline table) clock)
+          (let ((parent (timeline-parent timeline)))
+            (when (and parent (not (gethash parent table)))
+              (ensure-timeline-clock scheduler parent (timeline-snapshot parent))))
+          clock))))
 
 (defun prune-timeline-clocks (scheduler)
-  "Removes timeline clocks not referenced by any player in SCHEDULER (preserving
-any timeline currently dispatching a live cue). Caller holds SCHEDULER's lock."
+  "Removes timeline clocks not referenced by any player in SCHEDULER or any of
+their ancestor timelines (preserving any timeline currently dispatching a live
+cue). Caller holds SCHEDULER's lock."
   (let ((clocks (scheduler-timeline-clocks scheduler)))
     (when (plusp (hash-table-count clocks))
       (let ((active '()))
         (when (and *active-cue-context*
                    (eq scheduler (getf *active-cue-context* :scheduler)))
-          (pushnew (getf *active-cue-context* :timeline) active :test #'eq)
+          (setf active (add-timeline-with-ancestors (getf *active-cue-context* :timeline) active))
           (dolist (pair (getf *active-cue-context* :tl-beats))
-            (pushnew (car pair) active :test #'eq)))
+            (setf active (add-timeline-with-ancestors (car pair) active))))
         (maphash (lambda (name p)
                    (declare (ignore name))
                    (when (player-timeline p)
-                     (pushnew (player-timeline p) active :test #'eq))
+                     (setf active (add-timeline-with-ancestors (player-timeline p) active)))
                    (when (player-pending-timeline p)
-                     (pushnew (player-pending-timeline p) active :test #'eq)))
+                     (setf active (add-timeline-with-ancestors (player-pending-timeline p) active))))
                  (scheduler-players scheduler))
         (let ((dead '()))
           (maphash (lambda (tl clock)
@@ -263,22 +285,22 @@ any timeline currently dispatching a live cue). Caller holds SCHEDULER's lock."
             (remhash tl clocks)))))))
 
 (defun advance-timeline-clocks (scheduler now to-seconds stall)
-  "Advances every active timeline clock on SCHEDULER to TO-SECONDS (skipping to
-NOW first when STALL is non-nil), re-anchoring smoothly if a live :tempo or
-:loop edit changed the clock's time at its current horizon. A snapshot refresh
-that signals a CONTAINED-ERROR (for example a derived child invalidated by a
-parent :meter edit) is contained per timeline: that timeline's window records
-the error without affecting other timelines, and its clock resumes cleanly on
-the next step after recovery. Returns an alist of
-(timeline from-beats to-beats snap timeline-transport error). Caller holds
-SCHEDULER's lock."
+  "Advances every active timeline clock (and its ancestor timelines) on
+SCHEDULER to TO-SECONDS (skipping to NOW first when STALL is non-nil),
+re-anchoring smoothly if a live :tempo or :loop edit changed the clock's time
+at its current horizon. A snapshot refresh that signals a CONTAINED-ERROR (for
+example a derived child invalidated by a parent :meter edit) is contained per
+timeline: that timeline's window records the error without affecting other
+timelines, and its clock resumes cleanly on the next step after recovery.
+Returns an alist of (timeline from-beats to-beats snap timeline-transport error).
+Caller holds SCHEDULER's lock."
   (let ((active '()))
     (maphash (lambda (name p)
                (declare (ignore name))
                (when (player-timeline p)
-                 (pushnew (player-timeline p) active :test #'eq))
+                 (setf active (add-timeline-with-ancestors (player-timeline p) active)))
                (when (player-pending-timeline p)
-                 (pushnew (player-pending-timeline p) active :test #'eq)))
+                 (setf active (add-timeline-with-ancestors (player-pending-timeline p) active))))
              (scheduler-players scheduler))
     (let ((windows '()))
       (dolist (tl active windows)
@@ -340,10 +362,14 @@ transport."
 (defun render-step-with-cues (scheduler players from to transport backend log tl-windows cues)
   "Renders a scheduler step that contains one or more live CUES, slicing the
 window at each cue's exact beat position so cue handlers that start, replace,
-or stop players take effect at the cue's beat rather than the window edge."
+or stop players take effect at the cue's beat rather than the window edge.
+Returns (values count updated-tl-windows), where UPDATED-TL-WINDOWS includes
+any idle timelines newly started by cue handlers during the step."
   (let* ((count 0)
          (cur-players players)
          (cur-def from)
+         (to-seconds (beats->seconds transport to))
+         (updated-tl-windows tl-windows)
          ;; Mutable cursor state per timeline in tl-windows:
          ;; (tl cur-beat to-beat snap tr err-remaining)
          (states (mapcar (lambda (entry)
@@ -394,17 +420,31 @@ or stop players take effect at the cue's beat rather than the window edge."
                                                            (exact-beats (seconds->beats tr sec)))))))))
             (render-slice target-def target-alist)
             (fire-cue scheduler log val cue-tl cb pass snap win-from win-to
-                      :def-beats target-def :tl-beats target-alist)
-            (setf cur-players
-                  (with-scheduler-lock (scheduler)
+                      :def-beats target-def :tl-beats target-alist
+                      :cue-seconds sec :to-seconds to-seconds)
+            (with-scheduler-lock (scheduler)
+              (setf cur-players
                     (mapcar #'snapshot-player
-                            (player-list (scheduler-players scheduler))))))))
+                            (player-list (scheduler-players scheduler))))
+              ;; Any idle timeline newly started by the cue handler gets a
+              ;; window [beat-at-cue-sec, horizon-beats) for the rest of this step.
+              (maphash (lambda (new-tl clock)
+                         (unless (assoc new-tl states :test #'eq)
+                           (let* ((new-snap (timeline-clock-snapshot clock))
+                                  (new-origin (timeline-clock-origin clock))
+                                  (new-tr (make-timeline-transport new-snap :origin new-origin))
+                                  (new-from (exact-beats (seconds->beats new-tr sec)))
+                                  (new-to (max new-from (timeline-clock-horizon-beats clock)))
+                                  (entry (list new-tl new-from new-to new-snap new-tr nil)))
+                             (push (copy-list entry) states)
+                             (push entry updated-tl-windows))))
+                       (scheduler-timeline-clocks scheduler))))))
       ;; Render remaining tail [cur-def, to) and [c-from, c-to) for every timeline.
       (let ((final-alist (loop for st in states
                                when (fifth st)
                                  collect (cons (first st) (third st)))))
         (render-slice to final-alist)))
-    count))
+    (values count updated-tl-windows)))
 
 (defun scheduler-step (scheduler)
   "Renders SCHEDULER's next window live: from its horizon to the beat at the
@@ -471,39 +511,41 @@ Examples:
           (values 0 from to)
           (let* ((backend (make-instance 'checked-backend :scheduler scheduler))
                  (log (scheduler-log scheduler))
-                 (cues (and tl-windows (collect-window-cues log tl-windows)))
-                 (count (if cues
-                            (render-step-with-cues scheduler players from to transport
-                                                   backend log tl-windows cues)
-                            (render-window players from to transport backend log
+                 (cues (and tl-windows (collect-window-cues log tl-windows))))
+            (multiple-value-bind (count final-tl-windows)
+                (if cues
+                    (render-step-with-cues scheduler players from to transport
+                                           backend log tl-windows cues)
+                    (values (render-window players from to transport backend log
                                            :live t
-                                           :timeline-windows tl-windows))))
-            (with-scheduler-lock (scheduler)
-              (incf (scheduler-late scheduler) (checked-late backend))
-              (incf (scheduler-dropped scheduler) (checked-dropped backend))
-              (let ((margin (checked-min-margin backend))
-                    (min (scheduler-min-margin scheduler)))
-                (when (and margin (or (null min) (< margin min)))
-                  (setf (scheduler-min-margin scheduler) margin)))
-              ;; An engine :LATE for a play arrives when the engine applies
-              ;; it, at its onset: a second after that, none will come.
-              (forget-sent-before scheduler (- now 1))
-              ;; Swaps before target TO have happened. A replacement made since
-              ;; the claim swaps at or after TO, so it is not touched.
-              (let ((switched nil))
-                (loop for p being the hash-values of (scheduler-players scheduler)
-                      when (player-pending p)
-                        do (let* ((ptl (player-pending-timeline p))
-                                  (target-to (if (null ptl)
-                                                 to
-                                                 (third (assoc ptl tl-windows :test #'eq)))))
-                             (when (and target-to (< (player-swap-beats p) target-to))
-                               (unless (eq (player-timeline p) ptl)
-                                 (setf switched t))
-                               (promote-player p))))
-                (when (or switched cues)
-                  (prune-timeline-clocks scheduler))))
-            (values (- count (checked-dropped backend)) from to))))))
+                                           :timeline-windows tl-windows)
+                            tl-windows))
+              (with-scheduler-lock (scheduler)
+                (incf (scheduler-late scheduler) (checked-late backend))
+                (incf (scheduler-dropped scheduler) (checked-dropped backend))
+                (let ((margin (checked-min-margin backend))
+                      (min (scheduler-min-margin scheduler)))
+                  (when (and margin (or (null min) (< margin min)))
+                    (setf (scheduler-min-margin scheduler) margin)))
+                ;; An engine :LATE for a play arrives when the engine applies
+                ;; it, at its onset: a second after that, none will come.
+                (forget-sent-before scheduler (- now 1))
+                ;; Swaps before target TO have happened. A replacement made since
+                ;; the claim swaps at or after TO, so it is not touched.
+                (let ((switched nil))
+                  (loop for p being the hash-values of (scheduler-players scheduler)
+                        when (player-pending p)
+                          do (let* ((ptl (player-pending-timeline p))
+                                    (target-to (if (null ptl)
+                                                   to
+                                                   (third (assoc ptl final-tl-windows :test #'eq)))))
+                               (when (and target-to (< (player-swap-beats p) target-to))
+                                 (unless (eq (player-timeline p) ptl)
+                                   (setf switched t))
+                                 (promote-player p))))
+                  (when (or switched cues)
+                    (prune-timeline-clocks scheduler))))
+              (values (- count (checked-dropped backend)) from to)))))))
 
 (defun set-scheduler-tempo (scheduler bpm)
   "Changes SCHEDULER's tempo to BPM from its horizon, the first beat not yet

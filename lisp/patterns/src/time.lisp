@@ -28,7 +28,7 @@ Examples:
 
 (defstruct (context (:constructor %make-context
                         (cycle seed pass loop salt timeline
-                         &optional cycle-explicit swing part (swap-beats 0) swing-pending))
+                         &optional cycle-explicit swing part (swap-beats 0)))
                     (:copier nil))
   (cycle 4 :read-only t)
   (seed 0 :read-only t)
@@ -39,8 +39,7 @@ Examples:
   (cycle-explicit nil :read-only t)
   (swing nil :read-only t)
   (part nil :read-only t)
-  (swap-beats 0 :read-only t)
-  (swing-pending nil :read-only t))
+  (swap-beats 0 :read-only t))
 
 (setf (documentation 'context-cycle 'function)
       "The context's cycle length in beats (a positive rational), :bar, or :free.
@@ -173,7 +172,7 @@ Examples:
       (error 'pattern-error :value part
                             :detail (format nil "context :part must be nil or a keyword, got ~S" part)))
     (check-time swap-beats)
-    (%make-context cycle seed pass loop salt snap cycle-p swing part swap-beats nil)))
+    (%make-context cycle seed pass loop salt snap cycle-p swing part swap-beats)))
 
 (defun context-with (ctx &key (cycle (context-cycle ctx) cycle-p) (seed (context-seed ctx))
                            (pass (context-pass ctx)) (loop (context-loop ctx))
@@ -194,42 +193,7 @@ Examples:
     (%make-context (context-cycle nctx) (context-seed nctx) (context-pass nctx)
                    (context-loop nctx) (context-salt nctx) (context-timeline nctx)
                    explicit (context-swing nctx) (context-part nctx)
-                   (context-swap-beats nctx) (context-swing-pending ctx))))
-
-(defstruct (swing-pending (:constructor %make-swing-pending (pattern-swing part scale offset))
-                          (:copier nil))
-  "Internal state carried while delegating context/with-swing warp through
-mixed/dynamic combinators. SCALE and OFFSET encode the affine map
-t_inner = SCALE * t_outer + OFFSET."
-  (pattern-swing nil :read-only t)
-  (part nil :read-only t)
-  (scale 1 :type rational :read-only t)
-  (offset 0 :type rational :read-only t))
-
-(sb-ext:define-load-time-global +default-swing-pending+
-    (%make-swing-pending nil nil 1 0))
-
-(defun context-with-swing-pending (ctx pending)
-  "Return CTX with SWING-PENDING set to PENDING (returning CTX unchanged if already equal)."
-  (if (eq (context-swing-pending ctx) pending)
-      ctx
-      (%make-context (context-cycle ctx) (context-seed ctx) (context-pass ctx)
-                     (context-loop ctx) (context-salt ctx) (context-timeline ctx)
-                     (context-cycle-explicit ctx) (context-swing ctx) (context-part ctx)
-                     (context-swap-beats ctx) pending)))
-
-(defun compose-swing-pending (ctx a b)
-  "Compose child affine map t_child = A * t_inner + B onto CTX's SWING-PENDING.
-Returns CTX unchanged when no swing is pending or when A = 1 and B = 0."
-  (let ((sp (context-swing-pending ctx)))
-    (if (or (null sp) (and (= a 1) (zerop b)))
-        ctx
-        (context-with-swing-pending
-         ctx
-         (%make-swing-pending (swing-pending-pattern-swing sp)
-                              (swing-pending-part sp)
-                              (* a (swing-pending-scale sp))
-                              (+ (* a (swing-pending-offset sp)) b))))))
+                   (context-swap-beats nctx))))
 
 (defun cycle-length (ctx)
   (let ((c (context-cycle ctx)))

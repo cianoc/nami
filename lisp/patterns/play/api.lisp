@@ -49,8 +49,16 @@ beats that have already gone by. Never signals."
   (and (pattern-p pattern) (getf (pattern-meta pattern) :length) t))
 
 (defun land-on-sam-p (pattern)
-  "True when PATTERN carries :LAND-ON-TARGET :SAM in its meta."
-  (and (pattern-p pattern) (eq (getf (pattern-meta pattern) :land-on-target) :sam)))
+  "True when PATTERN is or contains a (LAND-ON :SAM ...) pattern."
+  (nami-patterns::pattern-has-land-on-sam-p pattern))
+
+(defun check-from-start-land-on-sam (pattern from-start)
+  (when (and (land-on-sam-p pattern)
+             (not (eq from-start :default))
+             from-start)
+    (error 'play-error
+           :value from-start
+           :detail "land-on :sam cannot be combined with :from-start t: land-on :sam places the phrase at an absolute sam relative to the swap point")))
 
 (defun check-timeline (timeline)
   (unless (or (null timeline) (timeline-p timeline) (timeline-snapshot-p timeline))
@@ -131,10 +139,10 @@ a timeline, a negative rational, or any other invalid value signals PLAY-ERROR."
 (defun effective-horizon (scheduler timeline snap)
   "Returns the effective scheduling horizon in beats for TIMELINE on SCHEDULER.
 When called from inside a live cue handler for the same SCHEDULER, returns the
-current sliced beat position for TIMELINE (or the default transport when
-TIMELINE is NIL) rather than the already-claimed window end, so players started
-or replaced by the cue take effect at the cue's exact time. Caller holds
-SCHEDULER's lock."
+current sliced beat position for TIMELINE (computing it at the cue's absolute
+seconds for idle timelines, or using the default transport when TIMELINE is NIL)
+rather than the already-claimed window end, so players started or replaced by
+the cue take effect at the cue's exact time. Caller holds SCHEDULER's lock."
   (if (and *active-cue-context*
            (eq scheduler (getf *active-cue-context* :scheduler)))
       (cond ((null timeline)
@@ -144,9 +152,15 @@ SCHEDULER's lock."
              (getf *active-cue-context* :cue-beats))
             (t
              (let ((entry (assoc timeline (getf *active-cue-context* :tl-beats) :test #'eq)))
-               (if entry
-                   (cdr entry)
-                   (timeline-current-horizon scheduler timeline snap)))))
+               (cond (entry (cdr entry))
+                     ((getf *active-cue-context* :cue-seconds)
+                      (let* ((clk (gethash timeline (scheduler-timeline-clocks scheduler)))
+                             (origin (if clk
+                                         (timeline-clock-origin clk)
+                                         (beats->seconds (scheduler-transport scheduler) 0)))
+                             (tr (make-timeline-transport snap :origin origin)))
+                        (exact-beats (seconds->beats tr (getf *active-cue-context* :cue-seconds)))))
+                     (t (timeline-current-horizon scheduler timeline snap))))))
       (if timeline
           (timeline-current-horizon scheduler timeline snap)
           (scheduler-horizon scheduler))))
@@ -174,17 +188,13 @@ pattern function may itself call PLAY-PATTERN, which starts one): then the
 player goes to that scheduler instead, and SCHEDULER, never launched, is
 dropped with no hook installed and no thread. Returns PLAY-PATTERN's values."
   (check-timeline timeline)
+  (check-from-start-land-on-sam pattern from-start)
   (when (and at quant-p)
     (error 'play-error :value at
                        :detail "cannot pass both :at and :quant to PLAY-PATTERN"))
   (unless at
     (check-quant quant))
-  (when (and (land-on-sam-p pattern)
-             (not (eq from-start :default))
-             from-start)
-    (error 'play-error
-           :value from-start
-           :detail "land-on :sam cannot be combined with :from-start t: land-on :sam places the phrase at an absolute sam relative to the swap point"))
+  (check-from-start-land-on-sam pattern from-start)
   (let* ((from-start (if (eq from-start :default)
                          (and (not (land-on-sam-p pattern))
                               (phrase-pattern-p pattern))
@@ -405,6 +415,7 @@ Examples:
           (run-to 5)
           (list played (mapcar #'third (recording-notes backend)))))))
   => ((:SCHEDULED 4) (11/5 16/5))"
+  (check-from-start-land-on-sam pattern from-start)
   (when (and at quant-p)
     (error 'play-error :value at
                        :detail "cannot pass both :at and :quant to PLAY-PATTERN"))

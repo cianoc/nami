@@ -46,21 +46,16 @@ own cycle n, mapped linearly onto the slot."
                                                   (and ws (back ws)) (and we (back we))
                                                   (back ps) (back pe) v)))
                                   (declare (dynamic-extent #'on-ev))
-                                  (if (context-swing-pending ctx)
-                                      (apply-context-swing (svref children i)
-                                                           (+ cs (* (- qs ss) scale))
-                                                           (+ cs (* (- qe ss) scale))
-                                                           (compose-swing-pending ctx scale (- cs (* scale ss)))
-                                                           #'on-ev)
-                                      (%query (svref children i)
-                                              (+ cs (* (- qs ss) scale))
-                                              (+ cs (* (- qe ss) scale))
-                                              ctx #'on-ev)))))))))))))
+                                  (%query (svref children i)
+                                          (+ cs (* (- qs ss) scale))
+                                          (+ cs (* (- qe ss) scale))
+                                          ctx #'on-ev))))))))))))
          (declare (dynamic-extent #'on-cycle))
          (map-cycles #'on-cycle ctx start end)))
      nil
      (every #'pattern-ordered children)
-     (combine-swing-modes children))))
+     (combine-swing-modes children)
+     (any-land-on-sam-p children))))
 
 (defun seq (&rest ps)
   "Return the patterns PS in equal slots of each cycle. Child i of k plays its
@@ -145,10 +140,7 @@ Examples:
                                     (funcall emit
                                              (and ws (+ ws shift)) (and we (+ we shift))
                                              (+ ps shift) (+ pe shift) v)))
-                             (if (context-swing-pending ctx)
-                                 (apply-context-swing (svref children i) (- s shift) (- e shift)
-                                                      (compose-swing-pending ctx 1 (- shift)) #'on-ev)
-                                 (%query (svref children i) (- s shift) (- e shift) ctx #'on-ev))))
+                             (%query (svref children i) (- s shift) (- e shift) ctx #'on-ev)))
                          (let ((scale (/ len-n len-m)))
                            (flet ((to-n (t-m) (+ ns (* (- t-m ms) scale)))
                                   (to-m (t-n) (+ ms (/ (- t-n ns) scale))))
@@ -156,15 +148,12 @@ Examples:
                                       (funcall emit
                                                (and ws (to-n ws)) (and we (to-n we))
                                                (to-n ps) (to-n pe) v)))
-                               (if (context-swing-pending ctx)
-                                   (apply-context-swing (svref children i) (to-m s) (to-m e)
-                                                        (compose-swing-pending ctx (/ scale) (- ms (/ ns scale)))
-                                                        #'on-ev)
-                                   (%query (svref children i) (to-m s) (to-m e) ctx #'on-ev))))))))
+                               (%query (svref children i) (to-m s) (to-m e) ctx #'on-ev)))))))
                  ctx start end))
               nil
               (every #'pattern-ordered children)
-              (combine-swing-modes children))))))
+              (combine-swing-modes children)
+              (any-land-on-sam-p children))))))
 
 (defun stack (&rest ps)
   "Return all of the patterns PS at once. Events whose parts start together
@@ -182,12 +171,10 @@ Examples:
       (1 (first children))
       (t (%make-pattern
           (lambda (start end ctx emit)
-            (if (context-swing-pending ctx)
-                (dolist (c children)
-                  (apply-context-swing c start end ctx emit))
-                (dolist (c children)
-                  (%query c start end ctx emit))))
-          nil nil (combine-swing-modes children))))))
+            (dolist (c children)
+              (%query c start end ctx emit)))
+          nil nil (combine-swing-modes children)
+          (any-land-on-sam-p children))))))
 
 ;;; Phrases
 
@@ -312,9 +299,10 @@ Examples:
                   (declare (inline back))
                   (%query phrase
                           (- (max start off) off) (- (min end (+ off len)) off)
-                          (compose-swing-pending ctx 1 (- off))
+                          ctx
                           (lambda (ws we ps pe v)
                             (funcall emit
                                      (and ws (back ws)) (and we (back we))
                                      (back ps) (back pe) v))))))
-     nil (pattern-ordered phrase) (pattern-swing-mode phrase))))
+     nil (pattern-ordered phrase) (pattern-swing-mode phrase)
+     (pattern-has-land-on-sam phrase))))

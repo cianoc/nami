@@ -22,22 +22,45 @@
 ;;; streams such a pattern without sorting, so a false claim gives wrongly
 ;;; ordered events. A combinator that merges several inputs or reorders time
 ;;; must pass nil unless it can prove the order.
-(defstruct (pattern (:constructor %make-pattern (fn meta ordered &optional swing-mode))
+(defstruct (pattern (:constructor %make-pattern (fn meta ordered &optional swing-mode has-land-on-sam))
                     (:copier nil)
                     (:predicate pattern-p))
-  "A pattern: query function FN, META plist, ORDERED flag, and SWING-MODE
+  "A pattern: query function FN, META plist, ORDERED flag, SWING-MODE
 (nil = unswung, :swung = already warped by with-swing, :delegate = mixed or
-dynamic combinator that dispatches pending context swing to children).
-Construct with %make-pattern (fn meta ordered &optional swing-mode): ordered
-must be true only if FN always emits in query order (part start, then whole
-start); combinators that merge inputs or reorder time pass nil unless they can
-prove the order."
+dynamic combinator that runs two-pass swing), and HAS-LAND-ON-SAM flag
+(true when the pattern tree contains (land-on :sam ...)).
+Construct with %make-pattern (fn meta ordered &optional swing-mode has-land-on-sam):
+ordered must be true only if FN always emits in query order (part start, then
+whole start); combinators that merge inputs or reorder time pass nil unless they
+can prove the order."
   (fn nil :type function :read-only t)
   (meta nil :type list :read-only t)
   (ordered nil :read-only t)
-  (swing-mode nil :read-only t))
+  (swing-mode nil :read-only t)
+  (has-land-on-sam nil :read-only t))
+
+(defvar *swing-pass* nil
+  "Two-pass swing dispatch mode: NIL (normal), :UNSWUNG-ONLY (Pass A,
+silences with-swing subtrees), or :SWUNG-ONLY (Pass B, silences unswung subtrees).")
+
+(defvar *in-with-swing* nil
+  "Bound to T inside WITH-SWING's emission so Pass B forwards only swung events.")
+
+(defvar *pending-pattern-swing* nil
+  "Pattern-level swing spec propagated by an enclosing WITH-SWING over a :DELEGATE tree.")
+
+(defvar *pending-part* nil
+  "Part keyword propagated by an enclosing WITH-SWING over a :DELEGATE tree.")
 
 (declaim (notinline apply-context-swing query-swung))
+
+(defun pattern-has-land-on-sam-p (p)
+  "Return true when P is a pattern containing (land-on :sam ...) anywhere in its tree."
+  (and (pattern-p p) (not (null (pattern-has-land-on-sam p)))))
+
+(defun any-land-on-sam-p (patterns)
+  "Return true when any pattern in PATTERNS (a sequence) has HAS-LAND-ON-SAM."
+  (and (some #'pattern-has-land-on-sam patterns) t))
 
 (defun combine-swing-modes (patterns)
   "Combine SWING-MODE across PATTERNS (a sequence): :SWUNG if all are :SWUNG,
@@ -155,12 +178,14 @@ pattern."
                             ps pe v))))))
    (list :length length)
    (pattern-ordered p)
-   (pattern-swing-mode p)))
+   (pattern-swing-mode p)
+   (pattern-has-land-on-sam p)))
 
 (defun drop-length (p)
   "P without a phrase length: P itself when it has none."
   (if (pattern-length p)
-      (%make-pattern (pattern-fn p) nil (pattern-ordered p) (pattern-swing-mode p))
+      (%make-pattern (pattern-fn p) nil (pattern-ordered p) (pattern-swing-mode p)
+                     (pattern-has-land-on-sam p))
       p))
 
 (defun keep-length (result source)
@@ -186,7 +211,7 @@ Examples:
               (funcall emit (cycle-start ctx n) (cycle-end ctx n) s e value)))
        (declare (dynamic-extent #'on-cycle))
        (map-cycles #'on-cycle ctx start end)))
-   nil t))
+   nil t nil (pattern-has-land-on-sam-p value)))
 
 (sb-ext:define-load-time-global +silence+
     (%make-pattern (lambda (start end ctx emit)
@@ -279,7 +304,8 @@ Examples:
                 (funcall emit ws we ps pe (check-value (funcall fn v)))))
          (declare (dynamic-extent #'on-ev))
          (%query p start end ctx #'on-ev)))
-     (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p))))
+     (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p)
+     (pattern-has-land-on-sam p))))
 
 (defun pfilter (pred p)
   "Return the events of P whose value satisfies the predicate PRED. P is made
@@ -295,7 +321,8 @@ Examples:
                (lambda (ws we ps pe v)
                  (when (funcall pred v)
                    (funcall emit ws we ps pe v)))))
-     (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p))))
+     (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p)
+     (pattern-has-land-on-sam p))))
 
 (defun pfilter-onsets (p)
   "Return the events of P that are onsets: they have a whole that starts where
@@ -314,7 +341,8 @@ Examples:
                (lambda (ws we ps pe v)
                  (when (and ws (= ws ps))
                    (funcall emit ws we ps pe v)))))
-     (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p))))
+     (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p)
+     (pattern-has-land-on-sam p))))
 
 ;;; Time combinators. These are the rational-only versions; join.lisp
 ;;; defines the public fast, slow and shift, which also take patterns.
@@ -335,12 +363,12 @@ silence. A phrase's length is divided by FACTOR."
                                   (and ws (/ ws factor)) (and we (/ we factor))
                                   (/ ps factor) (/ pe factor) v)))
                   (declare (dynamic-extent #'on-ev))
-                  (%query p (* start factor) (* end factor)
-                          (compose-swing-pending ctx factor 0) #'on-ev)))
+                  (%query p (* start factor) (* end factor) ctx #'on-ev)))
               (let ((length (pattern-length p)))
                 (length-meta (and length (/ length factor))))
               (pattern-ordered p)
-              (pattern-swing-mode p))))))
+              (pattern-swing-mode p)
+              (pattern-has-land-on-sam p))))))
 
 (defun %slow (factor p)
   "P slowed down by FACTOR about 0 beats. FACTOR is a rational >= 0; 0 gives
@@ -365,8 +393,7 @@ when no length remains the result is silence."
           (t (let ((shifted
                      (%make-pattern
                       (lambda (start end ctx emit)
-                        (%query p (- start amount) (- end amount)
-                                (compose-swing-pending ctx 1 (- amount))
+                        (%query p (- start amount) (- end amount) ctx
                                 (lambda (ws we ps pe v)
                                   (funcall emit
                                            (and ws (+ ws amount)) (and we (+ we amount))
@@ -374,7 +401,8 @@ when no length remains the result is silence."
                       ;; Moved later, the events stay inside the new length.
                       (and (plusp amount) (length-meta new-length))
                       (pattern-ordered p)
-                      (pattern-swing-mode p))))
+                      (pattern-swing-mode p)
+                      (pattern-has-land-on-sam p))))
                (if (and new-length (minusp amount))
                    (clip-to-length shifted new-length)
                    shifted))))))
@@ -401,7 +429,8 @@ Examples:
     (%make-pattern
      (lambda (start end ctx emit)
        (%query p start end (context-with ctx :cycle cycle) emit))
-     (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p))))
+     (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p)
+     (pattern-has-land-on-sam p))))
 
 (defun repeat-each-pass (p)
   "Return P queried with pass 0, so every pass repeats the first. P is made a
@@ -419,7 +448,8 @@ Examples:
        (%query p start end
                (if (zerop (context-pass ctx)) ctx (context-with ctx :pass 0))
                emit))
-     (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p))))
+     (preserve-meta p) (pattern-ordered p) (pattern-swing-mode p)
+     (pattern-has-land-on-sam p))))
 
 ;;; Querying
 

@@ -607,6 +607,56 @@ or NIL."
     (true (/= 30000001024d0 (second (nami::encode-args p1 (list :freq 3.0e10)))))
     (is eql 440.1d0 (second (nami::encode-args p1 (list :freq 440.1f0))))))
 
+;; The check and the value sent agree: an :int is checked on the double that
+;; is sent (the printed form of a single float), not on the single float's
+;; exact value.
+(define-test int-checked-on-sent-double
+  (define-param-p1)
+  (let ((p1 (nami::find-synthdef 'param-p1)))
+    (flet ((sent (x) (second (nami::encode-args p1 (list :n x)))))
+      ;; 9.223372e18 holds 2^63, outside the i64 range, but prints as, and is
+      ;; sent as, 9.223372d18, inside it: taken, as the double sent.
+      (true (= (expt 2 63) (rational 9.223372e18)))
+      (is eql 9.223372d18 (sent 9.223372e18))
+      (is eql -9.223372d18 (sent -9.223372e18))
+      ;; 1.2345679e8 holds 123456792; the synth receives 123456790.
+      (is eql 1.2345679d8 (sent 1.2345679e8))
+      (is = 123456790 (rational (sent 1.2345679e8)))
+      ;; Not whole as sent: refused.
+      (true (param-type-error-of (lambda () (sent 60.5f0)))))))
+
+;; A single-float infinity is treated as the double infinity of the same
+;; sign: the same double sent for an f64 (as an array element too), the same
+;; refusal for an :int.
+(define-test single-float-infinity-like-double
+  (define-param-p1)
+  (let ((p1 (nami::find-synthdef 'param-p1)))
+    (flet ((outcome (param x)
+             (handler-case (list :sent (second (nami::encode-args p1 (list param x))))
+               (nami:param-type-error () :refused))))
+      (loop for (single double) in (list (list sb-ext:single-float-positive-infinity
+                                               sb-ext:double-float-positive-infinity)
+                                         (list sb-ext:single-float-negative-infinity
+                                               sb-ext:double-float-negative-infinity))
+            do (is equal (outcome :freq double) (outcome :freq single) "~S to an f64" single)
+               (is equal (list :sent double) (outcome :freq single) "~S to an f64" single)
+               (is eq :refused (outcome :n single) "~S to an :int" single)
+               (is eq :refused (outcome :n double) "~S to an :int" double)
+               (is eql double (nami::param-double single))))
+    ;; As an array element: the same double for an f64 element, refused for
+    ;; an integer element.
+    (define-param-array-ops)
+    (let ((ops (nami::find-synthdef 'ap-ops)))
+      (flet ((outcome (param x)
+               (handler-case (list :sent (second (nami::encode-args ops (list param (vector 1 x)))))
+                 (nami:param-type-error () :refused))))
+        (dolist (single (list sb-ext:single-float-positive-infinity
+                              sb-ext:single-float-negative-infinity))
+          (let ((double (coerce single 'double-float)))
+            (is equalp (outcome :freqs double) (outcome :freqs single) "~S in an f64 array" single)
+            (is equalp (list :sent (vector 1d0 double)) (outcome :freqs single))
+            (is eq :refused (outcome :notes single) "~S in an i32 array" single)))))))
+
 (define-test param-overflow
   ;; [29] A value beyond the double range sent to an f64 parameter is a
   ;; PARAM-TYPE-ERROR naming the parameter; the largest double is taken.

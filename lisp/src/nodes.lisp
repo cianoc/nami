@@ -129,8 +129,9 @@ Examples (engine):
    (expected :initarg :expected :reader param-type-error-expected))
   (:documentation "Signalled by PLAY and SET-PARAM, before anything is sent,
 for a value its parameter's kind does not take (see SYNTHDEF-PARAM-INFO).
-An :int takes a whole number the synth receives exactly: an integer or a
-float with no fractional part (60d0 counts as 60), that fits in an i64 and
+An :int takes a whole number as the synth receives it: an integer, or a
+float whose double as sent has no fractional part (60d0 counts as 60; a
+single float counts as the number it prints as), that fits in an i64 and
 that a double holds exactly, since values travel as doubles (10^300, -10^300
 and 2^53 + 1 are refused; saturation applies only to arithmetic inside a
 synth). Outside the parameter's range, 200d0 for a 0 to 127 midinote, it is
@@ -387,18 +388,23 @@ UNKNOWN-PARAM."
                               :known (mapcar #'first params)))))
 
 (defun whole-number-p (value)
-  "True when VALUE is a whole number that the synth receives exactly: an
-integer or a float with no fractional part, that fits in an i64 and that a
-double holds exactly (values travel as doubles). NaN, the infinities, 1d300,
-10^300, -10^300 and 2^53 + 1 are not."
+  "True when VALUE is a whole number as the synth receives it: an integer, or
+a float whose double as sent (PARAM-DOUBLE: a single float through its
+printed form) has no fractional part, that fits in an i64 and that a double
+holds exactly (values travel as doubles). The check is on the double that
+is sent, so it and the value received agree: 1.2345679e8, which holds
+123456792, counts as 123456790, the number it prints as. NaN, the
+infinities, 1d300, 10^300, -10^300 and 2^53 + 1 are not."
   (or (and (integerp value)
            (<= (- (expt 2 63)) value (1- (expt 2 63)))
            (= value (rational (coerce value 'double-float))))
       (and (floatp value)
-           (not (sb-ext:float-infinity-p value))
-           (not (sb-ext:float-nan-p value))
-           (let ((r (rational value)))
-             (and (integerp r) (<= (- (expt 2 63)) r (1- (expt 2 63))))))))
+           (let ((d (param-double value)))
+             (and d
+                  (not (sb-ext:float-infinity-p d))
+                  (not (sb-ext:float-nan-p d))
+                  (let ((r (rational d)))
+                    (and (integerp r) (<= (- (expt 2 63)) r (1- (expt 2 63))))))))))
 
 (defun param-double (x)
   "The real X as the double sent for a parameter, or NIL when it is beyond
@@ -417,13 +423,15 @@ Examples:
   (let ((d (handler-case (real-to-double x)
              (arithmetic-error () nil))))
     ;; A rational beyond the double range is refused, whether converting
-    ;; it signals or (with traps masked) gives an infinity.
+    ;; it signals or (with traps masked) gives an infinity. A float infinity
+    ;; or NaN, single or double, is kept as the same double (REAL-TO-DOUBLE
+    ;; coerces a single one), so both are treated alike.
     (and d (or (floatp x) (not (sb-ext:float-infinity-p d))) d)))
 
 (defun param-value (synthdef index param value)
   "VALUE for parameter INDEX of SYNTHDEF (given as PARAM) as the double sent:
 a real for an f64 (outside its range too), a whole number for an :int (see
-WHOLE-NUMBER-P: in the i64 range and exact as a double), T or NIL
+WHOLE-NUMBER-P: checked on the double sent, in the i64 range), T or NIL
 for a :bool (1 or 0), a member for an :enum (its index). For an :array, a
 vector of at most its :max reals (whole numbers for an integer element
 type), sent as a simple-vector of doubles. Signals PARAM-TYPE-ERROR

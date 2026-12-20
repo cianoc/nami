@@ -2570,8 +2570,9 @@ Examples:
 
 Signalled by PLAY and SET-PARAM, before anything is sent,
 for a value its parameter's kind does not take (see SYNTHDEF-PARAM-INFO).
-An :int takes a whole number the synth receives exactly: an integer or a
-float with no fractional part (60d0 counts as 60), that fits in an i64 and
+An :int takes a whole number as the synth receives it: an integer, or a
+float whose double as sent has no fractional part (60d0 counts as 60; a
+single float counts as the number it prints as), that fits in an i64 and
 that a double holds exactly, since values travel as doubles (10^300, -10^300
 and 2^53 + 1 are refused; saturation applies only to arithmetic inside a
 synth). Outside the parameter's range, 200d0 for a 0 to 127 midinote, it is

@@ -6,6 +6,8 @@ import "core:sys/info"
 import "core:sys/posix"
 import "engine:abi"
 
+_ :: info // used only on amd64 (host_cpu_features)
+
 // Control-thread only. Opens synthdef libraries, validates every descriptor and
 // instantiates each synthdef's shared data. Never touches the audio thread.
 

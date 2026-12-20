@@ -145,6 +145,37 @@ booted and left running."
         (when (and wav (boundp wav))
           (uiop:delete-file-if-exists (symbol-value wav)))))))
 
+;;; The writing-ugens guide runs as written, in order. Its examples use the
+;;; measurement harness, not an engine; the ugens, synthdefs and parameter
+;;; type it defines are removed afterwards so no other test sees them.
+(define-test writing-ugens-guide-examples
+  :parent nami-engine/doc-tests
+  (with-example-environment ()
+    (unwind-protect
+         (is equal '() (nami-doc-tools:run-guide-examples
+                        (repository-file "docs/guides/writing-ugens.md")
+                        :engine t :system "nami-engine" :package "NAMI"))
+      (let ((package (find-package "MY-UGENS"))
+            (wrappers '()))
+        (when package
+          (loop for name being the hash-keys of nami::*ugens* using (hash-value ugen)
+                when (eq (symbol-package (nami::ugen-name ugen)) package)
+                  do (push (format nil "UGEN-TEST/~A" name) wrappers)
+                     (remhash name nami::*ugens*))
+          ;; The guide's synthdefs, and the test wrappers of its ugens
+          ;; (UGEN-TEST/name and UGEN-TEST/name/width, in NAMI).
+          (loop for name being the hash-keys of nami::*synthdefs*
+                when (or (eq (symbol-package name) package)
+                         (some (lambda (w)
+                                 (let ((s (symbol-name name)))
+                                   (or (string= s w)
+                                       (and (> (length s) (length w))
+                                            (string= w s :end2 (length w))
+                                            (char= #\/ (char s (length w)))))))
+                               wrappers))
+                  do (remhash name nami::*synthdefs*)))
+        (remhash "COMB-TIME" nami::*param-types*)))))
+
 (defmacro with-guide-file ((path text) &body body)
   "Runs BODY with PATH bound to a scratch Markdown file holding TEXT."
   `(let ((,path (merge-pathnames (format nil "build/doc-guide-~D.md"

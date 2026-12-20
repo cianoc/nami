@@ -1,0 +1,565 @@
+# Guide: writing, testing and measuring your own ugens
+
+You will write a lowpass filter as a ugen, give it a Lisp reference that
+the compiled code must match bit for bit, run the contract tests every ugen
+should pass, and measure its frequency response, distortion, aliasing and
+cost. You will then turn it into a cascade of a variable number of stages
+with a state array and a `loop`, write a comb filter on a delay line, and
+see where to keep such ugens in a system of your own.
+
+The guide assumes you have read [the getting-started
+tutorial](engine-getting-started.md), or at least know what `defsynth` and
+`defugen` look like. Everything here runs offline in the measurement
+harness: no engine process and no audio device. The blocks run in order in
+one session, and run as part of the project's tests (`make test`).
+
+## Setup
+
+Build the engine, the client and the offline harness once, from the
+repository root:
+
+    make
+
+Start SBCL from the repository root, with Quicklisp loaded, and load the
+measurement system, which loads the client too:
+
+```lisp no-run
+(asdf:load-asd (merge-pathnames "lisp/nami-engine.asd" (uiop:getcwd)))
+(asdf:load-system :nami-engine/measure)
+```
+
+Your ugens go in a package of your own that uses `nami`, with a nickname
+for the measurement package:
+
+```lisp
+(defpackage #:my-ugens
+  (:use #:cl #:nami)
+  (:local-nicknames (#:measure #:nami-engine/measure)))
+```
+
+```lisp
+(in-package #:my-ugens)
+```
+
+## A one-pole lowpass
+
+A one-pole lowpass computes each output sample as y = (1 − b) x + b z,
+where z is the previous output and b = exp(−2π f / sr) sets the cutoff f.
+As a ugen:
+
+```lisp
+(defugen my-lowpass (in (freq :range (1 20000) :default 1000 :units "Hz"))
+  :description "One-pole lowpass, 6 dB/octave."
+  :characteristic (:cutoff freq)
+  (state (z 0))
+  (let* ((b (exp (/ (* -2 pi (min freq (* 49/100 (sample-rate)))) (sample-rate))))
+         (y (+ (* (- 1 b) in) (* b z))))
+    (setf z y)
+    y))
+=> MY-LOWPASS
+```
+
+Every ugen input is an f64 (or an array, for an input declared `:type
+(array :max n)`). The two inputs play different roles in testing:
+
+- `in` has no range. It is an audio input: the measurement harness feeds it
+  a signal (an impulse, noise, a sine).
+- `freq` has a range, so the harness treats it as a parameter. The contract
+  tests draw its values from the range, log-uniformly because its units are
+  `"Hz"`, and `:characteristic (:cutoff freq)` tells them that `freq` sets
+  a cutoff they can measure.
+
+`(min freq (* 49/100 (sample-rate)))` keeps the cutoff below Nyquist
+whatever the caller sends. `(state (z 0))` declares a variable that each
+instance (and each channel) keeps from one sample to the next, and `setf`
+gives it its value for the next sample. Write `49/100` rather than `0.49`:
+a single-float literal is converted through its printed form, with a style
+warning.
+
+An input's range describes what the ugen accepts; it does not travel into
+a synth. Inside a synth, ranges come from the synth's own parameters,
+declared directly or through a parameter type such as `freq`:
+
+```lisp
+(defsynth lowpass-voice ((cutoff :type freq))
+  (out 0 (my-lowpass (saw 110) cutoff)))
+=> LOWPASS-VOICE
+```
+
+```lisp
+(multiple-value-list (synthdef-value-range 'lowpass-voice 'cutoff))
+=> (20.0d0 20000.0d0 NIL)
+(third (multiple-value-list (synthdef-value-range 'lowpass-voice '(my-lowpass (saw 110) cutoff))))
+=> (:STATE MY-LOWPASS)
+```
+
+`synthdef-value-range` runs the compiler's range analysis on a form as the
+synth's body would compute it. The filter's output is unbounded, and the
+third value says why: it reads a state variable. That matters when a range
+has to size something, such as a delay line (see the comb filter below). A
+ugen whose output has a fixed bound whatever its state, such as an
+oscillator, can promise it with `:output-range (-1 1)`.
+
+## A Lisp reference
+
+`:reference` gives the ugen a plain Lisp version of itself. It is a
+function of the sample rate that returns a fresh closure, so each run
+starts from fresh state. The closure takes the list of every input's value
+at one sample, in declaration order, and returns that sample's output. It
+must compute the same equations in the same order as the body, since
+floating-point arithmetic changes with the order: `(* -2 pi freq)` in the
+body is `(* (* -2d0 pi) freq)` here.
+
+```lisp
+(defugen my-lowpass (in (freq :range (1 20000) :default 1000 :units "Hz"))
+  :description "One-pole lowpass, 6 dB/octave."
+  :characteristic (:cutoff freq)
+  :reference (lambda (sample-rate)
+               (let ((sr (float sample-rate 1d0))
+                     (z 0d0))
+                 (lambda (inputs)
+                   (destructuring-bind (x freq) inputs
+                     (let* ((b (exp (/ (* (* -2d0 pi) (min freq (* 0.49d0 sr))) sr)))
+                            (y (+ (* (- 1d0 b) x) (* b z))))
+                       (setf z y))))))
+  (state (z 0))
+  (let* ((b (exp (/ (* -2 pi (min freq (* 49/100 (sample-rate)))) (sample-rate))))
+         (y (+ (* (- 1 b) in) (* b z))))
+    (setf z y)
+    y))
+=> MY-LOWPASS
+```
+
+Defining a ugen again replaces it. The reference exists so that you can
+check the compiled code against something you can read. This function runs
+both on the same white noise, at a cutoff off the usual round numbers, and
+returns the first sample where they differ:
+
+```lisp
+(defun reference-mismatch (ugen params &key (frames 4096))
+  "The first sample where UGEN's compiled output and its reference differ,
+or NIL. UGEN's first input is its audio input, fed white noise; PARAMS
+lists the values of its other inputs, in order."
+  (let* ((noise (measure:white-noise frames :seed 1))
+         (keys (mapcar (lambda (input) (intern (symbol-name (first input)) :keyword))
+                       (rest (getf (ugen-metadata ugen) :inputs))))
+         (got (measure:ugen-output (cons ugen (mapcan #'list keys params)) frames
+                                   :inputs (list noise)))
+         (ref (funcall (getf (ugen-metadata ugen) :reference) 48000))
+         (want (map '(vector double-float) (lambda (x) (funcall ref (cons x params))) noise)))
+    (mismatch got want)))
+=> REFERENCE-MISMATCH
+```
+
+```lisp
+(reference-mismatch 'my-lowpass '(1234.5d0))
+=> NIL
+```
+
+`measure:ugen-output` builds the ugen's test wrapper (a synthdef with a
+parameter per ranged input and an audio input per unranged one), runs it
+in the harness at 48 kHz and returns the output. `mismatch` compares with
+`eql`, which for doubles compares every bit, so `NIL` means the compiled
+ugen and the reference agree bit for bit on all 4096 samples.
+
+## Contract tests
+
+`measure:define-contract-tests` defines a Parachute test per ugen, named
+`contract/<ugen>` in the current package, that checks what every ugen
+should do, from its metadata alone:
+
+```lisp
+(measure:define-contract-tests :ugens (my-lowpass))
+=> 1
+```
+
+```lisp
+(parachute:status (parachute:test 'contract/my-lowpass :report 'parachute:quiet))
+=> :PASSED
+```
+
+The test builds the ugen's wrapper several ways and runs six checks, each
+at 48 kHz and block size 64 unless it says otherwise:
+
+1. Latency: an impulse at sample 0 on the audio input gives output from
+   the sample the ugen declares with `:latency` (default 0). Skipped for a
+   ugen with no audio input.
+2. Bounded: with white noise in and 32 sets of parameters drawn from their
+   ranges, the output stays finite and within `:max-output` (default 1e6).
+   Then NaN, infinities, 1e300 and the smallest normal double go into each
+   audio input for 64 samples, and NaN, infinities, ±1e300 and the largest
+   doubles into each parameter, at the start and as an event at sample 1000.
+   A non-finite output from these is printed as a note, not a failure; a
+   run that does not finish fails.
+3. Block size: the output at block size 64 and at the ugen's
+   `:min-block-size` (default 1) is bit-identical, with every parameter
+   moved at sample 1000. Skipped for a ugen that uses
+   `(local-feedback (y :block) ...)`, whose output depends on the block
+   size by design.
+4. Sample rate: the frequency named by `:characteristic`, set to 1000 Hz,
+   measures within 0.5% of 1000 Hz at 44.1, 48 and 96 kHz. Skipped without
+   a `:characteristic`.
+5. SIMD vs scalar: the wrapper widened to 2, 3 and 4 channels, each with
+   its own parameters and noise, gives bit-identical output built with and
+   without SIMD, and each channel is bit-identical to a one-channel run with
+   its parameters.
+6. Determinism: two runs are bit-identical.
+
+So `my-lowpass` passes with its NaN notes: NaN in gives NaN out, which the
+engine handles by muting the node. Two things the contract tests do not
+do: they never call the `:reference`, and they do not check an
+`:output-range`. Compare with the reference in a test of your own, written
+with `measure:deftest-ugen`:
+
+```lisp
+(measure:deftest-ugen my-lowpass-matches-reference
+  (parachute:false (reference-mismatch 'my-lowpass '(1234.5d0)))
+  (parachute:false (reference-mismatch 'my-lowpass '(20000d0))))
+=> MY-LOWPASS-MATCHES-REFERENCE
+```
+
+```lisp
+(parachute:status (parachute:test 'my-lowpass-matches-reference :report 'parachute:quiet))
+=> :PASSED
+```
+
+## Measure the lowpass
+
+`measure:measure-response` feeds an impulse to the ugen's audio input,
+records 65536 samples and takes their spectrum. `measure:magnitude-at` and
+`measure:phase-at` read it at any frequency, interpolating between bins
+(here 48000/65536 Hz apart, so 1234.5 Hz is between two):
+
+```lisp
+(defparameter *response* (measure:measure-response '(my-lowpass :freq 1000)))
+```
+
+The filter's transfer function is H(z) = (1 − b) / (1 − b z⁻¹). Evaluated
+on the unit circle, it gives the exact magnitude and phase to compare with:
+
+```lisp
+(defun one-pole (hz cutoff &key (sample-rate 48000))
+  "The one-pole lowpass's response at HZ, a complex number."
+  (let ((b (exp (/ (* -2 pi cutoff) sample-rate)))
+        (z (cis (/ (* -2 pi hz) sample-rate))))
+    (/ (- 1 b) (- 1 (* b z)))))
+=> ONE-POLE
+```
+
+```lisp
+(list (format nil "~,1F dB" (measure:magnitude-at *response* 1234.5))
+      (format nil "~,1F dB" (* 20 (log (abs (one-pole 1234.5 1000)) 10))))
+=> ("-4.0 dB" "-4.0 dB")
+(list (format nil "~,3F rad" (measure:phase-at *response* 1234.5))
+      (format nil "~,3F rad" (phase (one-pole 1234.5 1000))))
+=> ("-0.811 rad" "-0.811 rad")
+```
+
+Harmonic distortion is next. A linear filter adds no harmonics, so its THD
+is whatever the analysis cannot resolve. `measure:thd` takes a signal, so
+feed the filter a sine yourself, and analyse the second half of the
+output, after the filter has settled:
+
+```lisp
+(defun sine (frames hz &key (sample-rate 48000))
+  (let ((x (make-array frames :element-type 'double-float)))
+    (dotimes (i frames x)
+      (setf (aref x i) (sin (/ (* 2 pi hz i) sample-rate))))))
+=> SINE
+```
+
+```lisp
+(defparameter *clean*
+  (measure:ugen-output '(my-lowpass :freq 1000) 16384 :inputs (list (sine 16384 5432.1d0))))
+```
+
+```lisp
+(< (measure:thd (subseq *clean* 8192) 48000 5432.1d0) -100)
+=> T
+```
+
+A typical value is between −120 and −150 dB. That is the floor of the
+analysis window, not a property of the filter, and it varies with the
+frequency and the machine, so test it against a bound, not a value.
+
+Aliasing needs a nonlinearity to mean anything. This variant drives the
+input into a soft clipper, x / (1 + |x|), before the lowpass. Ugens call
+other ugens, and each call gets its own state:
+
+```lisp
+(defugen my-drive (in (freq :range (1 20000) :default 1000 :units "Hz")
+                      (drive :range (1 10) :default 4))
+  :description "A soft clipper driven by DRIVE, then MY-LOWPASS."
+  (let ((x (* drive in)))
+    (my-lowpass (/ x (+ 1 (abs x))) freq)))
+=> MY-DRIVE
+```
+
+`measure:alias-energy` fits the harmonics of the given fundamental to the
+signal and returns the energy left over, in dB relative to the whole. The
+clipper's harmonics above Nyquist fold back between the harmonics below it.
+Again only the second half counts, since the filter's start-up transient
+is not harmonic either:
+
+```lisp
+(defparameter *driven*
+  (measure:ugen-output '(my-drive :freq 1000 :drive 8) 16384 :inputs (list (sine 16384 5432.1d0))))
+```
+
+```lisp
+(list (< (measure:alias-energy (subseq *clean* 8192) 48000 5432.1d0) -200)
+      (> (measure:alias-energy (subseq *driven* 8192) 48000 5432.1d0) -40))
+=> (T T)
+```
+
+The clean filter's residual is at the numerical floor (about −240 dB),
+while the driven one leaves about −14 dB of aliasing at this frequency; a
+fundamental of 1234.5 Hz gives about −48 dB, since fewer harmonics fold.
+Oversampling the clipper (plan 4) is the usual cure.
+
+Last, cost: `measure:cost-ns-per-sample` times the wrapper over a million
+samples of white noise and returns the best of five runs, in nanoseconds
+per sample.
+
+```lisp
+(< (measure:cost-ns-per-sample '(my-lowpass :freq 1000)) 1000)
+=> T
+```
+
+On an Apple M-series Mac it is about 6 ns. The number depends on the
+machine and its load, so compare costs with each other rather than with a
+fixed figure, as the next section does.
+
+## A cascade of stages: a state array and a loop
+
+Putting one-pole stages in series steepens the slope by 6 dB/octave per
+stage. A stage count you can change while the synth runs needs a state
+variable per stage, which a state array gives, and a loop whose count is a
+value, not a literal:
+
+```lisp
+(defugen my-cascade (in (freq :range (1 20000) :default 1000 :units "Hz")
+                        (stages :range (1 8) :default 4 :expand nil))
+  :description "STAGES one-pole lowpasses in series, 6 dB/octave each."
+  (state (z #(0 0 0 0 0 0 0 0)) (y 0))
+  (let ((b (exp (/ (* -2 pi (min freq (* 49/100 (sample-rate)))) (sample-rate)))))
+    (setf y in)
+    (loop for i below stages :max 8
+          do (setf y (+ (* (- 1 b) y) (* b (aref z i))))
+             (setf (aref z i) y))
+    y))
+=> MY-CASCADE
+```
+
+`(z #(0 0 0 0 0 0 0 0))` declares eight state variables, one per element,
+read with `(aref z i)` and set with `(setf (aref z i) x)`. An index outside
+the array is clamped to it. The loop is the subset of CL's `loop` the
+synth language takes; `do` runs its forms as statements that set state,
+and each iteration sees the values the one before it set, so `y` carries
+each stage's output into the next.
+
+`:max 8` is required. The count `stages` is known only at run time, so the
+compiler cannot size the loop's state from it, and a ugen's inputs have no
+range at compile time. Without it:
+
+```lisp
+(handler-case
+    (defugen my-bad-cascade (in (stages :range (1 8) :default 4 :expand nil))
+      (state (z #(0 0 0 0 0 0 0 0)) (y 0))
+      (setf y in)
+      (loop for i below stages do (setf y (+ y (aref z i))) (setf (aref z i) y))
+      y)
+  (synth-compile-error (c)
+    (and (search "has no maximum" (synth-compile-error-message c))
+         (search ":MAX" (synth-compile-error-message c))
+         t)))
+=> T
+```
+
+(In a `defsynth`, a count read from a ranged parameter takes its maximum
+from the range instead.) At run time the count is converted to an integer
+by truncation and clamped: 2.5 stages run 2, a count above 8 runs 8, and a
+negative or NaN count runs none. Memory follows the maximum, CPU the count.
+`:expand nil` makes `stages` one value shared by every channel of a
+multichannel call, since a loop's count must be one channel.
+
+Each stage multiplies the one-pole response, so in dB the stages add up:
+
+```lisp
+(loop for stages in '(1 2 4 8)
+      collect (format nil "~,1F" (measure:magnitude-at
+                                  (measure:measure-response `(my-cascade :freq 1000 :stages ,stages))
+                                  1234.5)))
+=> ("-4.0" "-8.0" "-16.0" "-32.1")
+```
+
+The cost follows the count:
+
+```lisp
+(let ((one (measure:cost-ns-per-sample '(my-cascade :stages 1)))
+      (eight (measure:cost-ns-per-sample '(my-cascade :stages 8))))
+  (> eight (* 2 one)))
+=> T
+```
+
+On an M-series Mac eight stages cost about nine times as much as one.
+
+There is no `:characteristic` here: with more than one stage, the −3 dB
+point lies below `freq`, so the sample-rate check would fail. Without it,
+that check is skipped and the others run:
+
+```lisp
+(measure:define-contract-tests :ugens (my-cascade))
+=> 1
+(parachute:status (parachute:test 'contract/my-cascade :report 'parachute:quiet))
+=> :PASSED
+```
+
+## A comb filter on a delay line
+
+A feedback comb filter adds its own output back in, delayed: y = x + g
+y[n − D]. Its response has peaks at multiples of sr/D, of height 1/(1 − g),
+with troughs of 1/(1 + g) between them. With a delay line:
+
+```lisp
+(defugen my-comb (in (time :range (1/1000 1/20) :default 47/48000 :units "s")
+                     (g :range (0 99/100) :default 1/2))
+  :description "A feedback comb: the loop's delay is TIME plus one sample."
+  (fb (y) (+ in (* g (delay-l y time)))))
+=> MY-COMB
+```
+
+`(fb (y) expr)` is `expr`, in which `y` names its value one sample
+earlier, and `delay-l` delays that by `time` seconds, interpolating
+linearly. So the loop's delay is `time` plus one sample: the default, 47
+samples at 48 kHz, makes D = 48 and puts the peaks at multiples of
+1000 Hz, which fall between the response's bins:
+
+```lisp
+(defparameter *comb* (measure:measure-response '(my-comb :g 1/2)))
+```
+
+```lisp
+(mapcar (lambda (hz) (format nil "~,1F" (measure:magnitude-at *comb* hz)))
+        '(1000 2000 3000 500 1500))
+=> ("6.0" "6.0" "6.0" "-3.5" "-3.5")
+(list (format nil "~,1F" (* 20 (log (/ 1 (- 1 1/2)) 10)))
+      (format nil "~,1F" (* 20 (log (/ 1 (+ 1 1/2)) 10))))
+=> ("6.0" "-3.5")
+```
+
+A delay line is sized when the synth is created, from the largest delay
+time the time can take. In the contract tests' wrapper that is `time`'s
+range, 50 ms. In a synth, it is the range of the argument at each call,
+from the synth's parameters. A parameter type gives that range a name:
+
+```lisp
+(defparam-type comb-time :range (1/1000 1/20) :units "s" :default 1/100)
+=> COMB-TIME
+(defsynth comb-voice ((time :type comb-time) (g 1/2))
+  (out 0 (* 1/4 (my-comb (saw 110) time g))))
+=> COMB-VOICE
+(multiple-value-list (synthdef-value-range 'comb-voice 'time))
+=> (0.001d0 0.05d0 NIL)
+```
+
+So `comb-voice`'s line holds 50 ms. The built-in `seconds` type
+alone would ask for a line an hour long, which the compiler refuses:
+
+```lisp
+(handler-case (defsynth comb-hour ((time :type seconds)) (out 0 (my-comb (saw 110) time)))
+  (synth-compile-error (c)
+    (and (search "above 4194304" (synth-compile-error-message c)) t)))
+=> T
+```
+
+and a parameter with no range at all gives no maximum:
+
+```lisp
+(handler-case (defsynth comb-unsized ((time 1/100)) (out 0 (my-comb (saw 110) time)))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "The delay time of (MY-COMB (SAW 110) TIME) has no maximum: parameter time has no range. Give the delay one with :MAX, as in (DELAY-N X TIME :MAX 2), or give the time a range (a ranged parameter type, as in (TIME :TYPE SECONDS :RANGE (0 2)))."
+```
+
+`:max` belongs to the `delay-l` call: writing `(delay-l y time :max 1/20)`
+in the ugen's body would fix the line at 50 ms whatever the caller's
+range, and clamp longer times. A line holds at most 2^22 samples.
+
+When the delay is a fixed number of samples, `local-feedback` says so
+directly: it keeps a line of exactly that many samples, with no range to
+size it from and no interpolation:
+
+```lisp
+(defugen my-comb-48 (in (g :range (0 99/100) :default 1/2))
+  :description "A feedback comb with a loop of 48 samples."
+  (local-feedback (y :delay 48) (+ in (* g y))))
+=> MY-COMB-48
+```
+
+`y` is the form's value 48 samples earlier. The compiler can then compute
+the body in chunks of up to 48 samples, vectorised across time, where `fb`
+forces one sample at a time. Here the two combs give the same impulse
+response bit for bit, since 47/48000 × 48000 is exactly 47:
+
+```lisp
+(mismatch (measure:response-impulse-response *comb*)
+          (measure:response-impulse-response (measure:measure-response '(my-comb-48 :g 1/2))))
+=> NIL
+```
+
+`(local-feedback (y :block) ...)` delays by the block size instead and
+runs in whole blocks, but its output then depends on the block size, and
+the contract tests' block-size check skips it. Both combs pass the contract
+tests:
+
+```lisp
+(measure:define-contract-tests :ugens (my-comb my-comb-48))
+=> 2
+(mapcar (lambda (test) (parachute:status (parachute:test test :report 'parachute:quiet)))
+        '(contract/my-comb contract/my-comb-48))
+=> (:PASSED :PASSED)
+```
+
+## Keep your ugens in a system of your own
+
+Put your ugens in an ASDF system that depends on `nami-engine`, and their
+tests in a second system that depends on `nami-engine/measure`:
+
+```lisp no-run
+(defsystem "my-ugens"
+  :depends-on ("nami-engine")
+  :components ((:file "package") (:file "ugens")))
+
+(defsystem "my-ugens/tests"
+  :depends-on ("my-ugens" "nami-engine/measure" "parachute")
+  :components ((:file "tests"))
+  :perform (test-op (o c) (uiop:symbol-call :parachute :test :my-ugens/tests)))
+```
+
+`tests.lisp` defines the package `my-ugens/tests`, whose tests the
+`test-op` runs. It holds `(define-contract-tests :ugens (my-lowpass
+my-cascade ...))`, listing your own ugens (`:all` would include every
+built-in one), and your `deftest-ugen` tests, such as the reference
+comparison. It must load after `ugens.lisp`, since `define-contract-tests`
+looks the ugens up when it is compiled; the dependency on `my-ugens` sees
+to that. ASDF has to
+find `nami-engine`, for example by adding the repository's `lisp/`
+directory to its source registry, and the tests need the harness that
+`make` builds.
+
+How third-party ugen sets are packaged and versioned, especially ones with
+native code, is still an open question in the spec ("Ugen library
+packaging", under Risks), so treat this layout as a convention for now.
+
+## Where to go next
+
+- [`docs/reference/nami-engine.md`](../reference/nami-engine.md):
+  `defugen`'s options in full (`:latency`, `:max-output`,
+  `:min-block-size`, `:output-range`, `:version`), the synth language
+  under `defsynth` (multichannel expansion, numeric types, arrays, the
+  delay lines), and `defparam-type`.
+- [`docs/reference/nami-engine-measure.md`](../reference/nami-engine-measure.md):
+  the test signals, `group-delay-at`, `thd+n`, `snr`, `measure-cost`,
+  `simd-gain` and `assert-db`.
+- [`docs/spec.md`](../spec.md), "The language" and "Testing and measuring
+  ugens": the rules these checks come from.

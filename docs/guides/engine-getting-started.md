@@ -258,6 +258,9 @@ with it.
 
 ## Where to go next
 
+- [`docs/guides/writing-ugens.md`](writing-ugens.md): writing your own
+  ugens, with state arrays, loops, delay lines, Lisp references, contract
+  tests and measurements.
 - [`docs/reference/nami-engine.md`](../reference/nami-engine.md): every
   export of `nami`, including the full `defsynth` language (multichannel
   expansion, `if`, one-sample feedback with `z1` and `fb`), `defugen`'s

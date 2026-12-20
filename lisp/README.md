@@ -98,12 +98,15 @@ engine of its own, and returns the file's path:
 
 - [`docs/guides/engine-getting-started.md`](../docs/guides/engine-getting-started.md):
   a tutorial that plays, changes, measures and renders a synth.
+- [`docs/guides/writing-ugens.md`](../docs/guides/writing-ugens.md):
+  a guide to writing your own ugens, with references, contract tests and
+  measurements.
 - [`docs/reference/nami-engine.md`](../docs/reference/nami-engine.md) and
   [`docs/reference/nami-engine-measure.md`](../docs/reference/nami-engine-measure.md):
   every export, generated from the docstrings by `make docs`.
 - [`docs/spec.md`](../docs/spec.md): the design of the engine and the language.
 
-The examples in this file, the guide and the docstrings run as tests: `make
+The examples in this file, the guides and the docstrings run as tests: `make
 test` from the repository root runs them with the rest, on the `:null` driver.
 
 ## License

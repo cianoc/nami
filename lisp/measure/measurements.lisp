@@ -44,7 +44,7 @@ Examples:
 (deftype dvec () '(simple-array double-float (*)))
 
 (defun signal-vector (x who)
-  (handler-case (coerce x 'dvec)
+  (handler-case (reals->double-vector x)
     (error () (measurement-error "~(~A~): ~S is not a vector of reals." who x))))
 
 (defun next-power-of-two (n)

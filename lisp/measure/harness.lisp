@@ -389,8 +389,20 @@ a string, or an index) in the synthdef INFO."
         (harness-error "Unknown parameter ~S; the synthdef has ~:[none~;~:*~{~(~A~)~^, ~}~]."
                        param (mapcar #'first params)))))
 
+(defun reals->double-vector (x)
+  "X, a vector or list of reals, as a (simple-array double-float (*)): X
+itself when it already is one, otherwise a fresh vector of each element
+converted to double-float. Signals an error when X is not a sequence of
+reals or an element does not fit in a double-float."
+  (if (typep x '(simple-array double-float (*)))
+      x
+      (map '(simple-array double-float (*))
+           (lambda (e)
+             (if (realp e) (float e 1d0) (error "~S is not a real." e)))
+           x)))
+
 (defun double-vector (x what)
-  (handler-case (coerce x '(simple-array double-float (*)))
+  (handler-case (reals->double-vector x)
     (error () (harness-error "~A: ~S is not a vector of reals." what x))))
 
 (defun call-with-pinned (vectors fn)
@@ -883,10 +895,13 @@ Examples:
 (defun fft-real (vector)
   "The unnormalised forward FFT of the real VECTOR (length a power of two,
 2 to 2^24), by the engine's own FFT: (values re im), each a
-(simple-array double-float (n/2+1)). The elements must be double-floats.
+(simple-array double-float (n/2+1)). VECTOR may hold any reals, which are
+converted to double-float.
 
 Examples:
 (fft-real (coerce '(1d0 0d0 0d0 0d0) '(simple-array double-float (*))))
+=> #(1.0d0 1.0d0 1.0d0)
+(fft-real #(1 0 0 0))
 => #(1.0d0 1.0d0 1.0d0)
 (nth-value 1 (fft-real (bin-sine 4 1)))
 => #(0.0d0 -2.0d0 0.0d0)"

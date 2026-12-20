@@ -256,12 +256,15 @@ Examples:
 
 The unnormalised forward FFT of the real VECTOR (length a power of two,
 2 to 2^24), by the engine's own FFT: (values re im), each a
-(simple-array double-float (n/2+1)). The elements must be double-floats.
+(simple-array double-float (n/2+1)). VECTOR may hold any reals, which are
+converted to double-float.
 
 Examples:
 
 ```lisp
 (fft-real (coerce '(1d0 0d0 0d0 0d0) '(simple-array double-float (*))))
+=> #(1.0d0 1.0d0 1.0d0)
+(fft-real #(1 0 0 0))
 => #(1.0d0 1.0d0 1.0d0)
 (nth-value 1 (fft-real (bin-sine 4 1)))
 => #(0.0d0 -2.0d0 0.0d0)

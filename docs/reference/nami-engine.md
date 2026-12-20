@@ -1573,7 +1573,10 @@ the last form is the ugen's output. Its inputs are f64. A ugen may call the ugen
 but not itself. The body is compiled when the DEFUGEN
 form is evaluated (an error then is a SYNTH-COMPILE-ERROR naming the ugen)
 into an IR template, inlined at each call with fresh state; a multichannel
-call is one instance per channel.
+call is one instance per channel. A runtime LOOP's count is one channel, so
+a multichannel call in which a count depends on an expanding input given
+more than one channel is a compile error naming the input; declare that
+input :EXPAND NIL to share one count.
 
 Redefining a ugen with a new fingerprint (name, :VERSION, inputs, body or
 :OUTPUT-RANGE) under the profile setting :PROPAGATE :AUTO (the :LIVE profile) compiles

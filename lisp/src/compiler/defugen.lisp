@@ -52,7 +52,10 @@
 ;;;; one of them (as (chan xs 2) is) may compile at another width: there the
 ;;;; check goes on with a placeholder, and the error is left to the calls
 ;;;; (a SYNTH-WIDTH-ERROR, naming the call's form). Every other error is an
-;;;; error at definition, as for any ugen.
+;;;; error at definition, as for any ugen. A runtime loop's count is one
+;;;; channel: a multichannel call whose count would differ between channels
+;;;; (it depends on an expanding input given more than one channel) is a
+;;;; compile error naming the input (CHECK-LOOP-COUNTS-ONE-CHANNEL).
 ;;;;
 ;;;; An input declared :type (array :max n) takes an array (graph.lisp)
 ;;;; whole: it never expands, and the template sees it as an array of N f64
@@ -478,6 +481,32 @@ calls."
           (setf (gethash value (graph-declared graph)) (list (first range) (second range) args)))
         value))))
 
+(defun check-loop-counts-one-channel (graph ugen form template flat input-expands)
+  "Signals a compile error, naming the input, when a runtime loop count in
+TEMPLATE (UGEN's) depends on an expanding input whose argument in FLAT is
+wider than one channel: the count would differ between channels, and a
+runtime LOOP's count is one channel (spec, \"Arrays and loops\")."
+  (let ((counts (loop for node in (template-nodes template)
+                      when (eq (second node) :loop) collect (third node))))
+    (when counts
+      (loop for input in (ugen-inputs ugen)
+            for expands in input-expands
+            for arg in flat
+            for i from 0
+            when (and expands (> (graph-width graph arg) 1))
+              do (let ((dependent (template-dependence
+                                   (template-nodes template)
+                                   (loop for k below (length (template-expands template))
+                                         collect (= k i)))))
+                   (when (some (lambda (count) (aref dependent count)) counts)
+                     (compile-error form "Input ~A of ~A sets the count of a runtime LOOP, and is ~D ~
+                                          channels wide in this call: a runtime LOOP's count is one ~
+                                          channel, so it cannot differ between channels. Declare the ~
+                                          input :EXPAND NIL to share one count, or call ~A once per ~
+                                          channel."
+                                    (symbol-name (input-name input)) (symbol-name (ugen-name ugen))
+                                    (graph-width graph arg) (symbol-name (ugen-name ugen)))))))))
+
 (defun inline-ugen (graph ugen form flat &optional delay-max)
   "The value of a flat call of UGEN (FORM) on the flat values FLAT, one per
 input: the template inlined (see the file comment); DELAY-MAX as for
@@ -506,6 +535,8 @@ REPLAY-TEMPLATE."
                    (error e))))))
     (dolist (name (cons (symbol-name (ugen-name ugen)) (template-ugens template)))
       (pushnew name *ugens-used* :test #'string=))
+    (when (> width 1)
+      (check-loop-counts-one-channel graph ugen form template flat input-expands))
     (cond ((= width 1)
            (replay-template template graph flat nil ugen delay-max))
           ((template-widenable template)
@@ -807,7 +838,10 @@ the last form is the ugen's output. Its inputs are f64. A ugen may call the ugen
 but not itself. The body is compiled when the DEFUGEN
 form is evaluated (an error then is a SYNTH-COMPILE-ERROR naming the ugen)
 into an IR template, inlined at each call with fresh state; a multichannel
-call is one instance per channel.
+call is one instance per channel. A runtime LOOP's count is one channel, so
+a multichannel call in which a count depends on an expanding input given
+more than one channel is a compile error naming the input; declare that
+input :EXPAND NIL to share one count.
 
 Redefining a ugen with a new fingerprint (name, :VERSION, inputs, body or
 :OUTPUT-RANGE) under the profile setting :PROPAGATE :AUTO (the :LIVE profile) compiles

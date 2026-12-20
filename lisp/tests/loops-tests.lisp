@@ -155,6 +155,46 @@ NaN 0, then clamped to [0, MAX]."
         (is = want (aref (first (am:run-synthdef 'loop-rb :frames 1 :args (list :n n))) 0)
             "n ~D" n)))))
 
+;;; A runtime count is one channel (spec, "Arrays and loops"): a
+;;; multichannel call whose count would differ between channels is a compile
+;;; error naming the input; :expand nil shares one count, and a count that
+;;; does not depend on the wide input is fine.
+
+(define-test loop-count-multichannel
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (progn
+           (nami::register-ugen 'bug-count '(n) '((loop for i below n :max 8 sum 1)))
+           (nami::register-ugen 'shared-count '(x (n :expand nil))
+                                '((* x (loop for i below n :max 8 sum 1))))
+           (nami::register-ugen 'outer-count '(m) '((bug-count m)))
+           (flet ((message (body)
+                    (handler-case (progn (nami::define-synthdef 'loop-mc '() (list (list 'out 0 body))) nil)
+                      (nami:synth-compile-error (c) (nami:synth-compile-error-message c)))))
+             (let ((m (message '(bug-count (list 1 5)))))
+               (true (and m (search "Input N of BUG-COUNT" m) (search "one channel" m)
+                          (search ":EXPAND NIL" m))
+                     "~S" m))
+             ;; Through another ugen: the error names the outer call's input.
+             (let ((m (message '(outer-count (list 1 5)))))
+               (true (and m (search "Input M of OUTER-COUNT" m)) "~S" m))
+             ;; Wide is an error even when the channels happen to agree.
+             (let ((m (message '(bug-count (list 3 3 3)))))
+               (true (and m (search "3 channels wide" m)) "~S" m))
+             ;; One channel, a nested list (one flat call per element), a
+             ;; shared count and a count independent of the wide input.
+             (false (message '(list (bug-count 3) (bug-count 5))))
+             (dolist (simd '(t nil))
+               (is equal '(3d0 5d0)
+                   (mapcar (lambda (v) (aref v 0))
+                           (am:run-synthdef 'loop-mc :frames 1 :simd simd)))))
+           (nami::define-synthdef 'loop-mc2 '() '((out 0 (shared-count (list 1 2) 5))))
+           (dolist (simd '(t nil))
+             (is equal '(5d0 10d0) (mapcar (lambda (v) (aref v 0))
+                                           (am:run-synthdef 'loop-mc2 :frames 1 :simd simd)))))
+      (dolist (u '("BUG-COUNT" "SHARED-COUNT" "OUTER-COUNT"))
+        (remhash u nami::*ugens*)))))
+
 ;;; CPU scales with the current count. The ratio is reported, not asserted
 ;;; (a measured assertion is proposed to the user first).
 

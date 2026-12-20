@@ -5,13 +5,16 @@ the compiled code must match bit for bit, run the contract tests every ugen
 should pass, and measure its frequency response, distortion, aliasing and
 cost. You will then turn it into a cascade of a variable number of stages
 with a state array and a `loop`, write a comb filter on a delay line, and
-see where to keep such ugens in a system of your own.
+see where to keep such ugens in a system of your own. Last, you play two
+of them through the engine and listen.
 
 The guide assumes you have read [the getting-started
 tutorial](engine-getting-started.md), or at least know what `defsynth` and
-`defugen` look like. Everything here runs offline in the measurement
-harness: no engine process and no audio device. The blocks run in order in
-one session, and run as part of the project's tests (`make test`).
+`defugen` look like. Everything up to the last section runs offline in
+the measurement harness: no engine process and no audio device. The blocks
+run in order in one session, and run as part of the project's tests
+(`make test`); the last section, which plays the synths through the
+engine, does not.
 
 ## Setup
 
@@ -381,7 +384,18 @@ from the range instead.) At run time the count is converted to an integer
 by truncation and clamped: 2.5 stages run 2, a count above 8 runs 8, and a
 negative or NaN count runs none. Memory follows the maximum, CPU the count.
 `:expand nil` makes `stages` one value shared by every channel of a
-multichannel call, since a loop's count must be one channel.
+multichannel call, since a loop's count is one channel. Without it, a call
+that gives `stages` several channels would need a different count per
+channel, which is a compile error naming the input:
+
+```lisp
+(defugen my-counter (n) (loop for i below n :max 8 sum 1))
+=> MY-COUNTER
+(handler-case (defsynth two-counts () (out 0 (my-counter (list 1 5))))
+  (synth-compile-error (c)
+    (and (search "Input N of MY-COUNTER" (synth-compile-error-message c)) t)))
+=> T
+```
 
 Each stage multiplies the one-pole response, so in dB the stages add up:
 
@@ -396,13 +410,23 @@ Each stage multiplies the one-pole response, so in dB the stages add up:
 The cost follows the count:
 
 ```lisp
-(let ((one (measure:cost-ns-per-sample '(my-cascade :stages 1)))
-      (eight (measure:cost-ns-per-sample '(my-cascade :stages 8))))
-  (> eight (* 2 one)))
+(defparameter *cost-ratio*
+  (/ (measure:cost-ns-per-sample '(my-cascade :stages 8))
+     (measure:cost-ns-per-sample '(my-cascade :stages 1))))
+```
+
+```lisp
+(if (uiop:getenv "CI")
+    (progn (format t "~&8 stages / 1 stage: ~,1F (not asserted on CI)~%" *cost-ratio*) t)
+    (> *cost-ratio* 2))
 => T
 ```
 
-On an M-series Mac eight stages cost about nine times as much as one.
+On an M-series Mac eight stages cost about nine times as much as one. A
+ratio of timings is still a timing: the project's tests assert it on macOS
+and in the Linux check, and only print it on CI's shared machines, where
+the `CI` environment variable is set and a busy neighbour can distort
+any timing. Do the same in your own tests.
 
 There is no `:characteristic` here: with more than one stage, the −3 dB
 point lies below `freq`, so the sample-rate check would fail. Without it,
@@ -550,6 +574,57 @@ directory to its source registry, and the tests need the harness that
 How third-party ugen sets are packaged and versioned, especially ones with
 native code, is still an open question in the spec ("Ugen library
 packaging", under Risks), so treat this layout as a convention for now.
+
+## Hear it
+
+Everything so far ran offline. To hear the two synths, boot the engine
+with its default driver, which plays through your default audio device
+(check your volume), as in [the getting-started
+tutorial](engine-getting-started.md):
+
+```lisp no-run
+(boot)
+```
+
+Play `lowpass-voice` with its cutoff low, then sweep the cutoff from 200 Hz
+up to 6400 Hz over four seconds, one `set-param` every tenth of a second,
+each scheduled at its own time:
+
+```lisp no-run
+(defparameter *lowpass* (play 'lowpass-voice :args '(:cutoff 200)))
+(let ((start (+ (now) 1/2)))
+  (loop for i from 0 to 40
+        do (set-param *lowpass* :cutoff (* 200 (expt 2 (/ i 8))) :at (+ start (/ i 10)))))
+```
+
+The saw brightens as the cutoff rises, but even at 200 Hz it never sounds
+fully dark: one pole takes away only 6 dB per octave, so its upper
+harmonics are quieter, not gone. Stop it:
+
+```lisp no-run
+(free *lowpass*)
+```
+
+Then play `comb-voice` and sweep `time` from 1 ms to 20 ms, inside its
+50 ms range:
+
+```lisp no-run
+(defparameter *comb-node* (play 'comb-voice :args '(:time 1/1000 :g 7/10)))
+(let ((start (+ (now) 1/2)))
+  (loop for i from 0 to 40
+        do (set-param *comb-node* :time (* 1/1000 (expt 20 (/ i 40))) :at (+ start (/ i 10)))))
+```
+
+The comb adds a pitch of its own, at the rate its loop repeats, 1/(time +
+one sample): about 980 Hz at the start, falling to about 50 Hz, over the
+saw's steady 110 Hz. When that pitch meets one of the saw's harmonics, the
+harmonic rings out. A higher `:g` makes the resonance sharper and louder:
+the peaks are 1/(1 − g). Then stop the comb and the engine:
+
+```lisp no-run
+(free *comb-node*)
+(quit)
+```
 
 ## Where to go next
 

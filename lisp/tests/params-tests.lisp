@@ -590,22 +590,21 @@ or NIL."
 ;;; The 3b review's error edges (3b2 Task 3).
 
 (define-test single-float-big-whole
-  ;; [28] A single float of 2^24 or more is whole, and is sent exactly, as
-  ;; (coerce (rational x) 'double-float), not through its printed form
-  ;; (3.0e10 is 30000001024 as a single float).
+  ;; A single float sent at run time converts through its printed form,
+  ;; whatever its size, as a literal does (spec, "Float literals"): 3.0e10
+  ;; arrives as 3.0d10, not as 30000001024d0, the number the single float
+  ;; holds. This reverses the 3b review's item [28].
   (define-param-p1)
   (let ((p1 (nami::find-synthdef 'param-p1)))
-    (dolist (x '(1.6777216e7 3.0e10))
-      (true (typep x 'single-float) "~S is not read as a single float" x)
-      (is eql (coerce (rational x) 'double-float) (second (nami::encode-args p1 (list :freq x)))
-          "~S to an f64" x)
-      (is eql (coerce (rational (- x)) 'double-float) (second (nami::encode-args p1 (list :freq (- x))))
-          "~S to an f64" (- x))
-      ;; An :int parameter takes it as the whole number it is.
-      (is eql (coerce (rational x) 'double-float) (second (nami::encode-args p1 (list :n x)))
-          "~S to an :int" x))
-    (is eql 30000001024d0 (second (nami::encode-args p1 (list :freq 3.0e10))))
-    ;; Below 2^24 a single float still goes through its printed form.
+    (dolist (case '((1.6777216e7 1.6777216d7) (3.0e10 3.0d10) (1.2345679e8 1.2345679d8)))
+      (destructuring-bind (x expected) case
+        (true (typep x 'single-float) "~S is not read as a single float" x)
+        (is eql expected (second (nami::encode-args p1 (list :freq x))) "~S to an f64" x)
+        (is eql (- expected) (second (nami::encode-args p1 (list :freq (- x))))
+            "~S to an f64" (- x))
+        ;; An :int parameter takes it as the whole number it prints as.
+        (is eql expected (second (nami::encode-args p1 (list :n x))) "~S to an :int" x)))
+    (true (/= 30000001024d0 (second (nami::encode-args p1 (list :freq 3.0e10)))))
     (is eql 440.1d0 (second (nami::encode-args p1 (list :freq 440.1f0))))))
 
 (define-test param-overflow

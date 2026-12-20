@@ -14,9 +14,8 @@
 ;;;; - NIL means as soon as possible (time -1 on the wire).
 ;;;;
 ;;;; Parameter values are converted to double-float like DEFSYNTH literals:
-;;;; single floats through their printed form, so 0.707 is sent as 0.707d0,
-;;;; except a single float of magnitude 2^24 or more, converted exactly (see
-;;;; PARAM-DOUBLE).
+;;;; single floats through their printed form, whatever their size, so
+;;;; 0.707 is sent as 0.707d0 and 3.0e10 as 3.0d10 (see PARAM-DOUBLE).
 ;;;; Typed parameters (params.lisp) are checked by kind first: an :int takes
 ;;;; a whole number (an integer, or a float with no fractional part that
 ;;;; fits in an i64), a :bool T or NIL (sent as 1 or 0), an :enum a member (sent as
@@ -403,25 +402,23 @@ double holds exactly (values travel as doubles). NaN, the infinities, 1d300,
 
 (defun param-double (x)
   "The real X as the double sent for a parameter, or NIL when it is beyond
-the double range. A single float of magnitude 2^24 or more, always a whole
-number, is converted exactly, as (coerce (rational x) 'double-float): its
-printed form names a different number (3.0e10 is 30000001024). Other reals
-convert as REAL-TO-DOUBLE converts them (smaller single floats through their
-printed form, so 440.1 is 440.1d0). This is the run-time conversion only:
-a default or range bound written in a DEFPARAM-TYPE or DEFSYNTH is a
-literal, and converts through its printed form whatever its size (spec,
-\"Float literals\"), so a default of 3.0e10 is 3.0d10 while 3.0e10 sent at
-run time is 30000001024d0."
-  (if (and (typep x 'single-float)
-           (not (sb-ext:float-infinity-p x))
-           (not (sb-ext:float-nan-p x))
-           (>= (abs x) (expt 2 24)))
-      (coerce (rational x) 'double-float)
-      (let ((d (handler-case (real-to-double x)
-                 (arithmetic-error () nil))))
-        ;; A rational beyond the double range is refused, whether
-        ;; converting it signals or (with traps masked) gives an infinity.
-        (and d (or (floatp x) (not (sb-ext:float-infinity-p d))) d))))
+the double range. Reals convert as REAL-TO-DOUBLE converts them: a single
+float through its printed form, whatever its size, so 440.1 is 440.1d0 and
+3.0e10 is 3.0d10 (not 30000001024d0, the number the single float holds).
+This is the rule for DEFSYNTH and DEFPARAM-TYPE literals too (spec, \"Float
+literals\"): every single float means the number it prints as. There is no
+warning at run time.
+
+Examples:
+(param-double 440.1)
+=> 440.1d0
+(param-double 3.0e10)
+=> 3.0d10"
+  (let ((d (handler-case (real-to-double x)
+             (arithmetic-error () nil))))
+    ;; A rational beyond the double range is refused, whether converting
+    ;; it signals or (with traps masked) gives an infinity.
+    (and d (or (floatp x) (not (sb-ext:float-infinity-p d))) d)))
 
 (defun param-value (synthdef index param value)
   "VALUE for parameter INDEX of SYNTHDEF (given as PARAM) as the double sent:

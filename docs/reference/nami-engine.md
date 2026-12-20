@@ -1363,9 +1363,8 @@ RANGE give the style warning SINGLE-FLOAT-LITERAL once the definition is
 valid and installed. DEFAULT and RANGE are literals, so a single float in
 them converts through its printed form, as a DEFSYNTH literal does
 (docs/spec.md, "Float literals"): a default of 3.0e10 is 3.0d10. A value
-sent at run time (PLAY, SET-PARAM) is not a literal: a single float of
-magnitude 2^24 or more converts exactly there, so 3.0e10 is sent as
-30000001024d0, the number it holds. The names buffer and bus are reserved
+sent at run time (PLAY, SET-PARAM) converts the same way, so a single float
+always means the number it prints as. The names buffer and bus are reserved
 for plan 3c. Signals an error for an invalid argument.
 Returns NAME.
 

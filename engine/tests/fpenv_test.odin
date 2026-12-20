@@ -142,3 +142,46 @@ test_engine_threads_ftz :: proc(t: ^testing.T) {
 		os.close(e.stderr_r)
 	}
 }
+
+// enable_ftz_masked and disable_ftz_masked set flush-to-zero as their plain
+// forms do and mask the invalid, divide-by-zero and overflow traps; restore
+// returns the environment register to exactly what it was before. Run from
+// three starting environments: flush-to-zero off, on, and off with the traps
+// unmasked (as SBCL leaves them), so restore is seen to put back a value that
+// differs from the one in force. No floating-point arithmetic runs while the
+// traps are unmasked.
+@(test)
+test_masked_restores :: proc(t: ^testing.T) {
+	Start :: enum {Ftz_Off, Ftz_On, Traps_Unmasked}
+	for start in Start {
+		outer: u64
+		switch start {
+		case .Ftz_Off:        outer = fpenv.disable_ftz()
+		case .Ftz_On:         outer = fpenv.enable_ftz()
+		case .Traps_Unmasked: outer = fpenv.disable_ftz(); _ = fpenv.unmask_traps()
+		}
+		before := fpenv.read_env()
+		masked_before := fpenv.traps_masked()
+
+		old := fpenv.enable_ftz_masked()
+		ftz_on, masked := fpenv.ftz_enabled(), fpenv.traps_masked()
+		fpenv.restore(old)
+		after := fpenv.read_env()
+
+		old2 := fpenv.disable_ftz_masked()
+		ftz_on2, masked2 := fpenv.ftz_enabled(), fpenv.traps_masked()
+		fpenv.restore(old2)
+		after2 := fpenv.read_env()
+		masked_after := fpenv.traps_masked()
+
+		fpenv.restore(outer) // traps masked again from here on
+		testing.expect_value(t, masked_before, start != .Traps_Unmasked)
+		testing.expect_value(t, old, before)
+		testing.expectf(t, ftz_on && masked, "%v: enable_ftz_masked: ftz %v, traps masked %v", start, ftz_on, masked)
+		testing.expectf(t, after == before, "%v: after enable_ftz_masked and restore: %x, want %x", start, after, before)
+		testing.expect_value(t, old2, before)
+		testing.expectf(t, !ftz_on2 && masked2, "%v: disable_ftz_masked: ftz %v, traps masked %v", start, ftz_on2, masked2)
+		testing.expectf(t, after2 == before, "%v: after disable_ftz_masked and restore: %x, want %x", start, after2, before)
+		testing.expect_value(t, masked_after, masked_before)
+	}
+}

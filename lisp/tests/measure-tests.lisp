@@ -101,6 +101,52 @@
     (fail (am:run-synthdef lib :frames 64 :args '(:nope 1d0)) am:harness-error)
     (fail (am:run-synthdef lib :frames 64 :events '((10 :nope 1d0))) am:harness-error)))
 
+;;; Floating-point traps. SBCL enables the :invalid, :divide-by-zero and
+;;; :overflow traps, and they apply to foreign code too; the harness masks
+;;; them itself around synthdef code and restores Lisp's on every return.
+
+(declaim (notinline fp-zero))
+(defun fp-zero ()
+  "0d0, from a call SBCL cannot fold, so (/ 1d0 (fp-zero)) divides at run time."
+  0d0)
+
+(defun lisp-traps-division-by-zero-p ()
+  "True when (/ 1d0 0d0) computed in Lisp now signals DIVISION-BY-ZERO."
+  (handler-case (progn (/ 1d0 (fp-zero)) nil)
+    (division-by-zero () t)))
+
+(define-test traps-masked-in-harness
+  ;; No with-float-traps-masked anywhere in these calls: Lisp's default traps
+  ;; are on. An init-rate (load) 1 / 0 opens as +inf; a block-rate sqrt of -1
+  ;; runs and outputs NaN.
+  (true (lisp-traps-division-by-zero-p) "Lisp's divide-by-zero trap is not enabled to begin with")
+  (at::with-scratch-synthdef-cache (cache)
+    (nami:defsynth trap-init () (out 0 (/ 1 (- (sample-rate) (sample-rate)))))
+    (nami:defsynth trap-body ((x -1)) (out 0 (sqrt x)))
+    (flet ((run (name)
+             (let ((lib (am:open-synthdef-library (nami:build-synthdef name :block-size 64)
+                                                  :block-size 64)))
+               (unwind-protect (first (am:run-synthdef lib :frames 64))
+                 (am:close-synthdef-library lib)))))
+      (let ((out (run 'trap-init)))
+        (true (every (lambda (v) (= v sb-ext:double-float-positive-infinity)) out)
+              "1 / 0 at init is not +inf on every sample"))
+      (let ((out (run 'trap-body)))
+        (true (every #'sb-ext:float-nan-p out) "sqrt of -1 is not NaN on every sample"))))
+  (true (lisp-traps-division-by-zero-p) "Lisp's divide-by-zero trap is off after the harness calls"))
+
+(define-test traps-restored-after-error
+  ;; Review Focus 4: ah_start and ah_run fail (the instance started twice; run
+  ;; before it is started), HARNESS-ERROR is signalled, and Lisp's traps are
+  ;; still on after: the error paths restore the environment too.
+  (with-test-tone-library (lib 64)
+    (am:with-synthdef-instance (inst lib)
+      (fail (am:render-synthdef-instance inst :frames 64) am:harness-error)
+      (true (lisp-traps-division-by-zero-p) "traps off after a failing ah_run")
+      (am:start-synthdef-instance inst)
+      (fail (am:start-synthdef-instance inst) am:harness-error)
+      (true (lisp-traps-division-by-zero-p) "traps off after a failing ah_start"))))
+
 (define-test fft-from-lisp
   (let* ((n 1024)
          (x (make-array n :element-type 'double-float)))

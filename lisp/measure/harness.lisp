@@ -329,11 +329,11 @@ Examples:
   (unless (and (realp sample-rate) (plusp sample-rate))
     (harness-error "open-synthdef-library: sample rate ~S is not a positive number." sample-rate))
   (let* ((native (uiop:native-namestring (merge-pathnames path)))
-         ;; `load` runs with floating-point traps masked, as in the engine and
-         ;; as for ah_start and ah_run: an init value such as 1 / 0 is +inf.
-         (pointer (sb-int:with-float-traps-masked (:invalid :overflow :divide-by-zero)
-                    (ah-call "ah_open" :string native :double (coerce sample-rate 'double-float)
-                                       :int32 block-size :pointer))))
+         ;; ah_open runs `load` with floating-point traps masked (as every
+         ;; harness call that runs synthdef code does, restoring Lisp's traps
+         ;; on return), as in the engine: an init value such as 1 / 0 is +inf.
+         (pointer (ah-call "ah_open" :string native :double (coerce sample-rate 'double-float)
+                                     :int32 block-size :pointer)))
     (when (cffi:null-pointer-p pointer)
       (harness-error "open-synthdef-library: ~A" (last-error)))
     (handler-bind ((error (lambda (e) (declare (ignore e)) (ah-call "ah_close" :pointer pointer :void))))
@@ -599,13 +599,13 @@ Examples:
                         (incf at)))
       ;; As in the engine, the synthdef's code runs with floating-point
       ;; traps masked: NaN or infinity in its inputs propagates as values
-      ;; instead of trapping (SBCL enables :invalid, :overflow and
-      ;; :divide-by-zero traps, and they apply to foreign code too).
-      (sb-int:with-float-traps-masked (:invalid :overflow :divide-by-zero)
-        (check-status (ah-call "ah_start" :pointer (live-instance-pointer inst)
-                               :int32 offset :double (coerce frac 'double-float)
-                               :int32 nargs :pointer idx :pointer counts :pointer vals :int32)
-                      "run-synthdef: ah_start")))))
+      ;; instead of trapping. SBCL enables the :invalid, :overflow and
+      ;; :divide-by-zero traps, and they apply to foreign code too, so
+      ;; ah_start masks them itself and restores Lisp's on return.
+      (check-status (ah-call "ah_start" :pointer (live-instance-pointer inst)
+                             :int32 offset :double (coerce frac 'double-float)
+                             :int32 nargs :pointer idx :pointer counts :pointer vals :int32)
+                    "run-synthdef: ah_start"))))
 
 (defun %render-instance (inst frames block-size in-vectors event-list &optional block-ns)
   "Runs INST (started) for FRAMES frames; (values out-vectors elapsed-ns).
@@ -640,33 +640,32 @@ wall time of each block's `process` call in it."
                (loop for v across values
                      do (setf (cffi:mem-aref ev-val :double at) v)
                         (incf at)))
-      (sb-int:with-float-traps-masked (:invalid :overflow :divide-by-zero)
-        (call-with-pinned
-         (append in-vectors out-vectors)
-         (lambda ()
-           (fill-pointer-array in-ptrs in-vectors)
-           (fill-pointer-array out-ptrs out-vectors)
-           (let* ((clock (gethash "ah_now_ns" *harness-symbols*))
-                  (inputs (if in-vectors in-ptrs (cffi:null-pointer)))
-                  (t0 (cffi:foreign-funcall-pointer clock () :uint64))
-                  (status (if block-ns
-                              (sb-sys:with-pinned-objects (block-ns)
-                                (cffi:foreign-funcall-pointer
-                                 (gethash "ah_run_timed" *harness-symbols*) ()
-                                 :pointer pointer :int64 frames :int32 block-size
-                                 :pointer inputs :pointer out-ptrs
-                                 :int32 nevents :pointer ev-pos :pointer ev-param
-                                 :pointer ev-count :pointer ev-val :pointer ev-frac
-                                 :pointer (sb-sys:vector-sap block-ns) :int32))
+      (call-with-pinned
+       (append in-vectors out-vectors)
+       (lambda ()
+         (fill-pointer-array in-ptrs in-vectors)
+         (fill-pointer-array out-ptrs out-vectors)
+         (let* ((clock (gethash "ah_now_ns" *harness-symbols*))
+                (inputs (if in-vectors in-ptrs (cffi:null-pointer)))
+                (t0 (cffi:foreign-funcall-pointer clock () :uint64))
+                (status (if block-ns
+                            (sb-sys:with-pinned-objects (block-ns)
                               (cffi:foreign-funcall-pointer
-                               (gethash "ah_run" *harness-symbols*) ()
+                               (gethash "ah_run_timed" *harness-symbols*) ()
                                :pointer pointer :int64 frames :int32 block-size
                                :pointer inputs :pointer out-ptrs
                                :int32 nevents :pointer ev-pos :pointer ev-param
-                               :pointer ev-count :pointer ev-val :pointer ev-frac :int32)))
-                  (t1 (cffi:foreign-funcall-pointer clock () :uint64)))
-             (setf elapsed (- t1 t0))
-             (check-status status "run-synthdef: ah_run"))))))
+                               :pointer ev-count :pointer ev-val :pointer ev-frac
+                               :pointer (sb-sys:vector-sap block-ns) :int32))
+                            (cffi:foreign-funcall-pointer
+                             (gethash "ah_run" *harness-symbols*) ()
+                             :pointer pointer :int64 frames :int32 block-size
+                             :pointer inputs :pointer out-ptrs
+                             :int32 nevents :pointer ev-pos :pointer ev-param
+                             :pointer ev-count :pointer ev-val :pointer ev-frac :int32)))
+                (t1 (cffi:foreign-funcall-pointer clock () :uint64)))
+           (setf elapsed (- t1 t0))
+           (check-status status "run-synthdef: ah_run")))))
     (values out-vectors elapsed)))
 
 (defun %render-instance-grouped (inst frames block-size group-blocks in-vectors in-offset)
@@ -694,25 +693,24 @@ and the wall time of the call."
         (unless (and (typep v '(simple-array double-float (*))) (<= (+ in-offset frames) (length v)))
           (harness-error "run grouped: an input is shorter than ~D frames." (+ in-offset frames)))))
     (cffi:with-foreign-objects ((in-ptrs :pointer (max num-in 1)) (out-ptrs :pointer (max num-out 1)))
-      (sb-int:with-float-traps-masked (:invalid :overflow :divide-by-zero)
-        (call-with-pinned
-         (append in-vectors out-vectors (list group-ns))
-         (lambda ()
-           (loop for v in in-vectors
-                 for i from 0
-                 do (setf (cffi:mem-aref in-ptrs :pointer i)
-                          (sb-sys:sap+ (sb-sys:vector-sap v) (* 8 in-offset))))
-           (fill-pointer-array out-ptrs out-vectors)
-           (let* ((clock (gethash "ah_now_ns" *harness-symbols*))
-                  (t0 (cffi:foreign-funcall-pointer clock () :uint64))
-                  (status (cffi:foreign-funcall-pointer
-                           (gethash "ah_run_grouped" *harness-symbols*) ()
-                           :pointer pointer :int64 frames :int32 block-size :int32 group-blocks
-                           :pointer (if in-vectors in-ptrs (cffi:null-pointer))
-                           :pointer out-ptrs :pointer (sb-sys:vector-sap group-ns) :int32))
-                  (t1 (cffi:foreign-funcall-pointer clock () :uint64)))
-             (setf elapsed (- t1 t0))
-             (check-status status "run grouped: ah_run_grouped"))))))
+      (call-with-pinned
+       (append in-vectors out-vectors (list group-ns))
+       (lambda ()
+         (loop for v in in-vectors
+               for i from 0
+               do (setf (cffi:mem-aref in-ptrs :pointer i)
+                        (sb-sys:sap+ (sb-sys:vector-sap v) (* 8 in-offset))))
+         (fill-pointer-array out-ptrs out-vectors)
+         (let* ((clock (gethash "ah_now_ns" *harness-symbols*))
+                (t0 (cffi:foreign-funcall-pointer clock () :uint64))
+                (status (cffi:foreign-funcall-pointer
+                         (gethash "ah_run_grouped" *harness-symbols*) ()
+                         :pointer pointer :int64 frames :int32 block-size :int32 group-blocks
+                         :pointer (if in-vectors in-ptrs (cffi:null-pointer))
+                         :pointer out-ptrs :pointer (sb-sys:vector-sap group-ns) :int32))
+                (t1 (cffi:foreign-funcall-pointer clock () :uint64)))
+           (setf elapsed (- t1 t0))
+           (check-status status "run grouped: ah_run_grouped")))))
     (values out-vectors group-ns elapsed)))
 
 (defun start-synthdef-instance (inst &key args (start-offset 0))

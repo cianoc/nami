@@ -21,6 +21,68 @@ Examples:
 => 1
 ```
 
+### await-sound
+
+`(future &key timeout)`
+
+Waits for SOUND-FUTURE to finish (up to TIMEOUT seconds, or forever when NIL).
+Returns the computed value on success, signals SOUND-CANCELLED if cancelled,
+signals the worker's condition on failure, or signals SOUND-ERROR on timeout.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.25 0.5)))
+       (f (eval-async s)))
+  (length (aref (await-sound f) 0)))
+=> 2
+```
+
+### cache-stats
+
+`nil`
+
+Returns a property list describing the LRU audio cache state:
+:ENTRIES, :BYTES, :BUDGET-BYTES, :HITS, :MISSES, and :EVICTIONS.
+
+Examples:
+
+```lisp
+(let ((st (cache-stats)))
+  (and (integerp (getf st :entries)) (integerp (getf st :bytes))))
+=> T
+```
+
+### cancel-future
+
+`(future)`
+
+Requests cancellation of SOUND-FUTURE. Returns T if cancellation was
+requested on an unfinished future, or NIL if FUTURE had already finished.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0 0.5)))
+       (f (eval-async s)))
+  (await-sound f)
+  (cancel-future f))
+=> NIL
+```
+
+### clear-cache
+
+`nil`
+
+Empties the LRU audio chunk cache and resets its counters. Returns NIL.
+
+Examples:
+
+```lisp
+(progn (clear-cache) (getf (cache-stats) :entries))
+=> 0
+```
+
 ### compare-sounds
 
 `(a b)`
@@ -38,6 +100,23 @@ Examples:
        (s2 (make-sound-from-arrays #(0.0 0.5 -0.5))))
   (getf (compare-sounds s1 s2) :max-abs-diff))
 => 0.0d0
+```
+
+### eval-async
+
+`(sound &key (start 0) end)`
+
+Starts background evaluation of SOUND over [START, END) and returns a
+SOUND-FUTURE. Use AWAIT-SOUND to get the channel arrays, FUTURE-PROGRESS to
+inspect progress, and CANCEL-FUTURE to cancel.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.25 0.75) :format :f64))
+       (f (eval-async s)))
+  (aref (await-sound f) 0))
+=> #(0.25d0 0.75d0)
 ```
 
 ### find-snapshot
@@ -84,6 +163,22 @@ Examples:
 ```lisp
 (frames->seconds 24000 48000)
 => 1/2
+```
+
+### future-progress
+
+`(future)`
+
+Returns the progress of SOUND-FUTURE as a double-float in [0.0d0, 1.0d0].
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0 0.5)))
+       (f (eval-async s)))
+  (await-sound f)
+  (future-progress f))
+=> 1.0d0
 ```
 
 ### history
@@ -293,6 +388,51 @@ Examples:
 => 4
 ```
 
+### sound-future-cancelled-p
+
+`(future)`
+
+Returns T if SOUND-FUTURE was cancelled, else NIL.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0 0.5)))
+       (f (eval-async s)))
+  (await-sound f)
+  (sound-future-cancelled-p f))
+=> NIL
+```
+
+### sound-future-done-p
+
+`(future)`
+
+Returns T if SOUND-FUTURE has finished (fulfilled, failed, or cancelled), else NIL.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0 0.5)))
+       (f (eval-async s)))
+  (await-sound f)
+  (sound-future-done-p f))
+=> T
+```
+
+### sound-future-p
+
+`(object)`
+
+Returns T if OBJECT is a SOUND-FUTURE, else NIL.
+
+Examples:
+
+```lisp
+(sound-future-p 42)
+=> NIL
+```
+
 ### sound-labels
 
 `(instance)`
@@ -382,6 +522,22 @@ Examples:
 ```lisp
 (sound-regions (make-sound-from-arrays #(0 1)))
 => NIL
+```
+
+### sound-samples
+
+`(sound &key (start 0) end)`
+
+Evaluates SOUND over [START, END) and returns a vector of channel arrays
+of type (SIMPLE-ARRAY DOUBLE-FLOAT (*)). START and END may be seconds (real)
+or (NAMI:SAMPLES n); END defaults to the end of SOUND.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(0.0 0.5 -0.5 1.0) :format :f64)))
+  (aref (sound-samples s :start (nami:samples 1) :end (nami:samples 3)) 0))
+=> #(0.5d0 -0.5d0)
 ```
 
 ### sound-snapshot-name
@@ -630,6 +786,19 @@ Examples:
 
 ## Variables and symbol macros
 
+### *cache-budget-mb*
+
+Maximum memory budget in megabytes for the LRU audio chunk cache.
+Default is 256 MB. Setting a smaller value evicts least-recently-used entries
+on the next cache write.
+
+Examples:
+
+```lisp
+(plusp *cache-budget-mb*)
+=> T
+```
+
 ### *change-hooks*
 
 List of functions called when a sound version, snapshot, region, or named
@@ -639,6 +808,17 @@ Examples:
 
 ```lisp
 (listp *change-hooks*)
+=> T
+```
+
+### *chunk-frames*
+
+Default chunk size in frames for piecewise lazy evaluation and caching.
+
+Examples:
+
+```lisp
+(plusp *chunk-frames*)
 => T
 ```
 
@@ -758,6 +938,21 @@ Examples:
 
 ```lisp
 (soundp (make-sound-from-arrays #(0.0d0 0.5d0 -0.5d0)))
+=> T
+```
+
+### sound-future
+
+A background evaluation handle supporting progress reporting (FUTURE-PROGRESS),
+cancellation (CANCEL-FUTURE), and blocking wait (AWAIT-SOUND).
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0 0.5 1.0)))
+       (f (eval-async s)))
+  (prog1 (sound-future-p f)
+    (await-sound f)))
 => T
 ```
 

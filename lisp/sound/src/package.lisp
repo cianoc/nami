@@ -59,4 +59,18 @@
    #:register-sound
    #:find-sound
    #:list-sounds
-   #:remove-sound))
+   #:remove-sound
+   ;; Cache, futures & lazy evaluator (cache.lisp, futures.lisp, eval.lisp)
+   #:*cache-budget-mb*
+   #:*chunk-frames*
+   #:cache-stats
+   #:clear-cache
+   #:sound-future
+   #:sound-future-p
+   #:sound-future-done-p
+   #:sound-future-cancelled-p
+   #:future-progress
+   #:cancel-future
+   #:await-sound
+   #:sound-samples
+   #:eval-async))

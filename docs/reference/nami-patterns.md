@@ -1640,7 +1640,9 @@ after (context-swap-beats ctx) + anchor.
 ALIGN is :END (default), landing the phrase's end (PHRASE-LENGTH) on TARGET,
 or :LAST-ONSET, landing the onset of the phrase's last discrete event on
 TARGET. Drops phrase length on the returned pattern so live playback does not
-re-shift a positioned phrase.
+re-shift a positioned phrase. Note that a (LAND-ON :SAM ...) built dynamically
+inside a PFLATMAP function cannot be checked against PLAY-PATTERN's
+:FROM-START T before it is queried.
 
 Examples:
 

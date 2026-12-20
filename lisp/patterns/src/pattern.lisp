@@ -52,7 +52,7 @@ silences with-swing subtrees), or :SWUNG-ONLY (Pass B, silences unswung subtrees
 (defvar *pending-part* nil
   "Part keyword propagated by an enclosing WITH-SWING over a :DELEGATE tree.")
 
-(declaim (notinline apply-context-swing query-swung))
+(declaim (notinline apply-context-swing query-swung query-in-unswung-space))
 
 (defun pattern-has-land-on-sam-p (p)
   "Return true when P is a pattern containing (land-on :sam ...) anywhere in its tree."

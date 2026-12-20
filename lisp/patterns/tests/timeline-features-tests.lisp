@@ -886,3 +886,129 @@
     ;; When child has its own cue, :local-only t returns it
     (timeline-set child :cue 6 cc)
     (is equal (list (cons 6 cc)) (cues-in child 0 12 :local-only t))))
+
+(define-test context-swing-outer-grid-merges-and-with-timeline
+  :parent nami-patterns/tests
+  ;; Context swing over merges (!>, >!, !>!) and with-timeline wrapped in
+  ;; time-transforming combinators (shift, fast, rev, rotate, zoom, palindrome)
+  ;; must swing unswung material on the outer grid, matching with-swing outside.
+  (flet ((sigs (p s e ctx)
+           (mapcar (lambda (ev)
+                     (list (event-whole-start ev) (event-whole-end ev)
+                           (event-part-start ev) (event-part-end ev)
+                           (event-value ev)))
+                   (query p s e ctx))))
+    (let* ((ctx-plain (make-context :cycle 1))
+           (ctx-outer (make-context :cycle 1 :swing '(:amount 1/3 :every 1)))
+           (hats (seq (fields :s :hh) (fields :s :hh)))
+           (hat1 (per-cycle (fields :s :hh)))
+           (amp-sw (with-swing 0 (per-cycle (fields :amp 1))))
+           (amp-plain (per-cycle (fields :amp 1)))
+           (tl-plain (make-timeline :meter '(4 4)))
+           (tl-sw (make-timeline :meter '(4 4))))
+      (timeline-set tl-sw :swing (bar 1) '(:amount 1/2 :every 1))
+
+      ;; Reviewer repro 1: (shift 1/4 (!> hats amp-sw)) -> hat onset at 1/3
+      (let* ((p (shift 1/4 (!> hats amp-sw)))
+             (es (query p 0 1 ctx-outer))
+             (onsets (mapcar #'event-part-start es)))
+        (is equal '(0 1/3 5/6) onsets)
+        (check-query-properties :repro-1-shift-merge p ctx-outer 0 1 '(1/4 1/3 1/2 2/3 5/6)))
+
+      ;; Reviewer repro 2: (fast 2 (!> hat1 amp-sw)) -> hat onsets at 0 and 2/3
+      (let* ((p (fast 2 (!> hat1 amp-sw)))
+             (es (query p 0 1 ctx-outer))
+             (onsets (mapcar #'event-whole-start es)))
+        (is equal '(0 2/3) onsets)
+        (check-query-properties :repro-2-fast-merge p ctx-outer 0 1 '(1/4 1/2 2/3 3/4)))
+
+      ;; Reviewer repro 3: (shift 1/4 (with-timeline tl hats))
+      (let* ((p-plain (shift 1/4 (with-timeline tl-plain (seq :a :b) :cycle 1)))
+             (exp-plain (sigs (with-swing '(:amount 1/3 :every 1) p-plain) 0 1 ctx-plain)))
+        (is equal exp-plain (sigs p-plain 0 1 ctx-outer))
+        (is equal '(0 1/3 5/6) (mapcar #'event-part-start (query p-plain 0 1 ctx-outer)))
+        (check-query-properties :repro-3-shift-with-timeline-plain p-plain ctx-outer 0 1 '(1/4 1/3 1/2 5/6)))
+      ;; With tl-sw and player :swing overriding to 1/3
+      (let* ((p-sw (shift 1/4 (with-timeline tl-sw (seq :a :b) :cycle 1)))
+             (onsets (mapcar #'event-part-start (query p-sw 0 1 ctx-outer))))
+        (is equal '(0 1/3 5/6) onsets)
+        (check-query-properties :repro-3-shift-with-timeline-override p-sw ctx-outer 0 1 '(1/4 1/3 1/2 5/6)))
+      ;; With tl-sw and player (:scale 1/2) (effective swing 1/4)
+      (let* ((ctx-scale (make-context :cycle 1 :swing '(:scale 1/2)))
+             (p-sw (shift 1/4 (with-timeline tl-sw (seq :a :b) :cycle 1)))
+             (es (query p-sw 0 1 ctx-scale)))
+        ;; Inner [0, 1/2) -> [0, 5/8), shifted by +1/4 -> onset at 7/8 (not straight 3/4)
+        (is equal '(0 1/4 7/8) (mapcar #'event-part-start es))
+        (check-query-properties :repro-3-shift-with-timeline-scale p-sw ctx-scale 0 1 '(1/4 1/2 3/4 7/8)))
+
+      ;; Property: context swing = with-swing outside for shift, fast, rev, rotate, zoom, palindrome
+      ;; wrapped around each merge (!>, >!, !>!) and around with-timeline
+      (let ((unsw-a (seq (fields :n 1) (fields :n 2)))
+            (transforms (list (cons :shift (lambda (p) (shift 1/4 p)))
+                              (cons :fast (lambda (p) (fast 2 p)))
+                              (cons :rev (lambda (p) (rev p)))
+                              (cons :rotate (lambda (p) (rotate 1/4 p)))
+                              (cons :zoom (lambda (p) (zoom 0 1/2 p)))
+                              (cons :palindrome (lambda (p) (palindrome p))))))
+        (dolist (tr transforms)
+          (destructuring-bind (tname . tfn) tr
+            (let ((end (if (eq tname :palindrome) 2 1))
+                  (splits (if (eq tname :palindrome) '(1/3 1/2 2/3 1 4/3 3/2 5/3) '(1/4 1/3 1/2 2/3 5/6))))
+              ;; !>
+              (let ((p-mixed (funcall tfn (!> unsw-a amp-sw)))
+                    (p-plain (funcall tfn (!> unsw-a amp-plain))))
+                (is evs= (sigs (with-swing '(:amount 1/3 :every 1) p-plain) 0 end ctx-plain)
+                    (sigs p-mixed 0 end ctx-outer)
+                    "~A !> must match outer with-swing" tname)
+                (check-query-properties (list tname :merge-left) p-mixed ctx-outer 0 end splits))
+              ;; >!
+              (let ((p-mixed (funcall tfn (>! amp-sw unsw-a)))
+                    (p-plain (funcall tfn (>! amp-plain unsw-a))))
+                (is evs= (sigs (with-swing '(:amount 1/3 :every 1) p-plain) 0 end ctx-plain)
+                    (sigs p-mixed 0 end ctx-outer)
+                    "~A >! must match outer with-swing" tname)
+                (check-query-properties (list tname :merge-right) p-mixed ctx-outer 0 end splits))
+              ;; !>!
+              (let ((p-mixed (funcall tfn (!>! unsw-a amp-sw)))
+                    (p-plain (funcall tfn (!>! unsw-a amp-plain))))
+                (is evs= (sigs (with-swing '(:amount 1/3 :every 1) p-plain) 0 end ctx-plain)
+                    (sigs p-mixed 0 end ctx-outer)
+                    "~A !>! must match outer with-swing" tname)
+                (check-query-properties (list tname :merge-both) p-mixed ctx-outer 0 end splits))
+              ;; with-timeline
+              (let ((p-tl (funcall tfn (with-timeline tl-plain (seq :a :b) :cycle 1))))
+                (is equal (sigs (with-swing '(:amount 1/3 :every 1) p-tl) 0 end ctx-plain)
+                    (sigs p-tl 0 end ctx-outer)
+                    "~A with-timeline must match outer with-swing" tname)
+                (check-query-properties (list tname :with-timeline) p-tl ctx-outer 0 end splits))))))
+
+      ;; Non-constant with-swing side in merges under shift/fast/rev: query properties hold
+      (let* ((sw-amp (with-swing '(:amount 1/2 :every 1) (seq (fields :amp 1) (fields :amp 1/2))))
+             (unsw-n (seq (fields :n 1) (fields :n 2))))
+        (check-query-properties :shift-merge-left-nonconst
+                                (shift 1/4 (!> unsw-n sw-amp)) ctx-outer 0 1 '(1/4 1/3 1/2 2/3 3/4) :check-wholes nil)
+        (check-query-properties :fast-merge-right-nonconst
+                                (fast 2 (>! sw-amp unsw-n)) ctx-outer 0 1 '(1/4 1/3 1/2 2/3 3/4) :check-wholes nil)
+        (check-query-properties :rev-merge-both-nonconst
+                                (rev (!>! unsw-n sw-amp)) ctx-outer 0 1 '(1/4 1/3 1/2 2/3 3/4))))))
+
+(define-test context-swing-skips-phrase-clip-when-swung
+  :parent nami-patterns/tests
+  ;; apply-context-swing must skip the [0, len) phrase clip when the pattern
+  ;; tree is already :swung, so zoom / linger over a swung phrase keep the
+  ;; exact same wholes and parts under player swing as without it.
+  (flet ((sigs (p s e ctx)
+           (mapcar (lambda (ev)
+                     (list (event-whole-start ev) (event-whole-end ev)
+                           (event-part-start ev) (event-part-end ev)
+                           (event-value ev)))
+                   (query p s e ctx))))
+    (let* ((ctx-plain (make-context :cycle 1))
+           (ctx-outer (make-context :cycle 1 :swing '(:amount 1/2 :every 1)))
+           (sw-phrase (phrase (with-swing '(:amount 1/3 :every 1) (seq :a :b)) 3))
+           (p-zoom (zoom 1/4 3/4 sw-phrase))
+           (p-linger (linger 1/4 sw-phrase)))
+      (is equal (sigs p-zoom 0 3 ctx-plain) (sigs p-zoom 0 3 ctx-outer))
+      (check-query-properties :zoom-swung-phrase p-zoom ctx-outer 0 3 '(1/2 1 3/2 2 5/2))
+      (is equal (sigs p-linger 0 3 ctx-plain) (sigs p-linger 0 3 ctx-outer))
+      (check-query-properties :linger-swung-phrase p-linger ctx-outer 0 3 '(1/2 1 3/2 2 5/2) :check-wholes nil))))

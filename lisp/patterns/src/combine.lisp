@@ -21,26 +21,24 @@ roles swapped. The result keeps A's phrase length."
     (%make-pattern
      (lambda (start end ctx emit)
        (cond
-         ((and (eq mode :delegate) (eq *swing-pass* :unswung-only))
-          nil)
          ((and (eq mode :delegate) (eq *swing-pass* :swung-only))
-          (let ((*swing-pass* nil))
-            (flet ((on-a (ws we ps pe va)
-                     (flet ((on-b (bws bwe bps bpe vb)
-                              (declare (ignore bws bwe))
-                              (let ((s (sect-start ps bps))
-                                    (e (sect-end pe bpe)))
-                                (when (< s e)
-                                  (let ((*in-with-swing* t))
-                                    (funcall emit ws we s e
-                                             (check-value
-                                              (if a-first
-                                                  (funcall fn va vb)
-                                                  (funcall fn vb va)))))))))
-                       (declare (dynamic-extent #'on-b))
-                       (apply-context-swing b (or ws ps) (or we pe) ctx #'on-b))))
-              (declare (dynamic-extent #'on-a))
-              (apply-context-swing a start end ctx #'on-a))))
+          nil)
+         ((and (eq mode :delegate) (eq *swing-pass* :unswung-only))
+          (flet ((on-a (ws we ps pe va)
+                   (flet ((on-b (bws bwe bps bpe vb)
+                            (declare (ignore bws bwe))
+                            (let ((s (sect-start ps bps))
+                                  (e (sect-end pe bpe)))
+                              (when (< s e)
+                                (funcall emit ws we s e
+                                         (check-value
+                                          (if a-first
+                                              (funcall fn va vb)
+                                              (funcall fn vb va))))))))
+                     (declare (dynamic-extent #'on-b))
+                     (query-in-unswung-space b (or ws ps) (or we pe) ctx #'on-b))))
+            (declare (dynamic-extent #'on-a))
+            (query-in-unswung-space a start end ctx #'on-a)))
          (t
           (flet ((on-a (ws we ps pe va)
                    (flet ((on-b (bws bwe bps bpe vb)
@@ -67,13 +65,12 @@ side's whole when one is continuous), the part the intersection of the parts."
     (%make-pattern
      (lambda (start end ctx emit)
        (cond
-         ((and (eq mode :delegate) (eq *swing-pass* :unswung-only))
-          nil)
          ((and (eq mode :delegate) (eq *swing-pass* :swung-only))
-          (let ((others '())
-                (*swing-pass* nil))
+          nil)
+         ((and (eq mode :delegate) (eq *swing-pass* :unswung-only))
+          (let ((others '()))
             (flet ((collect-b (ws we ps pe vb) (push (list ws we ps pe vb) others)))
-              (apply-context-swing b start end ctx #'collect-b))
+              (query-in-unswung-space b start end ctx #'collect-b))
             (setf others (nreverse others))
             (flet ((on-a (aws awe aps ape va)
                      (dolist (o others)
@@ -88,10 +85,9 @@ side's whole when one is continuous), the part the intersection of the parts."
                                              (awe awe)
                                              (t bwe))))
                                (when (or (null ws) (< ws we))
-                                 (let ((*in-with-swing* t))
-                                   (funcall emit ws we ps pe
-                                            (check-value (funcall fn va vb))))))))))))
-              (apply-context-swing a start end ctx #'on-a))))
+                                 (funcall emit ws we ps pe
+                                          (check-value (funcall fn va vb)))))))))))
+              (query-in-unswung-space a start end ctx #'on-a))))
          (t
           (let ((others '()))
             (flet ((collect-b (ws we ps pe vb) (push (list ws we ps pe vb) others)))

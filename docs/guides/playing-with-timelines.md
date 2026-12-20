@@ -209,7 +209,9 @@ on sam:
 
 `land-on :sam` drops phrase length so `play-pattern`'s default `:from-start :default`
 resolves to `nil` (keeping absolute timeline beats). Combining `land-on :sam`
-with an explicit `:from-start t` signals `play-error`:
+with an explicit `:from-start t` signals `play-error` (note that a `land-on :sam`
+built dynamically inside a `pflatmap` function cannot be checked against
+`:from-start t` before it is queried):
 
 ```lisp
 (play-pattern 'sam-fill (land-on :sam *fill* :align :last-onset) :timeline *tl*)
@@ -223,8 +225,10 @@ with an explicit `:from-start t` signals `play-error`:
 
 A `:cue` lane on a timeline holds pure data (`make-cue`). During live playback,
 registered handlers fire once per scheduler window (never offline during
-`render-pattern`, and never on stalls). Register, inspect, and remove handlers
-with `register-cue-handler`, `cue-handler`, and `unregister-cue-handler`.
+`render-pattern`, and never on stalls). A derived child timeline's own cues fire
+only when something plays on that child (or one of its descendants). Register,
+inspect, and remove handlers with `register-cue-handler`, `cue-handler`, and
+`unregister-cue-handler`.
 
 **Important — ahead-of-time execution:** Cue handlers run when their scheduler
 window is processed, which is **ahead of time** (up to `*lookahead*` seconds

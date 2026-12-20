@@ -354,9 +354,10 @@ seeded random choices) count from there. With FROM-START NIL, PATTERN keeps
 absolute beats from the scheduler's start, so players stay in phase with each
 other. The default, :DEFAULT, is T for a phrase (a pattern with a length; see
 PHRASE) and NIL otherwise: a phrase plays once from the swap and ends, and a
-cyclic pattern keeps its phase. Combining explicit :FROM-START T with a
-(LAND-ON :SAM ...) pattern signals PLAY-ERROR because LAND-ON :SAM places the
-phrase at an absolute sam relative to the swap point. A transformed phrase is still a phrase: the
+cyclic pattern keeps its phase. Combining explicit :FROM-START T with a (LAND-ON :SAM ...) pattern signals
+PLAY-ERROR because LAND-ON :SAM places the phrase at an absolute sam relative
+to the swap point (note that a LAND-ON :SAM built dynamically inside a PFLATMAP
+function cannot be checked against :FROM-START T before it is queried). A transformed phrase is still a phrase: the
 ! operators and the other transformations keep its length (see PHRASE), so
 (play-pattern 'x (!> (phrase (euclid 3 8) 4) (fields ...))) plays it from its
 start. With FROM-START NIL a phrase plays only if its beats [0, length) are

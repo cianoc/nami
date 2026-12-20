@@ -36,7 +36,8 @@ example, starting or replacing a player with (PLAY-PATTERN name pat :TIMELINE
 timeline :AT beats), or timestamping OSC with BEATS->SECONDS) rather than
 relying on wall-clock or window time. Handlers never run during offline
 RENDER-PATTERN, and errors they signal are contained and logged rate-limited
-without stopping playback.
+without stopping playback. A derived child timeline's own cues fire only when
+something plays on that child (or one of its descendants).
 
 Examples:
   (let ((fn (lambda (cue tl beats pass)

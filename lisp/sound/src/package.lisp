@@ -20,7 +20,7 @@
    #:clipping-warning-count
    #:clipping-warning-peak
    #:use-library-path
-   #:write-wav-file
+   #:write-wav
    ;; libsndfile loader (ffi-sndfile.lisp)
    #:*libsndfile-path*
    #:load-sndfile-library
@@ -77,7 +77,7 @@
    ;; Dither & file I/O (dither.lisp, io.lisp)
    #:dither
    #:dither-tpdf
-   #:sound-file-info
+   #:read-file-info
    #:read-sound
    #:write-sound
    ;; Selections, regions, marks, labels & splicing (regions.lisp, splice.lisp)
@@ -101,7 +101,7 @@
    #:mark-name
    #:mark-position
    #:mark-text
-   #:sound-label
+   #:label
    #:make-label
    #:label-p
    #:label-name
@@ -172,7 +172,7 @@
    ;; Analysis (analysis.lisp)
    #:stat
    #:peak-overview
-   #:onset-detect
+   #:detect-onsets
    #:regions-from-onsets
    ;; Stream processes & auditioning (stream.lisp, audition.lisp)
    #:apply-synth

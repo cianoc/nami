@@ -7,7 +7,7 @@
   :parent nami-sound/engine-tests
   (true (stringp (measure:load-harness-library))))
 
-(define-test onset-detect-smoke-tests
+(define-test detect-onsets-smoke-tests
   :parent nami-sound/engine-tests
   (let* ((sr 48000)
          (n 48000)
@@ -17,7 +17,7 @@
         (let ((env (exp (/ (- (float k 1.0d0)) 1200.0d0))))
           (setf (aref arr (+ t0 k)) (* 0.8d0 env (sin (/ (* 2.0d0 pi 997.0d0 k) sr)))))))
     (let* ((s (make-sound-from-arrays arr :sample-rate sr :format :f64))
-           (onsets (onset-detect s :fft-size 1024 :hop 256))
+           (onsets (detect-onsets s :fft-size 1024 :hop 256))
            (reg-s (regions-from-onsets s :fft-size 1024 :hop 256)))
       (is = 2 (length onsets))
       (is = 2 (length (sound-marks reg-s)))
@@ -60,10 +60,13 @@
     (is = 2 (sound-channels s))
     (true (> (getf st :peak) 0.2d0))))
 
-(define-test onset-detect-measured-accuracy-tests
+(define-test detect-onsets-measured-accuracy-tests
   :parent nami-sound/engine-tests
   ;; Approved measured assertions: 4 decaying 997 Hz bursts at known offsets,
   ;; fft-size 1024, hop 256 -> 4/4 detected, 0 false positives, error <= +/- 256 frames.
+  ;; Symmetric +/- 256 (+/- 1 hop) bound: spectral flux peaks at the Hann window
+  ;; centre, so abrupt attacks peak early (measured -192..0 frames) while slower
+  ;; attacks can peak late; the method does not guarantee strictly early detection.
   (let* ((sr 48000)
          (n 96000)
          (targets '(4800 24000 48000 72000))
@@ -73,7 +76,7 @@
         (let ((env (exp (/ (- (float k 1.0d0)) 1200.0d0))))
           (setf (aref arr (+ t0 k)) (* 0.8d0 env (sin (/ (* 2.0d0 pi 997.0d0 k) sr)))))))
     (let* ((s (make-sound-from-arrays arr :sample-rate sr :format :f64))
-           (detected (onset-detect s :fft-size 1024 :hop 256)))
+           (detected (detect-onsets s :fft-size 1024 :hop 256)))
       (is = 4 (length detected))
       (loop for d in detected
             for tr in targets

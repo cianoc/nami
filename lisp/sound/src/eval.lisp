@@ -85,7 +85,9 @@
                               (regions (sound-regions parent))
                               (marks (sound-marks parent))
                               (labels (sound-labels parent))
-                              (pull-parent-p t))
+                              (pull-parent-p t)
+                              (position-map nil)
+                              (exact-pcm-bits nil))
   "Creates a lazy :LOCAL sound derived from PARENT. When PULL-PARENT-P is true
 (default), OP-FN is called as (FUNCALL OP-FN IN-CHANNELS START END) with the
 matching slice of PARENT; when NIL, IN-CHANNELS is NIL and OP-FN pulls its own
@@ -96,7 +98,9 @@ inputs."
                         :regions (copy-list regions)
                         :marks (copy-list marks)
                         :labels (copy-list labels)
-                        :op-kind :local :pull-parent-p pull-parent-p :op-fn op-fn)))
+                        :exact-pcm-bits exact-pcm-bits
+                        :op-kind :local :pull-parent-p pull-parent-p
+                        :position-map position-map :op-fn op-fn)))
     (notify-change :created s :detail operation)
     s))
 
@@ -127,6 +131,19 @@ is then called piecewise as (FUNCALL OP-FN IN-CHANNELS START END ANALYSIS)."
 ;;; Region propagation hook; implemented in Task 5 (regions.lisp).
 (defvar *%propagate-regions-fn* nil)
 
+(defun %remap-exact-pcm-bits (position-map)
+  "Returns the tightest exact PCM bit depth preserved across all non-nil
+sources in POSITION-MAP, or NIL if any source is not exact PCM."
+  (let ((max-bits nil)
+        (saw-source nil))
+    (dolist (seg position-map (and saw-source max-bits))
+      (let ((src (pos-segment-source seg)))
+        (when src
+          (setf saw-source t)
+          (let ((b (sound-exact-pcm-bits src)))
+            (unless b (return-from %remap-exact-pcm-bits nil))
+            (setf max-bits (if max-bits (max max-bits b) b))))))))
+
 (defun make-remap-sound (parent operation position-map out-frames
                          &key (rate (sound-rate parent))
                               (channels (sound-channels parent))
@@ -150,6 +167,7 @@ are automatically propagated through POSITION-MAP."
                           :regions (copy-list (if regions-supplied-p regions prop-regions))
                           :marks (copy-list (if marks-supplied-p marks prop-marks))
                           :labels (copy-list (if labels-supplied-p labels prop-labels))
+                          :exact-pcm-bits (%remap-exact-pcm-bits position-map)
                           :op-kind :remap
                           :position-map position-map)))
       (notify-change :created s :detail operation)
@@ -279,18 +297,22 @@ can be cancelled cleanly without leaving partial analysis state."
     (channels-f64->storage f64 (sound-format sound))))
 
 (defun %pull-whole-buffer (sound start end cancel-check-fn)
+  "Computes a :WHOLE-BUFFER sound once and retains the result per version (like
+analyses), so results larger than *CACHE-BUDGET-MB* are never recomputed per chunk."
   (%check-cancel cancel-check-fn)
-  (let* ((key (list (sound-id sound) :whole))
-         (stored (multiple-value-bind (hit found-p) (cache-get key)
-                   (if found-p
-                       hit
-                       (let ((f64 (funcall (sound-op-fn sound)
-                                           (sound-parent sound)
-                                           cancel-check-fn)))
-                         (%check-cancel cancel-check-fn)
-                         (let ((s (channels-f64->storage f64 (sound-format sound))))
-                           (cache-put key s (storage-bytes s (sound-format sound)))
-                           s))))))
+  (let ((stored
+          (bt2:with-lock-held ((sound-whole-lock sound))
+            (unless (sound-whole-computed-p sound)
+              (let ((*current-cancel-check-fn* (or cancel-check-fn *current-cancel-check-fn*)))
+                (%check-cancel *current-cancel-check-fn*)
+                (let ((f64 (funcall (sound-op-fn sound)
+                                    (sound-parent sound)
+                                    *current-cancel-check-fn*)))
+                  (%check-cancel *current-cancel-check-fn*)
+                  (setf (sound-whole-value sound)
+                        (channels-f64->storage f64 (sound-format sound))
+                        (sound-whole-computed-p sound) t))))
+            (sound-whole-value sound))))
     (storage-slice->f64 stored start (- end start))))
 
 (defun pull-frames (sound start end &key progress-fn cancel-check-fn)

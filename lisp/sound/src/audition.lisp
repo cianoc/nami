@@ -32,15 +32,15 @@ Examples:
 On macOS (until engine plan 3c's buffers exist), renders to a temporary WAV
 and plays it via /usr/bin/afplay. LOOP may be NIL (play once), a positive
 integer (play that many times), or T (loop until interrupted).
-On other platforms, signals SOUND-ERROR with a WRITE-WAV-FILE restart that
-writes a WAV file to a supplied path and returns that path.
+On other platforms, signals SOUND-ERROR with a WRITE-WAV restart that writes
+a WAV file to a supplied path and returns that path.
 
 Examples:
 (let* ((s (make-sound-from-arrays #(0.0d0 0.25d0) :format :f64))
        (tmp (merge-pathnames \"nami-sound-doc-audition.wav\" (uiop:temporary-directory))))
   (unwind-protect
        (let ((*audition-platform* :other))
-         (handler-bind ((sound-error (lambda (c) (write-wav-file tmp c))))
+         (handler-bind ((sound-error (lambda (c) (write-wav tmp c))))
            (and (probe-file (audition s)) t)))
     (when (probe-file tmp) (delete-file tmp))))
 => T"
@@ -73,8 +73,8 @@ Examples:
           sound)
         (restart-case
             (error 'sound-error
-                   :message "Direct auditioning before engine plan 3c is only available on macOS (via afplay). Invoke the WRITE-WAV-FILE restart to write a WAV file instead.")
-          (write-wav-file (path)
+                   :message "Direct auditioning before engine plan 3c is only available on macOS (via afplay). Invoke the WRITE-WAV restart to write a WAV file instead.")
+          (write-wav (path)
             :report "Write the sound to a WAV file and return its path."
             :interactive (lambda ()
                            (format *query-io* "Output WAV path: ")

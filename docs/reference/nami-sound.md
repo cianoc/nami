@@ -122,8 +122,8 @@ Plays SOUND (or REGION) for interactive auditioning.
 On macOS (until engine plan 3c's buffers exist), renders to a temporary WAV
 and plays it via /usr/bin/afplay. LOOP may be NIL (play once), a positive
 integer (play that many times), or T (loop until interrupted).
-On other platforms, signals SOUND-ERROR with a WRITE-WAV-FILE restart that
-writes a WAV file to a supplied path and returns that path.
+On other platforms, signals SOUND-ERROR with a WRITE-WAV restart that writes
+a WAV file to a supplied path and returns that path.
 
 Examples:
 
@@ -132,7 +132,7 @@ Examples:
        (tmp (merge-pathnames "nami-sound-doc-audition.wav" (uiop:temporary-directory))))
   (unwind-protect
        (let ((*audition-platform* :other))
-         (handler-bind ((sound-error (lambda (c) (write-wav-file tmp c))))
+         (handler-bind ((sound-error (lambda (c) (write-wav tmp c))))
            (and (probe-file (audition s)) t)))
     (when (probe-file tmp) (delete-file tmp))))
 => T
@@ -251,6 +251,25 @@ Examples:
 => #(10.0d0 40.0d0)
 ```
 
+### detect-onsets
+
+`(sound &key (fft-size 1024) (hop 256) (window :hann) (threshold 1.5d0) (min-gap 0.05d0) (flux-floor 0.01d0) (min-relative 0.05d0) (local-window 8) region)`
+
+Detects note/transient onsets in SOUND (or REGION) using half-wave rectified
+spectral flux computed with the engine's own FFT and window functions through
+the harness (NAMI-ENGINE/MEASURE:FFT-REAL and WINDOW). Returns a list of exact
+integer onset frame positions.
+
+Examples (engine):
+
+```lisp
+(let* ((sr 48000)
+       (arr (make-array 24000 :element-type 'double-float :initial-element 0.0d0)))
+  (loop for i from 4800 below 6000 do (setf (aref arr i) (* 0.8d0 (sin (* 0.1d0 i)))))
+  (plusp (length (detect-onsets (make-sound-from-arrays arr :sample-rate sr :format :f64)))))
+=> T
+```
+
 ### detect-silence
 
 `(sound &key (threshold-db -50.0d0) (min-duration 0.1d0))`
@@ -274,7 +293,8 @@ Examples:
 `(sound &key (method :tpdf) (bits 16) (seed 20261220))`
 
 Applies dithering to SOUND for target bit depth BITS (default 16).
-METHOD may be :TPDF (default; :NOISE-SHAPED arrives in S1b).
+METHOD must be :TPDF (default; :NOISE-SHAPED arrives in S1b) or :NONE
+(explicitly requests no dithering and records :DITHER :NONE in SOUND-METADATA).
 
 Examples:
 
@@ -714,7 +734,7 @@ Examples:
 
 `(instance)`
 
-Returns the end frame (integer) of SOUND-LABEL.
+Returns the end frame (integer) of LABEL.
 
 Examples:
 
@@ -727,7 +747,7 @@ Examples:
 
 `(instance)`
 
-Returns the name of SOUND-LABEL.
+Returns the name of LABEL.
 
 Examples:
 
@@ -740,7 +760,7 @@ Examples:
 
 `(object)`
 
-Returns T if OBJECT is a SOUND-LABEL, else NIL.
+Returns T if OBJECT is a LABEL, else NIL.
 
 Examples:
 
@@ -753,7 +773,7 @@ Examples:
 
 `(instance)`
 
-Returns the start frame (integer) of SOUND-LABEL.
+Returns the start frame (integer) of LABEL.
 
 Examples:
 
@@ -766,7 +786,7 @@ Examples:
 
 `(instance)`
 
-Returns the text string of SOUND-LABEL.
+Returns the text string of LABEL.
 
 Examples:
 
@@ -793,9 +813,9 @@ Examples:
 `nil`
 
 Loads libsndfile lazily and resolves its C symbols, returning the loaded
-path or soname string. Respects *LIBSNDFILE-PATH* when non-NIL; otherwise
-searches standard platform paths. Signals NATIVE-LIBRARY-NOT-FOUND with a
-USE-LIBRARY-PATH restart if libsndfile cannot be loaded.
+path or soname string. Thread-safe. Respects *LIBSNDFILE-PATH* when non-NIL;
+otherwise searches standard platform paths. Signals NATIVE-LIBRARY-NOT-FOUND
+with a USE-LIBRARY-PATH restart if libsndfile cannot be loaded.
 
 Examples:
 
@@ -837,7 +857,7 @@ Examples:
 
 `(name start &key (end start) (text ""))`
 
-Constructs a SOUND-LABEL from integer frame START to END (default START) with TEXT.
+Constructs a LABEL from integer frame START to END (default START) with TEXT.
 
 Examples:
 
@@ -1035,25 +1055,6 @@ Examples:
 => #(1.0d0 1.0d0 1.0d0 1.0d0)
 ```
 
-### onset-detect
-
-`(sound &key (fft-size 1024) (hop 256) (window :hann) (threshold 1.5d0) (min-gap 0.05d0) (flux-floor 0.01d0) (min-relative 0.05d0) (local-window 8) region)`
-
-Detects note/transient onsets in SOUND (or REGION) using half-wave rectified
-spectral flux computed with the engine's own FFT and window functions through
-the harness (NAMI-ENGINE/MEASURE:FFT-REAL and WINDOW). Returns a list of exact
-integer onset frame positions.
-
-Examples (engine):
-
-```lisp
-(let* ((sr 48000)
-       (arr (make-array 24000 :element-type 'double-float :initial-element 0.0d0)))
-  (loop for i from 4800 below 6000 do (setf (aref arr i) (* 0.8d0 (sin (* 0.1d0 i)))))
-  (plusp (length (onset-detect (make-sound-from-arrays arr :sample-rate sr :format :f64)))))
-=> T
-```
-
 ### overlay
 
 `(base other &key (at 0) (gain 1.0d0))`
@@ -1124,13 +1125,38 @@ Examples:
 => (2 1.0d0 -0.5d0)
 ```
 
+### read-file-info
+
+`(path)`
+
+Inspects the header of audio file PATH via libsndfile without decoding its
+audio samples. Returns a property list with :FRAMES, :SAMPLE-RATE, :CHANNELS,
+:CONTAINER (:WAV, :BWF, :RF64, :AIFF, :FLAC, :OGG, :MP3), :SUBTYPE,
+:SEEKABLE-P, and :METADATA (including :BWF, :MARKERS, and :LOOPS when present).
+
+Examples:
+
+```lisp
+(let* ((tmp (merge-pathnames "nami-sound-doc-info.wav" (uiop:temporary-directory)))
+       (s (make-sound-from-arrays #(0.0 0.5 -0.5 0.0) :sample-rate 48000)))
+  (unwind-protect
+       (progn
+         (write-sound s tmp :bit-depth :f32)
+         (getf (read-file-info tmp) :frames))
+    (when (probe-file tmp) (delete-file tmp))))
+=> 4
+```
+
 ### read-sound
 
 `(path &key (format :f32))`
 
 Opens audio file PATH (WAV, BWF, RF64, AIFF, FLAC, Ogg, or MP3) and returns
 a lazy root SOUND. Audio samples are not loaded into memory until pulled;
-requests seek and read only the needed chunks through libsndfile.
+requests seek and read only the needed chunks through libsndfile. Records the
+file's mtime and size and signals SOUND-IO-ERROR if the file changes on disk.
+Imports BWF broadcast info (:BWF), smpl loops (:LOOPS), and cue markers
+(as SOUND-MARKS and SOUND-REGIONS).
 
 Examples:
 
@@ -1244,7 +1270,7 @@ Examples:
 
 `(sound &key (fft-size 1024) (hop 256) (window :hann) (threshold 1.5d0) (min-gap 0.05d0) (flux-floor 0.01d0) (min-relative 0.05d0) (prefix "onset-"))`
 
-Runs ONSET-DETECT on SOUND and returns a new SOUND version with a mark at
+Runs DETECT-ONSETS on SOUND and returns a new SOUND version with a mark at
 each detected onset and regions spanning consecutive onsets.
 
 Examples (engine):
@@ -1517,7 +1543,8 @@ Examples:
 `(sound name)`
 
 Returns a new immutable SOUND version tagged with NAME (a symbol or string),
-with SOUND as its parent. Audio data is shared without copying.
+with SOUND as its parent. Creating the snapshot does not copy or render audio;
+when pulled, the snapshot caches its own chunks under the LRU budget.
 
 Examples:
 
@@ -1580,27 +1607,6 @@ Examples:
 ```lisp
 (sound-duration (make-sound-from-arrays (make-array 24000 :initial-element 0) :sample-rate 48000))
 => 1/2
-```
-
-### sound-file-info
-
-`(path)`
-
-Inspects the header of audio file PATH via libsndfile without decoding its
-audio samples. Returns a property list with :FRAMES, :SAMPLE-RATE, :CHANNELS,
-:CONTAINER, :SUBTYPE, :SEEKABLE-P, and :METADATA.
-
-Examples:
-
-```lisp
-(let* ((tmp (merge-pathnames "nami-sound-doc-info.wav" (uiop:temporary-directory)))
-       (s (make-sound-from-arrays #(0.0 0.5 -0.5 0.0) :sample-rate 48000)))
-  (unwind-protect
-       (progn
-         (write-sound s tmp :bit-depth :f32)
-         (getf (sound-file-info tmp) :frames))
-    (when (probe-file tmp) (delete-file tmp))))
-=> 4
 ```
 
 ### sound-format
@@ -2026,9 +2032,16 @@ Examples:
 
 Writes SOUND to PATH (WAV, BWF, RF64, AIFF, or FLAC) via libsndfile and
 returns PATH. FORMAT defaults from PATH's extension; BIT-DEPTH defaults to
-:F32 for WAV/RF64 and :PCM24 for FLAC/BWF/AIFF. Any PCM bit-depth reduction
-applies TPDF dither by default (DITHER :TPDF; pass :NONE to disable). Signals
-CLIPPING-WARNING if any sample exceeds [-1.0, 1.0] when REPORT-CLIPPING is true.
+:F32 for WAV/RF64 and :PCM24 for FLAC/BWF/AIFF.
+
+DITHER must be :TPDF (default) or :NONE (checked with ECASE). On integer PCM
+outputs (:PCM8, :PCM16, :PCM24, :PCM32), TPDF dither is applied automatically
+unless SOUND is already known to be exact at or below the target bit depth
+(e.g. a 16-bit PCM file only trimmed or remapped). Integer PCM outputs disable
+libsndfile's double normalisation (SFC_SET_NORM_DOUBLE) and write exact integer
+code values. Writes BWF bext chunks, cue markers (marks and regions), and smpl
+loops when present. Signals CLIPPING-WARNING if any sample exceeds [-1.0, 1.0]
+when REPORT-CLIPPING is true.
 
 Examples:
 
@@ -2043,20 +2056,20 @@ Examples:
 => T
 ```
 
-### write-wav-file
+### write-wav
 
 `(path &optional condition)`
 
-Invokes the active WRITE-WAV-FILE restart with PATH (a pathname or
-namestring), used by AUDITION on non-macOS platforms to write a WAV file
-instead of playing audio.
+Invokes the active WRITE-WAV restart with PATH (a pathname or namestring),
+used by AUDITION on non-macOS platforms to write a WAV file instead of playing
+audio.
 
 Examples:
 
 ```lisp
-(handler-bind ((sound-error (lambda (c) (write-wav-file "/tmp/out.wav" c))))
+(handler-bind ((sound-error (lambda (c) (write-wav "/tmp/out.wav" c))))
   (restart-case (error 'sound-error :message "no player")
-    (write-wav-file (p) p)))
+    (write-wav (p) p)))
 => "/tmp/out.wav"
 ```
 
@@ -2414,6 +2427,19 @@ Examples:
 => (T 1.0d0)
 ```
 
+### label
+
+A named label attached to a SOUND, spanning [START, END) (point label when
+START = END) with descriptive TEXT.
+
+Examples:
+
+```lisp
+(let ((l (make-label :note 100 :end 200 :text "A4")))
+  (list (label-name l) (label-start l) (label-end l) (label-text l)))
+=> (:NOTE 100 200 "A4")
+```
+
 ### mark
 
 A named single-frame position stored with a SOUND.
@@ -2475,19 +2501,6 @@ Examples:
   (prog1 (sound-future-p f)
     (await-sound f)))
 => T
-```
-
-### sound-label
-
-A named label attached to a SOUND, spanning [START, END) (point label when
-START = END) with descriptive TEXT.
-
-Examples:
-
-```lisp
-(let ((l (make-label :note 100 :end 200 :text "A4")))
-  (list (label-name l) (label-start l) (label-end l) (label-text l)))
-=> (:NOTE 100 200 "A4")
 ```
 
 ---

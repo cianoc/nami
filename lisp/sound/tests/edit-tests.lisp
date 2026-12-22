@@ -118,15 +118,43 @@
       (is = 3 (length rs))
       (is equal '(20 70 120) (mapcar #'region-start rs)))))
 
+(define-test region-scoped-splice-position-map-tests
+  :parent nami-sound/tests
+  ;; The 3 regression cases from PR #25 review B1:
+  ;; With region :r on [0, 100) of a 200-frame sound:
+  (let* ((s (add-region (make-indexed-sound 200) :r (engine:samples 0) (engine:samples 100)))
+         (other (add-region (make-indexed-sound 20 :offset 1000) :o (engine:samples 5) (engine:samples 15))))
+    ;; 1. (gain s -6 :region [50, 150)) keeps ONE :r on [0, 100), no duplicate [50, 100)
+    (let* ((g (gain s -6.0d0 :region (list (engine:samples 50) (engine:samples 150)) :crossfade 0))
+           (rs (remove-if-not (lambda (r) (eq (region-name r) :r)) (sound-regions g))))
+      (is = 1 (length rs))
+      (is equal '(0 100) (list (region-start (first rs)) (region-end (first rs)))))
+    ;; 2. (reverse-sound s :region [50, 150)) yields [0, 50) and [100, 150)
+    (let* ((rev (reverse-sound s :region (list (engine:samples 50) (engine:samples 150)) :crossfade 0))
+           (rs (remove-if-not (lambda (r) (eq (region-name r) :r)) (sound-regions rev))))
+      (is = 2 (length rs))
+      (is equal '(0 50) (list (region-start (first rs)) (region-end (first rs))))
+      (is equal '(100 150) (list (region-start (second rs)) (region-end (second rs)))))
+    ;; 3. (paste s other 25 :crossfade 0.005) splits :r into [0, 25) and [45, 100) identically to :crossfade 0
+    (let* ((p-xf (paste s other (engine:samples 25) :crossfade 0.005d0))
+           (p-no (paste s other (engine:samples 25) :crossfade 0))
+           (rs-xf (mapcar (lambda (r) (list (region-name r) (region-start r) (region-end r)))
+                          (sound-regions p-xf)))
+           (rs-no (mapcar (lambda (r) (list (region-name r) (region-start r) (region-end r)))
+                          (sound-regions p-no))))
+      (is equal rs-no rs-xf)
+      (is equal '((:r 0 25) (:o 30 40) (:r 45 100)) rs-xf))))
+
 (define-test region-tracking-random-chain-property-tests
   :parent nami-sound/tests
   ;; Every sample i of the root sound carries its own index i as its value.
   ;; Region :target marks [a, b). Foreign inserted sounds carry values >= 100000.
-  ;; After any random chain of edits, a frame in the output has a sample value
-  ;; in [a, b) IF AND ONLY IF that frame lies inside one of the output :target regions!
+  ;; After any random chain of edits (including :region ops and paste :crossfade),
+  ;; every target sample has coverage EXACTLY 1 (no duplicates, no misses) and
+  ;; every non-target sample has coverage 0!
   (let ((rng (sb-ext:seed-random-state 20261220))
         (foreign (make-indexed-sound 30 :offset 100000)))
-    (dotimes (trial 25)
+    (dotimes (trial 30)
       (let* ((n (+ 80 (random 80 rng)))
              (a (random (floor n 2) rng))
              (b (+ a 5 (random (- n a 5) rng)))
@@ -134,7 +162,7 @@
         (dotimes (step (+ 3 (random 4 rng)))
           (let ((len (sound-frames s)))
             (when (> len 15)
-              (case (random 8 rng)
+              (case (random 11 rng)
                 (0 (let* ((p (random (floor len 3) rng))
                           (q (+ p 10 (random (- len p 10) rng))))
                      (setf s (trim s (engine:samples p) (engine:samples q)))))
@@ -156,23 +184,33 @@
                      (when (or (/= p0 p1) (/= p1 p2))
                        (setf s (zigzag s (list (engine:samples p0)
                                                (engine:samples p1)
-                                               (engine:samples p2)))))))))))
-        ;; Verify exact sample-to-region correspondence
+                                               (engine:samples p2)))))))
+                ;; :region operations & paste :crossfade (B1)
+                (8 (let* ((p (random (floor len 2) rng))
+                          (q (+ p 5 (random (- len p 5) rng))))
+                     ;; gain 0 dB preserves exact index fingerprints while exercising apply-to-region
+                     (setf s (gain s 0.0d0 :region (list (engine:samples p) (engine:samples q)) :crossfade 0))))
+                (9 (let* ((p (random (floor len 2) rng))
+                          (q (+ p 5 (random (- len p 5) rng))))
+                     (setf s (reverse-sound s :region (list (engine:samples p) (engine:samples q)) :crossfade 0))))
+                (10 (let ((pos (random (1+ len) rng)))
+                      (setf s (paste s foreign (engine:samples pos) :crossfade 0))))))))
+        ;; Verify exact sample-to-region correspondence AND zero duplicate/overlapping regions
         (let* ((out-len (sound-frames s))
                (samples (aref (sound-samples s) 0))
                (regs (remove-if-not (lambda (r) (eq (region-name r) :target)) (sound-regions s)))
-               (in-reg (make-array out-len :element-type 'bit :initial-element 0)))
+               (cov (make-array out-len :element-type 'fixnum :initial-element 0)))
           (dolist (r regs)
             (loop for i from (region-start r) below (region-end r)
-                  do (setf (sbit in-reg i) 1)))
+                  do (incf (aref cov i))))
           (let ((mismatch nil))
             (dotimes (i out-len)
               (let* ((val (round (aref samples i)))
-                     (is-target-sample (<= a val (1- b)))
-                     (is-in-region (= 1 (sbit in-reg i))))
-                (unless (eq is-target-sample is-in-region)
+                     (expected-cov (if (<= a val (1- b)) 1 0))
+                     (actual-cov (aref cov i)))
+                (unless (= expected-cov actual-cov)
                   (setf mismatch (list :trial trial :frame i :val val
-                                       :in-reg is-in-region :target (list a b)))
+                                       :cov actual-cov :expected expected-cov :target (list a b)))
                   (return))))
             (is eq nil mismatch)))))))
 

@@ -165,10 +165,10 @@ hand, extract one from an existing sound, warp it, and impose it onto another:
 => 24000
 ```
 
-## Analysis: `stat`, `peak-overview` and `onset-detect`
+## Analysis: `stat`, `peak-overview` and `detect-onsets`
 
 `stat` reports peak, RMS, DC offset, crest factor, and clipping; `peak-overview`
-computes multi-zoom min/max envelopes; `onset-detect` uses the engine's FFT and
+computes multi-zoom min/max envelopes; `detect-onsets` uses the engine's FFT and
 windows through the harness:
 
 ```lisp
@@ -183,7 +183,7 @@ windows through the harness:
       (setf (aref bursts (+ t0 k))
             (* 0.8d0 (exp (/ (- (float k 1.0d0)) 1200.0d0))
                (sin (/ (* 2.0d0 pi 997.0d0 k) *sr*))))))
-  (length (onset-detect (make-sound-from-arrays bursts :sample-rate *sr* :format :f64))))
+  (length (detect-onsets (make-sound-from-arrays bursts :sample-rate *sr* :format :f64))))
 => 2
 ```
 
@@ -194,15 +194,20 @@ aligning declared latency and extending by `:tail`. `render-sound` renders an
 engine score offline via `nami:render-offline`:
 
 ```lisp
+(defugen guide-onepole (in (coeff :range (0 99/100) :default 1/2))
+  (state (y1 0))
+  (let ((y (+ (* (- 1 coeff) in) (* coeff y1))))
+    (setf y1 y)
+    y))
 (defparameter *filtered*
-  (apply-synth *v2* 'nami::lpf :args '(:freq 600 :q 4) :tail 0.1d0))
+  (apply-synth *v2* 'guide-onepole :args '(:coeff 4/5) :tail 0.1d0))
 (sound-frames *filtered*)
 => 28800
 ```
 
 On macOS (until engine plan 3c's buffers exist), `audition` renders to a
 temporary WAV and plays it via `/usr/bin/afplay`. On other platforms, it
-signals `sound-error` with a `write-wav-file` restart:
+signals `sound-error` with a `write-wav` restart:
 
 ```lisp no-run
 (audition *filtered*)

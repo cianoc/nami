@@ -14,7 +14,7 @@
               (lambda (cmd)
                 (push cmd calls)
                 (when (probe-file (second cmd))
-                  (setf saw-wav (getf (sound-file-info (second cmd)) :frames))))))
+                  (setf saw-wav (getf (read-file-info (second cmd)) :frames))))))
         (is eq s (audition s))
         (is = 1 (length calls))
         (is string= "/usr/bin/afplay" (first (first calls)))
@@ -28,11 +28,11 @@
             (*audition-command-runner*
               (lambda (cmd)
                 (push cmd calls)
-                (setf frames-seen (getf (sound-file-info (second cmd)) :frames)))))
+                (setf frames-seen (getf (read-file-info (second cmd)) :frames)))))
         (audition s :region (list (engine:samples 1) (engine:samples 3)) :loop 3)
         (is = 3 (length calls))
         (is = 2 frames-seen)))
-    ;; 3. Non-macOS path signals sound-error and write-wav-file restart writes WAV & returns path
+    ;; 3. Non-macOS path signals sound-error and write-wav restart writes WAV & returns path
     (let ((out (merge-pathnames (format nil "nami-sound-audition-restart-~D.wav" (get-universal-time))
                                 (uiop:temporary-directory)))
           (*audition-platform* :other))
@@ -40,9 +40,9 @@
            (progn
              (fail (audition s) sound-error)
              (let ((returned
-                     (handler-bind ((sound-error (lambda (c) (write-wav-file out c))))
+                     (handler-bind ((sound-error (lambda (c) (write-wav out c))))
                        (audition s))))
                (is equal out returned)
                (true (probe-file out))
-               (is = 4 (getf (sound-file-info out) :frames))))
+               (is = 4 (getf (read-file-info out) :frames))))
         (when (probe-file out) (delete-file out))))))

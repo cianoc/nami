@@ -172,16 +172,16 @@ Examples:
     (when r
       (invoke-restart r path))))
 
-(defun write-wav-file (path &optional condition)
-  "Invokes the active WRITE-WAV-FILE restart with PATH (a pathname or
-namestring), used by AUDITION on non-macOS platforms to write a WAV file
-instead of playing audio.
+(defun write-wav (path &optional condition)
+  "Invokes the active WRITE-WAV restart with PATH (a pathname or namestring),
+used by AUDITION on non-macOS platforms to write a WAV file instead of playing
+audio.
 
 Examples:
-(handler-bind ((sound-error (lambda (c) (write-wav-file \"/tmp/out.wav\" c))))
+(handler-bind ((sound-error (lambda (c) (write-wav \"/tmp/out.wav\" c))))
   (restart-case (error 'sound-error :message \"no player\")
-    (write-wav-file (p) p)))
+    (write-wav (p) p)))
 => \"/tmp/out.wav\""
-  (let ((r (find-restart 'write-wav-file condition)))
+  (let ((r (find-restart 'write-wav condition)))
     (when r
       (invoke-restart r path))))

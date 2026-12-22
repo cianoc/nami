@@ -22,6 +22,9 @@ Examples:
 (defvar *sndfile-library* nil
   "The loaded libsndfile native namestring or soname, or NIL.")
 
+(defvar *sndfile-load-lock* (bt2:make-lock :name "nami-sound sndfile-load")
+  "Serialises lazy loading and unloading of libsndfile across threads.")
+
 (defvar *sndfile-symbols* (make-hash-table :test 'equal)
   "Map from C export name to foreign pointer for the loaded libsndfile.")
 
@@ -39,6 +42,7 @@ Examples:
     "sf_command"
     "sf_get_string"
     "sf_set_string"
+    "sf_set_chunk"
     "sf_format_check")
   "C symbols looked up in libsndfile.")
 
@@ -104,9 +108,10 @@ Safe to call when not loaded. Returns NIL.
 Examples:
 (progn (unload-sndfile-library) (stringp (load-sndfile-library)))
 => T"
-  (when *sndfile-library*
-    (ignore-errors (sb-alien:unload-shared-object *sndfile-library*)))
-  (clear-sndfile-state)
+  (bt2:with-lock-held (*sndfile-load-lock*)
+    (when *sndfile-library*
+      (ignore-errors (sb-alien:unload-shared-object *sndfile-library*)))
+    (clear-sndfile-state))
   nil)
 
 (defun sndfile-save-hook ()
@@ -136,25 +141,31 @@ Examples:
 
 (defun load-sndfile-library ()
   "Loads libsndfile lazily and resolves its C symbols, returning the loaded
-path or soname string. Respects *LIBSNDFILE-PATH* when non-NIL; otherwise
-searches standard platform paths. Signals NATIVE-LIBRARY-NOT-FOUND with a
-USE-LIBRARY-PATH restart if libsndfile cannot be loaded.
+path or soname string. Thread-safe. Respects *LIBSNDFILE-PATH* when non-NIL;
+otherwise searches standard platform paths. Signals NATIVE-LIBRARY-NOT-FOUND
+with a USE-LIBRARY-PATH restart if libsndfile cannot be loaded.
 
 Examples:
 (stringp (load-sndfile-library))
 => T"
   (let* ((candidates (sndfile-candidates))
          (override (and *libsndfile-path* (first candidates))))
-    (when (and *sndfile-library*
-               (or (null override) (equal override *sndfile-library*))
-               (plusp (hash-table-count *sndfile-symbols*)))
-      (return-from load-sndfile-library *sndfile-library*))
-    (unload-sndfile-library)
     (loop
-      (let ((loaded (some #'%try-load-sndfile candidates)))
+      (let ((loaded
+              (bt2:with-lock-held (*sndfile-load-lock*)
+                (when (and *sndfile-library*
+                           (or (null override) (equal override *sndfile-library*))
+                           (plusp (hash-table-count *sndfile-symbols*)))
+                  (return-from load-sndfile-library *sndfile-library*))
+                (when *sndfile-library*
+                  (ignore-errors (sb-alien:unload-shared-object *sndfile-library*)))
+                (clear-sndfile-state)
+                (let ((found (some #'%try-load-sndfile candidates)))
+                  (when found
+                    (setf *sndfile-library* found)
+                    (%resolve-sndfile-symbols found)
+                    found)))))
         (when loaded
-          (setf *sndfile-library* loaded)
-          (%resolve-sndfile-symbols loaded)
           (return loaded)))
       (restart-case
           (error 'native-library-not-found

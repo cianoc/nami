@@ -167,9 +167,9 @@ Examples:
            :message (format nil "Mark ~S position ~S must be a non-negative integer." name position)))
   (%make-mark :name name :position position :text text))
 
-(defstruct (sound-label (:constructor %make-sound-label)
-                        (:predicate label-p)
-                        (:conc-name label-))
+(defstruct (label (:constructor %make-label)
+                  (:predicate label-p)
+                  (:conc-name label-))
   "A named label attached to a SOUND, spanning [START, END) (point label when
 START = END) with descriptive TEXT.
 
@@ -183,38 +183,38 @@ Examples:
   (text "" :read-only t))
 
 (setf (documentation 'label-p 'function)
-      "Returns T if OBJECT is a SOUND-LABEL, else NIL.
+      "Returns T if OBJECT is a LABEL, else NIL.
 
 Examples:
 (label-p (make-label :l 0 :text \"hi\"))
 => T"
       (documentation 'label-name 'function)
-      "Returns the name of SOUND-LABEL.
+      "Returns the name of LABEL.
 
 Examples:
 (label-name (make-label :a 0))
 => :A"
       (documentation 'label-start 'function)
-      "Returns the start frame (integer) of SOUND-LABEL.
+      "Returns the start frame (integer) of LABEL.
 
 Examples:
 (label-start (make-label :a 10 :end 20))
 => 10"
       (documentation 'label-end 'function)
-      "Returns the end frame (integer) of SOUND-LABEL.
+      "Returns the end frame (integer) of LABEL.
 
 Examples:
 (label-end (make-label :a 10 :end 20))
 => 20"
       (documentation 'label-text 'function)
-      "Returns the text string of SOUND-LABEL.
+      "Returns the text string of LABEL.
 
 Examples:
 (label-text (make-label :a 10 :text \"downbeat\"))
 => \"downbeat\"")
 
 (defun make-label (name start &key (end start) (text ""))
-  "Constructs a SOUND-LABEL from integer frame START to END (default START) with TEXT.
+  "Constructs a LABEL from integer frame START to END (default START) with TEXT.
 
 Examples:
 (label-text (make-label :p 100 :text \"drop\"))
@@ -223,7 +223,7 @@ Examples:
     (error 'invalid-region
            :region-spec (list name start end)
            :message (format nil "Label ~S [~S, ~S) must satisfy 0 <= start <= end." name start end)))
-  (%make-sound-label :name name :start start :end end :text (or text "")))
+  (%make-label :name name :start start :end end :text (or text "")))
 
 ;;; Resolving region specs against a sound
 
@@ -314,7 +314,8 @@ Examples:
                                in)
                              :regions regions
                              :marks marks
-                             :labels labels)))
+                             :labels labels
+                             :exact-pcm-bits (sound-exact-pcm-bits sound))))
     (notify-change :annotations s :detail operation)
     s))
 
@@ -752,3 +753,110 @@ Returns (VALUES NEW-REGIONS NEW-MARKS NEW-LABELS)."
 
 ;;; Install the position-map propagation hook in eval.lisp (single source of truth!)
 (setf *%propagate-regions-fn* #'propagate-annotations)
+
+;;; Position-map composition (single source of truth for region-scoped splicing)
+
+(defun compose-segment-over-map (outer-seg inner-segs)
+  "Composes a single outer POS-SEGMENT over INNER-SEGS (the position map of
+OUTER-SEG's source), returning a list of composed POS-SEGMENTs sorted by out-start."
+  (let ((o-out-start (pos-segment-out-start outer-seg))
+        (o-in-start (pos-segment-in-start outer-seg))
+        (o-in-end (pos-segment-in-end outer-seg))
+        (o-rev (pos-segment-reversed-p outer-seg))
+        (out '()))
+    (dolist (in-seg inner-segs)
+      (let* ((i-out-start (pos-segment-out-start in-seg))
+             (i-out-end (pos-segment-out-end in-seg))
+             (ov-a (max o-in-start i-out-start))
+             (ov-b (min o-in-end i-out-end)))
+        (when (< ov-a ov-b)
+          (let* ((new-out-a (if o-rev
+                                (+ o-out-start (- o-in-end ov-b))
+                                (+ o-out-start (- ov-a o-in-start))))
+                 (new-out-b (if o-rev
+                                (+ o-out-start (- o-in-end ov-a))
+                                (+ o-out-start (- ov-b o-in-start))))
+                 (i-src (pos-segment-source in-seg))
+                 (i-rev (pos-segment-reversed-p in-seg))
+                 (new-in-a (cond
+                             ((null i-src) 0)
+                             (i-rev (- (pos-segment-in-end in-seg) (- ov-b i-out-start)))
+                             (t (+ (pos-segment-in-start in-seg) (- ov-a i-out-start)))))
+                 (new-in-b (cond
+                             ((null i-src) 0)
+                             (i-rev (- (pos-segment-in-end in-seg) (- ov-a i-out-start)))
+                             (t (+ (pos-segment-in-start in-seg) (- ov-b i-out-start)))))
+                 (new-rev (and i-src (not (eq (not (null o-rev)) (not (null i-rev)))))))
+            (push (make-pos-segment :out-start new-out-a :out-end new-out-b
+                                    :source i-src :in-start new-in-a :in-end new-in-b
+                                    :reversed-p new-rev)
+                  out)))))
+    (stable-sort (nreverse out) #'< :key #'pos-segment-out-start)))
+
+(defun shift-position-map (segs offset)
+  "Returns a copy of SEGS with every segment's OUT-START and OUT-END shifted by OFFSET."
+  (mapcar (lambda (seg)
+            (make-pos-segment :out-start (+ offset (pos-segment-out-start seg))
+                              :out-end (+ offset (pos-segment-out-end seg))
+                              :source (pos-segment-source seg)
+                              :in-start (pos-segment-in-start seg)
+                              :in-end (pos-segment-in-end seg)
+                              :reversed-p (pos-segment-reversed-p seg)))
+          segs))
+
+(defun %sound-depends-on-p (sound target)
+  "Returns T if SOUND is TARGET or transitively references TARGET via parent or position-map."
+  (cond
+    ((null sound) nil)
+    ((eq sound target) t)
+    ((sound-position-map sound)
+     (some (lambda (seg) (%sound-depends-on-p (pos-segment-source seg) target))
+           (sound-position-map sound)))
+    ((sound-parent sound)
+     (%sound-depends-on-p (sound-parent sound) target))
+    (t nil)))
+
+(defun sound->position-map (sound &key stop-at)
+  "Derives the effective position map of SOUND back to STOP-AT (or root sounds).
+Length-preserving :LOCAL / :ANALYSE-LOCAL / :WHOLE-BUFFER operations act as the
+identity map onto their parent; :REMAP (and spliced sounds storing a position
+map) compose recursively. Any sound that does not depend on STOP-AT is kept as
+its own source segment so its annotations are preserved."
+  (let ((n (sound-frames sound)))
+    (cond
+      ((zerop n) '())
+      ((or (eq sound stop-at)
+           (and stop-at (not (%sound-depends-on-p sound stop-at))))
+       (list (make-pos-segment :out-start 0 :out-end n :source sound :in-start 0 :in-end n)))
+      ((sound-position-map sound)
+       (let ((composed '()))
+         (dolist (seg (sound-position-map sound))
+           (let ((src (pos-segment-source seg)))
+             (cond
+               ((or (null src) (eq src stop-at)
+                    (and stop-at (not (%sound-depends-on-p src stop-at))))
+                (push seg composed))
+               (t
+                (dolist (c (compose-segment-over-map seg (sound->position-map src :stop-at stop-at)))
+                  (push c composed))))))
+         (stable-sort (nreverse composed) #'< :key #'pos-segment-out-start)))
+      ((and (sound-parent sound)
+            (member (sound-op-kind sound) '(:local :analyse-local :whole-buffer)))
+       (let* ((parent (sound-parent sound))
+              (pn (sound-frames parent))
+              (common (min n pn))
+              (segs '()))
+         (when (> common 0)
+           (let ((id-seg (make-pos-segment :out-start 0 :out-end common
+                                           :source parent :in-start 0 :in-end common)))
+             (if (eq parent stop-at)
+                 (push id-seg segs)
+                 (dolist (c (compose-segment-over-map id-seg (sound->position-map parent :stop-at stop-at)))
+                   (push c segs)))))
+         (when (> n common)
+           (push (make-pos-segment :out-start common :out-end n
+                                   :source nil :in-start 0 :in-end 0)
+                 segs))
+         (stable-sort (nreverse segs) #'< :key #'pos-segment-out-start)))
+      (t
+       (list (make-pos-segment :out-start 0 :out-end n :source sound :in-start 0 :in-end n))))))

@@ -17,7 +17,8 @@ Examples:
                    (lambda (in start end)
                      (declare (ignore start end))
                      (vector (aref in ch-idx)))
-                   :channels 1))))
+                   :channels 1
+                   :exact-pcm-bits (sound-exact-pcm-bits sound)))))
 
 (defun merge-channels (sounds)
   "Combines a non-empty list of SOUNDS (with equal sample rate and frame count)
@@ -41,19 +42,22 @@ Examples:
       (unless (= (sound-frames s) n)
         (error 'sound-error :message (format nil "merge-channels: length mismatch (~D vs ~D)." n (sound-frames s))))
       (incf total-ch (sound-channels s)))
-    (make-local-sound
-     first-s (list :merge-channels total-ch)
-     (lambda (in-unused start end)
-       (declare (ignore in-unused))
-       (let ((out (make-array total-ch))
-             (dst-c 0))
-         (dolist (s sounds out)
-           (let ((ch (pull-frames s start end)))
-             (dotimes (i (length ch))
-               (setf (aref out dst-c) (aref ch i))
-               (incf dst-c))))))
-     :pull-parent-p nil
-     :channels total-ch)))
+    (let ((exact (when (every #'sound-exact-pcm-bits sounds)
+                   (reduce #'max sounds :key #'sound-exact-pcm-bits))))
+      (make-local-sound
+       first-s (list :merge-channels total-ch)
+       (lambda (in-unused start end)
+         (declare (ignore in-unused))
+         (let ((out (make-array total-ch))
+               (dst-c 0))
+           (dolist (s sounds out)
+             (let ((ch (pull-frames s start end)))
+               (dotimes (i (length ch))
+                 (setf (aref out dst-c) (aref ch i))
+                 (incf dst-c))))))
+       :pull-parent-p nil
+       :channels total-ch
+       :exact-pcm-bits exact))))
 
 (defun remix (sound matrix)
   "Remixes SOUND's channels through MATRIX (a non-empty list of output-channel

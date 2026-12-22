@@ -76,11 +76,13 @@ Examples:
      (let* ((nch (length in))
             (out (make-array nch)))
        (dotimes (c nch out)
-         (setf (aref out c) (%apply-tpdf-channel (aref in c) bits c start seed)))))))
+         (setf (aref out c) (%apply-tpdf-channel (aref in c) bits c start seed)))))
+   :exact-pcm-bits bits))
 
 (defun dither (sound &key (method :tpdf) (bits 16) (seed 20261220))
   "Applies dithering to SOUND for target bit depth BITS (default 16).
-METHOD may be :TPDF (default; :NOISE-SHAPED arrives in S1b).
+METHOD must be :TPDF (default; :NOISE-SHAPED arrives in S1b) or :NONE
+(explicitly requests no dithering and records :DITHER :NONE in SOUND-METADATA).
 
 Examples:
 (let ((s (make-sound-from-arrays #(0.0d0 0.5d0) :format :f64)))
@@ -88,4 +90,15 @@ Examples:
 => 2"
   (check-type sound sound)
   (ecase method
-    (:tpdf (dither-tpdf sound :bits bits :seed seed))))
+    (:tpdf (dither-tpdf sound :bits bits :seed seed))
+    (:none
+     (let ((meta (copy-plist (sound-metadata sound))))
+       (setf (getf meta :dither) :none)
+       (make-local-sound
+        sound
+        (list :dither :method :none :bits bits)
+        (lambda (in start end)
+          (declare (ignore start end))
+          in)
+        :metadata meta
+        :exact-pcm-bits (sound-exact-pcm-bits sound))))))

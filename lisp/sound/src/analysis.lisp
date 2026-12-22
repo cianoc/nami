@@ -180,7 +180,7 @@ Examples:
 
 ;;; Spectral-flux onset detection using the engine's FFT & windows via the harness
 
-(defun onset-detect (sound &key (fft-size 1024) (hop 256) (window :hann)
+(defun detect-onsets (sound &key (fft-size 1024) (hop 256) (window :hann)
                              (threshold 1.5d0) (min-gap 0.05d0) (flux-floor 0.01d0)
                              (min-relative 0.05d0) (local-window 8) region)
   "Detects note/transient onsets in SOUND (or REGION) using half-wave rectified
@@ -192,11 +192,11 @@ Examples (engine):
 (let* ((sr 48000)
        (arr (make-array 24000 :element-type 'double-float :initial-element 0.0d0)))
   (loop for i from 4800 below 6000 do (setf (aref arr i) (* 0.8d0 (sin (* 0.1d0 i)))))
-  (plusp (length (onset-detect (make-sound-from-arrays arr :sample-rate sr :format :f64)))))
+  (plusp (length (detect-onsets (make-sound-from-arrays arr :sample-rate sr :format :f64)))))
 => T"
   (check-type sound sound)
   (unless (and (>= fft-size 16) (zerop (logand fft-size (1- fft-size))))
-    (error 'sound-error :message (format nil "onset-detect: FFT-SIZE ~S must be a power of two >= 16." fft-size)))
+    (error 'sound-error :message (format nil "detect-onsets: FFT-SIZE ~S must be a power of two >= 16." fft-size)))
   (check-type hop (integer 1))
   (multiple-value-bind (r-start r-end r-ch) (resolve-region sound region)
     (declare (ignore r-ch))
@@ -204,7 +204,7 @@ Examples (engine):
            (n (- r-end r-start))
            (min-gap-frames (max 1 (time->frames min-gap sr))))
       (when (< n fft-size)
-        (return-from onset-detect '()))
+        (return-from detect-onsets '()))
       (let* ((mono (if (= (sound-channels sound) 1)
                        (aref (pull-frames sound r-start r-end) 0)
                        (aref (pull-frames (to-mono sound) r-start r-end) 0)))
@@ -260,7 +260,7 @@ Examples (engine):
 (defun regions-from-onsets (sound &key (fft-size 1024) (hop 256) (window :hann)
                                     (threshold 1.5d0) (min-gap 0.05d0) (flux-floor 0.01d0)
                                     (min-relative 0.05d0) (prefix "onset-"))
-  "Runs ONSET-DETECT on SOUND and returns a new SOUND version with a mark at
+  "Runs DETECT-ONSETS on SOUND and returns a new SOUND version with a mark at
 each detected onset and regions spanning consecutive onsets.
 
 Examples (engine):
@@ -270,9 +270,9 @@ Examples (engine):
   (plusp (length (sound-regions (regions-from-onsets (make-sound-from-arrays arr :sample-rate sr :format :f64))))))
 => T"
   (check-type sound sound)
-  (let* ((onsets (onset-detect sound :fft-size fft-size :hop hop :window window
-                                     :threshold threshold :min-gap min-gap
-                                     :flux-floor flux-floor :min-relative min-relative))
+  (let* ((onsets (detect-onsets sound :fft-size fft-size :hop hop :window window
+                                      :threshold threshold :min-gap min-gap
+                                      :flux-floor flux-floor :min-relative min-relative))
          (n (sound-frames sound))
          (new-marks (copy-list (sound-marks sound)))
          (new-regs (copy-list (sound-regions sound))))

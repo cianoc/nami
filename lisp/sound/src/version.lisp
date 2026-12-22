@@ -100,13 +100,17 @@ Examples:
   ;; Internal evaluation fields (used by Task 3's lazy evaluator)
   (op-kind :root :type (member :root :local :analyse-local :remap :whole-buffer) :read-only t)
   (pull-parent-p t :type boolean :read-only t)
+  (exact-pcm-bits nil :read-only t)
   (source nil :read-only t)
   (op-fn nil :read-only t)
   (position-map nil :read-only t)
   (analysis-fn nil :read-only t)
   (analysis-lock (bt2:make-lock :name "sound analysis") :read-only t)
   (analysis-computed-p nil)
-  (analysis-value nil))
+  (analysis-value nil)
+  (whole-lock (bt2:make-lock :name "sound whole-buffer") :read-only t)
+  (whole-computed-p nil)
+  (whole-value nil))
 
 (defmethod print-object ((s sound) stream)
   (print-unreadable-object (s stream :type t :identity nil)
@@ -291,7 +295,8 @@ Examples:
 
 (defun snapshot (sound name)
   "Returns a new immutable SOUND version tagged with NAME (a symbol or string),
-with SOUND as its parent. Audio data is shared without copying.
+with SOUND as its parent. Creating the snapshot does not copy or render audio;
+when pulled, the snapshot caches its own chunks under the LRU budget.
 
 Examples:
 (let* ((s0 (make-sound-from-arrays #(0 1)))
@@ -310,6 +315,7 @@ Examples:
                         :marks (copy-list (sound-marks sound))
                         :labels (copy-list (sound-labels sound))
                         :snapshot-name name
+                        :exact-pcm-bits (sound-exact-pcm-bits sound)
                         :op-kind :local
                         :op-fn (lambda (buf start end)
                                  (declare (ignore start end))

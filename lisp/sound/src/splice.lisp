@@ -3,6 +3,8 @@
 ;;;; Region-scoped operation splicing with raised-cosine edge crossfades.
 ;;;; Default crossfade is 10 ms (*DEFAULT-CROSSFADE* = 0.01d0); :CROSSFADE 0
 ;;;; disables crossfading cleanly.
+;;;; Annotations (regions, marks, labels) are derived solely by composing
+;;;; position maps through PROPAGATE-ANNOTATIONS (single source of truth).
 
 (defvar *default-crossfade* 0.01d0
   "Default raised-cosine crossfade duration in seconds (10 ms) at region splice
@@ -22,84 +24,12 @@ Examples:
   "Internal zero-copy remapped slice [START, END) of SOUND."
   (make-remap-sound
    sound (list :slice start end)
-   (list (make-pos-segment :out-start 0 :out-end (- end start)
-                           :source sound :in-start start :in-end end
-                           :reversed-p nil))
+   (if (< start end)
+       (list (make-pos-segment :out-start 0 :out-end (- end start)
+                               :source sound :in-start start :in-end end
+                               :reversed-p nil))
+       '())
    (- end start)))
-
-(defun %splice-annotations (sound processed r-start r-end proc-len)
-  "Computes updated regions, marks, and labels after replacing [R-START, R-END)
-in SOUND with PROCESSED (of length PROC-LEN).
-- Annotations strictly before R-START stay unchanged.
-- Annotations strictly at/after R-END shift by DELTA = PROC-LEN - (R-END - R-START).
-- Regions/labels spanning across R-START or R-END adjust their endpoints by DELTA.
-- Annotations strictly inside [R-START, R-END) are taken from PROCESSED (shifted by R-START)."
-  (let ((delta (- proc-len (- r-end r-start)))
-        (out-regs '())
-        (out-marks '())
-        (out-labels '()))
-    ;; Regions from SOUND outside or spanning [r-start, r-end)
-    (dolist (r (sound-regions sound))
-      (let ((a (region-start r))
-            (b (region-end r)))
-        (cond
-          ((<= b r-start)
-           (push r out-regs))
-          ((>= a r-end)
-           (push (make-region (region-name r) (+ a delta) (+ b delta)
-                              :channels (region-channels r) :text (region-text r))
-                 out-regs))
-          ((or (< a r-start) (> b r-end))
-           ;; Spans across at least one boundary
-           (let ((na (if (< a r-start) a (+ r-start proc-len)))
-                 (nb (if (> b r-end) (+ b delta) (min (+ r-start proc-len) b))))
-             (when (<= na nb)
-               (push (make-region (region-name r) na nb
-                                  :channels (region-channels r) :text (region-text r))
-                     out-regs)))))))
-    ;; Regions inside [r-start, r-end) come from PROCESSED (shifted by r-start)
-    (dolist (r (sound-regions processed))
-      (push (make-region (region-name r) (+ r-start (region-start r)) (+ r-start (region-end r))
-                         :channels (region-channels r) :text (region-text r))
-            out-regs))
-    ;; Marks from SOUND outside [r-start, r-end)
-    (dolist (m (sound-marks sound))
-      (let ((p (mark-position m)))
-        (cond
-          ((< p r-start) (push m out-marks))
-          ((>= p r-end)
-           (push (make-mark (mark-name m) (+ p delta) :text (mark-text m)) out-marks)))))
-    ;; Marks inside from PROCESSED
-    (dolist (m (sound-marks processed))
-      (push (make-mark (mark-name m) (+ r-start (mark-position m)) :text (mark-text m))
-            out-marks))
-    ;; Labels from SOUND outside or spanning [r-start, r-end)
-    (dolist (l (sound-labels sound))
-      (let ((a (label-start l))
-            (b (label-end l)))
-        (cond
-          ((and (= a b) (< a r-start)) (push l out-labels))
-          ((and (= a b) (>= a r-end))
-           (push (make-label (label-name l) (+ a delta) :end (+ b delta) :text (label-text l))
-                 out-labels))
-          ((and (< a b) (<= b r-start)) (push l out-labels))
-          ((and (< a b) (>= a r-end))
-           (push (make-label (label-name l) (+ a delta) :end (+ b delta) :text (label-text l))
-                 out-labels))
-          ((and (< a b) (or (< a r-start) (> b r-end)))
-           (let ((na (if (< a r-start) a (+ r-start proc-len)))
-                 (nb (if (> b r-end) (+ b delta) (min (+ r-start proc-len) b))))
-             (when (<= na nb)
-               (push (make-label (label-name l) na :end nb :text (label-text l))
-                     out-labels)))))))
-    ;; Labels inside from PROCESSED
-    (dolist (l (sound-labels processed))
-      (push (make-label (label-name l) (+ r-start (label-start l))
-                        :end (+ r-start (label-end l)) :text (label-text l))
-            out-labels))
-    (values (stable-sort (nreverse out-regs) #'< :key #'region-start)
-            (stable-sort (nreverse out-marks) #'< :key #'mark-position)
-            (stable-sort (nreverse out-labels) #'< :key #'label-start))))
 
 (defun apply-to-region (sound region-spec fn &key (crossfade *default-crossfade*))
   "Applies FN (a function taking a SOUND and returning a SOUND) to the region
@@ -146,9 +76,19 @@ Examples:
                (xf (min xf-req (floor proc-len 2)))
                (xf-left (if (> r-start 0) (min xf (- orig-len r-start)) 0))
                (xf-right (if (> tail-len 0) (min xf r-end) 0))
-               (target-ch (or r-channels (loop for c below nch collect c))))
+               (target-ch (or r-channels (loop for c below nch collect c)))
+               ;; Derive regions/marks/labels solely by composing position maps
+               (mid-segs (shift-position-map (sound->position-map processed :stop-at sound) r-start))
+               (splice-segs (append
+                             (when (> r-start 0)
+                               (list (make-pos-segment :out-start 0 :out-end r-start
+                                                       :source sound :in-start 0 :in-end r-start)))
+                             mid-segs
+                             (when (> tail-len 0)
+                               (list (make-pos-segment :out-start (+ r-start proc-len) :out-end out-len
+                                                       :source sound :in-start r-end :in-end orig-len))))))
           (multiple-value-bind (new-regs new-marks new-labels)
-              (%splice-annotations sound processed r-start r-end proc-len)
+              (propagate-annotations sound splice-segs)
             (make-local-sound
              sound
              (list :apply-to-region region-spec (sound-operation processed) :crossfade crossfade)
@@ -175,14 +115,12 @@ Examples:
                      (let* ((len (- b a))
                             (proc-chunk (pull-frames processed (- a p-start) (- b p-start)))
                             (untargeted-chunk (when r-channels (pull-frames sound a b)))
-                            ;; Left crossfade overlap [la, lb) -> sound[r-start + (la-p-start), ...)
                             (la (max a p-start))
                             (lb (min b (+ p-start xf-left)))
                             (left-orig (when (< la lb)
                                          (pull-frames sound
                                                       (+ r-start (- la p-start))
                                                       (+ r-start (- lb p-start)))))
-                            ;; Right crossfade overlap [ra, rb) -> sound[r-end - (p-end-ra), r-end - (p-end-rb))
                             (ra (max a (- p-end xf-right)))
                             (rb (min b p-end))
                             (right-orig (when (< ra rb)
@@ -226,6 +164,7 @@ Examples:
                                   :start1 (- a start) :end1 (- b start))))))
                  out))
              :pull-parent-p nil
+             :position-map splice-segs
              :frames out-len
              :regions new-regs
              :marks new-marks

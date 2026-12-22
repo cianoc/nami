@@ -60,7 +60,35 @@
     (is = 2 (sound-channels s))
     (true (> (getf st :peak) 0.2d0))))
 
+(define-test onset-detect-measured-accuracy-tests
+  :parent nami-sound/engine-tests
+  ;; Approved measured assertions: 4 decaying 997 Hz bursts at known offsets,
+  ;; fft-size 1024, hop 256 -> 4/4 detected, 0 false positives, error <= +/- 256 frames.
+  (let* ((sr 48000)
+         (n 96000)
+         (targets '(4800 24000 48000 72000))
+         (arr (make-array n :element-type 'double-float :initial-element 0.0d0)))
+    (dolist (t0 targets)
+      (dotimes (k 4800)
+        (let ((env (exp (/ (- (float k 1.0d0)) 1200.0d0))))
+          (setf (aref arr (+ t0 k)) (* 0.8d0 env (sin (/ (* 2.0d0 pi 997.0d0 k) sr)))))))
+    (let* ((s (make-sound-from-arrays arr :sample-rate sr :format :f64))
+           (detected (onset-detect s :fft-size 1024 :hop 256)))
+      (is = 4 (length detected))
+      (loop for d in detected
+            for tr in targets
+            do (true (<= (abs (- d tr)) 256)
+                     "Onset ~D differed from target ~D by ~D frames (> 256)" d tr (- d tr))))))
+
 (define-test engine-doc-examples
   :parent nami-sound/engine-tests
   (is equal '()
       (uiop:symbol-call :nami-doc-tools :run-doc-examples "nami-sound" :engine t)))
+
+(define-test sound-guide-examples
+  :parent nami-sound/engine-tests
+  (is equal '()
+      (uiop:symbol-call :nami-doc-tools :run-guide-examples
+                        (merge-pathnames "docs/guides/sound.md"
+                                         (asdf:system-relative-pathname :nami-sound "../../"))
+                        :system "nami-sound")))

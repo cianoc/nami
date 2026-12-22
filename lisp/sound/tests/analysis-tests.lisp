@@ -42,3 +42,25 @@
            (lo (reduce #'min mn)))
       (true (> hi 0.99d0))
       (true (< lo -0.99d0)))))
+
+(define-test stat-measured-accuracy-tests
+  :parent nami-sound/tests
+  ;; Approved measured assertions: 997 Hz @ 0.5 + 0.125 DC, 48000 frames;
+  ;; peak, RMS, DC, and crest errors <= 1e-12.
+  (let* ((sr 48000)
+         (n 48000)
+         (dc 0.125d0)
+         (amp 0.5d0)
+         (freq 997.0d0)
+         (arr (make-array n :element-type 'double-float)))
+    (dotimes (i n)
+      (setf (aref arr i) (+ dc (* amp (sin (/ (* 2.0d0 pi freq i) sr))))))
+    (let* ((s (make-sound-from-arrays arr :sample-rate sr :format :f64))
+           (st (stat s))
+           (expected-rms (sqrt (+ (* dc dc) (* 0.5d0 amp amp))))
+           (expected-peak (+ dc amp))
+           (expected-crest (/ expected-peak expected-rms)))
+      (true (<= (abs (- (getf st :peak) expected-peak)) 1.0d-12))
+      (true (<= (abs (- (getf st :rms) expected-rms)) 1.0d-12))
+      (true (<= (abs (- (getf st :dc-offset) dc)) 1.0d-12))
+      (true (<= (abs (- (getf st :crest-factor) expected-crest)) 1.0d-12)))))

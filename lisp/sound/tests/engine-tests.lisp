@@ -22,3 +22,45 @@
       (is = 2 (length onsets))
       (is = 2 (length (sound-marks reg-s)))
       (is = 2 (length (sound-regions reg-s))))))
+
+(define-test apply-synth-and-render-sound-tests
+  :parent nami-sound/engine-tests
+  ;; 1. apply-synth with mono ugen over stereo sound + :tail
+  (engine:defugen s1a-test-gain (in (gain :range (0 4) :default 1/2))
+    (* gain in))
+  (let* ((l (make-array 256 :element-type 'double-float :initial-element 0.8d0))
+         (r (make-array 256 :element-type 'double-float :initial-element -0.4d0))
+         (st (make-sound-from-arrays (list l r) :sample-rate 48000 :format :f64))
+         (proc (apply-synth st 's1a-test-gain :args '(:gain 1/4) :tail (engine:samples 64)))
+         (ch (sound-samples proc)))
+    (is = 320 (sound-frames proc))
+    (is = 2 (sound-channels proc))
+    (true (< (abs (- (aref (aref ch 0) 0) 0.2d0)) 1d-12))
+    (true (< (abs (- (aref (aref ch 1) 0) -0.1d0)) 1d-12))
+    (is = 0.0d0 (aref (aref ch 0) 300)))
+  ;; 2. apply-synth with built-in lpf ugen on a :region
+  (let* ((s (make-sound-from-arrays (make-array 200 :element-type 'double-float :initial-element 1.0d0)
+                                    :sample-rate 48000 :format :f64))
+         (proc (apply-synth s 's1a-test-gain :args '(:gain 1/2)
+                                             :region (list (engine:samples 50) (engine:samples 150))
+                                             :crossfade 0))
+         (v (aref (sound-samples proc) 0)))
+    (is = 1.0d0 (aref v 10))
+    (true (< (abs (- (aref v 100) 0.5d0)) 1d-12))
+    (is = 1.0d0 (aref v 180)))
+  ;; 3. render-sound wraps nami:render-offline and returns an immutable sound
+  (engine:defsynth s1a-test-tone ((freq 440) (amp 1/4))
+    (out 0 (let ((v (* amp (sin-osc freq)))) (list v v))))
+  (let* ((s (render-sound (lambda ()
+                            (let ((n (engine:play 's1a-test-tone :at 0)))
+                              (engine:free n :at 1/10)))
+                          :duration 1/10 :sample-rate 48000 :format :f64))
+         (st (stat s)))
+    (is = 4800 (sound-frames s))
+    (is = 2 (sound-channels s))
+    (true (> (getf st :peak) 0.2d0))))
+
+(define-test engine-doc-examples
+  :parent nami-sound/engine-tests
+  (is equal '()
+      (uiop:symbol-call :nami-doc-tools :run-doc-examples "nami-sound" :engine t)))

@@ -58,9 +58,9 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
   - [x] Verify `lisp/sound/test.sh` and `lisp/sound/test.sh engine`.
 
 - [~] Task 9: Stream processes (`apply-synth`, `render-sound`) & auditioning (`afplay` / restart)
-  - [ ] Write failing tests for `apply-synth` (latency alignment via `synthdef-info-latency`, `:tail`, `:region`), `render-sound` (via `nami:render-offline`), and `audition` (stubbed `afplay` command on macOS, condition + `write-wav` restart on non-macOS, `:region`, `:loop`, no audio played in tests).
-  - [ ] Implement `stream.lisp`, `audition.lisp`.
-  - [ ] Verify `lisp/sound/test.sh` and `lisp/sound/test.sh engine`.
+  - [x] Write failing tests for `apply-synth` (latency alignment via `synthdef-info-latency`, `:tail`, `:region`), `render-sound` (via `nami:render-offline`), and `audition` (stubbed `afplay` command on macOS, condition + `write-wav` restart on non-macOS, `:region`, `:loop`, no audio played in tests).
+  - [x] Implement `stream.lisp`, `audition.lisp`.
+  - [x] Verify `lisp/sound/test.sh` and `lisp/sound/test.sh engine`.
   - [ ] **Listening check (wait for Cian):** provide exact SBCL command exercising fades, peak/RMS normalisation, imposed envelope, `apply-synth` filter + tail, and `audition`; wait for Cian's confirmation before Task 10.
 
 - [ ] Task 10: Documentation, guide, Linux VM check & PR prep

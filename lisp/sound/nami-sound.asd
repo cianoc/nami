@@ -25,7 +25,9 @@
                (:file "channels")
                (:file "levels")
                (:file "envelopes")
-               (:file "analysis"))
+               (:file "analysis")
+               (:file "stream")
+               (:file "audition"))
   :in-order-to ((test-op (test-op "nami-sound/tests"))))
 
 (defsystem "nami-sound/tests"
@@ -44,6 +46,7 @@
                (:file "edit-tests")
                (:file "levels-envelopes-tests")
                (:file "analysis-tests")
+               (:file "audition-tests")
                (:file "doc-tests"))
   :perform (test-op (o c)
              (let ((report (uiop:symbol-call :parachute :test :nami-sound/tests)))

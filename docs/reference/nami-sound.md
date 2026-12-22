@@ -67,6 +67,30 @@ Examples:
 => 1
 ```
 
+### apply-synth
+
+`(sound synthdef &key args (tail 0) region (crossfade *default-crossfade*) (block-size 64) (simd t))`
+
+Runs the Nami ugen or synthdef named SYNTHDEF over SOUND (or REGION) offline
+through the engine measurement harness (NAMI-ENGINE/MEASURE). Aligns the output
+by the synthdef's declared latency (SYNTHDEF-INFO-LATENCY) and extends the
+result by TAIL seconds (or NAMI:SAMPLES) for reverb/filter decay.
+
+When SYNTHDEF is a ugen (such as LPF or a user DEFUGEN), it is wrapped with
+NAMI:UGEN-TEST-SYNTHDEF. When SYNTHDEF is mono-in/mono-out and SOUND has
+multiple channels, each channel is processed independently. Evaluated lazily
+as :WHOLE-BUFFER.
+
+Examples (engine):
+
+```lisp
+(nami:defugen sound-doc-gain (in (gain :range (0 4) :default 1)) (* gain in))
+(let* ((s (make-sound-from-arrays #(1.0d0 1.0d0 1.0d0 1.0d0) :sample-rate 48000 :format :f64))
+       (out (apply-synth s 'sound-doc-gain :args '(:gain 1/4))))
+  (aref (aref (sound-samples out) 0) 0))
+=> 0.25d0
+```
+
 ### apply-to-region
 
 `(sound region-spec fn &key (crossfade *default-crossfade*))`
@@ -88,6 +112,30 @@ Examples:
                             :crossfade 0)))
   (aref (sound-samples s2) 0))
 => #(1.0d0 0.0d0 0.0d0 1.0d0)
+```
+
+### audition
+
+`(sound &key region loop)`
+
+Plays SOUND (or REGION) for interactive auditioning.
+On macOS (until engine plan 3c's buffers exist), renders to a temporary WAV
+and plays it via /usr/bin/afplay. LOOP may be NIL (play once), a positive
+integer (play that many times), or T (loop until interrupted).
+On other platforms, signals SOUND-ERROR with a WRITE-WAV-FILE restart that
+writes a WAV file to a supplied path and returns that path.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0d0 0.25d0) :format :f64))
+       (tmp (merge-pathnames "nami-sound-doc-audition.wav" (uiop:temporary-directory))))
+  (unwind-protect
+       (let ((*audition-platform* :other))
+         (handler-bind ((sound-error (lambda (c) (write-wav-file tmp c))))
+           (and (probe-file (audition s)) t)))
+    (when (probe-file tmp) (delete-file tmp))))
+=> T
 ```
 
 ### await-sound
@@ -1343,6 +1391,26 @@ Examples:
 => T
 ```
 
+### render-sound
+
+`(thunk &key (duration 1) (sample-rate 48000) (block-size 64) (format :f32))`
+
+Renders an offline engine graph by calling THUNK inside NAMI:RENDER-OFFLINE
+for DURATION seconds (or NAMI:SAMPLES), loads the rendered audio into an
+immutable SOUND, removes the temporary file, and returns the SOUND.
+
+Examples (engine):
+
+```lisp
+(nami:defsynth sound-doc-osc ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
+(let ((s (render-sound (lambda ()
+                         (let ((n (nami:play 'sound-doc-osc :at 0)))
+                           (nami:free n :at 1/10)))
+                       :duration 1/10 :sample-rate 48000)))
+  (list (sound-frames s) (sound-channels s)))
+=> (4800 2)
+```
+
 ### repeat
 
 `(sound count)`
@@ -2147,6 +2215,35 @@ Examples:
 ```
 
 ## Variables and symbol macros
+
+### *audition-command-runner*
+
+Optional hook (LAMBDA (COMMAND-LIST) ...) used by AUDITION instead of
+UIOP:RUN-PROGRAM, so tests can verify the exact afplay invocation without
+opening an audio device.
+
+Examples:
+
+```lisp
+(let ((ran nil))
+  (let ((*audition-command-runner* (lambda (cmd) (setf ran cmd)))
+        (*audition-platform* :darwin))
+    (audition (make-sound-from-arrays #(0.0d0 0.5d0) :format :f64))
+    (string= (first ran) "/usr/bin/afplay")))
+=> T
+```
+
+### *audition-platform*
+
+Current platform keyword for AUDITION (:DARWIN on macOS, :OTHER elsewhere).
+Bindable in tests to exercise both macOS afplay and non-macOS restart paths.
+
+Examples:
+
+```lisp
+(and (member *audition-platform* '(:darwin :other)) t)
+=> T
+```
 
 ### *cache-budget-mb*
 

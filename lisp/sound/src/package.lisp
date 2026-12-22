@@ -173,4 +173,10 @@
    #:stat
    #:peak-overview
    #:onset-detect
-   #:regions-from-onsets))
+   #:regions-from-onsets
+   ;; Stream processes & auditioning (stream.lisp, audition.lisp)
+   #:apply-synth
+   #:render-sound
+   #:*audition-command-runner*
+   #:*audition-platform*
+   #:audition))

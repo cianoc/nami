@@ -27,7 +27,7 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
 
 - [x] Task 4: `libsndfile` I/O (lazy seeking, formats, metadata/markers) & TPDF dither
   - [x] Write failing tests for reading/writing WAV, BWF, RF64, AIFF, FLAC; reading Ogg and MP3; lazy seeking without loading whole files; metadata & `cue`/`smpl`/BWF markers; clipping reporting; mandatory TPDF dither on bit-depth reduction.
-  - [~] Measure 16-bit TPDF dither on a -60 dBFS (RMS relative to 1.0) 997 Hz sine (measured: -96.339 dBFS RMS, +0.982 dB max harmonic excess; pending Cian's approval before adding assertion).
+  - [x] Measure 16-bit TPDF dither on a -60 dBFS (RMS relative to 1.0) 997 Hz sine (approved by Cian: -96.33 ± 0.25 dBFS wideband RMS, ≤ 2.5 dB max harmonic excess 2f–10f; added to `io-tests.lisp`).
   - [x] Implement `dither.lisp`, `io.lisp`.
   - [x] Verify `lisp/sound/test.sh`.
 
@@ -53,19 +53,19 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
 
 - [x] Task 8: Analysis (`stat`, peak overviews & spectral-flux onsets)
   - [x] Write failing tests for `stat` (peak, RMS, DC offset, crest factor, clipping count/locations), multi-zoom peak overviews, and spectral-flux `onset-detect` via `nami-engine/measure:fft-real` and `window`.
-  - [~] Measure `stat` and `onset-detect` accuracy on synthetic non-bin-centred sine/DC and click-train signals (measured: `stat` err ≤ 4.66e-15, `onset-detect` 4/4 within 192 frames; pending Cian's approval before adding assertions).
+  - [x] Measure `stat` and `onset-detect` accuracy on synthetic non-bin-centred sine/DC and click-train signals (approved by Cian: `stat` ≤ 1e-12; `onset-detect` 4/4, 0 false positives, ±256 frames; added to tests).
   - [x] Implement `analysis.lisp`.
   - [x] Verify `lisp/sound/test.sh` and `lisp/sound/test.sh engine`.
 
-- [~] Task 9: Stream processes (`apply-synth`, `render-sound`) & auditioning (`afplay` / restart)
+- [x] Task 9: Stream processes (`apply-synth`, `render-sound`) & auditioning (`afplay` / restart)
   - [x] Write failing tests for `apply-synth` (latency alignment via `synthdef-info-latency`, `:tail`, `:region`), `render-sound` (via `nami:render-offline`), and `audition` (stubbed `afplay` command on macOS, condition + `write-wav` restart on non-macOS, `:region`, `:loop`, no audio played in tests).
   - [x] Implement `stream.lisp`, `audition.lisp`.
   - [x] Verify `lisp/sound/test.sh` and `lisp/sound/test.sh engine`.
-  - [ ] **Listening check (wait for Cian):** provide exact SBCL command exercising fades, peak/RMS normalisation, imposed envelope, `apply-synth` filter + tail, and `audition`; wait for Cian's confirmation before Task 10.
+  - [x] **Listening check (wait for Cian):** Cian confirmed clean playback (fades, peak/RMS norm, imposed envelope, `apply-synth` resonant `lpf` + tail, and `audition`).
 
-- [ ] Task 10: Documentation, guide, Linux VM check & PR prep
-  - [ ] Audit docstrings and runnable examples for every exported symbol; generate `docs/reference/nami-sound.md` (`lisp/sound/test.sh docs`).
-  - [ ] Write `docs/guides/sound.md` with runnable examples wired into the test suite.
-  - [ ] Full macOS pass (`lisp/sound/test.sh`, `lisp/sound/test.sh engine`, `lisp/sound/test.sh docs`, `lisp/patterns/test.sh`).
-  - [ ] Run Linux check in `nami-linux` OrbStack VM (installing `libsndfile1` if needed) on a fresh clone of `sound-s1a`.
-  - [ ] Push `sound-s1a` and prepare PR description for Claude whole-branch review.
+- [x] Task 10: Documentation, guide, Linux VM check & PR prep
+  - [x] Audit docstrings and runnable examples for every exported symbol; generate `docs/reference/nami-sound.md` (`lisp/sound/test.sh docs`).
+  - [x] Write `docs/guides/sound.md` with runnable examples wired into the test suite.
+  - [x] Full macOS pass (`lisp/sound/test.sh`, `lisp/sound/test.sh engine`, `lisp/sound/test.sh docs`, `lisp/patterns/test.sh`).
+  - [x] Run Linux check in `nami-linux` OrbStack VM (`libsndfile1`, 1163/1163 core + 22/22 engine/guide/doc tests passing) on a fresh clone of `sound-s1a`.
+  - [x] Push `sound-s1a` and prepare PR description for Claude whole-branch review.

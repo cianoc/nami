@@ -37,7 +37,7 @@ Approved by Cian on 2026-12-20. **Medium tier** (written plan, direct implementa
 - Four declared operation kinds:
   1. **Local** (gain, fades, pan, channel ops, stream processes): pull only the requested frame range.
   2. **Analyse-then-local** (peak/RMS normalisation, DC removal): one cached analysis pass, then piecewise pull.
-  3. **Remapping** (`sound-reverse`, `trim`, `cut`, `paste`, `insert`, `splice`, `join-sounds`, `repeat`, `sound-loop`, `zigzag`, `iterate`): declare a **position map** mapping output ranges to known input ranges piecewise (and serving as the single source of truth for both audio pulling and region tracking).
+  3. **Remapping** (`reverse-sound`, `trim`, `cut`, `paste`, `insert`, `splice`, `join-sounds`, `repeat`, `loop-sound`, `zigzag`, `iterate`): declare a **position map** mapping output ranges to known input ranges piecewise (and serving as the single source of truth for both audio pulling and region tracking).
   4. **Whole-buffer**: compute whole result once on first request and cache it under the budget.
 - Internal processing is `double-float` (`f64`); storage is `single-float` (`f32`) by default, `f64` when requested (`:format :f64`).
 - Thread-safe LRU cache with adjustable MB budget (`*cache-budget-mb*`, default `256` MB); analyses (kind 2) are retained per version while cached sample chunks/buffers evict LRU.
@@ -63,7 +63,7 @@ Approved by Cian on 2026-12-20. **Medium tier** (written plan, direct implementa
 
 ## 7. Editing, Channels, Basic Levels & Envelopes
 
-- **Editing:** `trim`, `cut`, `copy`, `paste`, `insert`, `splice`, `join-sounds` (with crossfades), `mix`/`overlay` at offset, `repeat`, `sound-loop`, `sound-reverse`, `zigzag`, `iterate`.
+- **Editing:** `trim`, `cut`, `copy`, `paste`, `insert`, `splice`, `join-sounds` (with crossfades), `mix`/`overlay` at offset, `repeat`, `loop-sound`, `reverse-sound`, `zigzag`, `iterate`.
 - **Channels:** `split-channels`, `merge-channels`, `remix` (matrix), `pan`, `to-mono`, `to-stereo`.
 - **Basic levels & silence:** `gain`, `normalize-peak`, `normalize-rms`, `fade-in`, `fade-out`, `fade` (with curve shapes), `make-silence`, `detect-silence`, `trim-silence`, `truncate-silence`.
 - **Envelopes:** plain `(levels times curves)` breakpoint struct; `extract-envelope` (choice of follower: peak/RMS/AR), `impose-envelope`, `warp-envelope` (scale, invert, exaggerate, smooth).

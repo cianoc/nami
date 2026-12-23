@@ -58,7 +58,7 @@ Approved by Cian on 2026-12-20. **Medium tier** (written plan, direct implementa
 - Selections: `(start end)` span in seconds or `(nami:samples n)` + optional channel list.
 - Regions: named spans stored with the sound (hand-created, silence-based, onset-based, file markers, Audacity label import/export).
 - Marks (single positions) and labels (named marks or regions with text), accessed via `sound-regions`, `sound-marks`, `sound-labels`.
-- Regions follow edits through the **position map** produced by remapping operations (one source of truth): Task 5 builds the propagation rule and tests it on simple remaps; Task 6 tests every editing operation plus a property test verifying that regions after a random chain of edits match where the samples went.
+- Regions follow edits through the **position map** produced by remapping operations (one source of truth): cutting inside a region shortens it; a region appears more than once only where its audio does (a repeat, a loop, a joined copy). Task 5 builds the propagation rule and tests it on simple remaps; Task 6 tests every editing operation plus a property test verifying that regions after a random chain of edits match where the samples went.
 - Every operation accepts `:region` (span or region name) and splices the result back with a raised-cosine edge crossfade (`10 ms` default; `:crossfade 0` disables).
 
 ## 7. Editing, Channels, Basic Levels & Envelopes

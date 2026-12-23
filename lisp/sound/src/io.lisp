@@ -132,9 +132,51 @@
   (cffi:foreign-funcall-pointer (sf-sym "sf_writef_double") ()
                                 :pointer handle :pointer buf :int64 frames :int64))
 
+(defun %decode-utf8-per-byte-fallback (octets)
+  "Decodes OCTETS by preserving every valid UTF-8 sequence and falling back to
+Latin-1 only for individual invalid bytes."
+  (let ((n (length octets))
+        (out (make-string-output-stream))
+        (i 0))
+    (loop while (< i n)
+          for b = (aref octets i)
+          do (cond
+               ((< b #x80)
+                (write-char (code-char b) out)
+                (incf i))
+               ((and (<= #xC2 b #xDF) (< (+ i 1) n)
+                     (= (logand (aref octets (+ i 1)) #xC0) #x80))
+                (write-string (sb-ext:octets-to-string octets :start i :end (+ i 2) :external-format :utf-8) out)
+                (incf i 2))
+               ((and (<= #xE0 b #xEF) (< (+ i 2) n)
+                     (= (logand (aref octets (+ i 1)) #xC0) #x80)
+                     (= (logand (aref octets (+ i 2)) #xC0) #x80)
+                     (let ((cp (logior (ash (logand b #x0F) 12)
+                                       (ash (logand (aref octets (+ i 1)) #x3F) 6)
+                                       (logand (aref octets (+ i 2)) #x3F))))
+                       (and (>= cp #x800) (not (<= #xD800 cp #xDFFF)))))
+                (write-string (sb-ext:octets-to-string octets :start i :end (+ i 3) :external-format :utf-8) out)
+                (incf i 3))
+               ((and (<= #xF0 b #xF4) (< (+ i 3) n)
+                     (= (logand (aref octets (+ i 1)) #xC0) #x80)
+                     (= (logand (aref octets (+ i 2)) #xC0) #x80)
+                     (= (logand (aref octets (+ i 3)) #xC0) #x80)
+                     (let ((cp (logior (ash (logand b #x07) 18)
+                                       (ash (logand (aref octets (+ i 1)) #x3F) 12)
+                                       (ash (logand (aref octets (+ i 2)) #x3F) 6)
+                                       (logand (aref octets (+ i 3)) #x3F))))
+                       (<= #x10000 cp #x10FFFF)))
+                (write-string (sb-ext:octets-to-string octets :start i :end (+ i 4) :external-format :utf-8) out)
+                (incf i 4))
+               (t
+                (write-char (code-char b) out)
+                (incf i))))
+    (get-output-stream-string out)))
+
 (defun %read-c-bytes-utf8-or-latin1 (ptr &optional max-len)
   "Reads a NUL-terminated (or MAX-LEN bounded) byte string from foreign PTR,
-decoding as UTF-8 and falling back to Latin-1 if the bytes are not valid UTF-8."
+decoding as UTF-8 and falling back to Latin-1 per invalid byte if any bytes
+are not valid UTF-8."
   (let ((len 0))
     (loop while (and (or (null max-len) (< len max-len))
                      (not (zerop (cffi:mem-aref ptr :uint8 len))))
@@ -147,7 +189,7 @@ decoding as UTF-8 and falling back to Latin-1 if the bytes are not valid UTF-8."
           (handler-case
               (sb-ext:octets-to-string octets :external-format :utf-8)
             (error ()
-              (sb-ext:octets-to-string octets :external-format :latin-1)))))))
+              (%decode-utf8-per-byte-fallback octets)))))))
 
 (defun %sf-get-string (handle str-type)
   (let ((p (cffi:foreign-funcall-pointer (sf-sym "sf_get_string") ()
@@ -218,9 +260,48 @@ decoding as UTF-8 and falling back to Latin-1 if the bytes are not valid UTF-8."
     (:pcm32 32)
     (t nil)))
 
+(defun %native-path-string (path)
+  "Converts PATH (pathname or string) to an absolute native OS path string
+without parsing wildcard characters ([, *, ?)."
+  (let ((s (if (pathnamep path)
+               (uiop:native-namestring (merge-pathnames path))
+               (string path))))
+    (if (and (plusp (length s)) (char= (char s 0) #\/))
+        s
+        (concatenate 'string
+                     (uiop:native-namestring (uiop:ensure-directory-pathname *default-pathname-defaults*))
+                     s))))
+
+(defun %native-dirname (native)
+  (let ((slash (position #\/ native :from-end t)))
+    (if slash
+        (subseq native 0 (1+ slash))
+        "./")))
+
+(defun %native-extension (native)
+  (let* ((slash (position #\/ native :from-end t))
+         (start (if slash (1+ slash) 0))
+         (dot (position #\. native :from-end t :start start)))
+    (if (and dot (> dot start))
+        (string-downcase (subseq native (1+ dot)))
+        "")))
+
+(defun %resolve-symlink-target (native)
+  "Follows symlinks starting at NATIVE (up to 40 hops) and returns the resolved
+native path string. If NATIVE does not exist or is not a symlink, returns NATIVE."
+  (let ((cur native))
+    (dotimes (hop 40 cur)
+      (let ((link (handler-case (sb-posix:readlink cur)
+                    (sb-posix:syscall-error () nil))))
+        (unless link
+          (return cur))
+        (setf cur (if (and (plusp (length link)) (char= (char link 0) #\/))
+                      link
+                      (concatenate 'string (%native-dirname cur) link)))))))
+
 (defun %infer-container-format (path explicit-format)
   (or explicit-format
-      (let ((ext (string-downcase (or (pathname-type (pathname path)) ""))))
+      (let ((ext (%native-extension path)))
         (cond
           ((string= ext "wav")  :wav)
           ((string= ext "bwf")  :bwf)
@@ -689,7 +770,7 @@ Examples:
     (when (probe-file tmp) (delete-file tmp))))
 => 4"
   (load-sndfile-library)
-  (let ((native (uiop:native-namestring (merge-pathnames path))))
+  (let ((native (%native-path-string path)))
     (cffi:with-foreign-object (info '(:struct sf-info))
       (setf (cffi:foreign-slot-value info '(:struct sf-info) 'frames) 0
             (cffi:foreign-slot-value info '(:struct sf-info) 'samplerate) 0
@@ -817,7 +898,7 @@ Examples:
 => 4"
   (unless (member format '(:f32 :f64))
     (error 'sound-error :message (format nil "Storage format must be :F32 or :F64, got ~S." format)))
-  (let* ((native (uiop:native-namestring (merge-pathnames path)))
+  (let* ((native (%native-path-string path))
          (info (read-file-info native)))
     (multiple-value-bind (mtime size) (%file-stat native)
       (let* ((frames (getf info :frames))
@@ -859,14 +940,34 @@ Examples:
 
 (defvar *atomic-write-lock* (bt2:make-lock :name "nami-sound atomic-write"))
 (defvar *atomic-write-counter* 0)
+(defvar *after-write-temp-hook* nil
+  "Optional internal test hook called with TMP-NATIVE after sf_close and before
+fsync/verification/rename (used to test full-disk / truncated-file recovery).")
 
 (defun %make-atomic-temp-path (target-native)
   "Returns a unique temporary native path in the same directory as TARGET-NATIVE."
-  (let* ((pn (pathname target-native))
-         (dir (uiop:pathname-directory-pathname pn))
-         (seq (bt2:with-lock-held (*atomic-write-lock*) (incf *atomic-write-counter*)))
-         (tmp-name (format nil ".nami-write-~D-~D.tmp" (sb-posix:getpid) seq)))
-    (uiop:native-namestring (merge-pathnames tmp-name dir))))
+  (let* ((dir (%native-dirname target-native))
+         (seq (bt2:with-lock-held (*atomic-write-lock*) (incf *atomic-write-counter*))))
+    (format nil "~A.nami-write-~D-~D.tmp" dir (sb-posix:getpid) seq)))
+
+(defun %verify-written-frames (tmp-native expected-frames)
+  "Reopens TMP-NATIVE via libsndfile to verify it is readable and contains
+EXPECTED-FRAMES frames (catching encoder truncation on a full disk even when
+sf_close returns 0)."
+  (cffi:with-foreign-object (vinfo '(:struct sf-info))
+    (%zero-foreign vinfo (cffi:foreign-type-size '(:struct sf-info)))
+    (let ((vh (%sf-open tmp-native +sfm-read+ vinfo)))
+      (when (cffi:null-pointer-p vh)
+        (error 'sound-io-error :path tmp-native
+                               :message (format nil "Written file failed verification: ~A"
+                                                (%sf-strerror vh))))
+      (unwind-protect
+           (let ((got-frames (cffi:foreign-slot-value vinfo '(:struct sf-info) 'frames)))
+             (unless (= got-frames expected-frames)
+               (error 'sound-io-error :path tmp-native
+                                      :message (format nil "Written file truncated (~D/~D frames)."
+                                                       got-frames expected-frames))))
+        (%sf-close vh)))))
 
 (defun write-sound (sound path &key format bit-depth (seed 20261220)
                                  metadata (report-clipping t))
@@ -874,8 +975,12 @@ Examples:
 returns PATH. FORMAT defaults from PATH's extension; BIT-DEPTH defaults to
 :F32 for WAV/RF64 and :PCM24 for FLAC/BWF/AIFF.
 
-Writes to a temporary file in the same directory and atomically renames it over
-PATH on success, so overwriting a sound's own source file is safe.
+Writes to a temporary file in the same directory as the resolved target (following
+symlinks), fsyncs and verifies the frame count, preserves the original file's mode,
+and atomically renames over the target on success. Refuses read-only targets.
+Overwriting a sound's own source file completes safely without corrupting the
+output; call READ-SOUND again afterwards to read the updated file (earlier
+uncached versions referencing the old file will signal SOUND-IO-ERROR).
 
 Writing at an integer PCM depth (:PCM8, :PCM16, :PCM24, :PCM32) applies TPDF
 dither unless SOUND is already exact at or below that depth (which includes a
@@ -900,8 +1005,9 @@ Examples:
 => T"
   (check-type sound sound)
   (load-sndfile-library)
-  (let* ((native (uiop:native-namestring (merge-pathnames path)))
-         (container (%infer-container-format native format))
+  (let* ((requested-native (%native-path-string path))
+         (container (%infer-container-format requested-native format))
+         (real-native (%resolve-symlink-target requested-native))
          (sr (sound-rate sound))
          (nch (sound-channels sound))
          (total (sound-frames sound)))
@@ -915,9 +1021,21 @@ Examples:
              (merged-meta (append metadata (sound-metadata sound)))
              (clip-count 0)
              (clip-peak 0.0d0)
-             (seed64 (logand (if (integerp seed) seed 20261220) #xFFFFFFFFFFFFFFFF)))
-        (ensure-directories-exist (pathname native))
-        (let ((tmp-native (%make-atomic-temp-path native))
+             (seed64 (logand (if (integerp seed) seed 20261220) #xFFFFFFFFFFFFFFFF))
+             (orig-mode nil))
+        ;; If target already exists, refuse if read-only and capture its mode
+        (let ((st (handler-case (sb-posix:stat real-native)
+                    (sb-posix:syscall-error () nil))))
+          (when st
+            (handler-case (sb-posix:access real-native sb-posix:w-ok)
+              (sb-posix:syscall-error ()
+                (error 'sound-io-error
+                       :path real-native
+                       :message "Permission denied: target file is not writable.")))
+            (setf orig-mode (logand (sb-posix:stat-mode st) #o7777))))
+        (ensure-directories-exist
+         (uiop:ensure-directory-pathname (uiop:parse-native-namestring (%native-dirname real-native))))
+        (let ((tmp-native (%make-atomic-temp-path real-native))
               (renamed-p nil))
           (unwind-protect
                (progn
@@ -929,9 +1047,10 @@ Examples:
                          (cffi:foreign-slot-value info '(:struct sf-info) 'sections) 0
                          (cffi:foreign-slot-value info '(:struct sf-info) 'seekable) 0)
                    (let ((handle (%sf-open tmp-native +sfm-write+ info))
-                         (cue-chunk-ptr nil))
+                         (cue-chunk-ptr nil)
+                         (closed-p nil))
                      (when (cffi:null-pointer-p handle)
-                       (error 'sound-io-error :path native :message (%sf-strerror handle)))
+                       (error 'sound-io-error :path real-native :message (%sf-strerror handle)))
                      (unwind-protect
                           (progn
                             ;; Disable libsndfile double normalisation for 8/16/24/32-bit PCM
@@ -993,20 +1112,38 @@ Examples:
                                            (let ((written (%sf-writef-double handle buf n)))
                                              (unless (= written n)
                                                (error 'sound-io-error
-                                                      :path native
+                                                      :path real-native
                                                       :message (format nil "Short write (~D/~D frames): ~A"
-                                                                       written n (%sf-strerror handle))))))))))
+                                                                       written n (%sf-strerror handle)))))))))
+                            ;; Close and check sf_close return code
+                            (let ((close-rc (%sf-close handle)))
+                              (setf closed-p t)
+                              (unless (zerop close-rc)
+                                (error 'sound-io-error
+                                       :path real-native
+                                       :message (format nil "sf_close failed with error code ~D." close-rc)))))
                        (progn
-                         (%sf-close handle)
+                         (unless closed-p
+                           (ignore-errors (%sf-close handle)))
                          (when cue-chunk-ptr
                            (cffi:foreign-free cue-chunk-ptr))))))
-                 ;; Atomically move temp file over target path
-                 (sb-posix:rename tmp-native native)
+                 ;; Optional test hook before verification & rename
+                 (when *after-write-temp-hook*
+                   (funcall *after-write-temp-hook* tmp-native))
+                 ;; fsync temporary file before verification and rename
+                 (let ((fd (sb-posix:open tmp-native sb-posix:o-rdonly)))
+                   (unwind-protect (sb-posix:fsync fd)
+                     (sb-posix:close fd)))
+                 ;; Verify written file is complete (catches FLAC encoder full-disk truncation)
+                 (%verify-written-frames tmp-native total)
+                 ;; Preserve original file mode when overwriting
+                 (when orig-mode
+                   (sb-posix:chmod tmp-native orig-mode))
+                 ;; Atomically move temp file over resolved target path
+                 (sb-posix:rename tmp-native real-native)
                  (setf renamed-p t))
             (unless renamed-p
-              (ignore-errors
-                (when (probe-file tmp-native)
-                  (delete-file tmp-native))))))
+              (ignore-errors (sb-posix:unlink tmp-native)))))
         (when (and report-clipping (plusp clip-count))
           (warn 'clipping-warning :count clip-count :peak clip-peak))
         path))))

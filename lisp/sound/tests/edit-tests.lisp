@@ -32,7 +32,7 @@
     (let* ((s (cut base (engine:samples 30) (engine:samples 40)))
            (rs (remove-if-not (lambda (r) (eq (region-name r) :r)) (sound-regions s))))
       (is = 90 (sound-frames s))
-      (is equal '((20 30) (30 40))
+      (is equal '((20 40))
           (mapcar (lambda (r) (list (region-start r) (region-end r))) rs)))
     ;; 3. copy
     (let ((s (copy base :r)))
@@ -215,12 +215,69 @@
                               (getf (sound-metadata res) :loops))))
             (is eq nil warned)
             (is equal '((600 900)) lps))))
-      ;; Reversing inside the loop breaks continuity -> loop dropped with a warning
-      (let ((warned nil))
-        (let ((res (handler-bind ((warning (lambda (w) (setf warned t) (muffle-warning w))))
+      ;; Reversing inside the loop breaks continuity -> loop dropped with EXACTLY ONE warning (NB5)
+      (let ((warn-count 0))
+        (let ((res (handler-bind ((warning (lambda (w) (incf warn-count) (muffle-warning w))))
                      (reverse-sound sl :region (list (engine:samples 700) (engine:samples 800)) :crossfade 0))))
+          (is = 1 warn-count)
+          (is eq nil (getf (sound-metadata res) :loops))))
+      ;; T3: Nested remaps inside apply-to-region keep whole loop [600, 900) with ZERO warnings
+      (dolist (case-spec
+               (list (list 700 800 (lambda (sub) (gain sub -6.0d0 :region (list (engine:samples 10) (engine:samples 50)) :crossfade 0)))
+                     (list 850 950 (lambda (sub) (repeat sub 2)))
+                     (list 850 1000 (lambda (sub) (trim sub (engine:samples 0) (engine:samples 100))))))
+        (destructuring-bind (a b fn) case-spec
+          (let ((warned nil))
+            (let* ((res (handler-bind ((warning (lambda (w) (setf warned t) (muffle-warning w))))
+                          (apply-to-region sl (list (engine:samples a) (engine:samples b)) fn :crossfade 0)))
+                   (lps (getf (sound-metadata res) :loops)))
+              (is eq nil warned)
+              (is equal '((600 900)) (mapcar (lambda (lp) (list (getf lp :start) (getf lp :end))) lps))
+              ;; NB4: public :loops metadata has NO internal :% keys
+              (is eq nil (getf (first lps) :%id))
+              (is eq nil (getf (first lps) :%orig-len))))))
+      ;; T3: Loops in second sound survive in crossfaded splice/join-sounds, mix, overlay
+      (let* ((a (make-sound-from-arrays (make-array 400 :element-type 'double-float :initial-element 0.0d0)
+                                        :sample-rate 1000 :format :f64))
+             (b (make-sound-from-arrays (make-array 400 :element-type 'double-float :initial-element 0.0d0)
+                                        :sample-rate 1000 :format :f64
+                                        :metadata '(:loops ((:mode :forward :start 100 :end 200 :count 0)))))
+             (sp (splice a b :crossfade 0.01d0))
+             (jn (join-sounds (list a b) :crossfade 0.01d0))
+             (mx (mix (list a b)))
+             (ov (overlay a b :at (engine:samples 50))))
+        (is equal '((490 590)) (mapcar (lambda (lp) (list (getf lp :start) (getf lp :end))) (getf (sound-metadata sp) :loops)))
+        (is equal '((490 590)) (mapcar (lambda (lp) (list (getf lp :start) (getf lp :end))) (getf (sound-metadata jn) :loops)))
+        (is equal '((100 200)) (mapcar (lambda (lp) (list (getf lp :start) (getf lp :end))) (getf (sound-metadata mx) :loops)))
+        (is equal '((150 250)) (mapcar (lambda (lp) (list (getf lp :start) (getf lp :end))) (getf (sound-metadata ov) :loops))))
+      ;; T3: Dropping ONE copy of a repeated loop while another survives MUST warn
+      (let ((warned nil))
+        (let ((tr (handler-bind ((warning (lambda (w) (setf warned t) (muffle-warning w))))
+                    (trim (repeat sl 2) (engine:samples 0) (engine:samples 1700)))))
           (true warned)
-          (is eq nil (getf (sound-metadata res) :loops)))))))
+          (is equal '((600 900)) (mapcar (lambda (lp) (list (getf lp :start) (getf lp :end)))
+                                         (getf (sound-metadata tr) :loops))))))
+    ;; 11. T2: Overlapping copies of the same region under region ops and cut
+    (let* ((v (add-label
+               (add-region (make-sound-from-arrays (make-array 48000 :element-type 'double-float :initial-element 0.0d0)
+                                                   :sample-rate 48000 :format :f64)
+                           :verse (engine:samples 0) (engine:samples 48000))
+               :lv (engine:samples 0) :end (engine:samples 48000) :text "v"))
+           (jn (join-sounds (list v (gain v -3.0d0)) :crossfade 0.01d0))
+           (jn-g (gain jn -6.0d0 :region (list (engine:samples 47700) (engine:samples 60000)) :crossfade 0))
+           (jn-c (cut jn (engine:samples 47700) (engine:samples 47800)))
+           (ov (overlay v v :at (engine:samples 20000)))
+           (ov-g (gain ov -6.0d0 :region (list (engine:samples 25000) (engine:samples 35000)) :crossfade 0))
+           (mx (mix (list v (gain v -3.0d0))))
+           (mx-g (gain mx -6.0d0 :region (list (engine:samples 10000) (engine:samples 20000)) :crossfade 0))
+           (it (iterate (trim v (engine:samples 0) (engine:samples 1000)) 2 :delay (engine:samples 400)))
+           (it-g (gain it -6.0d0 :region (list (engine:samples 500) (engine:samples 700)) :crossfade 0)))
+      (is equal '((:verse 0 48000) (:verse 47520 95520)) (sound-extract-regions jn-g))
+      (is equal '((:lv 0 48000) (:lv 47520 95520)) (sound-extract-labels jn-g))
+      (is equal '((:verse 0 47900) (:verse 47520 95420)) (sound-extract-regions jn-c))
+      (is equal '((:verse 0 48000) (:verse 20000 68000)) (sound-extract-regions ov-g))
+      (is equal '((:verse 0 48000) (:verse 0 48000)) (sound-extract-regions mx-g))
+      (is equal '((:verse 0 1000) (:verse 400 1400)) (sound-extract-regions it-g)))))
 
 ;;; Slow sample-level reference model for regions, marks, labels, and loops
 ;;; Every output sample records its position inside each original annotation;
@@ -323,7 +380,7 @@
                            (lambda (lp)
                              (let ((orig-len (second lp)))
                                (some (lambda (run) (= (- (cdr run) (car run)) orig-len))
-                                     (ref-maximal-runs (cddr lp)))))
+                                     (ref-maximal-runs (cddr lp) :allow-forward-jump nil))))
                            raw-lps)))
              (seen-marks (make-hash-table :test #'equal))
              (new-marks '()))
@@ -342,8 +399,11 @@
                          :labels new-lbls
                          :loops new-lps)))))
 
-(defun ref-maximal-runs (vec)
-  "Extracts maximal continuous runs (START . END) from a birth-coord vector VEC."
+(defun ref-maximal-runs (vec &key (allow-forward-jump t))
+  "Extracts maximal runs (START . END) from a birth-coord vector VEC.
+When ALLOW-FORWARD-JUMP is true (regions/labels, T5), a forward jump (deletion)
+continues a run while a backward jump starts a new run; when NIL (loops), only
+strict +/-1 steps continue a run."
   (let ((n (length vec))
         (runs '())
         (i 0))
@@ -358,15 +418,46 @@
                          for cur = (aref vec i)
                          for diff = (- cur prev)
                          do (cond
-                              ((and (null dir) (or (= diff 1) (= diff -1)))
-                               (setf dir diff prev cur)
+                              ((and (null dir)
+                                    (if allow-forward-jump
+                                        (/= diff 0)
+                                        (or (= diff 1) (= diff -1))))
+                               (setf dir (if (plusp diff) 1 -1)
+                                     prev cur)
                                (incf i))
-                              ((and dir (= diff dir))
+                              ((and dir
+                                    (if allow-forward-jump
+                                        (if (plusp dir) (plusp diff) (minusp diff))
+                                        (= diff dir)))
                                (setf prev cur)
                                (incf i))
                               (t (return))))
                    (push (cons start i) runs))))
     (nreverse runs)))
+
+(defun ref-remove-region (m name)
+  (%make-ref-model :frames (ref-model-frames m)
+                   :regions (remove name (ref-model-regions m) :key #'second :test #'equal)
+                   :marks (ref-model-marks m)
+                   :labels (ref-model-labels m)
+                   :loops (ref-model-loops m)))
+
+(defun ref-runs-equal-allowing-turnpoint (a b)
+  "Compares two lists of (NAME START END) per annotation name, allowing +/-1
+frame turning-point ownership difference between adjacent runs at a reversal."
+  (or (equal a b)
+      (and (= (length a) (length b))
+           (let ((names (remove-duplicates (mapcar #'first a) :test #'equal)))
+             (and (= (length names) (length (remove-duplicates (mapcar #'first b) :test #'equal)))
+                  (every (lambda (nm)
+                           (let ((xa (remove-if-not (lambda (r) (equal (first r) nm)) a))
+                                 (xb (remove-if-not (lambda (r) (equal (first r) nm)) b)))
+                             (and (= (length xa) (length xb))
+                                  (every (lambda (x y)
+                                           (and (<= (abs (- (second x) (second y))) 1)
+                                                (<= (abs (- (third x) (third y))) 1)))
+                                         xa xb))))
+                         names))))))
 
 (defun ref-extract-regions (m)
   (let ((out '()))
@@ -403,7 +494,7 @@
   (let ((out '()))
     (dolist (lp (ref-model-loops m))
       (let ((orig-len (second lp)))
-        (dolist (run (ref-maximal-runs (cddr lp)))
+        (dolist (run (ref-maximal-runs (cddr lp) :allow-forward-jump nil))
           (when (= (- (cdr run) (car run)) orig-len)
             (push (list (car run) (cdr run)) out)))))
     (sort out (lambda (a b) (or (< (first a) (first b))
@@ -460,10 +551,11 @@
 (define-test reference-model-annotation-and-loop-property-tests
   :parent nami-sound/tests
   ;; Compares fast regions, marks, labels, and loops against the slow sample-level
-  ;; reference model across 30 random chains of real operations including :region ops,
-  ;; join-sounds with processed copies, and annotation-adding FNs.
+  ;; reference model across 200 random chains of real operations including :region ops,
+  ;; join-sounds with processed copies, annotation-adding and -removing FNs, nested
+  ;; region ops, insert, and paste.
   (let ((rng (sb-ext:seed-random-state 20261223)))
-    (dotimes (trial 30)
+    (dotimes (trial 200)
       (let* ((n (+ 80 (random 60 rng)))
              (s (make-sound-from-arrays (make-array n :element-type 'double-float :initial-element 0.0d0)
                                         :sample-rate 1000 :format :f64
@@ -481,7 +573,7 @@
           (let ((len (sound-frames s)))
             (when (> len 20)
               (handler-bind ((warning #'muffle-warning))
-                (case (random 9 rng)
+                (case (random 12 rng)
                   ;; 0: trim
                   (0 (let* ((a (random (floor len 3) rng))
                             (b (+ a 10 (random (- len a 10) rng))))
@@ -547,10 +639,46 @@
                                                            (ref-slice-vec other-m 0 other-len)
                                                            (if (< end-pos len)
                                                                (ref-slice-vec m end-pos len)
-                                                               #())))))))))))
-        (is equal (ref-extract-regions m) (sound-extract-regions s))
+                                                               #()))))))
+                  ;; 9: apply-to-region with annotation-removing FN
+                  (9 (let* ((a (random (floor len 2) rng))
+                            (b (+ a 6 (random (- len a 6) rng)))
+                            (sub-m (ref-remap (ref-slice-vec m a b) :keep-partial-loops t))
+                            (proc-m (ref-remove-region sub-m :inner)))
+                       (setf s (apply-to-region s (list (engine:samples a) (engine:samples b))
+                                                (lambda (sub) (remove-region sub :inner))
+                                                :crossfade 0)
+                             m (ref-remap (ref-concat-vecs (ref-slice-vec m 0 a)
+                                                           (ref-slice-vec proc-m 0 (- b a))
+                                                           (ref-slice-vec m b len))))))
+                  ;; 10: nested gain :region inside apply-to-region (T3!)
+                  (10 (let* ((a (random (floor len 2) rng))
+                             (b (+ a 8 (random (- len a 8) rng)))
+                             (sub-len (- b a))
+                             (sub-m (ref-remap (ref-slice-vec m a b) :keep-partial-loops t)))
+                        (setf s (apply-to-region s (list (engine:samples a) (engine:samples b))
+                                                 (lambda (sub)
+                                                   (gain sub -3.0d0
+                                                         :region (list (engine:samples 2) (engine:samples (- sub-len 2)))
+                                                         :crossfade 0))
+                                                 :crossfade 0)
+                              m (ref-remap (ref-concat-vecs (ref-slice-vec m 0 a)
+                                                            (ref-slice-vec sub-m 0 sub-len)
+                                                            (ref-slice-vec m b len))))))
+                  ;; 11: insert a fresh annotated sound
+                  (11 (when (< len 250)
+                        (let* ((pos (random (1+ len) rng))
+                               (other-len 10)
+                               (other-s (add-region (make-indexed-sound other-len :offset 60000)
+                                                    :ins (engine:samples 1) (engine:samples 7)))
+                               (other-m (ref-add-region (ref-new other-len) :ins 1 7)))
+                          (setf s (insert s other-s (engine:samples pos))
+                                m (ref-remap (ref-concat-vecs (ref-slice-vec m 0 pos)
+                                                              (ref-slice-vec other-m 0 other-len)
+                                                              (ref-slice-vec m pos len))))))))))))
+        (true (ref-runs-equal-allowing-turnpoint (ref-extract-regions m) (sound-extract-regions s)))
         (is equal (ref-extract-marks m) (sound-extract-marks s))
-        (is equal (ref-extract-labels m) (sound-extract-labels s))
+        (true (ref-runs-equal-allowing-turnpoint (ref-extract-labels m) (sound-extract-labels s)))
         (is equal (ref-extract-loops m) (sound-extract-loops s))))))
 
 (define-test region-tracking-random-chain-property-tests

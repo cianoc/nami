@@ -22,16 +22,18 @@ Examples:
 
 (defun %subsound-slice (sound start end)
   "Internal zero-copy remapped slice [START, END) of SOUND. Preserves partial
-loop pieces without warning so APPLY-TO-REGION can reassemble loops across
+loop tracks without warning so APPLY-TO-REGION can reassemble loops across
 prefix, processed middle, and tail."
   (let ((segs (if (< start end)
                   (list (make-pos-segment :out-start 0 :out-end (- end start)
                                           :source sound :in-start start :in-end end
                                           :reversed-p nil))
                   '())))
-    (make-remap-sound
-     sound (list :slice start end) segs (- end start)
-     :metadata (propagate-metadata sound segs :keep-partial-loops t :warn-dropped-loops nil))))
+    (multiple-value-bind (eff-meta eff-loops)
+        (propagate-metadata sound segs :keep-partial-loops t :warn-dropped-loops nil)
+      (make-remap-sound
+       sound (list :slice start end) segs (- end start)
+       :metadata eff-meta :loop-tracks eff-loops))))
 
 (defun apply-to-region (sound region-spec fn &key (crossfade *default-crossfade*))
   "Applies FN (a function taking a SOUND and returning a SOUND) to the region
@@ -57,7 +59,8 @@ Examples:
            (orig-len (sound-frames sound))
            (nch (sound-channels sound))
            (sub (%subsound-slice sound r-start r-end))
-           (processed (funcall fn sub)))
+           (processed (let ((*inside-region-op* t))
+                        (funcall fn sub))))
       (unless (soundp processed)
         (error 'sound-error :message (format nil "Region operation must return a SOUND, got ~S." processed)))
       (unless (= (sound-channels processed) nch)
@@ -94,7 +97,9 @@ Examples:
                                                        :source sound :in-start r-end :in-end orig-len))))))
           (multiple-value-bind (new-regs new-marks new-labels)
               (propagate-annotations sound splice-segs)
-            (make-local-sound
+            (multiple-value-bind (eff-meta eff-loops)
+                (propagate-metadata sound splice-segs :expected-from-parent-only t)
+              (make-local-sound
              sound
              (list :apply-to-region region-spec (sound-operation processed) :crossfade crossfade)
              (lambda (in-unused start end)
@@ -170,8 +175,9 @@ Examples:
                  out))
              :pull-parent-p nil
              :position-map splice-segs
-             :metadata (propagate-metadata sound splice-segs)
+             :metadata eff-meta
+             :loop-tracks eff-loops
              :frames out-len
              :regions new-regs
              :marks new-marks
-             :labels new-labels)))))))
+             :labels new-labels))))))))

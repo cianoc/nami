@@ -102,6 +102,7 @@ Examples:
   (pull-parent-p t :type boolean :read-only t)
   (exact-pcm-bits nil :read-only t)
   (dither-none-bits nil :read-only t)
+  (loop-tracks nil :read-only t)
   (source nil :read-only t)
   (op-fn nil :read-only t)
   (position-map nil :read-only t)
@@ -318,6 +319,7 @@ Examples:
                         :snapshot-name name
                         :exact-pcm-bits (sound-exact-pcm-bits sound)
                         :dither-none-bits (sound-dither-none-bits sound)
+                        :loop-tracks (sound-loop-tracks sound)
                         :op-kind :local
                         :op-fn (lambda (buf start end)
                                  (declare (ignore start end))

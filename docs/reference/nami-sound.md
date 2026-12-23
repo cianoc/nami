@@ -295,8 +295,10 @@ Examples:
 Applies dithering to SOUND for target bit depth BITS (default 16).
 METHOD must be :TPDF (default; :NOISE-SHAPED arrives in S1b) or :NONE
 (explicitly opts out of dithering for BITS-bit writes and records :DITHER :NONE
-in the version history and SOUND-METADATA). Both :TPDF and :NONE mark the
-returned version as exact at BITS so WRITE-SOUND will not dither it again.
+in the version history and SOUND-METADATA). :TPDF marks the version as exact at
+BITS; :NONE records a depth-specific opt-out at BITS (so writing at a higher
+depth still dithers unless already exact), which survives sample-preserving
+edits such as TRIM, REVERSE-SOUND, JOIN-SOUNDS, and annotation edits.
 
 Examples:
 
@@ -539,10 +541,11 @@ Examples:
 
 `(sound name)`
 
-Returns the first REGION named NAME in SOUND (in start-frame order), or NIL
-if not found. When duplicate names exist (e.g. after JOIN-SOUNDS or REPEAT),
-returns the earliest occurrence; inspect (SOUND-REGIONS SOUND) to access all
-occurrences.
+Returns the unique REGION named NAME in SOUND, or NIL if none matches.
+If more than one region shares NAME (e.g. after JOIN-SOUNDS or REPEAT), signals
+INVALID-REGION naming all matching spans, with a USE-FIRST restart that returns
+the earliest match in start-frame order. Inspect (SOUND-REGIONS SOUND) to access
+all occurrences directly.
 
 Examples:
 
@@ -1466,10 +1469,10 @@ REGION-SPEC may be:
 - NIL (the whole sound);
 - a SELECTION or REGION struct;
 - a 2-element list (START END) where each element is seconds or (NAMI:SAMPLES n);
-- a symbol or string naming a region in (SOUND-REGIONS SOUND). When multiple
-  regions share the same name (e.g. after joining or repeating a sound), the
-  first matching region in start-frame order is returned; pass a REGION struct
-  directly to target a specific occurrence.
+- a symbol or string naming a region in (SOUND-REGIONS SOUND). If more than
+  one region shares that name, signals INVALID-REGION (naming the matches) with
+  a USE-FIRST restart; pass a REGION struct directly to target a specific
+  occurrence.
 Signals INVALID-REGION with a USE-VALUE restart if invalid or not found.
 
 Examples:
@@ -2001,6 +2004,22 @@ Examples:
 => T
 ```
 
+### use-first
+
+`(&optional condition)`
+
+Invokes the active USE-FIRST restart, used when FIND-REGION or RESOLVE-REGION
+signals INVALID-REGION because a region name matches more than one region.
+
+Examples:
+
+```lisp
+(handler-bind ((invalid-region (lambda (c) (use-first c))))
+  (restart-case (error 'invalid-region :region-spec :verse :message "ambiguous")
+    (use-first () :first-match)))
+=> :FIRST-MATCH
+```
+
 ### use-library-path
 
 `(path &optional condition)`
@@ -2043,8 +2062,12 @@ Writes SOUND to PATH (WAV, BWF, RF64, AIFF, or FLAC) via libsndfile and
 returns PATH. FORMAT defaults from PATH's extension; BIT-DEPTH defaults to
 :F32 for WAV/RF64 and :PCM24 for FLAC/BWF/AIFF.
 
-Writes to a temporary file in the same directory and atomically renames it over
-PATH on success, so overwriting a sound's own source file is safe.
+Writes to a temporary file in the same directory as the resolved target (following
+symlinks), fsyncs and verifies the frame count, preserves the original file's mode,
+and atomically renames over the target on success. Refuses read-only targets.
+Overwriting a sound's own source file completes safely without corrupting the
+output; call READ-SOUND again afterwards to read the updated file (earlier
+uncached versions referencing the old file will signal SOUND-IO-ERROR).
 
 Writing at an integer PCM depth (:PCM8, :PCM16, :PCM24, :PCM32) applies TPDF
 dither unless SOUND is already exact at or below that depth (which includes a

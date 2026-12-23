@@ -185,3 +185,16 @@ Examples:
   (let ((r (find-restart 'write-wav condition)))
     (when r
       (invoke-restart r path))))
+
+(defun use-first (&optional condition)
+  "Invokes the active USE-FIRST restart, used when FIND-REGION or RESOLVE-REGION
+signals INVALID-REGION because a region name matches more than one region.
+
+Examples:
+(handler-bind ((invalid-region (lambda (c) (use-first c))))
+  (restart-case (error 'invalid-region :region-spec :verse :message \"ambiguous\")
+    (use-first () :first-match)))
+=> :FIRST-MATCH"
+  (let ((r (find-restart 'use-first condition)))
+    (when r
+      (invoke-restart r))))

@@ -94,7 +94,8 @@
                               (pull-parent-p t)
                               (position-map nil)
                               (exact-pcm-bits nil)
-                              (dither-none-bits nil))
+                              (dither-none-bits nil)
+                              (loop-tracks nil loop-tracks-supplied-p))
   "Creates a lazy :LOCAL sound derived from PARENT. When PULL-PARENT-P is true
 (default), OP-FN is called as (FUNCALL OP-FN IN-CHANNELS START END) with the
 matching slice of PARENT; when NIL, IN-CHANNELS is NIL and OP-FN pulls its own
@@ -109,6 +110,9 @@ inputs."
                         :labels (copy-list labels)
                         :exact-pcm-bits exact-pcm-bits
                         :dither-none-bits dither-none-bits
+                        :loop-tracks (if loop-tracks-supplied-p
+                                         loop-tracks
+                                         (sound-loop-tracks parent))
                         :op-kind :local :pull-parent-p pull-parent-p
                         :position-map position-map :op-fn op-fn)))
     (notify-change :created s :detail operation)
@@ -134,6 +138,7 @@ is then called piecewise as (FUNCALL OP-FN IN-CHANNELS START END ANALYSIS)."
                         :regions (copy-list regions)
                         :marks (copy-list marks)
                         :labels (copy-list labels)
+                        :loop-tracks (sound-loop-tracks parent)
                         :op-kind :analyse-local
                         :analysis-fn analysis-fn
                         :op-fn op-fn)))
@@ -144,60 +149,86 @@ is then called piecewise as (FUNCALL OP-FN IN-CHANNELS START END ANALYSIS)."
 (defvar *%propagate-regions-fn* nil)
 (defvar *%propagate-metadata-fn* nil)
 
-(defun %remap-exact-pcm-bits (position-map)
-  "Returns the tightest exact PCM bit depth preserved across all non-nil
-sources in POSITION-MAP, or NIL if any source is not exact PCM."
-  (let ((max-bits nil)
-        (saw-source nil))
-    (dolist (seg position-map (and saw-source max-bits))
+(defun %combined-exact-and-none (sources)
+  "Given a list of source SOUNDs, returns (VALUES EXACT-BITS DITHER-NONE-BITS):
+- EXACT-BITS is the maximum exact-pcm-bits if EVERY source is exact PCM, else NIL.
+- DITHER-NONE-BITS is B if EXACT-BITS is NIL and every source is either opted out
+  at B or exact at <= B (with at least one source opted out at B), else NIL."
+  (when sources
+    (if (every #'sound-exact-pcm-bits sources)
+        (values (reduce #'max sources :key #'sound-exact-pcm-bits) nil)
+        (let ((cand (some #'sound-dither-none-bits sources)))
+          (if (and cand
+                   (every (lambda (src)
+                            (or (eql (sound-dither-none-bits src) cand)
+                                (let ((eb (sound-exact-pcm-bits src)))
+                                  (and eb (<= eb cand)))))
+                          sources))
+              (values nil cand)
+              (values nil nil))))))
+
+(defun %remap-exact-and-none (position-map)
+  "Computes (VALUES EXACT-BITS DITHER-NONE-BITS) across all non-nil sources in POSITION-MAP."
+  (let ((sources '()))
+    (dolist (seg position-map)
       (let ((src (pos-segment-source seg)))
-        (when src
-          (setf saw-source t)
-          (let ((b (sound-exact-pcm-bits src)))
-            (unless b (return-from %remap-exact-pcm-bits nil))
-            (setf max-bits (if max-bits (max max-bits b) b))))))))
+        (when (and src (not (member src sources :test #'eq)))
+          (push src sources))))
+    (%combined-exact-and-none sources)))
 
 (defun make-remap-sound (parent operation position-map out-frames
                          &key (rate (sound-rate parent))
                               (channels (sound-channels parent))
                               (format (sound-format parent))
                               (metadata nil metadata-supplied-p)
+                              (loop-tracks nil loop-tracks-supplied-p)
                               (regions nil regions-supplied-p)
                               (marks nil marks-supplied-p)
                               (labels nil labels-supplied-p))
   "Creates a lazy :REMAP sound derived from PARENT using POSITION-MAP (a list
 of POS-SEGMENT structs covering [0, OUT-FRAMES)). When regions/marks/labels
-are not explicitly supplied and Task 5's propagation hook is installed, they
-are automatically propagated through POSITION-MAP. File metadata (:LOOPS and
-:BWF :TIME-REFERENCE) is also propagated through POSITION-MAP."
+are not explicitly supplied and propagation hooks are installed, they and
+position-sensitive file metadata (:LOOPS, :BWF :TIME-REFERENCE) are
+automatically propagated through POSITION-MAP."
   (multiple-value-bind (prop-regions prop-marks prop-labels)
       (if (and *%propagate-regions-fn*
                (not (and regions-supplied-p marks-supplied-p labels-supplied-p)))
           (funcall *%propagate-regions-fn* parent position-map)
           (values (sound-regions parent) (sound-marks parent) (sound-labels parent)))
-    (let* ((eff-meta (cond
-                       (metadata-supplied-p (copy-plist metadata))
-                       (*%propagate-metadata-fn*
-                        (funcall *%propagate-metadata-fn* parent position-map))
-                       (t (copy-plist (sound-metadata parent)))))
-           (s (%make-sound :frames out-frames :rate rate :channels channels :format format
-                           :parent parent :operation operation
-                           :metadata eff-meta
-                           :regions (copy-list (if regions-supplied-p regions prop-regions))
-                           :marks (copy-list (if marks-supplied-p marks prop-marks))
-                           :labels (copy-list (if labels-supplied-p labels prop-labels))
-                           :exact-pcm-bits (%remap-exact-pcm-bits position-map)
-                           :op-kind :remap
-                           :position-map position-map)))
-      (notify-change :created s :detail operation)
-      s)))
+    (multiple-value-bind (exact-bits none-bits) (%remap-exact-and-none position-map)
+      (multiple-value-bind (eff-meta eff-loops)
+          (cond
+            (metadata-supplied-p
+             (values (copy-plist metadata)
+                     (if loop-tracks-supplied-p loop-tracks (sound-loop-tracks parent))))
+            (*%propagate-metadata-fn*
+             (funcall *%propagate-metadata-fn* parent position-map))
+            (t
+             (values (%strip-dither-meta (sound-metadata parent))
+                     (sound-loop-tracks parent))))
+        (if none-bits
+            (setf (getf eff-meta :dither) :none)
+            (remf eff-meta :dither))
+        (let ((s (%make-sound :frames out-frames :rate rate :channels channels :format format
+                              :parent parent :operation operation
+                              :metadata eff-meta
+                              :regions (copy-list (if regions-supplied-p regions prop-regions))
+                              :marks (copy-list (if marks-supplied-p marks prop-marks))
+                              :labels (copy-list (if labels-supplied-p labels prop-labels))
+                              :exact-pcm-bits exact-bits
+                              :dither-none-bits none-bits
+                              :loop-tracks (if loop-tracks-supplied-p loop-tracks eff-loops)
+                              :op-kind :remap
+                              :position-map position-map)))
+          (notify-change :created s :detail operation)
+          s)))))
 
 (defun make-whole-buffer-sound (parent operation op-fn
                                 &key (frames (sound-frames parent))
                                      (rate (sound-rate parent))
                                      (channels (sound-channels parent))
                                      (format (sound-format parent))
-                                     (metadata (sound-metadata parent))
+                                     (metadata nil metadata-supplied-p)
                                      (regions (sound-regions parent))
                                      (marks (sound-marks parent))
                                      (labels (sound-labels parent)))
@@ -206,10 +237,13 @@ once as (FUNCALL OP-FN PARENT CANCEL-CHECK-FN) returning a vector of f64
 channel arrays of length FRAMES, which is cached under the LRU budget."
   (let ((s (%make-sound :frames frames :rate rate :channels channels :format format
                         :parent parent :operation operation
-                        :metadata (copy-plist metadata)
+                        :metadata (if metadata-supplied-p
+                                      (copy-plist metadata)
+                                      (%strip-dither-meta (sound-metadata parent)))
                         :regions (copy-list regions)
                         :marks (copy-list marks)
                         :labels (copy-list labels)
+                        :loop-tracks (sound-loop-tracks parent)
                         :op-kind :whole-buffer
                         :op-fn op-fn)))
     (notify-change :created s :detail operation)

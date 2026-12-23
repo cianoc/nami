@@ -80,7 +80,7 @@
       (is = 10 (region-start r))
       (is = 40 (region-end r))
       (is = 20 (mark-position m)))
-    ;; 2. Cut [30, 40) through middle of region [20, 50) -> splits into two maximal runs [20, 30) and [30, 40)
+    ;; 2. Cut [30, 40) through middle of region [20, 50) -> shortens to ONE region [20, 40) (T5)
     (let* ((cut-s (nami-sound::make-remap-sound
                    s '(:cut)
                    (list (nami-sound::make-pos-segment :out-start 0 :out-end 30
@@ -89,8 +89,8 @@
                                                        :source s :in-start 40 :in-end 100))
                    90))
            (rs (sound-regions cut-s)))
-      (is = 2 (length rs))
-      (is equal '((20 30) (30 40))
+      (is = 1 (length rs))
+      (is equal '((20 40))
           (mapcar (lambda (r) (list (region-start r) (region-end r))) rs))
       ;; Mark at 30 was inside the cut [30, 40), so it disappears
       (is = 0 (length (sound-marks cut-s))))
@@ -188,7 +188,35 @@
     (is = 10 (mark-position (first (sound-marks s2))))
     (is = 90 (mark-position (second (sound-marks s2))))
     (is = 2 (length (sound-marks s3)))
-    (is = 1 (length (sound-labels s3))))
+    (is = 1 (length (sound-labels s3)))
+    ;; NB3: after trim, regions-from-markers does not re-add stale pre-edit markers
+    (let* ((trimmed (trim s2 (engine:samples 5) (engine:samples 95)))
+           (re-imp (regions-from-markers trimmed)))
+      (is equal '(5 85) (mapcar #'mark-position (sound-marks re-imp)))))
+  ;; 3b. Duplicate-name ambiguity error + use-first restart (earliest by start frame)
+  (let* ((base (make-sound-from-arrays (make-array 100 :initial-element 0.0d0) :format :f64))
+         ;; Add later span first to verify use-first picks earliest start frame (10, not 50)
+         (dup (add-region (add-region base :verse (engine:samples 50) (engine:samples 80))
+                          :verse (engine:samples 10) (engine:samples 30))))
+    (fail (find-region dup :verse) invalid-region)
+    (fail (resolve-region dup :verse) invalid-region)
+    (let ((chosen (handler-bind ((invalid-region (lambda (c) (use-first c))))
+                    (find-region dup :verse))))
+      (is = 10 (region-start chosen))
+      (is = 30 (region-end chosen)))
+    (multiple-value-bind (rs re)
+        (handler-bind ((invalid-region (lambda (c) (use-first c))))
+          (resolve-region dup :verse))
+      (is = 10 rs)
+      (is = 30 re)))
+  ;; 3c. Real boundary-mark deduplication across TWO distinct sources:
+  ;; s has :end-mark at 50 (end of s); (reverse-sound s) maps that same mark ID to 0.
+  ;; Joining (s, (reverse-sound s)) maps BOTH sources' mark to out=50; dedup keeps ONE!
+  (let* ((s (add-mark (make-sound-from-arrays (make-array 50 :initial-element 0.0d0) :format :f64)
+                      :end-mark (engine:samples 50)))
+         (rev (reverse-sound s))
+         (pp (join-sounds (list s rev) :crossfade 0)))
+    (is equal '(50) (mapcar #'mark-position (sound-marks pp))))
   ;; 4. apply-to-region with delta > 0 and delta < 0, plus small *chunk-frames*
   (let* ((s (make-sound-from-arrays (make-array 100 :element-type 'double-float :initial-element 1.0d0)
                                     :sample-rate 1000 :format :f64))

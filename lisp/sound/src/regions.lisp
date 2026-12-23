@@ -271,10 +271,10 @@ REGION-SPEC may be:
 - NIL (the whole sound);
 - a SELECTION or REGION struct;
 - a 2-element list (START END) where each element is seconds or (NAMI:SAMPLES n);
-- a symbol or string naming a region in (SOUND-REGIONS SOUND). When multiple
-  regions share the same name (e.g. after joining or repeating a sound), the
-  first matching region in start-frame order is returned; pass a REGION struct
-  directly to target a specific occurrence.
+- a symbol or string naming a region in (SOUND-REGIONS SOUND). If more than
+  one region shares that name, signals INVALID-REGION (naming the matches) with
+  a USE-FIRST restart; pass a REGION struct directly to target a specific
+  occurrence.
 Signals INVALID-REGION with a USE-VALUE restart if invalid or not found.
 
 Examples:
@@ -323,13 +323,20 @@ Examples:
                                           :message (format nil "Span [~D, ~D) invalid for ~D frames." a b n))
                  (use-value (v) (setf region-spec v))))))
         ((or (symbolp region-spec) (stringp region-spec))
-         (let ((found (find-region sound region-spec)))
-           (if found
-               (return (values (region-start found) (region-end found) (region-channels found)))
-               (restart-case
-                   (error 'invalid-region :region-spec region-spec
-                                          :message (format nil "No region named ~S on sound." region-spec))
-                 (use-value (v) (setf region-spec v))))))
+         (let ((found (restart-case (find-region sound region-spec)
+                        (use-value (v)
+                          :report "Supply a replacement region specification."
+                          (setf region-spec v)
+                          :retry))))
+           (cond
+             ((eq found :retry) nil)
+             (found
+              (return (values (region-start found) (region-end found) (region-channels found))))
+             (t
+              (restart-case
+                  (error 'invalid-region :region-spec region-spec
+                                         :message (format nil "No region named ~S on sound." region-spec))
+                (use-value (v) (setf region-spec v)))))))
         (t
          (restart-case
              (error 'invalid-region :region-spec region-spec
@@ -341,22 +348,27 @@ Examples:
 (defun %with-annotations (sound operation &key (regions (sound-regions sound))
                                                (marks (sound-marks sound))
                                                (labels (sound-labels sound)))
-  (let ((s (make-local-sound sound operation
-                             (lambda (in start end)
-                               (declare (ignore start end))
-                               in)
-                             :regions regions
-                             :marks marks
-                             :labels labels
-                             :exact-pcm-bits (sound-exact-pcm-bits sound))))
+  (let* ((meta (copy-plist (sound-metadata sound)))
+         (s (make-local-sound sound operation
+                              (lambda (in start end)
+                                (declare (ignore start end))
+                                in)
+                              :metadata meta
+                              :regions regions
+                              :marks marks
+                              :labels labels
+                              :exact-pcm-bits (sound-exact-pcm-bits sound)
+                              :dither-none-bits (sound-dither-none-bits sound)
+                              :loop-tracks (sound-loop-tracks sound))))
     (notify-change :annotations s :detail operation)
     s))
 
 (defun find-region (sound name)
-  "Returns the first REGION named NAME in SOUND (in start-frame order), or NIL
-if not found. When duplicate names exist (e.g. after JOIN-SOUNDS or REPEAT),
-returns the earliest occurrence; inspect (SOUND-REGIONS SOUND) to access all
-occurrences.
+  "Returns the unique REGION named NAME in SOUND, or NIL if none matches.
+If more than one region shares NAME (e.g. after JOIN-SOUNDS or REPEAT), signals
+INVALID-REGION naming all matching spans, with a USE-FIRST restart that returns
+the earliest match in start-frame order. Inspect (SOUND-REGIONS SOUND) to access
+all occurrences directly.
 
 Examples:
 (let* ((s (make-sound-from-arrays (make-array 100 :initial-element 0.0)))
@@ -364,7 +376,25 @@ Examples:
   (region-end (find-region s2 :a)))
 => 50"
   (check-type sound sound)
-  (find name (sound-regions sound) :key #'region-name :test #'equal))
+  (let ((matches (stable-sort
+                  (remove-if-not (lambda (r) (equal (region-name r) name))
+                                 (sound-regions sound))
+                  #'< :key #'region-start)))
+    (cond
+      ((null matches) nil)
+      ((null (rest matches)) (first matches))
+      (t
+       (restart-case
+           (error 'invalid-region
+                  :region-spec name
+                  :message (format nil "Ambiguous region name ~S: matches ~D regions ~S."
+                                   name (length matches)
+                                   (mapcar (lambda (r)
+                                             (list (region-name r) (region-start r) (region-end r)))
+                                           matches)))
+         (use-first ()
+           :report "Use the earliest matching region in start-frame order."
+           (first matches)))))))
 
 (defun add-region (sound name start end &key channels text)
   "Returns a new SOUND version with a named REGION [START, END) attached.
@@ -737,46 +767,9 @@ Examples:
 
 ;;; Position-map-driven annotation tracking (single source of truth)
 
-(defun %map-span-through-segments (source start end segments)
-  "Maps input frame span [START, END) on SOURCE through SEGMENTS.
-Returns a sorted list of non-empty (OUT-A . OUT-B) pairs, coalescing adjacent
-contiguous pieces only when they preserve direction and advance monotonically
-in input coordinates (so a cut through a region coalesces into one shortened
-region, while repeated or ping-ponged copies stay separate)."
-  ;; Each piece is (list out-a out-b in-a in-b reversed-p)
-  (let ((pieces '()))
-    (dolist (seg segments)
-      (when (eq (pos-segment-source seg) source)
-        (let* ((in-a (pos-segment-in-start seg))
-               (in-b (pos-segment-in-end seg))
-               (ov-a (max start in-a))
-               (ov-b (min end in-b)))
-          (when (< ov-a ov-b)
-            (if (pos-segment-reversed-p seg)
-                (let ((out-a (+ (pos-segment-out-start seg) (- in-b ov-b)))
-                      (out-b (+ (pos-segment-out-start seg) (- in-b ov-a))))
-                  (push (list out-a out-b ov-a ov-b t) pieces))
-                (let ((out-a (+ (pos-segment-out-start seg) (- ov-a in-a)))
-                      (out-b (+ (pos-segment-out-start seg) (- ov-b in-a))))
-                  (push (list out-a out-b ov-a ov-b nil) pieces)))))))
-    (setf pieces (stable-sort (nreverse pieces) #'< :key #'first))
-    (let ((merged '()))
-      (dolist (p pieces (mapcar (lambda (x) (cons (first x) (second x))) (nreverse merged)))
-        (let ((prev (first merged)))
-          (if (and prev
-                   (= (second prev) (first p))
-                   (eq (fifth prev) (fifth p))
-                   (if (fifth prev)
-                       ;; Reversed: input advances downwards without wrap
-                       (>= (third prev) (fourth p))
-                       ;; Forward: input advances upwards without wrap
-                       (<= (fourth prev) (third p))))
-              (progn
-                (setf (second prev) (second p))
-                (if (fifth prev)
-                    (setf (third prev) (third p))
-                    (setf (fourth prev) (fourth p))))
-              (push (copy-list p) merged)))))))
+(defvar *inside-region-op* nil
+  "Bound to T while evaluating FN inside APPLY-TO-REGION so inner remaps keep
+partial loop tracks without emitting premature drop warnings.")
 
 (defun %map-point-through-segments (source pos segments)
   "Maps single input frame POS on SOURCE through SEGMENTS.
@@ -827,12 +820,41 @@ Returns a list of (OUT-START OUT-END NEW-SRC-START NEW-SRC-END NEW-REV)."
                    (new-rev (not (eq (not (null r-rev)) seg-rev))))
               (push (list out-a out-b new-sa new-sb new-rev) pieces))))))))
 
-(defun %join-birth-continuous-pieces (raw-pieces)
-  "Groups RAW-PIECES — each a list (ID META OUT-START OUT-END SRC-START SRC-END REV) —
-by annotation ID, sorts each ID bucket by OUT-START, and merges adjacent pieces
-if and only if their output spans touch, their metadata matches, and their birth
-coordinates are strictly contiguous in the same direction (matching the sample-level
-reference model). Returns merged pieces sorted by OUT-START."
+(defun %piece-join-score (prev p allow-forward-jump)
+  "Returns NIL if piece P cannot continue open run PREV, 0 for an exact
+contiguous continuation (zero gap), or a positive gap (> 0) for a forward jump
+(deletion) when ALLOW-FORWARD-JUMP is true."
+  (when (and (= (fourth prev) (third p))      ; output spans touch
+             (equal (second prev) (second p))) ; same metadata
+    (let* ((len1 (- (fourth prev) (third prev)))
+           (len2 (- (fourth p) (third p)))
+           (sa1 (fifth prev)) (sb1 (sixth prev)) (r1 (seventh prev))
+           (sa2 (fifth p))    (sb2 (sixth p))    (r2 (seventh p)))
+      (flet ((fwd-gap () (if allow-forward-jump
+                             (when (<= sb1 sa2) (- sa2 sb1))
+                             (when (= sb1 sa2) 0)))
+             (rev-gap () (if allow-forward-jump
+                             (when (>= sa1 sb2) (- sa1 sb2))
+                             (when (= sa1 sb2) 0))))
+        (cond
+          ((and (>= len1 2) (>= len2 2))
+           (when (eq r1 r2)
+             (if r1 (rev-gap) (fwd-gap))))
+          ((= len1 1)
+           (if (= len2 1)
+               (let ((fg (fwd-gap)) (rg (rev-gap)))
+                 (cond ((and fg rg) (min fg rg)) (fg fg) (rg rg) (t nil)))
+               (if r2 (rev-gap) (fwd-gap))))
+          (t ; len2 == 1, len1 >= 2
+           (if r1 (rev-gap) (fwd-gap))))))))
+
+(defun %join-birth-continuous-pieces (raw-pieces &key (allow-forward-jump t))
+  "Groups RAW-PIECES — each (ID META OUT-START OUT-END SRC-START SRC-END REV) —
+by annotation ID, sorts each ID bucket by (OUT-START, SRC-START), and extends
+any matching open run in the bucket (handling overlapping copies). When
+ALLOW-FORWARD-JUMP is true (regions/labels), a deletion/forward jump continues
+a run while a backward jump (repeat/copy) starts a new run; when NIL (loops),
+only exact zero-gap continuity joins."
   (let ((buckets (make-hash-table :test #'eql))
         (bucket-order '()))
     (dolist (p raw-pieces)
@@ -842,40 +864,35 @@ reference model). Returns merged pieces sorted by OUT-START."
         (push p (gethash id buckets))))
     (let ((all-merged '()))
       (dolist (id (nreverse bucket-order))
-        (let ((sorted (stable-sort (nreverse (gethash id buckets)) #'< :key #'third))
-              (merged '()))
+        (let ((sorted (stable-sort (nreverse (gethash id buckets))
+                                   (lambda (a b)
+                                     (or (< (third a) (third b))
+                                         (and (= (third a) (third b))
+                                              (< (fifth a) (fifth b)))))))
+              (open-runs '()))
           (dolist (p sorted)
-            (let ((prev (first merged)))
-              (if (and prev
-                       (plusp id)
-                       (= (fourth prev) (third p))          ; output spans touch
-                       (equal (second prev) (second p))     ; same metadata
-                       (let* ((len1 (- (fourth prev) (third prev)))
-                              (len2 (- (fourth p) (third p)))
-                              (sa1 (fifth prev)) (sb1 (sixth prev)) (r1 (seventh prev))
-                              (sa2 (fifth p))    (sb2 (sixth p))    (r2 (seventh p)))
-                         (cond
-                           ;; Both >= 2 samples: must agree on direction and continue
-                           ((and (>= len1 2) (>= len2 2))
-                            (and (eq r1 r2)
-                                 (if r1 (= sa1 sb2) (= sb1 sa2))))
-                           ;; Length-1 piece has no inherent direction yet: infer from step
-                           ((= len1 1)
-                            (if (= len2 1)
-                                (or (= sb1 sa2) (= sa1 sb2))
-                                (if r2 (= sa1 sb2) (= sb1 sa2))))
-                           (t ; len2 == 1, len1 >= 2
-                            (if r1 (= sa1 sb2) (= sb1 sa2))))))
-                  ;; Merge p into prev
-                  (let* ((sa1 (fifth prev)) (sb1 (sixth prev))
-                         (sa2 (fifth p))    (sb2 (sixth p))
-                         (new-rev (= sa1 sb2)))
-                    (setf (fourth prev) (fourth p)
-                          (fifth prev) (min sa1 sa2)
-                          (sixth prev) (max sb1 sb2)
-                          (seventh prev) new-rev))
-                  (push (copy-list p) merged))))
-          (dolist (m (nreverse merged))
+            (let ((best nil)
+                  (best-score nil))
+              (when (plusp id)
+                (dolist (cand open-runs)
+                  (let ((sc (%piece-join-score cand p allow-forward-jump)))
+                    (when (and sc (or (null best-score) (< sc best-score)))
+                      (setf best cand best-score sc)))))
+              (if best
+                  (let* ((len1 (- (fourth best) (third best)))
+                         (len2 (- (fourth p) (third p)))
+                         (sa1 (fifth best)) (sb1 (sixth best)) (r1 (seventh best))
+                         (sa2 (fifth p))    (sb2 (sixth p))    (r2 (seventh p))
+                         (new-rev (cond
+                                    ((>= len1 2) r1)
+                                    ((>= len2 2) r2)
+                                    (t (>= sa1 sb2)))))
+                    (setf (fourth best) (fourth p)
+                          (fifth best) (min sa1 sa2)
+                          (sixth best) (max sb1 sb2)
+                          (seventh best) new-rev))
+                  (push (copy-list p) open-runs))))
+          (dolist (m (nreverse open-runs))
             (push m all-merged))))
       (stable-sort (nreverse all-merged) #'< :key #'third))))
 
@@ -971,86 +988,106 @@ Returns (VALUES NEW-REGIONS NEW-MARKS NEW-LABELS)."
                         #'< :key #'label-start)))
         (values all-regs all-marks all-lbls)))))
 
-(defun propagate-metadata (parent position-map &key (keep-partial-loops nil) (warn-dropped-loops t))
+(defun %sound-loop-tracks (sound)
+  "Returns the internal loop-track list for SOUND. Each track is
+(ID MODE COUNT ORIG-LEN START END SRC-START SRC-END REVERSED-P)."
+  (or (sound-loop-tracks sound)
+      (loop for lp in (getf (sound-metadata sound) :loops)
+            for st = (or (getf lp :start) 0)
+            for en = (or (getf lp :end) st)
+            when (< st en)
+              collect (list (%loop-id lp)
+                            (or (getf lp :mode) :forward)
+                            (or (getf lp :count) 0)
+                            (- en st)
+                            st en 0 (- en st) nil))))
+
+(defun propagate-metadata (parent position-map &key (keep-partial-loops *inside-region-op*)
+                                                    (warn-dropped-loops (not *inside-region-op*))
+                                                    (expected-from-parent-only nil))
   "Propagates position-sensitive file metadata (:LOOPS and :BWF :TIME-REFERENCE)
-through POSITION-MAP. Loops are mapped from every source in POSITION-MAP using
-birth-coordinate continuity; a loop survives only if its whole span comes
-through as one continuous run (unless KEEP-PARTIAL-LOOPS is true for internal
-region slicing). Dropped loops warn once when WARN-DROPPED-LOOPS is true.
-BWF :TIME-REFERENCE is shifted by the new start offset into PARENT."
-  (let ((meta (copy-plist (sound-metadata parent)))
+through POSITION-MAP, returning (VALUES NEW-META NEW-LOOP-TRACKS).
+Public :LOOPS contains only (:MODE :START :END :COUNT) (no internal keys);
+stale :MARKERS and :DITHER keys are cleared. A loop survives iff its whole span
+comes through as one contiguous run; each dropped loop copy warns once when
+WARN-DROPPED-LOOPS is true."
+  (let ((meta (%strip-dither-meta (sound-metadata parent)))
         (sources '()))
+    ;; NB3: clear stale raw file :markers after an edit so regions-from-markers
+    ;; cannot re-import pre-edit marker positions.
+    (remf meta :markers)
     (dolist (seg position-map)
       (let ((s (pos-segment-source seg)))
         (when (and s (not (member s sources :test #'eq)))
           (push s sources))))
     (setf sources (nreverse sources))
-    ;; 1. Map smpl :LOOPS from all sources through position-map
+    ;; 1. Map smpl loops from all sources through position-map
     (let ((loop-pieces '())
-          (orig-loops (make-hash-table :test #'eql)) ; id -> (orig-len st en)
-          (orig-order '()))
-      (flet ((record-source-loops (src)
-               (dolist (lp (getf (sound-metadata src) :loops))
-                 (let* ((id (%loop-id lp))
-                        (st (or (getf lp :start) 0))
-                        (en (or (getf lp :end) st))
-                        (orig-len (or (getf lp :%orig-len) (- en st)))
-                        (sa (or (getf lp :%src-start) 0))
-                        (sb (or (getf lp :%src-end) (- en st)))
-                        (rev (getf lp :%reversed-p))
-                        (lmeta (list (or (getf lp :mode) :forward)
-                                     (or (getf lp :count) 0)
-                                     orig-len)))
-                   (unless (gethash id orig-loops)
-                     (push id orig-order)
-                     (setf (gethash id orig-loops) (list orig-len st en)))
+          (expected-counts (make-hash-table :test #'eql)) ; id -> count of full copies in inputs
+          (orig-spans (make-hash-table :test #'eql))      ; id -> (st en)
+          (orig-order '())
+          (new-tracks '()))
+      (flet ((record-source-loops (src count-expected-p)
+               (dolist (tr (%sound-loop-tracks src))
+                 (destructuring-bind (id mode count orig-len st en sa sb rev) tr
+                   (let ((seen-before (gethash id orig-spans)))
+                     (unless seen-before
+                       (push id orig-order)
+                       (setf (gethash id orig-spans) (list st en)))
+                     (when (and (= (- sb sa) orig-len)
+                                (or count-expected-p (not seen-before)))
+                       (incf (gethash id expected-counts 0))))
                    (when (< st en)
-                     (dolist (pc (%map-piece-through-segments src st en sa sb rev position-map))
-                       (push (list* id lmeta pc) loop-pieces)))))))
+                     (let ((lmeta (list mode count orig-len)))
+                       (dolist (pc (%map-piece-through-segments src st en sa sb rev position-map))
+                         (push (list* id lmeta pc) loop-pieces))))))))
         ;; Always record parent's loops so dropped loops are detected even if
         ;; position-map has no segments from parent (e.g. empty trim)
-        (record-source-loops parent)
+        (record-source-loops parent t)
         (dolist (src sources)
           (unless (eq src parent)
-            (record-source-loops src))))
-      (when (plusp (hash-table-count orig-loops))
-        (let ((merged (%join-birth-continuous-pieces (nreverse loop-pieces)))
-              (surviving-ids (make-hash-table :test #'eql))
-              (new-loops '()))
-          (dolist (pc merged)
-            (destructuring-bind (id (mode count orig-len) oa ob sa sb rev) pc
-              (when (or keep-partial-loops (= (- sb sa) orig-len))
-                (setf (gethash id surviving-ids) t)
-                (push (list :mode mode :start oa :end ob :count count
-                            :%id id :%orig-len orig-len
-                            :%src-start sa :%src-end sb :%reversed-p rev)
-                      new-loops))))
-          (when warn-dropped-loops
-            (dolist (id (nreverse orig-order))
-              (unless (gethash id surviving-ids)
-                (destructuring-bind (orig-len st en) (gethash id orig-loops)
-                  (declare (ignore orig-len))
-                  (warn "Loop [~D, ~D) did not survive edit and was dropped." st en)))))
-          (setf new-loops (nreverse new-loops))
-          (if new-loops
-              (setf (getf meta :loops) new-loops)
-              (remf meta :loops)))))
-    ;; 2. Shift BWF :TIME-REFERENCE by the new start offset into PARENT
-    (let ((bwf (getf meta :bwf)))
-      (when (and bwf (integerp (getf bwf :time-reference)))
-        (let ((first-seg (find-if (lambda (seg)
-                                    (and (eq (pos-segment-source seg) parent)
-                                         (not (pos-segment-reversed-p seg))))
-                                  position-map)))
-          (when first-seg
-            (let* ((old-tref (getf bwf :time-reference))
-                   (shift (- (pos-segment-in-start first-seg)
-                             (pos-segment-out-start first-seg)))
-                   (new-tref (max 0 (+ old-tref shift)))
-                   (new-bwf (copy-plist bwf)))
-              (setf (getf new-bwf :time-reference) new-tref
-                    (getf meta :bwf) new-bwf))))))
-    meta))
+            (record-source-loops src (not expected-from-parent-only)))))
+      (if (plusp (hash-table-count orig-spans))
+          (let ((merged (%join-birth-continuous-pieces (nreverse loop-pieces) :allow-forward-jump nil))
+                (surviving-counts (make-hash-table :test #'eql))
+                (pub-loops '()))
+            (dolist (pc merged)
+              (destructuring-bind (id (mode count orig-len) oa ob sa sb rev) pc
+                (when (or keep-partial-loops (= (- sb sa) orig-len))
+                  (when (= (- sb sa) orig-len)
+                    (incf (gethash id surviving-counts 0)))
+                  (push (list id mode count orig-len oa ob sa sb rev) new-tracks)
+                  (when (= (- sb sa) orig-len)
+                    (push (list :mode mode :start oa :end ob :count count) pub-loops)))))
+            (when warn-dropped-loops
+              (dolist (id (nreverse orig-order))
+                (let ((exp (gethash id expected-counts 0))
+                      (got (gethash id surviving-counts 0)))
+                  (when (< got exp)
+                    (destructuring-bind (st en) (gethash id orig-spans)
+                      (warn "Loop [~D, ~D) did not survive edit and was dropped." st en))))))
+            (setf new-tracks (nreverse new-tracks)
+                  pub-loops (nreverse pub-loops))
+            (if pub-loops
+                (setf (getf meta :loops) pub-loops)
+                (remf meta :loops)))
+          (remf meta :loops))
+      ;; 2. Shift BWF :TIME-REFERENCE by the new start offset into PARENT
+      (let ((bwf (getf meta :bwf)))
+        (when (and bwf (integerp (getf bwf :time-reference)))
+          (let ((first-seg (find-if (lambda (seg)
+                                      (and (eq (pos-segment-source seg) parent)
+                                           (not (pos-segment-reversed-p seg))))
+                                    position-map)))
+            (when first-seg
+              (let* ((old-tref (getf bwf :time-reference))
+                     (shift (- (pos-segment-in-start first-seg)
+                               (pos-segment-out-start first-seg)))
+                     (new-tref (max 0 (+ old-tref shift)))
+                     (new-bwf (copy-plist bwf)))
+                (setf (getf new-bwf :time-reference) new-tref
+                      (getf meta :bwf) new-bwf))))))
+      (values meta new-tracks))))
 
 ;;; Install the position-map propagation hooks in eval.lisp (single source of truth!)
 (setf *%propagate-regions-fn* #'propagate-annotations

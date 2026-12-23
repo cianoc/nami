@@ -407,9 +407,44 @@ libsndfile directly so read-sound can be tested on Ogg and MP3 without external 
                              0.0d0)
                           "Expected (dither :method :none :bits 16) to still dither when written at :pcm24")
                     (is eq nil (getf (sound-metadata gained-opt) :dither))
-                    (is eq nil (getf (sound-metadata tpdf-opt) :dither)))
+                    (is eq nil (getf (sound-metadata tpdf-opt) :dither))
+                    ;; NB1: region op clears stale :dither :none metadata too
+                    (let ((reg-opt (gain opt16 -1.0d0 :region (list (engine:samples 10) (engine:samples 50)) :crossfade 0)))
+                      (is eq nil (getf (sound-metadata reg-opt) :dither))))
                (when (probe-file p-nb1a) (delete-file p-nb1a))
                (when (probe-file p-nb1b) (delete-file p-nb1b))))
+           ;; T1: :none opt-out survives all sample-preserving edits (trim, reverse, repeat,
+           ;; join, split-channels, merge-channels, add-mark, add-region, snapshot, join with r16)
+           (let* ((opt (dither s :method :none :bits 16))
+                  (r16 (read-sound p1 :format :f64))
+                  (variants (list (trim opt (engine:samples 10) (engine:samples 200))
+                                  (reverse-sound opt)
+                                  (repeat opt 2)
+                                  (join-sounds (list opt opt) :crossfade 0)
+                                  (join-sounds (list r16 opt) :crossfade 0)
+                                  (first (split-channels (merge-channels (list opt opt))))
+                                  (merge-channels (list r16 opt))
+                                  (add-mark opt :m (engine:samples 10))
+                                  (add-region opt :r (engine:samples 10) (engine:samples 50))
+                                  (snapshot opt :none-snap))))
+             (dolist (v variants)
+               (let ((pv (make-temp-audio-path "t1-opt" "wav")))
+                 (unwind-protect
+                      (progn
+                        (write-sound v pv :bit-depth :pcm16)
+                        (is = 0.0d0 (getf (compare-sounds v (read-sound pv :format :f64)) :max-abs-diff)))
+                   (when (probe-file pv) (delete-file pv))))))
+           ;; Mixed 16/24-bit dither through merge-channels (mutation survivor)
+           (let* ((r16 (read-sound p1 :format :f64))
+                  (r24 (read-sound p24 :format :f64))
+                  (m16-24 (merge-channels (list r16 r24)))
+                  (pm (make-temp-audio-path "mix-merge-16-24" "wav")))
+             (unwind-protect
+                  (progn
+                    (write-sound m16-24 pm :bit-depth :pcm16)
+                    (true (> (getf (compare-sounds m16-24 (read-sound pm :format :f64)) :max-abs-diff) 0.0d0)
+                          "Expected merge-channels of 16-bit and 24-bit files to be dithered at :pcm16"))
+               (when (probe-file pm) (delete-file pm))))
            ;; R7 (M15): (write-sound (dither-tpdf s :bits 16) ...) equals write-sound's own TPDF output
            (let ((sig (make-sound-from-arrays
                        (let ((a (make-array 512 :element-type 'double-float)))
@@ -658,6 +693,66 @@ signal D compared against reference sine SIG."
                     (got (aref (aref (sound-samples after) 0) 0))
                     (expected (* 0.5d0 (expt 10.0d0 (/ -6.0d0 20.0d0)))))
                (is = 512 (sound-frames after))
-               (true (< (abs (- got expected)) 1d-12)))))
+               (true (< (abs (- got expected)) 1d-12))))
+           ;; 4. T4: read-only target refused; symlink followed; file mode preserved;
+           ;;    truncated temp file fails cleanly leaving original intact and removing temp file
+           (let ((p-ro (make-temp-audio-path "readonly" "wav"))
+                 (p-real (make-temp-audio-path "sym-real" "wav"))
+                 (p-link (make-temp-audio-path "sym-link" "wav"))
+                 (p-mode (make-temp-audio-path "mode-600" "wav"))
+                 (p-trunc (make-temp-audio-path "trunc-flac" "flac"))
+                 (p-wild (format nil "~Aloop [1]-~D.wav"
+                                 (uiop:native-namestring (uiop:temporary-directory))
+                                 (sb-posix:getpid))))
+             (unwind-protect
+                  (let ((s1 (make-sound-from-arrays (make-array 256 :element-type 'double-float :initial-element 0.5d0)
+                                                    :sample-rate 48000 :format :f64))
+                        (s2 (make-sound-from-arrays (make-array 256 :element-type 'double-float :initial-element 0.25d0)
+                                                    :sample-rate 48000 :format :f64)))
+                    ;; 4a. Read-only target (0444) signals sound-io-error and keeps original audio
+                    (write-sound s1 p-ro :format :wav :bit-depth :f64)
+                    (sb-posix:chmod (uiop:native-namestring p-ro) #o444)
+                    (fail (write-sound s2 p-ro :format :wav :bit-depth :f64) sound-io-error)
+                    (is = 0.5d0 (aref (aref (sound-samples (read-sound p-ro :format :f64)) 0) 0))
+                    ;; 4b. Symlink followed: real file updated, link stays a symlink
+                    (write-sound s1 p-real :format :wav :bit-depth :f64)
+                    (sb-posix:symlink (uiop:native-namestring p-real) (uiop:native-namestring p-link))
+                    (write-sound s2 p-link :format :wav :bit-depth :f64)
+                    (is = 0.25d0 (aref (aref (sound-samples (read-sound p-real :format :f64)) 0) 0))
+                    (is string= (uiop:native-namestring p-real) (sb-posix:readlink (uiop:native-namestring p-link)))
+                    ;; 4c. File mode 0600 preserved across overwrite
+                    (write-sound s1 p-mode :format :wav :bit-depth :f64)
+                    (sb-posix:chmod (uiop:native-namestring p-mode) #o600)
+                    (write-sound s2 p-mode :format :wav :bit-depth :f64)
+                    (is = #o600 (logand (sb-posix:stat-mode (sb-posix:stat (uiop:native-namestring p-mode))) #o777))
+                    ;; 4d. Injected temp-file truncation (full-disk FLAC) fails cleanly,
+                    ;;     leaves original intact, and deletes temp file
+                    (write-sound s1 p-trunc :format :flac :bit-depth :pcm24)
+                    (let ((seen-tmp nil))
+                      (let ((nami-sound::*after-write-temp-hook*
+                              (lambda (tmp)
+                                (setf seen-tmp tmp)
+                                (sb-posix:truncate tmp 12))))
+                        (fail (write-sound s2 p-trunc :format :flac :bit-depth :pcm24) sound-io-error))
+                      (true (stringp seen-tmp))
+                      (is eq nil (handler-case (progn (sb-posix:stat seen-tmp) t) (sb-posix:syscall-error () nil)))
+                      (true (< (abs (- (aref (aref (sound-samples (read-sound p-trunc :format :f64)) 0) 0) 0.5d0)) 1d-4)))
+                    ;; 4e. NB6: Wildcard filename "loop [1].wav" reads and writes cleanly
+                    (write-sound s1 p-wild :format :wav :bit-depth :f64)
+                    (is = 256 (sound-frames (read-sound p-wild :format :f64)))
+                    ;; 4f. NB7: Mixed valid UTF-8 'é' + one stray invalid byte preserves 'é'
+                    (let* ((mixed (make-array 5 :element-type '(unsigned-byte 8)
+                                                :initial-contents '(#x63 #x61 #x66 #xC3 #xA9)))
+                           (with-bad (concatenate '(simple-array (unsigned-byte 8) (*)) mixed #(#xFF)))
+                           (decoded (cffi:with-foreign-object (ptr :uint8 7)
+                                      (dotimes (i 6) (setf (cffi:mem-aref ptr :uint8 i) (aref with-bad i)))
+                                      (setf (cffi:mem-aref ptr :uint8 6) 0)
+                                      (nami-sound::%read-c-bytes-utf8-or-latin1 ptr 6))))
+                      (is string= (concatenate 'string "caf" (string (code-char #xE9)) (string (code-char #xFF)))
+                          decoded)))
+               (ignore-errors (sb-posix:chmod (uiop:native-namestring p-ro) #o644))
+               (dolist (f (list p-ro p-real p-link p-mode p-trunc))
+                 (ignore-errors (sb-posix:unlink (uiop:native-namestring f))))
+               (ignore-errors (sb-posix:unlink p-wild)))))
       (dolist (f (list p-lat p-long p-self))
         (when (probe-file f) (delete-file f))))))

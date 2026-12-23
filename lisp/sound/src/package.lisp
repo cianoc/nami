@@ -21,6 +21,7 @@
    #:clipping-warning-peak
    #:use-library-path
    #:write-wav
+   #:use-first
    ;; libsndfile loader (ffi-sndfile.lisp)
    #:*libsndfile-path*
    #:load-sndfile-library

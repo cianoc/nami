@@ -83,8 +83,10 @@ Examples:
   "Applies dithering to SOUND for target bit depth BITS (default 16).
 METHOD must be :TPDF (default; :NOISE-SHAPED arrives in S1b) or :NONE
 (explicitly opts out of dithering for BITS-bit writes and records :DITHER :NONE
-in the version history and SOUND-METADATA). Both :TPDF and :NONE mark the
-returned version as exact at BITS so WRITE-SOUND will not dither it again.
+in the version history and SOUND-METADATA). :TPDF marks the version as exact at
+BITS; :NONE records a depth-specific opt-out at BITS (so writing at a higher
+depth still dithers unless already exact), which survives sample-preserving
+edits such as TRIM, REVERSE-SOUND, JOIN-SOUNDS, and annotation edits.
 
 Examples:
 (let ((s (make-sound-from-arrays #(0.0d0 0.5d0) :format :f64)))

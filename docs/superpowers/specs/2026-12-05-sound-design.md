@@ -107,7 +107,7 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
   - at silences;
   - from Audacity label files (import and export);
   - from file markers (BWF, AIFF, `cue` and `smpl` chunks).
-- **Regions follow edits** where that is defined: a cut before a region shifts it; a cut through a region shortens it.
+- **Regions follow edits** where that is defined: a cut before a region shifts it. Cutting inside a region shortens it; a region appears more than once only where its audio does (a repeat, a loop, a joined copy).
 - **Marks** are single positions; **labels** are named marks or regions with text.
 
 ### The three kinds of process

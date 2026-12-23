@@ -725,8 +725,8 @@ signal D compared against reference sine SIG."
                     (sb-posix:chmod (uiop:native-namestring p-mode) #o600)
                     (write-sound s2 p-mode :format :wav :bit-depth :f64)
                     (is = #o600 (logand (sb-posix:stat-mode (sb-posix:stat (uiop:native-namestring p-mode))) #o777))
-                    ;; 4d. Injected temp-file truncation (full-disk FLAC) fails cleanly,
-                    ;;     leaves original intact, and deletes temp file
+                    ;; 4d. A temp file too short to open fails cleanly, leaves the original
+                    ;;     intact, and is deleted (io-safety-tests.lisp has the full-disk cases)
                     (write-sound s1 p-trunc :format :flac :bit-depth :pcm24)
                     (let ((seen-tmp nil))
                       (let ((nami-sound::*after-write-temp-hook*

@@ -2078,8 +2078,9 @@ returns PATH. FORMAT defaults from PATH's extension; BIT-DEPTH defaults to
 :F32 for WAV/RF64 and :PCM24 for FLAC/BWF/AIFF.
 
 Writes to a temporary file in the same directory as the resolved target (following
-symlinks), fsyncs and verifies the frame count, preserves the original file's mode,
-and atomically renames over the target on success. Refuses read-only targets.
+symlinks), fsyncs it, verifies the frame count and the last frame, and atomically
+renames it over the target on success, keeping the original file's mode. If
+anything fails, the original stays as it was. Refuses read-only targets.
 Overwriting a sound's own source file completes safely without corrupting the
 output; call READ-SOUND again afterwards to read the updated file (earlier
 uncached versions referencing the old file will signal SOUND-IO-ERROR).

@@ -47,6 +47,7 @@
                (:file "regions-tests")
                (:file "reference-model-tests")
                (:file "segment-map-tests")
+               (:file "io-safety-tests")
                (:file "edit-tests")
                (:file "levels-envelopes-tests")
                (:file "analysis-tests")

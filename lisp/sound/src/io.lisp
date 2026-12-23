@@ -262,15 +262,17 @@ are not valid UTF-8."
 
 (defun %native-path-string (path)
   "Converts PATH (pathname or string) to an absolute native OS path string
-without parsing wildcard characters ([, *, ?)."
+without parsing wildcard characters ([, *, ?). A leading ~/ is the home folder."
   (let ((s (if (pathnamep path)
                (uiop:native-namestring (merge-pathnames path))
                (string path))))
-    (if (and (plusp (length s)) (char= (char s 0) #\/))
-        s
-        (concatenate 'string
-                     (uiop:native-namestring (uiop:ensure-directory-pathname *default-pathname-defaults*))
-                     s))))
+    (cond
+      ((uiop:string-prefix-p "/" s) s)
+      ((uiop:string-prefix-p "~/" s)
+       (concatenate 'string (uiop:native-namestring (user-homedir-pathname)) (subseq s 2)))
+      (t (concatenate 'string
+                      (uiop:native-namestring (uiop:ensure-directory-pathname *default-pathname-defaults*))
+                      s)))))
 
 (defun %native-dirname (native)
   (let ((slash (position #\/ native :from-end t)))
@@ -287,10 +289,12 @@ without parsing wildcard characters ([, *, ?)."
         "")))
 
 (defun %resolve-symlink-target (native)
-  "Follows symlinks starting at NATIVE (up to 40 hops) and returns the resolved
-native path string. If NATIVE does not exist or is not a symlink, returns NATIVE."
+  "Follows symlinks starting at NATIVE and returns the resolved native path
+string. If NATIVE does not exist or is not a symlink, returns NATIVE. Signals
+SOUND-IO-ERROR after 40 links, which is almost certainly a loop."
   (let ((cur native))
-    (dotimes (hop 40 cur)
+    (dotimes (hop 40 (error 'sound-io-error :path native
+                                            :message "Too many symbolic links: they may form a loop."))
       (let ((link (handler-case (sb-posix:readlink cur)
                     (sb-posix:syscall-error () nil))))
         (unless link
@@ -945,30 +949,49 @@ Examples:
   "Optional internal test hook called with TMP-NATIVE after sf_close and before
 fsync/verification/rename (used to test full-disk / truncated-file recovery).")
 
-(defun %make-atomic-temp-path (target-native)
-  "Returns a unique temporary native path in the same directory as TARGET-NATIVE."
-  (let* ((dir (%native-dirname target-native))
-         (seq (bt2:with-lock-held (*atomic-write-lock*) (incf *atomic-write-counter*))))
-    (format nil "~A.nami-write-~D-~D.tmp" dir (sb-posix:getpid) seq)))
+(defun %create-atomic-temp-file (target-native mode)
+  "Creates an empty file with a new name in TARGET-NATIVE's folder and returns
+its native path. MODE is the mode of the file it will replace, or NIL. The file
+never has wider permissions than MODE, except that its owner can write to it."
+  (loop
+    (let* ((seq (bt2:with-lock-held (*atomic-write-lock*) (incf *atomic-write-counter*)))
+           (path (format nil "~A.nami-write-~D-~D.tmp" (%native-dirname target-native)
+                         (sb-posix:getpid) seq)))
+      (handler-case
+          (progn
+            (sb-posix:close (sb-posix:open path (logior sb-posix:o-creat sb-posix:o-excl sb-posix:o-wronly)
+                                           (if mode (logior #o600 (logand mode #o777)) #o666)))
+            (return path))
+        (sb-posix:syscall-error (c)
+          ;; The name is taken by a file that a crashed process left: try the next.
+          (unless (= (sb-posix:syscall-errno c) sb-posix:eexist)
+            (error 'sound-io-error :path target-native
+                                   :message (format nil "Can't create a temporary file: ~A"
+                                                    (sb-int:strerror (sb-posix:syscall-errno c))))))))))
 
-(defun %verify-written-frames (tmp-native expected-frames)
-  "Reopens TMP-NATIVE via libsndfile to verify it is readable and contains
-EXPECTED-FRAMES frames (catching encoder truncation on a full disk even when
-sf_close returns 0)."
-  (cffi:with-foreign-object (vinfo '(:struct sf-info))
-    (%zero-foreign vinfo (cffi:foreign-type-size '(:struct sf-info)))
-    (let ((vh (%sf-open tmp-native +sfm-read+ vinfo)))
-      (when (cffi:null-pointer-p vh)
-        (error 'sound-io-error :path tmp-native
-                               :message (format nil "Written file failed verification: ~A"
-                                                (%sf-strerror vh))))
-      (unwind-protect
-           (let ((got-frames (cffi:foreign-slot-value vinfo '(:struct sf-info) 'frames)))
-             (unless (= got-frames expected-frames)
-               (error 'sound-io-error :path tmp-native
-                                      :message (format nil "Written file truncated (~D/~D frames)."
-                                                       got-frames expected-frames))))
-        (%sf-close vh)))))
+(defun %verify-written-file (tmp-native target-native expected-frames channels &key padding-frame-p)
+  "Reopens TMP-NATIVE and checks that it has EXPECTED-FRAMES frames and that the
+last one can be read. On a full disk, sf_close can return 0 for a file that's cut
+short, and a FLAC header can give the full count for one. With PADDING-FRAME-P,
+one more frame is allowed. Errors name TARGET-NATIVE."
+  (flet ((failed (control &rest args)
+           (error 'sound-io-error :path target-native :message (apply #'format nil control args))))
+    (cffi:with-foreign-object (vinfo '(:struct sf-info))
+      (%zero-foreign vinfo (cffi:foreign-type-size '(:struct sf-info)))
+      (let ((vh (%sf-open tmp-native +sfm-read+ vinfo)))
+        (when (cffi:null-pointer-p vh)
+          (failed "Written file failed verification: ~A" (%sf-strerror vh)))
+        (unwind-protect
+             (let ((got-frames (cffi:foreign-slot-value vinfo '(:struct sf-info) 'frames)))
+               (unless (or (= got-frames expected-frames)
+                           (and padding-frame-p (= got-frames (1+ expected-frames))))
+                 (failed "Written file truncated (~D/~D frames)." got-frames expected-frames))
+               (when (plusp expected-frames)
+                 (cffi:with-foreign-object (buf :double channels)
+                   (unless (and (= (%sf-seek vh (1- expected-frames) +sf-seek-set+) (1- expected-frames))
+                                (= (%sf-readf-double vh buf 1) 1))
+                     (failed "Written file truncated: its last frame can't be read.")))))
+          (%sf-close vh))))))
 
 (defun write-sound (sound path &key format bit-depth (seed 20261220)
                                  metadata (report-clipping t))
@@ -977,8 +1000,9 @@ returns PATH. FORMAT defaults from PATH's extension; BIT-DEPTH defaults to
 :F32 for WAV/RF64 and :PCM24 for FLAC/BWF/AIFF.
 
 Writes to a temporary file in the same directory as the resolved target (following
-symlinks), fsyncs and verifies the frame count, preserves the original file's mode,
-and atomically renames over the target on success. Refuses read-only targets.
+symlinks), fsyncs it, verifies the frame count and the last frame, and atomically
+renames it over the target on success, keeping the original file's mode. If
+anything fails, the original stays as it was. Refuses read-only targets.
 Overwriting a sound's own source file completes safely without corrupting the
 output; call READ-SOUND again afterwards to read the updated file (earlier
 uncached versions referencing the old file will signal SOUND-IO-ERROR).
@@ -1036,7 +1060,7 @@ Examples:
             (setf orig-mode (logand (sb-posix:stat-mode st) #o7777))))
         (ensure-directories-exist
          (uiop:ensure-directory-pathname (uiop:parse-native-namestring (%native-dirname real-native))))
-        (let ((tmp-native (%make-atomic-temp-path real-native))
+        (let ((tmp-native (%create-atomic-temp-file real-native orig-mode))
               (renamed-p nil))
           (unwind-protect
                (progn
@@ -1135,9 +1159,12 @@ Examples:
                  (let ((fd (sb-posix:open tmp-native sb-posix:o-rdonly)))
                    (unwind-protect (sb-posix:fsync fd)
                      (sb-posix:close fd)))
-                 ;; Verify written file is complete (catches FLAC encoder full-disk truncation)
-                 (%verify-written-frames tmp-native total)
-                 ;; Preserve original file mode when overwriting
+                 (%verify-written-file tmp-native real-native total nch
+                                       ;; An odd number of bytes gets a padding byte in AIFF,
+                                       ;; which libsndfile counts as a frame in 8-bit mono.
+                                       :padding-frame-p (and (eq container :aiff) (eql pcm-bits 8)
+                                                             (= nch 1) (oddp total)))
+                 ;; Creation applied the umask, so set the original's mode exactly
                  (when orig-mode
                    (sb-posix:chmod tmp-native orig-mode))
                  ;; Atomically move temp file over resolved target path

@@ -1,7 +1,9 @@
 name: CI
 
 on:
+  # Pushes run only on main, so a pull request's commit runs once, not twice.
   push:
+    branches: [main]
   pull_request:
 
 jobs:

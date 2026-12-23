@@ -4,8 +4,9 @@ You will write a lowpass filter as a ugen, give it a Lisp reference that
 the compiled code must match bit for bit, run the contract tests every ugen
 should pass, and measure its frequency response, distortion, aliasing and
 cost. You will then turn it into a cascade of a variable number of stages
-with a state array and a `loop`, write a comb filter on a delay line, and
-see where to keep such ugens in a system of your own. Last, you play two
+with a state array and a `loop`, write a comb filter on a delay line,
+excite it with noise that repeats from a seed, and see where to keep such
+ugens in a system of your own. Last, you play two
 of them through the engine and listen.
 
 The guide assumes you have read [the getting-started
@@ -542,6 +543,91 @@ tests:
 (mapcar (lambda (test) (parachute:status (parachute:test test :report 'parachute:quiet)))
         '(contract/my-comb contract/my-comb-48))
 => (:PASSED :PASSED)
+```
+
+## Noise and seeds
+
+A comb rings when something excites it. Noise contains every frequency, so
+a noise-excited comb is heard at its peaks. A ugen can call the random
+ugens (`white-noise`, `rand-uniform`, `rand-bipolar`, `irand`, `dust`,
+`lf-noise0` and `lf-noise1`) like any other:
+
+```lisp
+(defugen my-noise-comb ((time :range (1/1000 1/20) :default 47/48000 :units "s")
+                        (g :range (0 99/100) :default 9/10))
+  :description "White noise through MY-COMB, scaled by 1 - G."
+  (* (- 1 g) (my-comb (white-noise) time g)))
+=> MY-NOISE-COMB
+```
+
+The comb's peaks are 1/(1 − g) high, so the factor 1 − g keeps the output
+between −1 and 1.
+
+The noise isn't different on each run. Every node has a seed, an unsigned
+64-bit integer, and its random ugens produce the same numbers whenever the
+seed is the same. In the harness the seed is `:seed`, 0 unless you give
+one:
+
+```lisp
+(defun noise-comb-run (seed)
+  (measure:ugen-output '(my-noise-comb) 4800 :seed seed))
+=> NOISE-COMB-RUN
+(equalp (noise-comb-run 1) (noise-comb-run 1))
+=> T
+(equalp (noise-comb-run 1) (noise-comb-run 2))
+=> NIL
+```
+
+Each random call in a synth has a stream of its own: the first draws from
+the node's seed, the second from the seed plus 1, and so on. Two calls of
+`(white-noise)` are therefore two different noises, though two calls of
+`(saw 110)` would be one saw. To use one noise twice, bind it with `let`:
+
+```lisp
+(defsynth two-noises () (out 0 (list (white-noise) (white-noise))))
+=> TWO-NOISES
+(defsynth one-noise () (out 0 (let ((n (white-noise))) (list n n))))
+=> ONE-NOISE
+(apply #'equalp (measure:run-synthdef 'two-noises :frames 64))
+=> NIL
+(apply #'equalp (measure:run-synthdef 'one-noise :frames 64))
+=> T
+```
+
+A multichannel call counts as one call per channel, so `(my-noise-comb
+(list 1/100 1/50))` has a different noise on each side.
+
+`measure:white-noise` is the same generator in Lisp. Call k of a synth is
+`(measure:white-noise n :seed (+ seed k))` bit for bit, which gives a test
+something exact to compare with:
+
+```lisp
+(equalp (second (measure:run-synthdef 'two-noises :frames 64 :seed 5))
+        (measure:white-noise 64 :seed 6))
+=> T
+```
+
+The contract tests run a random ugen with a fixed seed, so its results
+repeat. They skip one comparison, a channel of a wide call against a
+one-channel run, because those are different streams:
+
+```lisp
+(measure:define-contract-tests :ugens (my-noise-comb))
+=> 1
+(parachute:status (parachute:test 'contract/my-noise-comb :report 'parachute:quiet))
+=> :PASSED
+```
+
+In the engine, a node's seed comes from the global seed and the node's ID,
+so a score renders to the same samples every time. The global seed is 0
+until you set it with `(boot :seed 42)` or `set-random-seed`, which
+applies to the nodes started after it. `play` takes a `:seed` for one
+node, whatever the global seed is:
+
+```lisp no-run
+(set-random-seed 43)
+(server-seed)
+(play 'two-noises :seed 7)
 ```
 
 ## Keep your ugens in a system of your own

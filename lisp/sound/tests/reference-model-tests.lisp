@@ -16,8 +16,10 @@
 ;;;; reversed, and plays the source frame that holds that position. Everything else
 ;;;; follows from which frames play what:
 ;;;;   - a SPAN is a stretch of frames that plays one copy at one rate without a
-;;;;     gap or a sliver of it in between. A later scaling takes it as one piece: either some frames play it, and
-;;;;     share its coverage evenly, or none do, and it becomes a sliver;
+;;;;     gap or a sliver of it in between. Spans that a scaling brings to the same
+;;;;     rate stay separate. A later scaling takes a span as one piece: either some
+;;;;     frames play it, and share its coverage evenly, or none do, and it becomes
+;;;;     a sliver;
 ;;;;   - once the whole edit is laid out, slivers are handed off. Listing the spans
 ;;;;     and slivers of a copy in playing order, a chain goes on only if the next
 ;;;;     starts where the last one ended, and plays on exactly from it. A sliver
@@ -39,6 +41,7 @@
 (defstruct cell ann copy dir cov-lo cov-hi
   inst    ; during an edit, the whole loops of its sources that this came from
   name    ; for loops: the same in every version, but not in two loops of one
+  stretch ; which span of which scaling this is part of, or NIL if never scaled
   origin  ; for slivers, during an edit: which sliver of its sources this is
   side)   ; and, if a cut went through its boundary, the side it is on: :BEFORE or :AFTER
 
@@ -105,6 +108,12 @@ and (FUNCALL GAP-FN CHANNEL BOUNDARY CELLS) in place of every boundary's."
   "The same audio of the same copy (at one boundary)."
   (and (same-copy-p x y) (= (cell-dir x) (cell-dir y))
        (= (cell-cov-lo x) (cell-cov-lo y)) (= (cell-cov-hi x) (cell-cov-hi y))))
+
+(defun same-cell-p (x y)
+  "The same in all but STRETCH, which can differ between channels that play the same."
+  (let ((new (copy-cell x)))
+    (setf (cell-stretch new) (cell-stretch y))
+    (equalp new y)))
 
 (defun ref-continues-p (prev next)
   "NEXT plays on from PREV, or from further on."
@@ -196,7 +205,8 @@ Each is (ANN START END CHANNELS CELLS), with CHANNELS NIL for every channel."
 
 (defun ref-spans (m channel a b)
   "The spans of the frames [A, B) of CHANNEL: each as many frames as play one copy
-at one rate without a gap, or a sliver of it between them."
+at one rate without a gap, or a sliver of it between them. The spans of a scaling
+stay separate."
   (let ((lane (aref (ref-cells m) channel)) (open '()) (closed '()))
     (loop for i from a below b
           do (let ((next '()))
@@ -205,6 +215,7 @@ at one rate without a gap, or a sliver of it between them."
                                         (let ((last (first (span-cells span))))
                                           (and (same-copy-p last cell) (ref-touches-p last cell)
                                                (= (cell-width last) (cell-width cell))
+                                               (equal (cell-stretch last) (cell-stretch cell))
                                                (notany (lambda (sliver) (same-copy-p sliver cell))
                                                        (aref (aref (ref-gaps m) channel) i)))))
                                       open)))
@@ -280,7 +291,8 @@ handed off yet: that takes the whole edit."
           (let* ((played (ref-played-frames a b out-frames rev))
                  ;; Reversed to a single frame, a part reads as it does forward.
                  (backward (and rev (> out-frames 1)))
-                 (at-end (when (= b (ref-frames model)) b)))
+                 (at-end (when (= b (ref-frames model)) b))
+                 (scaling (unless (= out-frames (- b a)) (gensym "SCALING"))))
             (flet ((boundary (p)
                      ;; Where source boundary P is in the output: after the frames
                      ;; that play what comes before it.
@@ -317,6 +329,8 @@ handed off yet: that takes the whole edit."
                               (when (follows-p (cdr item))
                                 (place-sliver (boundary (car item)) (placed (cdr item))))
                               (let ((whole (span-whole item)))
+                                (when scaling
+                                  (setf (cell-stretch whole) (list scaling (span-start item))))
                                 (when (follows-p whole)
                                   (let ((heard (loop for u from 0 for f across played
                                                      when (and (<= (span-start item) f) (< f (span-end item)))
@@ -325,7 +339,7 @@ handed off yet: that takes the whole edit."
                                         (loop for i in heard
                                               for cell in (ref-share-evenly (placed whole) (length heard))
                                               do (pushnew cell (aref (aref (ref-cells out) c) i)
-                                                          :test #'equalp))
+                                                          :test #'same-cell-p))
                                         (place-sliver (boundary (if backward (span-end item) (span-start item)))
                                                       (placed whole)))))))))
                       (setf others (append mine others)))))))))))))
@@ -417,6 +431,7 @@ the slivers in chains without one, only loops keep theirs."
           for i from (span-start span)
           ;; Each frame is still of the loop it was, but a loop is named after its first part.
           do (setf (cell-name cell) (cell-name (if (= i (span-start span)) (first cells) old))
+                   (cell-stretch cell) (cell-stretch old)
                    (aref lane i) (substitute cell old (aref lane i) :test #'eq)))))
 
 ;;; Channels
@@ -464,7 +479,7 @@ every one on all channels; the same sliver on several channels is one sliver."
                result))
       (ref-map-cells m
                      (lambda (c i cells)
-                       (from-other-channels (ref-cells m) c i (mapcar #'rename cells) #'equalp))
+                       (from-other-channels (ref-cells m) c i (mapcar #'rename cells) #'same-cell-p))
                      (lambda (c p cells)
                        (from-other-channels (ref-gaps m) c p (mapcar #'rename cells) #'same-sliver-p))))))
 
@@ -1280,3 +1295,20 @@ Returns (VALUES MISMATCHES STATISTICS), with the number of times each edit ran."
   ;; pieces of older versions.
   (let ((mismatches (run-piece-chains 2000 20261228)))
     (is equal '() (subseq mismatches 0 (min 3 (length mismatches))))))
+
+(define-test equal-rate-spans-stay-separate-tests
+  :parent nami-sound/tests
+  ;; Loop [0, 3) of 3, [1, 2) -> 2, then all of it -> 2: the first output frame plays
+  ;; [1, 2) at the rate at which the second plays [2, 3), but they are separate spans,
+  ;; so the first gets all of the sliver [0, 1) and goes on into [2, 3) of the original.
+  (let* ((s (make-sound-from-arrays (make-array 3 :initial-element 0.0d0)
+                                    :sample-rate 1000 :format :f64
+                                    :metadata '(:loops ((:mode :forward :start 0 :end 3 :count 0)))))
+         (original (make-version 's s (ref-add (ref-new 3) :loop :loop 0 3))))
+    (flet ((edit (op versions &rest arguments)
+             (values (apply-piece-edit op versions arguments))))
+      (let* ((scaled (edit :scale (list (edit :scale-region (list original) 1 2 2)) 2))
+             (joined (edit :join (list (edit :trim (list scaled) 0 1)
+                                       (edit :trim (list original) 2 3)))))
+        (is equal '((0 2)) (ref-view (version-model joined) :loop))
+        (is equal '((0 2)) (loop-spans (version-sound joined)))))))

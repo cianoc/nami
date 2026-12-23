@@ -17,9 +17,9 @@
 ;;;; follows from which frames play what:
 ;;;;   - a SPAN is a stretch of frames that plays one copy at one rate without a
 ;;;;     gap or a sliver of it in between. Spans that a scaling brings to the same
-;;;;     rate stay separate. A later scaling takes a span as one piece: either some
-;;;;     frames play it, and share its coverage evenly, or none do, and it becomes
-;;;;     a sliver;
+;;;;     rate stay separate until the edit it is part of is over. A later scaling
+;;;;     takes a span as one piece: either some frames play it, and share its
+;;;;     coverage evenly, or none do, and it becomes a sliver;
 ;;;;   - once the whole edit is laid out, slivers are handed off. Listing the spans
 ;;;;     and slivers of a copy in playing order, a chain goes on only if the next
 ;;;;     starts where the last one ended, and plays on exactly from it. A sliver
@@ -27,6 +27,8 @@
 ;;;;     earlier of two. If there is none, only loops keep it, for a later edit;
 ;;;;   - cutting at a boundary leaves its slivers on both sides. If one edit uses
 ;;;;     both sides, the slivers are on the side that comes first in the output;
+;;;;   - all that a region function does is one edit, however many steps it has and
+;;;;     whatever region functions they have: its steps hand off nothing;
 ;;;;   - a region goes on while the next frame plays the same copy in the same
 ;;;;     direction, further on in it;
 ;;;;   - every layer of a mix after the first is a separate copy;
@@ -41,9 +43,10 @@
 (defstruct cell ann copy dir cov-lo cov-hi
   inst    ; during an edit, the whole loops of its sources that this came from
   name    ; for loops: the same in every version, but not in two loops of one
-  stretch ; which span of which scaling this is part of, or NIL if never scaled
-  origin  ; for slivers, during an edit: which sliver of its sources this is
-  side)   ; and, if a cut went through its boundary, the side it is on: :BEFORE or :AFTER
+  stretch ; during an edit, which span of which of its scalings this is part of
+  origin  ; for slivers, during an edit: (ID . DIRECTION) of the sliver this was at first,
+          ; the same on every channel that has it
+  side)   ; and the side it is on, :BEFORE or :AFTER, of each cut through it so far
 
 (defstruct (ref (:constructor %make-ref))
   (frames 0) (channels 1)
@@ -228,6 +231,13 @@ stay separate."
     (dolist (span closed (stable-sort closed #'< :key #'span-start))
       (setf (span-cells span) (reverse (span-cells span))))))
 
+(defun ref-cut-sliver (cell side)
+  "Notes that CELL is on SIDE of a cut through it, as seen in its first direction."
+  (let ((side (cond ((= (cell-dir cell) (cdr (cell-origin cell))) side)
+                    ((eq side :before) :after)
+                    (t :before))))
+    (setf (cell-side cell) (append (cell-side cell) (list side)))))
+
 (defun ref-play-order (m channel a b backward)
   "What the source frames [A, B) of CHANNEL play, first to last: spans, and
 (BOUNDARY . SLIVER) for the slivers from the boundaries A to B."
@@ -239,8 +249,8 @@ stay separate."
              (loop for cell in (aref (aref (ref-gaps m) channel) p)
                    for new = (copy-cell cell)
                    ;; A cut through P leaves its slivers on this side as well.
-                   do (cond ((and (= p a) (plusp a)) (setf (cell-side new) :after))
-                            ((and (= p b) (< b (ref-frames m))) (setf (cell-side new) :before)))
+                   do (cond ((and (= p a) (plusp a)) (ref-cut-sliver new :after))
+                            ((and (= p b) (< b (ref-frames m))) (ref-cut-sliver new :before)))
                    collect (cons p new))))
       (if backward
           (loop for p from b downto a
@@ -283,7 +293,7 @@ a list of source channels, or :NONE), :KINDS (kinds that follow). Slivers aren't
 handed off yet: that takes the whole edit."
   (let ((out (ref-new frames channels))
         (tag (gensym "MIX")))
-    (dolist (part parts out)
+    (dolist (part parts (ref-name-slivers out))
       (destructuring-bind (&key model (a 0) (b (ref-frames model)) (out-frames (- b a)) (at 0) rev
                              (layer 0) (route #'list) (kinds '(:region :label :loop :mark)))
           part
@@ -344,6 +354,22 @@ handed off yet: that takes the whole edit."
                                                       (placed whole)))))))))
                       (setf others (append mine others)))))))))))))
 
+(defun ref-name-slivers (m)
+  "Gives the slivers of M that have no origin yet, all of them fresh, one each. The
+same sliver on several channels has one origin, or channels that play the same would
+come to differ when they are mixed or swapped in part of an edit. Returns M."
+  (dotimes (p (1+ (ref-frames m)) m)
+    (let ((named '())) ; (SLIVER . HOW-MANY-LIKE-IT-CAME-BEFORE-ON-ITS-CHANNEL)
+      (dotimes (c (ref-channels m))
+        (let ((here '()))
+          (dolist (cell (remove-if #'cell-origin (aref (aref (ref-gaps m) c) p)))
+            (let* ((before (count-if (lambda (x) (same-sliver-p x cell)) here))
+                   (other (find-if (lambda (n) (and (= before (cdr n)) (same-sliver-p (car n) cell))) named)))
+              (setf (cell-origin cell)
+                    (if other (cell-origin (car other)) (cons (gensym "SLIVER") (cell-dir cell))))
+              (unless other (push (cons cell before) named))
+              (push cell here))))))))
+
 (defun ref-share-evenly (whole count)
   "COUNT cells, in playing order, that play WHOLE between them."
   (loop with width = (/ (cell-width whole) count)
@@ -358,24 +384,22 @@ handed off yet: that takes the whole edit."
 
 ;;; Handing off slivers, once an edit is laid out
 
+(defun ref-same-side-p (x y)
+  "False if some cut put the slivers X and Y, of one origin, on different sides."
+  (let ((split (mismatch (cell-side x) (cell-side y))))
+    (or (null split) (>= split (min (length (cell-side x)) (length (cell-side y)))))))
+
 (defun ref-settle-sides (m)
   "Where an edit used both sides of a cut that had a sliver in it, leaves the
 sliver on the side that comes first in the output."
-  (let ((first-side (make-hash-table :test #'equal))) ; (CHANNEL . ORIGIN) -> :BEFORE or :AFTER
-    (dotimes (c (ref-channels m))
-      (loop for cells across (aref (ref-gaps m) c)
-            do (dolist (cell cells)
-                 (let ((key (cons c (cell-origin cell))))
-                   (when (and (cell-side cell) (not (gethash key first-side)))
-                     (setf (gethash key first-side) (cell-side cell)))))))
+  (let ((kept (make-hash-table :test #'equal))) ; (CHANNEL . ORIGIN) -> slivers so far
     (ref-map-cells m (lambda (c i cells) (declare (ignore c i)) cells)
-                   (lambda (c p cells)
+                   (lambda (c p cells) ; from the first boundary to the last
                      (declare (ignore p))
-                     (remove-if (lambda (cell)
-                                  (and (cell-side cell)
-                                       (not (eq (cell-side cell)
-                                                (gethash (cons c (cell-origin cell)) first-side)))))
-                                cells)))))
+                     (loop for cell in cells
+                           for key = (cons c (car (cell-origin cell)))
+                           when (every (lambda (other) (ref-same-side-p cell other)) (gethash key kept))
+                             collect cell and do (push cell (gethash key kept)))))))
 
 (defun ref-chains (items)
   "Splits ITEMS, what one copy plays on one channel in playing order, into chains.
@@ -504,24 +528,21 @@ can be recognised after an edit, and gives every sliver an identity. Returns
         (let ((occ (list (second run) (third run) (cell-name (first (fifth run))))))
           (push occ occurrences)
           (dolist (cell (fifth run)) (setf (gethash cell owner) occ)))))
-    (values (ref-map-cells m
-                           (lambda (c i cells)
-                             (declare (ignore c i))
-                             (mapcar (lambda (cell)
-                                       (let ((occ (gethash cell owner)))
-                                         (if occ
-                                             (let ((new (copy-cell cell)))
-                                               (setf (cell-inst new) (list occ))
-                                               new)
-                                             cell)))
-                                     cells))
-                           (lambda (c p cells)
-                             (declare (ignore c p))
-                             (mapcar (lambda (cell)
-                                       (let ((new (copy-cell cell)))
-                                         (setf (cell-origin new) (gensym "SLIVER") (cell-side new) nil)
-                                         new))
-                                     cells)))
+    (values (ref-name-slivers
+             (ref-map-cells m
+                            (lambda (c i cells)
+                              (declare (ignore c i))
+                              (mapcar (lambda (cell)
+                                        (let ((occ (gethash cell owner)))
+                                          (if occ
+                                              (let ((new (copy-cell cell)))
+                                                (setf (cell-inst new) (list occ))
+                                                new)
+                                              cell)))
+                                      cells))
+                            (lambda (c p cells)
+                              (declare (ignore c p))
+                              (mapcar #'copy-cell cells))))
             (nreverse occurrences))))
 
 (defun ref-copy-depth (run)
@@ -550,6 +571,7 @@ is left. BY-NAME, a loop that several SOURCES have is one loop."
              (loop for cell in cells
                    collect (let ((new (copy-cell cell)))
                              (setf (cell-inst new) nil (cell-origin new) nil (cell-side new) nil
+                                   (cell-stretch new) nil
                                    (cell-name new) (gethash cell new-name (cell-name cell)))
                              new))))
       (values (ref-map-cells m #'settled #'settled)
@@ -1142,64 +1164,122 @@ Returns (VALUES MISMATCHES COUNT)."
             do (setf s (add-mark s name (fr at)) m (ref-add m :mark name at at)))
       (values s m loops))))
 
+(defun run-steps (piece steps apply)
+  "What a region function of several STEPS makes of PIECE. Each step is (OP SOURCES
+ARGUMENTS), as APPLY takes them, with SOURCES numbers: 0 is PIECE, 1 what the first
+step made, and so on. The last step makes the result."
+  (let ((made (list piece)))
+    (loop for (op sources arguments) in steps
+          do (push (funcall apply op (loop for k in sources collect (nth k (reverse made))) arguments) made))
+    (first made)))
+
+(defun piece-sound (op sounds arguments)
+  "Applies the edit OP to SOUNDS."
+  (destructuring-bind (x &optional y &rest more) sounds
+    (declare (ignore more))
+    (destructuring-bind (&optional a b length steps) arguments
+      (ecase op
+        (:trim (trim x (fr a) (fr b)))
+        (:cut (cut x (fr a) (fr b)))
+        (:reverse (reverse-sound x))
+        (:repeat (repeat x 2))
+        (:join (join-sounds sounds))
+        (:insert (insert x y (fr a)))
+        (:insert-silence (insert x (make-silence (fr b) :channels (sound-channels x)
+                                                        :sample-rate 1000 :format :f64)
+                                 (fr a)))
+        (:overlay (overlay x y :at (fr a)))
+        (:scale (test-scale-sound x a))
+        (:scale-reversed (test-scale-sound x a :reversed-p t))
+        (:swap (remix x '((0 1) (1 0))))
+        (:blend (remix x '((0.8d0 0.2d0) (0.2d0 0.8d0))))
+        (:reverse-region (reverse-sound x :region (span a b) :crossfade 0))
+        (:reverse-left (reverse-sound x :region (make-selection a b :channels '(0)) :crossfade 0))
+        (:scale-region (apply-to-region x (span a b) (lambda (sub) (test-scale-sound sub length))
+                                        :crossfade 0))
+        (:scale-region-reversed
+         (apply-to-region x (span a b) (lambda (sub) (test-scale-sound sub length :reversed-p t))
+                          :crossfade 0))
+        (:replace-region (apply-to-region x (span a b) (constantly y) :crossfade 0))
+        ;; Here LENGTH is a list of channels, or NIL for all.
+        (:edit-region (apply-to-region x (make-selection a b :channels length)
+                                       (lambda (sub) (run-steps sub steps #'piece-sound))
+                                       :crossfade 0))))))
+
+(defun piece-model (op models arguments)
+  "Applies the edit OP to MODELS, without handing off any slivers."
+  (destructuring-bind (x &optional y &rest more) models
+    (declare (ignore more))
+    (destructuring-bind (&optional a b length steps) arguments
+      (flet ((replaced (fn) (ref-replace x a b (funcall fn (ref-slice x a b)))))
+        (ecase op
+          (:trim (ref-slice x a b))
+          (:cut (ref-replace x a b (ref-new 0 (ref-channels x))))
+          (:reverse (ref-reverse x))
+          (:repeat (ref-concat x x))
+          (:join (apply #'ref-concat models))
+          (:insert (ref-replace x a a y))
+          (:insert-silence (ref-replace x a a (ref-new b (ref-channels x))))
+          (:overlay (ref-stack (list (cons 0 x) (cons a y))))
+          (:scale (ref-scale x a))
+          (:scale-reversed (ref-scale x a :rev t))
+          (:swap (ref-arrange (ref-frames x) 2 (list (list :model x :route (lambda (c) (list (- 1 c)))))))
+          ;; Within an edit, labels and loops can differ between channels too.
+          (:blend (ref-arrange (ref-frames x) 2
+                               (list (list :model (ref-separate-channels x '(:region :label :loop))
+                                           :route (constantly '(0 1))))))
+          (:reverse-region (replaced #'ref-reverse))
+          (:reverse-left (ref-replace-on-channels x a b (ref-reverse (ref-slice x a b)) '(0)))
+          (:scale-region (replaced (lambda (sub) (ref-scale sub length))))
+          (:scale-region-reversed (replaced (lambda (sub) (ref-scale sub length :rev t))))
+          (:replace-region (ref-replace x a b y))
+          (:edit-region
+           (let ((middle (run-steps (ref-slice x a b) steps #'piece-model)))
+             (if length
+                 (ref-replace-on-channels x a b middle length)
+                 (ref-replace x a b middle)))))))))
+
+(defun piece-frames (op frames arguments)
+  "How long the result of the edit OP is, for sources as long as FRAMES."
+  (destructuring-bind (x &optional y &rest more) frames
+    (declare (ignore more))
+    (destructuring-bind (&optional a b length steps) arguments
+      (ecase op
+        (:trim (- b a))
+        (:cut (- x (- b a)))
+        ((:reverse :swap :blend :reverse-region :reverse-left) x)
+        (:repeat (* 2 x))
+        ((:join :insert) (reduce #'+ frames))
+        (:insert-silence (+ x b))
+        (:overlay (max x (+ a y)))
+        ((:scale :scale-reversed) a)
+        ((:scale-region :scale-region-reversed) (+ (- x (- b a)) length))
+        (:replace-region (+ (- x (- b a)) y))
+        (:edit-region (+ (- x (- b a)) (run-steps (- b a) steps #'piece-frames)))))))
+
 (defun apply-piece-edit (op versions arguments)
   "Applies the edit OP to the sounds and to the models of VERSIONS. Returns
 (VALUES NEW-VERSION LOST WARNINGS)."
-  (let ((x (version-sound (first versions))) (y (and (rest versions) (version-sound (second versions))))
-        (a (first arguments)) (b (second arguments)) (length (third arguments))
-        (used (remove-duplicates versions)))
+  (let ((used (remove-duplicates versions)))
     (multiple-value-bind (s warnings)
-        (collecting-warnings
-          (ecase op
-            (:trim (trim x (fr a) (fr b)))
-            (:cut (cut x (fr a) (fr b)))
-            (:reverse (reverse-sound x))
-            (:repeat (repeat x 2))
-            (:join (join-sounds (mapcar #'version-sound versions)))
-            (:insert (insert x y (fr a)))
-            (:insert-silence (insert x (make-silence (fr b) :channels (sound-channels x)
-                                                            :sample-rate 1000 :format :f64)
-                                     (fr a)))
-            (:overlay (overlay x y :at (fr a)))
-            (:scale (test-scale-sound x a))
-            (:scale-reversed (test-scale-sound x a :reversed-p t))
-            (:reverse-region (reverse-sound x :region (span a b) :crossfade 0))
-            (:reverse-left (reverse-sound x :region (make-selection a b :channels '(0)) :crossfade 0))
-            (:scale-region (apply-to-region x (span a b) (lambda (sub) (test-scale-sound sub length))
-                                            :crossfade 0))
-            (:scale-region-reversed
-             (apply-to-region x (span a b) (lambda (sub) (test-scale-sound sub length :reversed-p t))
-                              :crossfade 0))
-            (:replace-region (apply-to-region x (span a b) (constantly y) :crossfade 0))))
+        (collecting-warnings (piece-sound op (mapcar #'version-sound versions) arguments))
       (multiple-value-bind (m lost)
           ;; A version used twice is one source, and so has each of its loops once.
           (ref-edit (mapcar #'version-model used)
-                    (lambda (&rest models
-                             &aux (all (loop for version in versions
-                                             collect (nth (position version used) models)))
-                               (x (first all)) (y (second all)))
-                      (flet ((replaced (fn) (ref-replace x a b (funcall fn (ref-slice x a b)))))
-                        (ecase op
-                          (:trim (ref-slice x a b))
-                          (:cut (ref-replace x a b (ref-new 0 (ref-channels x))))
-                          (:reverse (ref-reverse x))
-                          (:repeat (ref-concat x x))
-                          (:join (apply #'ref-concat all))
-                          (:insert (ref-replace x a a y))
-                          (:insert-silence (ref-replace x a a (ref-new b (ref-channels x))))
-                          (:overlay (ref-stack (list (cons 0 x) (cons a y))))
-                          (:scale (ref-scale x a))
-                          (:scale-reversed (ref-scale x a :rev t))
-                          (:reverse-region (replaced #'ref-reverse))
-                          (:reverse-left
-                           (ref-replace-on-channels x a b (ref-reverse (ref-slice x a b)) '(0)))
-                          (:scale-region (replaced (lambda (sub) (ref-scale sub length))))
-                          (:scale-region-reversed (replaced (lambda (sub) (ref-scale sub length :rev t))))
-                          (:replace-region (ref-replace x a b y)))))
+                    (lambda (&rest models)
+                      (piece-model op (loop for version in versions
+                                            collect (nth (position version used) models))
+                                   arguments))
                     :by-name (member op '(:reverse-region :reverse-left :scale-region
-                                          :scale-region-reversed :replace-region)))
+                                          :scale-region-reversed :replace-region :edit-region)))
         (values (make-version (list* op (append (mapcar #'version-recipe versions) arguments)) s m)
                 lost warnings)))))
+
+(defun steps-keep-samples-p (steps)
+  "True if no step can change a sample value."
+  (loop for (op nil arguments) in steps
+        never (or (member op '(:scale :scale-reversed :scale-region :scale-region-reversed :overlay :blend))
+                  (and (eq op :edit-region) (not (steps-keep-samples-p (fourth arguments)))))))
 
 (defun recipe-exactness (recipe)
   ":KEPT if the edits of RECIPE all keep sample values, :LOST if its result plays
@@ -1207,8 +1287,12 @@ a scaled span, or NIL if that depends."
   (if (atom recipe)
       :kept
       (destructuring-bind (op . rest) recipe
-        (let ((sources (mapcar #'recipe-exactness (remove-if #'integerp rest))))
-          (cond ((member op '(:scale :scale-reversed :scale-region :scale-region-reversed)) :lost)
+        (let ((sources (if (eq op :edit-region)
+                           (list (recipe-exactness (first rest)))
+                           (mapcar #'recipe-exactness (remove-if #'integerp rest)))))
+          (cond ((eq op :edit-region)
+                 (when (and (eq :kept (first sources)) (steps-keep-samples-p (fifth rest))) :kept))
+                ((member op '(:scale :scale-reversed :scale-region :scale-region-reversed)) :lost)
                 ((eq op :overlay) nil)
                 ((every (lambda (x) (eq x :kept)) sources) :kept)
                 ((and (member op '(:reverse :repeat :join :insert :insert-silence)) (member :lost sources))
@@ -1228,17 +1312,20 @@ a scaled span, or NIL if that depends."
           (check :exactness (if (eq exactness :kept) 16 nil) (nami-sound::sound-exact-pcm-bits s)))))
     (nreverse mismatches)))
 
-(defun random-piece-edit (versions rng)
-  "One random edit of any of VERSIONS (the newest is the likeliest). Returns (OP
-SOURCES ARGUMENTS), or NIL if the one chosen doesn't fit."
-  (labels ((pick () (if (zerop (random 2 rng)) (first versions) (nth (random (length versions) rng) versions)))
-           (frames (version) (sound-frames (version-sound version)))
+(defun random-piece-edit (frames channels rng &key (region-functions 0))
+  "One random edit of any of the versions as long as FRAMES, oldest first (the newest
+is the likeliest). Returns (OP SOURCES ARGUMENTS), with SOURCES numbers into FRAMES,
+or NIL if the one chosen doesn't fit. REGION-FUNCTIONS is how deep region functions
+of several steps can be nested; from 1, a third of the edits are one."
+  (labels ((pick ()
+             (let ((count (length frames)))
+               (- count 1 (if (zerop (random 2 rng)) 0 (random count rng)))))
            (new-length () (if (zerop (random 3 rng)) (1+ (random 3 rng)) (1+ (random 24 rng)))))
-    (let* ((x (pick)) (y (pick)) (n (frames x))
+    (let* ((x (pick)) (y (pick)) (n (nth x frames))
            (a (random n rng)) (b (+ a 1 (random (- n a) rng))))
       (flet ((edit (op sources &rest arguments)
-               (when (<= (reduce #'+ sources :key #'frames) 48) (list op sources arguments))))
-        (case (random 24 rng)
+               (when (<= (loop for k in sources sum (nth k frames)) 48) (list op sources arguments))))
+        (case (random (if (plusp region-functions) 36 24) rng)
           ((0 1 2) (edit :trim (list x) a b))
           (3 (when (< (- b a) n) (edit :cut (list x) a b)))
           ((4 5 6 7) (edit :scale (list x) (new-length)))
@@ -1255,33 +1342,75 @@ SOURCES ARGUMENTS), or NIL if the one chosen doesn't fit."
           (23 (case (random 3 rng)
                 (0 (edit :repeat (list x)))
                 (1 (edit :overlay (list x y) a))
-                (2 (when (> (sound-channels (version-sound x)) 1) (edit :reverse-left (list x) a b))))))))))
+                (2 (when (> channels 1) (edit :reverse-left (list x) a b)))))
+          (t (when (<= n 48) ; or no step would fit
+               (let ((only (when (and (> channels 1) (plusp (random 3 rng))) (list (random 2 rng)))))
+                 (edit :edit-region (list x) a b only
+                       (random-steps (- b a) channels rng (1- region-functions) only))))))))))
 
-(defun run-piece-chains (trials seed)
+(defun random-steps (length channels rng region-functions same-length)
+  "Two to four random steps for a region function that gets LENGTH frames. With
+SAME-LENGTH, one more scales a result of any other length back to LENGTH."
+  (let ((frames (list length)) (steps '()))
+    (loop with count = (+ 2 (random 3 rng))
+          while (< (length steps) count)
+          do (let ((step (if (and (> channels 1) (zerop (random 8 rng)))
+                             (list (if (zerop (random 2 rng)) :swap :blend) (list (1- (length frames))) '())
+                             (random-piece-edit frames channels rng :region-functions region-functions))))
+               (when step
+                 (destructuring-bind (op sources arguments) step
+                   (setf steps (append steps (list step))
+                         frames (append frames
+                                        (list (piece-frames op (loop for k in sources collect (nth k frames))
+                                                            arguments))))))))
+    (if (and same-length (/= length (first (last frames))))
+        (append steps (list (list :scale (list (length steps)) (list length))))
+        steps)))
+
+(defun count-region-functions (steps stats)
+  "Counts in STATS what the STEPS of a region function reach."
+  (loop for (op nil arguments) in steps
+        do (when (member op '(:swap :blend)) (incf (gethash :channels-in-region-function stats 0)))
+           (when (eq op :edit-region)
+             (incf (gethash :nested-region-functions stats 0))
+             (when (third arguments) (incf (gethash :nested-on-one-channel stats 0)))
+             (count-region-functions (fourth arguments) stats))))
+
+(defun run-piece-chains (trials seed &key (region-functions 0))
   "Runs TRIALS random chains of small pieces, each up to its first mismatch.
-Returns (VALUES MISMATCHES STATISTICS), with the number of times each edit ran."
+Returns (VALUES MISMATCHES STATISTICS), with the number of times each edit ran.
+REGION-FUNCTIONS is how deep region functions of several steps are nested; with
+them, half of the sounds are stereo instead of a quarter."
   (let ((rng (sb-ext:seed-random-state seed)) (mismatches '()) (stats (make-hash-table)))
-    (dotimes (trial trials (values (nreverse mismatches) stats))
-      (let ((n (+ 3 (random 22 rng))) (channels (if (zerop (random 4 rng)) 2 1)))
-        (multiple-value-bind (s m loops) (random-small-pair n channels rng)
-          (let ((versions (list (make-version 's s m))))
-            (loop repeat (+ 4 (random 9 rng))
-                  for edit = (random-piece-edit versions rng)
-                  when edit
-                    do (multiple-value-bind (new lost warnings) (apply #'apply-piece-edit edit)
-                         (incf (gethash (first edit) stats 0))
-                         (when lost (incf (gethash :lost-loops stats 0)))
-                         (when (ref-view (version-model new) :loop) (incf (gethash :kept-loops stats 0)))
-                         (when (loop for lane across (ref-gaps (version-model new))
-                                       thereis (some #'identity lane))
-                           (incf (gethash :slivers stats 0)))
-                         (let ((wrong (version-mismatches new lost warnings)))
-                           (when wrong
-                             (push (list :seed seed :trial trial :frames n :channels channels :loops loops
-                                         :recipe (version-recipe new) :mismatches wrong)
-                                   mismatches)
-                             (return)))
-                         (push new versions)))))))))
+    (flet ((note (key) (incf (gethash key stats 0))))
+      (dotimes (trial trials (values (nreverse mismatches) stats))
+        (let ((n (+ 3 (random 22 rng)))
+              (channels (if (zerop (random (if (plusp region-functions) 2 4) rng)) 2 1)))
+          (multiple-value-bind (s m loops) (random-small-pair n channels rng)
+            (let ((versions (list (make-version 's s m)))) ; oldest first
+              (loop repeat (+ 4 (random 9 rng))
+                    for edit = (random-piece-edit (loop for v in versions collect (sound-frames (version-sound v)))
+                                                  channels rng :region-functions region-functions)
+                    when edit
+                      do (destructuring-bind (op sources arguments) edit
+                           (multiple-value-bind (new lost warnings)
+                               (apply-piece-edit op (loop for k in sources collect (nth k versions)) arguments)
+                             (note op)
+                             (when (eq op :edit-region)
+                               (when (third arguments) (note :region-function-on-one-channel))
+                               (count-region-functions (fourth arguments) stats))
+                             (when lost (note :lost-loops))
+                             (when (ref-view (version-model new) :loop) (note :kept-loops))
+                             (when (loop for lane across (ref-gaps (version-model new))
+                                           thereis (some #'identity lane))
+                               (note :slivers))
+                             (let ((wrong (version-mismatches new lost warnings)))
+                               (when wrong
+                                 (push (list :seed seed :trial trial :frames n :channels channels :loops loops
+                                             :recipe (version-recipe new) :mismatches wrong)
+                                       mismatches)
+                                 (return)))
+                             (setf versions (append versions (list new)))))))))))))
 
 (define-test scale-heavy-reference-model-tests
   :parent nami-sound/tests
@@ -1294,6 +1423,9 @@ Returns (VALUES MISMATCHES STATISTICS), with the number of times each edit ran."
   ;; Joins of separately scaled and reversed pieces, sounds of 3 to 24 frames, and
   ;; pieces of older versions.
   (let ((mismatches (run-piece-chains 2000 20261228)))
+    (is equal '() (subseq mismatches 0 (min 3 (length mismatches)))))
+  ;; Region functions of several steps, nested, and limited to a channel.
+  (let ((mismatches (run-piece-chains 2000 20261229 :region-functions 2)))
     (is equal '() (subseq mismatches 0 (min 3 (length mismatches))))))
 
 (define-test equal-rate-spans-stay-separate-tests
@@ -1312,3 +1444,19 @@ Returns (VALUES MISMATCHES STATISTICS), with the number of times each edit ran."
                                        (edit :trim (list original) 2 3)))))
         (is equal '((0 2)) (ref-view (version-model joined) :loop))
         (is equal '((0 2)) (loop-spans (version-sound joined)))))))
+
+(define-test stretch-ends-with-its-edit-tests
+  :parent nami-sound/tests
+  ;; Which span of which scaling a frame is part of matters only during the edit. Region
+  ;; [0, 2) of 2 stereo frames; on channel 0, [0, 1) is joined to itself, then scaled
+  ;; back to 1. Both channels play the same audio, so it's one region, not one each.
+  (let* ((s (add-region (make-sound-from-arrays (loop repeat 2 collect (make-array 2 :initial-element 0.0d0))
+                                                :sample-rate 1000 :format :f64)
+                        :all (fr 0) (fr 2)))
+         (original (make-version 's s (ref-add (ref-new 2 2) :region :all 0 2)))
+         (edited (apply-piece-edit :edit-region (list original)
+                                   '(0 1 (0) ((:join (0 0) ()) (:scale (1) (1)))))))
+    (is equal '((:all 0 2 nil nil)) (ref-view (version-model edited) :region))
+    (is equal '((:all 0 2 nil nil)) (sound-view (version-sound edited) :region))
+    (false (loop for lane across (ref-cells (version-model edited))
+                   thereis (loop for cells across lane thereis (some #'cell-stretch cells))))))

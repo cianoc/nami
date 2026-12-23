@@ -1594,7 +1594,7 @@ Examples:
 ```lisp
 (handler-case (window '(:tukey 2) 4)
   (harness-error (c) (harness-error-message c)))
-=> "window: ah_window_fill: parameter 2 out of range for Tukey"
+=> "window (:TUKEY 2): ah_window_fill: parameter 2 out of range"
 ```
 
 ### measurement-error

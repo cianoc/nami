@@ -35,7 +35,7 @@ HARNESS-ERROR-MESSAGE says why; the report is the message.
 Examples:
 (handler-case (window '(:tukey 2) 4)
   (harness-error (c) (harness-error-message c)))
-=> \"window: ah_window_fill: parameter 2 out of range for Tukey\""))
+=> \"window (:TUKEY 2): ah_window_fill: parameter 2 out of range\""))
 
 (setf (documentation 'harness-error-message 'function)
       "Returns why the harness call failed, a string, from the HARNESS-ERROR C.
@@ -1030,5 +1030,5 @@ Examples:
     (let ((out (make-array n :element-type 'double-float :initial-element 0d0)))
       (cffi:with-pointer-to-vector-data (p out)
         (check-status (ah-call "ah_window_fill" :int32 code :double parameter :int64 n :pointer p :int32)
-                      "window"))
+                      (format nil "window ~S" kind)))
       out)))

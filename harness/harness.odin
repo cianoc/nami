@@ -788,7 +788,7 @@ ah_window_fill :: proc "c" (kind: i32, param: f64, n: i64, out: [^]f64) -> i32 {
 	}
 	w := dsp.Window(kind)
 	if !dsp.window_param_ok(w, param) {
-		return set_error(AH_ERR_ARG, "ah_window_fill: parameter %v out of range for %v", param, w)
+		return set_error(AH_ERR_ARG, "ah_window_fill: parameter %v out of range", param)
 	}
 	dsp.window_fill(w, out[:int(n)], param)
 	return 0

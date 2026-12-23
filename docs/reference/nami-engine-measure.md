@@ -1258,8 +1258,39 @@ Examples:
 
 `(kind n)`
 
-A periodic analysis window of length N, by the engine's own code: KIND is
-:RECT, :HANN or :BLACKMAN-HARRIS (4-term). A (simple-array double-float (N)).
+Returns a periodic analysis window of length N, a (simple-array
+double-float (N)), by the engine's own code. KIND is a keyword or, for a
+window with a parameter, a list (keyword parameter); the keyword alone takes
+the default. At sample t, with x = t/N:
+
+- :RECT is 1.
+- :SINE is sin(pi x).
+- :HANN is 0.5 - 0.5 cos(2 pi x).
+- :HAMMING is 0.54 - 0.46 cos(2 pi x). (SuperCollider's ExtraWindows quark has
+  0.53836 and 0.46164.)
+- :BARTLETT, the triangle, is 1 - |2x - 1|.
+- :BLACKMAN is 0.42 - 0.5 cos(2 pi x) + 0.08 cos(4 pi x).
+- :BLACKMAN-HARRIS (4-term) is
+  0.35875 - 0.48829 cos(2 pi x) + 0.14128 cos(4 pi x) - 0.01168 cos(6 pi x).
+- :BLACKMAN-NUTTALL is
+  0.3635819 - 0.4891775 cos(2 pi x) + 0.1365995 cos(4 pi x) - 0.0106411 cos(6 pi x).
+- (:GAUSSIAN s), s above 0 and 2 by default, is exp(-z^2 / (2 s^2)) with
+  z = 12 (x - 1/2): s is the standard deviation when half the window is 6, as in
+  Csound's GEN20. The quark's parameter a is 6/s, so its default, 3, is s = 2.
+- (:KAISER b), b from 0 to 700 and 3 pi by default, is
+  I0(b sqrt(1 - (2x - 1)^2)) / I0(b), with I0 the modified Bessel function; b is
+  beta, as in GEN20, and 0 is :RECT. The quark's parameter a is b/pi, so its
+  default, 3, is b = 3 pi.
+- (:SINC w), w above 0 and 1 by default, is sin(z)/z with z = pi w (2x - 1): the
+  sinc function out to its w-th zero on each side, as in GEN20, negative in
+  places when w is above 1. :SINC is the Lanczos window (the quark's lanczos).
+- (:TUKEY a), a from 0 to 1 and 1/4 by default, is 1 with a raised-cosine taper
+  of a/2 of the window at each end: 0 is :RECT and 1 is :HANN. The quark's
+  parameter is the same a, 0.5 by default (its help has 0 and 1 the wrong way
+  round).
+
+Signals a HARNESS-ERROR for an unknown KIND, a parameter out of range or one
+given to a window that takes none.
 
 Examples:
 
@@ -1268,6 +1299,15 @@ Examples:
 => #(1.0d0 1.0d0 1.0d0)
 (window :hann 4)
 => #(0.0d0 0.49999999999999994d0 1.0d0 0.5000000000000001d0)
+(window :bartlett 4)
+=> #(0.0d0 0.5d0 1.0d0 0.5d0)
+(window '(:tukey 0) 4)
+=> #(1.0d0 1.0d0 1.0d0 1.0d0)
+(equalp (window :kaiser 64) (window (list :kaiser (* 3 pi)) 64))
+=> T
+(let ((n 8)) (map 'list (lambda (kind) (aref (window kind n) (/ n 2)))
+                  '((:gaussian 2) (:kaiser 6) (:sinc 3) (:tukey 1/2))))
+=> (1.0d0 1.0d0 1.0d0 1.0d0)
 ```
 
 ### write-npy
@@ -1552,9 +1592,9 @@ HARNESS-ERROR-MESSAGE says why; the report is the message.
 Examples:
 
 ```lisp
-(handler-case (window :triangle 4)
+(handler-case (window '(:tukey 2) 4)
   (harness-error (c) (harness-error-message c)))
-=> "window: unknown kind :TRIANGLE; known: :RECT, :HANN, :BLACKMAN-HARRIS."
+=> "window: ah_window_fill: parameter 2 out of range for Tukey"
 ```
 
 ### measurement-error

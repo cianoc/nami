@@ -31,7 +31,7 @@ package harness
 //   ah_last_error() -> cstring                  "" if none; valid until the next failing call on this thread
 //   ah_now_ns() -> u64                          CLOCK_MONOTONIC
 //   ah_fft_real(n, x, re, im) -> i32            dsp.fft_real; re and im hold n/2+1 bins
-//   ah_window_fill(kind, n, out) -> i32         dsp.window_fill; kind is a dsp.Window value
+//   ah_window_fill(kind, param, n, out) -> i32  dsp.window_fill; kind is a dsp.Window value
 //
 // Values. Start argument i and event i carry counts[i] (ev_count[i]) values,
 // back to back in vals (ev_val): 1 for a scalar parameter, 0 to max_length
@@ -779,18 +779,17 @@ ah_fft_real :: proc "c" (n: i64, x: [^]f64, re: [^]f64, im: [^]f64) -> i32 {
 }
 
 @(export)
-ah_window_fill :: proc "c" (kind: i32, n: i64, out: [^]f64) -> i32 {
+ah_window_fill :: proc "c" (kind: i32, param: f64, n: i64, out: [^]f64) -> i32 {
 	context = runtime.default_context()
 	defer free_all(context.temp_allocator)
 	if n < 0 || (n > 0 && out == nil) {return set_error(AH_ERR_ARG, "ah_window_fill: bad buffer (n %d)", n)}
-	w: dsp.Window
-	switch kind {
-	case i32(dsp.Window.Rect):            w = .Rect
-	case i32(dsp.Window.Hann):            w = .Hann
-	case i32(dsp.Window.Blackman_Harris): w = .Blackman_Harris
-	case:
+	if kind < 0 || kind > i32(max(dsp.Window)) {
 		return set_error(AH_ERR_ARG, "ah_window_fill: unknown window kind %d", kind)
 	}
-	dsp.window_fill(w, out[:int(n)])
+	w := dsp.Window(kind)
+	if !dsp.window_param_ok(w, param) {
+		return set_error(AH_ERR_ARG, "ah_window_fill: parameter %v out of range for %v", param, w)
+	}
+	dsp.window_fill(w, out[:int(n)], param)
 	return 0
 }

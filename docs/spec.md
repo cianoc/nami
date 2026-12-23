@@ -679,9 +679,11 @@ In spectral sections the unit of time is a frame, not a sample, so the equivalen
   | `:bartlett` (triangle) | Csound GEN20 | none |
   | `:blackman` (3-term) | Csound GEN20 | none |
   | `:blackman-harris` (4-term) | Csound GEN20 | none |
+  | `:blackman-nuttall` (4-term) | SuperCollider's ExtraWindows quark | none |
   | `:gaussian` | Csound GEN20 | standard deviation, `(:gaussian 2)` |
-  | `:kaiser` | Csound GEN20 | alpha, `(:kaiser 6)` |
+  | `:kaiser` | Csound GEN20 | beta, `(:kaiser 6)` |
   | `:sinc` | Csound GEN20 | width, `(:sinc 3)` |
+  | `:tukey` | SuperCollider's ExtraWindows quark | tapered fraction, 0 (rect) to 1 (Hann), `(:tukey 1/4)` |
   | custom |  | any buffer or a function of phase 0–1 |
 
   Analysis and resynthesis windows can differ (`:window` and `:synthesis-window`; the default uses the same for both, as SuperCollider does). `:window-size` smaller than `:size` gives zero-padding, like SuperCollider's winsize. Overlap-add gain is normalised automatically for any window and hop. The same window set is available to grains, voice pools and buffer generation.

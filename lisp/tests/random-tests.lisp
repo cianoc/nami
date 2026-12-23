@@ -99,6 +99,32 @@ GLOBAL, the node given :SEED SEED when SEED."
                          (map '(simple-array double-float (*)) (lambda (x) (* 0.5d0 x))
                               (am:white-noise 4800 :seed 5335821781813837761)))))))
 
+(define-test render-offline-seed
+  ;; :SEED is the global seed of the render's own engine, 0 by default, and
+  ;; (SERVER-SEED) of a live server is evaluated against that server.
+  (at::with-scratch-synthdef-cache (cache)
+    (nami:defsynth random-test-noise () (out 0 (white-noise)))
+    (flet ((render (&rest options)
+             (let ((path (random-test-wav 'random-test-render-seed)))
+               (unwind-protect
+                    (progn
+                      (apply #'nami:render-offline
+                             (lambda () (nami:play 'random-test-noise :at (nami:samples 0)))
+                             path :duration (nami:samples 4800) options)
+                      (first (at::read-wav path)))
+                 (uiop:delete-file-if-exists path)))))
+      ;; The node seeds are those of RANDOM-REPRODUCIBLE.
+      (true (same-bits-p (render :seed 42) (am:white-noise 4800 :seed 5335821781813837760)))
+      (true (same-bits-p (render) (am:white-noise 4800 :seed 1934642756139019538)))
+      (let ((nami:*server* nil))
+        (at::with-null-server (s)
+          (nami:set-random-seed 42)
+          (true (same-bits-p (render) (render :seed 0)) "the live seed reached a render without :SEED")
+          (true (same-bits-p (render :seed (nami:server-seed)) (render :seed 42)))
+          (is = 42 (nami:server-seed) "a render changed the live server's seed")))
+      (dolist (bad (list -1 (expt 2 64) 1.5))
+        (fail (render :seed bad) 'type-error)))))
+
 (define-test server-seed
   (let ((nami:*server* nil))
     (at::with-null-server (s)

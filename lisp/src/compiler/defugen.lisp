@@ -72,7 +72,10 @@
 ;;;; recorded in each such synthdef with their own fingerprints. Redefining a ugen with a
 ;;;; new fingerprint recompiles its dependents (propagate.lisp).
 ;;;;
-;;;; Identical calls (the same ugen on the same values) are inlined once.
+;;;; Identical calls (the same ugen on the same values) are inlined once,
+;;;; unless the ugen draws random numbers (its body, or a ugen it calls, has a
+;;;; (%random-bits) form, graph.lisp): then every call is inlined, and a
+;;;; multichannel call once per channel, each with streams of its own.
 
 (declaim (ftype function propagate-change))  ; propagate.lisp
 
@@ -117,6 +120,19 @@ template of UGEN-METADATA and of a ugen's fingerprint."
   (list :nodes (template-nodes template) :output (template-output template)
         :expands (template-expands template)))
 
+(defun template-random-p (template)
+  "True when TEMPLATE draws random numbers: it has an :rng-seed node."
+  (and (find :rng-seed (template-nodes template) :key #'second) t))
+
+(defun ugen-random-p (ugen)
+  "True when UGEN draws random numbers, itself or through a ugen it calls
+(whatever the widths of its inputs)."
+  (let ((template (or (ugen-base-template ugen)
+                      (bt2:with-lock-held (*ugens-lock*)
+                        (loop for template being the hash-values of (ugen-templates ugen)
+                              return template)))))
+    (and template (template-random-p template))))
+
 (defun template-dependence (nodes expands)
   "By id, whether each of NODES depends on an input that expands (EXPANDS,
 per input): through its operands, and, for a state or fb variable, through
@@ -132,7 +148,7 @@ the value stored into it."
                  (destructuring-bind (id op &rest operands) node
                    (when (case op
                            (:arg (nth (first operands) expands))
-                           ((:const :sample-rate :fb-var :lfb-var) nil)
+                           ((:const :sample-rate :fb-var :lfb-var :rng-seed) nil)
                            (:chan (aref dependent (first operands)))
                            (t (some (lambda (o) (aref dependent o)) (node-operand-ids op operands))))
                      (mark id))
@@ -155,7 +171,8 @@ once."
                                ((:const :sample-rate) t)
                                ((:arg :param :param-elt :param-len :input :fb-var :z1 :fb
                                  :loop :loop-reduce :loop-collect :loop-do :loop-elt :loop-len
-                                 :loop-carry :loop-next :loop-final :param-at :delay :lfb-var :lfb)
+                                 :loop-carry :loop-next :loop-final :param-at :delay :lfb-var :lfb
+                                 :rng-seed)
                                 nil)
                                (:chan (walk (third node)))
                                (t (every #'walk (node-operand-ids (second node) (cddr node)))))))))))
@@ -420,7 +437,8 @@ delay ugen's :MAX, is the maximum of a :delay node that has none
 are UGEN's, and the declared output ranges of UGEN and of the ugens TEMPLATE
 calls."
   (let ((map (make-array (length (template-nodes template))))
-        (dependent (template-dependent template)))
+        (dependent (template-dependent template))
+        (calls '()))                    ; (template's random call . GRAPH's) pairs
     (flet ((m (id) (aref map id)))
       (dolist (node (template-nodes template))
         (destructuring-bind (id op &rest operands) node
@@ -428,6 +446,14 @@ calls."
                 (case op
                   (:arg (nth (first operands) args))
                   ((:const :sample-rate) (add-node graph op operands))
+                  ;; Each random call of TEMPLATE is a new one of GRAPH.
+                  (:rng-seed
+                   (destructuring-bind (call word) operands
+                     (add-node graph op (list (or (cdr (assoc call calls))
+                                                  (let ((new (next-random-call graph)))
+                                                    (push (cons call new) calls)
+                                                    new))
+                                              word))))
                   (:fb-var (let ((var (add-node graph :fb-var
                                                 (list* (if (and width (aref dependent id))
                                                            width
@@ -507,7 +533,8 @@ runtime LOOP's count is one channel (spec, \"Arrays and loops\")."
 (defun inline-ugen (graph ugen form flat &optional delay-max)
   "The value of a flat call of UGEN (FORM) on the flat values FLAT, one per
 input: the template inlined (see the file comment); DELAY-MAX as for
-REPLAY-TEMPLATE."
+REPLAY-TEMPLATE. Second value: true when UGEN draws random numbers, so
+another call on the same values must not share this one."
   (let* ((input-expands (mapcar #'input-expands-p (ugen-inputs ugen)))
          ;; FLAT has the inputs' values, then the array inputs' lengths,
          ;; which do not expand.
@@ -534,30 +561,33 @@ REPLAY-TEMPLATE."
       (pushnew name *ugens-used* :test #'string=))
     (when (> width 1)
       (check-loop-counts-one-channel graph ugen form template flat input-expands))
-    (cond ((= width 1)
-           (replay-template template graph flat nil ugen delay-max))
-          ((template-widenable template)
-           (let ((value (replay-template template graph
-                                         (loop for a in flat for e in expands
-                                               collect (if e (repack graph a width) a))
-                                         width ugen delay-max)))
-             ;; An output that depends on no expanding input is the same
-             ;; on every channel.
-             (if (= (graph-width graph value) 1)
-                 (add-node graph :pack (make-list width :initial-element value))
-                 value)))
-          (t
-           ;; One instance per channel.
-           (list-value graph
-                       (loop for k below width
-                             collect (replay-template
-                                      template graph
-                                      (loop for a in flat for e in expands
-                                            collect (if e
-                                                        (value-channel graph a (mod k (graph-width graph a)))
-                                                        a))
-                                      nil ugen delay-max))
-                       :form form)))))
+    (values
+     (cond ((= width 1)
+            (replay-template template graph flat nil ugen delay-max))
+           ;; (A random ugen has one call, so one stream, per channel.)
+           ((and (template-widenable template) (not (template-random-p template)))
+            (let ((value (replay-template template graph
+                                          (loop for a in flat for e in expands
+                                                collect (if e (repack graph a width) a))
+                                          width ugen delay-max)))
+              ;; An output that depends on no expanding input is the same
+              ;; on every channel.
+              (if (= (graph-width graph value) 1)
+                  (add-node graph :pack (make-list width :initial-element value))
+                  value)))
+           (t
+            ;; One instance per channel.
+            (list-value graph
+                        (loop for k below width
+                              collect (replay-template
+                                       template graph
+                                       (loop for a in flat for e in expands
+                                             collect (if e
+                                                         (value-channel graph a (mod k (graph-width graph a)))
+                                                         a))
+                                       nil ugen delay-max))
+                        :form form)))
+     (template-random-p template))))
 
 (defun ugen-call-arguments (graph form ugen)
   "The values of FORM's arguments, a call of UGEN, one per input in
@@ -652,13 +682,17 @@ the :MAX of a delay ugen's call (COMPILE-DELAY-CALL)."
             expands (append expands (make-list (length lengths))))
       (expand-call graph values expands
                    (lambda (flat)
-                     ;; Identical calls are inlined once.
+                     ;; Identical calls are inlined once, but each call of a
+                     ;; ugen that draws random numbers has its own.
                      (let ((key (if delay-max
                                     (list* :call name :max delay-max flat)
                                     (list* :call name flat))))
                        (or (gethash key (graph-table graph))
-                           (setf (gethash key (graph-table graph))
-                                 (inline-ugen graph ugen form flat delay-max)))))
+                           (multiple-value-bind (value random)
+                               (inline-ugen graph ugen form flat delay-max)
+                             (unless random
+                               (setf (gethash key (graph-table graph)) value))
+                             value))))
                    :form form))))
 
 ;;; Definition

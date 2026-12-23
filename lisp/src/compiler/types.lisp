@@ -101,6 +101,8 @@ operands: all of them, but the element of :convert and the bit count of
     (:delay (list (second operands) (third operands)))
     ;; local-feedback's variable (delays.lisp): its width and delay are literals.
     (:lfb-var '())
+    ;; A random call's state word (graph.lisp): its numbers are literals.
+    (:rng-seed '())
     (t operands)))
 
 (defun node-element (op operands element-of)
@@ -112,6 +114,7 @@ INIT's type; an fb form's variable, without init, is :f64."
       (:const (or (second operands) :f64))
       ((:param :param-elt :input :sample-rate) :f64)
       (:param-len :i64)
+      (:rng-seed :u64)
       ;; An array input's length placeholder is (:arg i 1 :i64).
       (:arg (or (third operands) :f64))
       (:out nil)

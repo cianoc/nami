@@ -45,6 +45,8 @@
    #:profile-setting
    #:send-command
    #:engine-status
+   #:set-random-seed
+   #:server-seed
    #:quit
    ;; Compiler (compiler/)
    #:*compiler-version*

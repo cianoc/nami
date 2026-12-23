@@ -538,6 +538,7 @@ NOTES (or NIL)."
                  (:param-len (make-range 0d0 (integer-up (nth 6 (gethash (first operands) params)))))
                  (:input (unbounded (list :input (first operands))))
                  (:sample-rate (unbounded (list :sample-rate) least-positive-double-float +inf+ nil))
+                 (:rng-seed (unbounded (list :seed) (integer-down 0) (integer-up (element-max :u64)) nil))
                  ((:< :<= :> :>= := :/=) (make-range 0d0 1d0))
                  (:if (hull id (list (r (second operands)) (r (third operands)))))
                  ;; Runtime loops (loops.lisp).

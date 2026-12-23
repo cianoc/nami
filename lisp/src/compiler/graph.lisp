@@ -58,6 +58,11 @@
 ;;;;   (id :lfb var expr)               the value of EXPR, also stored into VAR (an :lfb-var
 ;;;;                                    node) for D samples later; as :fb, every node reading
 ;;;;                                    VAR comes between VAR and this node
+;;;;   (id :rng-seed k j)               word J (0 to 3) of the initial state of random call K's
+;;;;                                    generator, a u64: the splitmix64 output J + 1 of the
+;;;;                                    node's seed + K (K and J are literals). Only the INIT
+;;;;                                    of a u64 :fb-var, set in START (emit.lisp); see
+;;;;                                    COMPILE-RANDOM-BITS
 ;;;;
 ;;;; A ugen call (defugen.lisp) is not a node: the ugen's IR template is
 ;;;; inlined, each state variable a fresh :fb-var. Templates have one more op,
@@ -208,7 +213,7 @@ change with that input's."
                                 (destructuring-bind (op &rest operands) (rest (graph-node graph id))
                                   (case op
                                     (:arg (member id *narrow-args*))
-                                    ((:const :sample-rate :param :param-elt :param-len :input :fb-var :lfb-var) nil)
+                                    ((:const :sample-rate :param :param-elt :param-len :input :fb-var :lfb-var :rng-seed) nil)
                                     (:chan (walk (first operands)))
                                     (t (some #'walk (node-operand-ids op operands)))))))))
                   (value (v) (if (consp v) (some #'value v) (walk v))))
@@ -270,7 +275,7 @@ recorded for the style warning."
   "The width of the node (id OP . OPERANDS), WIDTH-OF giving the width of an
 operand id; NIL for :out."
   (case op
-    ((:const :param :param-elt :param-len :input :sample-rate :chan) 1)
+    ((:const :param :param-elt :param-len :input :sample-rate :rng-seed :chan) 1)
     (:pack (length operands))
     ((:fb-var :lfb-var) (first operands))
     (:arg (second operands))
@@ -305,7 +310,8 @@ width and element type."
   (forms (make-hash-table))             ; id -> the form that first created the node
   (declared (make-hash-table))          ; id -> (lo hi arg-ids): the output of a call of a
                                         ; ugen with an :output-range, on those arguments
-  (owners (make-hash-table)))           ; :fb-var id -> the symbol of the ugen whose state it is
+  (owners (make-hash-table))            ; :fb-var id -> the symbol of the ugen whose state it is
+  (random-calls 0))                     ; random calls numbered so far (COMPILE-RANDOM-BITS)
 
 (defun graph-range-notes (graph)
   "What range analysis needs to know about GRAPH beyond its IR: a plist
@@ -461,7 +467,8 @@ elements of a nested value summed left to right, expanding."
               (graph-params new) (graph-params graph)
               (graph-forms new) (copy-table (graph-forms graph) (make-hash-table))
               (graph-declared new) (copy-table (graph-declared graph) (make-hash-table))
-              (graph-owners new) (copy-table (graph-owners graph) (make-hash-table)))
+              (graph-owners new) (copy-table (graph-owners graph) (make-hash-table))
+              (graph-random-calls new) (graph-random-calls graph))
         new))))
 
 (defun proper-list-p (x)
@@ -677,6 +684,8 @@ of a LET body there)."
           (compile-ugen-call graph form (find-ugen op)))
          ((string= name "%DELAY-LINE")
           (compile-delay-line graph form))
+         ((string= name "%RANDOM-BITS")
+          (compile-random-bits graph form))
          ((and *internal-ops* (string= name "%INPUT"))
           (unless (and (= (length args) 1) (typep (first args) '(integer 0 1023)))
             (compile-error form "%INPUT takes one literal channel number, 0 to 1023."))
@@ -708,6 +717,40 @@ of a LET body there)."
           (compile-error form "Unknown operator ~S.~:[~; A ugen can call only the ugens ~
                                defined before it.~]"
                          op (string= *graph-kind* "ugen"))))))))
+
+;;; Random numbers (spec, "Random numbers"; ugen-library-random.lisp).
+
+(defun next-random-call (graph)
+  "The number of the next random call of GRAPH, from 0."
+  (prog1 (graph-random-calls graph)
+    (incf (graph-random-calls graph))))
+
+(defun compile-random-bits (graph form)
+  "(%random-bits), in ugen bodies only: a new random call, one u64 a sample
+from a xoshiro256** generator of its own (Blackman and Vigna, public
+domain), in the operations of nami-engine/measure's WHITE-NOISE. Call K's
+four state words start at the first four splitmix64 outputs of the node's
+seed + K (the :rng-seed nodes)."
+  (unless (and (equal *graph-kind* "ugen") (null (rest form)))
+    (compile-error form "Unknown operator ~S." (first form)))
+  (let ((call (next-random-call graph)))
+    (labels ((node (op &rest operands) (add-node graph op operands))
+             (word (n) (node :const n :u64))
+             (shift (x n) (node :ash x (node :const n :i64)))
+             (rotate-left (x n) (node :logior (shift x n) (shift x (- n 64)))))
+      (destructuring-bind (s0 s1 s2 s3)
+          (loop for j below 4
+                collect (add-node graph :fb-var (list 1 (node :rng-seed call j)) :intern nil))
+        (let* ((result (node :* (rotate-left (node :* s1 (word 5)) 7) (word 9)))
+               (n2 (node :logxor s2 s0))
+               (n3 (node :logxor s3 s1))
+               (n1 (node :logxor s1 n2))
+               (n0 (node :logxor s0 n3)))
+          (node :fb s0 n0)
+          (node :fb s1 n1)
+          (node :fb s2 (node :logxor n2 (shift s1 17)))
+          (node :fb s3 (rotate-left n3 45))
+          result)))))
 
 (defun compile-chan (graph form)
   "(chan value i), I a literal: element I of a nested value, channel I of a flat one."

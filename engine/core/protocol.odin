@@ -2,7 +2,7 @@ package core
 
 import "core:encoding/endian"
 
-// Wire protocol v6 (client <-> engine), carried over the SPSC byte rings.
+// Wire protocol v7 (client <-> engine), carried over the SPSC byte rings.
 //
 // Everything is little-endian. A message is a packed byte stream, not a
 // struct image: fields are NOT aligned (after a string the next i64 sits at
@@ -31,7 +31,11 @@ import "core:encoding/endian"
 // layout is unchanged from v4.
 // v6: array parameters. Every NEW_NODE and SET_PARAM parameter entry is
 // index u16, count u16, values f64 * count.
-PROTOCOL_VERSION :: 6
+// v7: random seeds. SET_SEED (seed u64) sets the global seed; NEW_NODE gains
+// has_seed u8 (0 or 1) and seed u64 after frac: with has_seed 1 the node's
+// seed is that seed, else the engine derives it from the global seed and the
+// node ID. The seed is sent (0) even without has_seed.
+PROTOCOL_VERSION :: 7
 HEADER_SIZE :: 16
 PARAM_ENTRY_HEADER :: 4 // index u16 + count u16; count f64 values follow
 
@@ -52,6 +56,7 @@ MSG_FREE_NODE :: 5
 MSG_RENDER :: 6
 MSG_QUIT :: 7
 MSG_STATUS :: 8
+MSG_SET_SEED :: 9
 
 // Replies (engine -> client).
 MSG_OK :: 100
@@ -98,6 +103,8 @@ Cmd_New_Node :: struct {
 	def_name:   string, // a display name, resolved to the hash currently bound to it
 	time:       i64,
 	frac:       f64,
+	has_seed:   bool, // u8 on the wire, 0 or 1: the node's seed is `seed`, not derived
+	seed:       u64,
 	count:      u16, // parameter entries
 	params_raw: []u8, // count entries back to back; read with next_param_entry
 }
@@ -123,6 +130,11 @@ Cmd_Render :: struct {
 Cmd_Quit :: struct {}
 // No payload; replied to with STATUS_OK.
 Cmd_Status :: struct {}
+// Sets the global seed, which the seeds of nodes started after it derive
+// from (docs/spec.md, "Random numbers"); replied to with OK.
+Cmd_Set_Seed :: struct {
+	seed: u64,
+}
 
 Command :: union {
 	Cmd_Hello,
@@ -133,6 +145,7 @@ Command :: union {
 	Cmd_Render,
 	Cmd_Quit,
 	Cmd_Status,
+	Cmd_Set_Seed,
 }
 
 Reply_Ok :: struct {}
@@ -458,6 +471,10 @@ decode_command :: proc "contextless" (bytes: []u8) -> (request_id: u64, c: Comma
 		n.def_name = rd_str(&r)
 		n.time = rd_i64(&r)
 		n.frac = rd_f64(&r)
+		has_seed := rd_u8(&r)
+		if has_seed > 1 {return}
+		n.has_seed = has_seed == 1
+		n.seed = rd_u64(&r)
 		n.count = rd_u16(&r)
 		if !r.ok {return}
 		// The entries must exactly fill the remainder.
@@ -495,6 +512,8 @@ decode_command :: proc "contextless" (bytes: []u8) -> (request_id: u64, c: Comma
 		c = Cmd_Quit{}
 	case MSG_STATUS:
 		c = Cmd_Status{}
+	case MSG_SET_SEED:
+		c = Cmd_Set_Seed{seed = rd_u64(&r)}
 	case:
 		return
 	}
@@ -539,6 +558,8 @@ encode_command :: proc "contextless" (buf: []u8, request_id: u64, c: Command) ->
 		wr_str(&w, v.def_name)
 		wr_i64(&w, v.time)
 		wr_f64(&w, v.frac)
+		wr_u8(&w, 1 if v.has_seed else 0)
+		wr_u64(&w, v.seed)
 		wr_u16(&w, v.count)
 		d := wr_take(&w, len(v.params_raw))
 		if w.ok {copy(d, v.params_raw)}
@@ -567,6 +588,9 @@ encode_command :: proc "contextless" (buf: []u8, request_id: u64, c: Command) ->
 		wr_header(&w, MSG_QUIT, request_id)
 	case Cmd_Status:
 		wr_header(&w, MSG_STATUS, request_id)
+	case Cmd_Set_Seed:
+		wr_header(&w, MSG_SET_SEED, request_id)
+		wr_u64(&w, v.seed)
 	case:
 		return 0
 	}

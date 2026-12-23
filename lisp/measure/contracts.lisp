@@ -379,9 +379,17 @@ plists): input by input, lane by lane."
                      (incf k)))))
 
 (defun check-simd (ugen seed)
+  "Contract 5: per width and lane, SIMD against scalar, and the lane against
+a width-1 run. A ugen that draws random numbers skips the second half: lane
+L is random call K + L, a stream of its own (spec, \"Random numbers\")."
   (if (notany #'nami::input-expands-p (nami::ugen-inputs (nami::find-ugen ugen)))
       (record-skip 5 ugen "no input expands, so the wrapper is one channel at any width")
-      (let ((frames +simd-frames+))
+      (let ((frames +simd-frames+)
+            (random (nami::ugen-random-p (nami::find-ugen ugen))))
+        (when random
+          (record-skip 5 ugen (format nil "the lane-vs-width-1 comparison: the ugen draws random ~
+                                           numbers, and lane l is random call k + l, a stream of ~
+                                           its own, so only SIMD vs scalar is compared")))
         (dolist (width +simd-widths+)
           (let* ((draws (draw-params ugen width seed))
                  (lanes (loop for lane below width collect (simd-lane-run ugen width lane draws seed frames)))
@@ -400,18 +408,20 @@ plists): input by input, lane by lane."
                         for l from 0
                         for a in simd
                         for b in scalar
-                        for c = (run-output narrow frames :args (getf lane :narrow-args)
-                                                          :events (getf lane :narrow-events)
-                                                          :inputs (getf lane :narrow-inputs))
+                        for c = (unless random
+                                  (run-output narrow frames :args (getf lane :narrow-args)
+                                                            :events (getf lane :narrow-events)
+                                                            :inputs (getf lane :narrow-inputs)))
                         for i = (first-difference a b)
-                        for j = (first-difference a c)
+                        for j = (and c (first-difference a c))
                         do (record (and (null i) (null j)) 5 ugen
                                    "width ~D, lane ~D, white-noise (seed ~D), params ~A, moved at sample ~D to the next lane's, seed ~D: ~
 ~:[SIMD and scalar are bit-identical~2*~;~:*SIMD and scalar first differ at sample ~D (~S vs ~S)~]; ~
-~:[the lane is bit-identical to a width-1 run~2*~;~:*the lane first differs from a width-1 run at sample ~D (~S vs ~S)~]"
+~:[the lane is not compared with a width-1 run~3*~;~
+~:[the lane is bit-identical to a width-1 run~2*~;~:*the lane first differs from a width-1 run at sample ~D (~S vs ~S)~]~]"
                                    width l (+ seed l) (format-params (getf lane :params)) +simd-event-at+ seed
                                    i (and i (aref a i)) (and i (aref b i))
-                                   j (and j (aref a j)) (and j (aref c j)))))))))))
+                                   c j (and j (aref a j)) (and j (aref c j)))))))))))
 
 (defun check-determinism (ugen seed)
   (let* ((a (reference-run ugen seed 64))
@@ -448,7 +458,8 @@ and finite output, (3) block-size independence, (4) sample-rate
 independence of the characteristic frequency, (5) SIMD vs scalar (the
 wrapper at widths 2, 3 (one pad lane) and 4, each lane with its own parameters and noise,
 built with :simd t and :simd nil: bit-equal, and each lane bit-equal to a
-width-1 run with its parameters), (6) determinism. Parameters are drawn with SEED. Each
+width-1 run with its parameters, unless the ugen draws random numbers: each
+channel then has a stream of its own), (6) determinism. Parameters are drawn with SEED. Each
 failure's message names the check, the ugen, the input signal, the
 parameters and the seed. UGENS is not evaluated. Returns the number of tests
 defined.

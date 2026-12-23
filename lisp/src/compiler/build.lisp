@@ -15,7 +15,7 @@
 ;;;; needs no build does no file-system, hashing or ASDF work. The snapshot
 ;;;; is forgotten before saving an image.
 
-(defconstant +synth-abi-version+ 4
+(defconstant +synth-abi-version+ 5
   "SYNTH_ABI_VERSION of engine/abi/abi.odin, which emitted code is built against.")
 
 (defvar *synthdef-cache-directory* nil

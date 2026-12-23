@@ -583,7 +583,7 @@ Examples:
      (unwind-protect (progn ,@body)
        (free-synthdef-instance ,var))))
 
-(defun %start-instance (inst arg-list offset frac)
+(defun %start-instance (inst arg-list offset frac &optional (seed 0))
   (let ((nargs (length arg-list))
         (nvals (reduce #'+ arg-list :key (lambda (a) (length (cdr a))))))
     (cffi:with-foreign-objects ((idx :uint16 (max nargs 1)) (counts :uint16 (max nargs 1))
@@ -604,7 +604,8 @@ Examples:
       ;; ah_start masks them itself and restores Lisp's on return.
       (check-status (ah-call "ah_start" :pointer (live-instance-pointer inst)
                              :int32 offset :double (coerce frac 'double-float)
-                             :int32 nargs :pointer idx :pointer counts :pointer vals :int32)
+                             :int32 nargs :pointer idx :pointer counts :pointer vals
+                             :uint64 seed :int32)
                     "run-synthdef: ah_start"))))
 
 (defun %render-instance (inst frames block-size in-vectors event-list &optional block-ns)
@@ -713,9 +714,9 @@ and the wall time of the call."
            (check-status status "run grouped: ah_run_grouped")))))
     (values out-vectors group-ns elapsed)))
 
-(defun start-synthdef-instance (inst &key args (start-offset 0))
-  "Runs `start` on INST with ARGS and START-OFFSET, as RUN-SYNTHDEF's, and
-returns INST.
+(defun start-synthdef-instance (inst &key args (start-offset 0) (seed 0))
+  "Runs `start` on INST with ARGS, START-OFFSET and SEED, as RUN-SYNTHDEF's,
+and returns INST.
 
 Examples:
 (nami:defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
@@ -725,9 +726,10 @@ Examples:
                     (eq inst (start-synthdef-instance inst :args '(:amp 1))))
     (close-synthdef-library lib)))
 => T"
+  (check-type seed (unsigned-byte 64))
   (multiple-value-bind (arg-list offset frac)
       (parse-start-args (synthdef-instance-info inst) args start-offset "start-synthdef-instance")
-    (%start-instance inst arg-list offset frac))
+    (%start-instance inst arg-list offset frac seed))
   inst)
 
 (defun render-synthdef-instance (inst &key frames inputs events
@@ -837,7 +839,7 @@ Examples:
 => 3734")
 
 (defun run-synthdef (lib &rest keys &key (def 0) frames inputs args events (start-offset 0)
-                                        (block-size nil block-size-p) (ftz t)
+                                        (block-size nil block-size-p) (ftz t) (seed 0)
                                         (simd t simd-p) (sample-rate *sample-rate* sample-rate-p))
   "Runs synthdef DEF (an index) of LIB for FRAMES frames and returns its
 outputs: a list of (simple-array double-float (FRAMES)), one per output
@@ -864,6 +866,10 @@ its fractional part becomes the start frac) is when the instance starts: its
 output is zero before. BLOCK-SIZE must be the one the library was built for;
 any other signals HARNESS-ERROR before any foreign call.
 
+SEED, an (unsigned-byte 64) (default 0; anything else is a TYPE-ERROR), is
+the node's random seed, as PLAY's :SEED: random call K of the synthdef
+draws the numbers of (WHITE-NOISE n :SEED (+ SEED K)).
+
 FTZ (default T) runs the synthdef with flush-to-zero, as the engine does
 (arm64 FPCR.FZ; x86-64 FTZ and DAZ): subnormal results and inputs are zero. The
 harness sets the mode for the duration of ah_start and ah_run and restores the
@@ -878,8 +884,12 @@ Examples:
 (run-synthdef 'doc-tone :frames 4 :args '(:freq 12000 :amp 1))
 => (#(0.0d0 1.0d0 1.2246467991473532d-16 -1.0d0))
 (run-synthdef 'doc-tone :frames 4 :args '(:freq 12000) :start-offset 2)
-=> (#(0.0d0 0.0d0 0.0d0 0.25d0))"
+=> (#(0.0d0 0.0d0 0.0d0 0.25d0))
+(nami:defsynth doc-noise () (out 0 (white-noise)))
+(equalp (run-synthdef 'doc-noise :frames 100 :seed 7) (list (white-noise 100 :seed 7)))
+=> T"
   (declare (ignore def frames inputs args events start-offset ftz))
+  (check-type seed (unsigned-byte 64))
   (if (typep lib 'harness-library)
       (progn
         (when simd-p
@@ -904,7 +914,7 @@ Examples:
         unless (member k keys) append (list k v)))
 
 (defun %run-synthdef (lib &key (def 0) frames inputs args events (start-offset 0)
-                            (block-size (library-block-size lib)) (ftz t))
+                            (block-size (library-block-size lib)) (ftz t) (seed 0))
   "RUN-SYNTHDEF on the harness library LIB."
   (let ((info (library-def-info lib def "run-synthdef")))
     ;; Every check before any foreign call.
@@ -912,7 +922,7 @@ Examples:
         (parse-run lib info frames inputs events block-size "run-synthdef")
       (multiple-value-bind (arg-list offset frac) (parse-start-args info args start-offset "run-synthdef")
         (with-synthdef-instance (inst lib :def def :ftz ftz)
-          (%start-instance inst arg-list offset frac)
+          (%start-instance inst arg-list offset frac seed)
           (%render-instance inst frames block-size in-vectors event-list))))))
 
 ;;; Analysis

@@ -54,7 +54,7 @@ built library (found by the descriptor's name, the hash)."
                  ;; reaches past state_size.
                  (loop for i below (cffi:mem-ref count :int64)
                        for desc = (cffi:mem-aref table :pointer i)
-                       do (assert (= 4 nami::+synth-abi-version+ (cffi:mem-ref desc :uint32 4)) ()
+                       do (assert (= 5 nami::+synth-abi-version+ (cffi:mem-ref desc :uint32 4)) ()
                                   "Synth_Desc ABI version ~D: update DELAY-STATE-SIZE's offsets."
                                   (cffi:mem-ref desc :uint32 4))
                           (assert (>= (cffi:mem-ref desc :uint32 0) 64) ()

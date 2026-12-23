@@ -158,10 +158,10 @@ Examples:
   "(ugen-name . param-plist) -> (values ugen-name plist simd), by UGEN-SPEC."
   (ugen-spec spec who))
 
-(defun call-with-ugen-run (spec sample-rate frames input-fn who fn)
+(defun call-with-ugen-run (spec sample-rate frames input-fn who fn &key (seed 0))
   "Runs SPEC's test wrapper at SAMPLE-RATE for FRAMES frames, input channel
 I reading (FUNCALL INPUT-FN I), and calls FN with (values output elapsed-ns)
-of RUN-SYNTHDEF's channel 0."
+of RUN-SYNTHDEF's channel 0. SEED is the node's random seed."
   (multiple-value-bind (ugen args simd) (parse-ugen-spec spec who)
     (unless (typep frames '(integer 1))
       (measurement-error "~(~A~): ~S frames: at least 1 is needed." who frames))
@@ -171,24 +171,29 @@ of RUN-SYNTHDEF's channel 0."
       (unwind-protect
            (let ((num-in (synthdef-info-num-in (aref (library-defs lib) 0))))
              (multiple-value-bind (outs elapsed)
-                 (run-synthdef lib :frames frames :args args
+                 (run-synthdef lib :frames frames :args args :seed seed
                                    :inputs (loop for i below num-in collect (funcall input-fn i)))
                (funcall fn (first outs) elapsed)))
         (close-synthdef-library lib)))))
 
-(defun ugen-output (ugen-spec frames &key (sample-rate *sample-rate*) inputs)
+(defun ugen-output (ugen-spec frames &key (sample-rate *sample-rate*) inputs (seed 0))
   "Channel 0 of UGEN-SPEC's test wrapper run for FRAMES frames at
 SAMPLE-RATE. INPUTS gives the audio inputs in order (missing ones are
 silence). UGEN-SPEC is (ugen-name . param-plist), e.g. (saw :freq 440).
+SEED, an (unsigned-byte 64), is the node's random seed, as RUN-SYNTHDEF's.
 Returns a (simple-array double-float (FRAMES)).
 
 Examples:
 (ugen-output '(sin-osc :freq 12000) 4)
-=> #(0.0d0 1.0d0 1.2246467991473532d-16 -1.0d0)"
+=> #(0.0d0 1.0d0 1.2246467991473532d-16 -1.0d0)
+(ugen-output '(white-noise) 3 :seed 1)
+=> #(0.40584366631770097d0 0.04087323987771385d0 0.148211400039445d0)"
+  (check-type seed (unsigned-byte 64))
   (call-with-ugen-run ugen-spec sample-rate frames
                       (lambda (i) (or (nth i inputs) (silence frames)))
                       'ugen-output
-                      (lambda (out elapsed) (declare (ignore elapsed)) out)))
+                      (lambda (out elapsed) (declare (ignore elapsed)) out)
+                      :seed seed))
 
 (defun impulse-response (ugen-spec &key (sample-rate *sample-rate*) (n 65536))
   "The first N samples of UGEN-SPEC's output with a unit impulse at sample 0

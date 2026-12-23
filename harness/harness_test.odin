@@ -38,7 +38,7 @@ test_harness_runs_fixture :: proc(t: ^testing.T) {
 	testing.expect(t, inst != nil)
 	if inst == nil {return}
 	defer ah_free(inst)
-	testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil, nil), 0)
+	testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil, nil, 0), 0)
 
 	FRAMES :: 1000
 	out := make([]f64, FRAMES)
@@ -68,7 +68,7 @@ test_harness_start_offset :: proc(t: ^testing.T) {
 	testing.expect(t, inst != nil)
 	if inst == nil {return}
 	defer ah_free(inst)
-	testing.expect_value(t, ah_start(inst, 10, 0, 0, nil, nil, nil), 0)
+	testing.expect_value(t, ah_start(inst, 10, 0, 0, nil, nil, nil, 0), 0)
 
 	FRAMES :: 200
 	out := make([]f64, FRAMES)
@@ -103,7 +103,7 @@ test_harness_errors :: proc(t: ^testing.T) {
 	defer delete(out)
 	outs := [1][^]f64{raw_data(out)}
 	testing.expect(t, ah_run(inst, 64, 64, nil, raw_data(outs[:]), 0, nil, nil, nil, nil, nil) < 0)
-	ah_start(inst, 0, 0, 0, nil, nil, nil)
+	ah_start(inst, 0, 0, 0, nil, nil, nil, 0)
 	testing.expect(t, ah_run(inst, 64, 48, nil, raw_data(outs[:]), 0, nil, nil, nil, nil, nil) < 0)
 	// Unsorted events are refused.
 	pos := [2]i64{20, 10}
@@ -155,7 +155,7 @@ probe_first_sample :: proc(t: ^testing.T, ftz: Maybe(i32), def: i32 = 0) -> (bit
 	if !testing.expect(t, inst != nil) {return}
 	defer ah_free(inst)
 	if v, set := ftz.?; set {testing.expect_value(t, ah_set_ftz(inst, v), 0)}
-	testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil, nil), 0)
+	testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil, nil, 0), 0)
 	out: [64]f64
 	outs := [1][^]f64{raw_data(out[:])}
 	n := ah_run(inst, 64, 64, nil, raw_data(outs[:]), 0, nil, nil, nil, nil, nil)
@@ -229,7 +229,7 @@ test_run_timed :: proc(t: ^testing.T) {
 	testing.expect(t, inst != nil)
 	if inst == nil {return}
 	defer ah_free(inst)
-	testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil, nil), 0)
+	testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil, nil, 0), 0)
 
 	out := make([]f64, FRAMES)
 	defer delete(out)
@@ -279,7 +279,7 @@ test_run_grouped :: proc(t: ^testing.T) {
 	group_ns: [GROUPS]u64
 	// Not started, or started but not yet running: refused.
 	testing.expect(t, ah_run_grouped(inst, FRAMES, BS, GB, nil, raw_data(outs[:]), raw_data(group_ns[:])) < 0)
-	testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil, nil), 0)
+	testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil, nil, 0), 0)
 	testing.expect(t, ah_run_grouped(inst, FRAMES, BS, GB, nil, raw_data(outs[:]), raw_data(group_ns[:])) < 0)
 	testing.expect_value(t, ah_run(inst, BS, BS, nil, raw_data(outs[:]), 0, nil, nil, nil, nil, nil), i32(BS))
 	// Not a whole number of groups, or no group_ns: refused.
@@ -301,5 +301,23 @@ test_run_grouped :: proc(t: ^testing.T) {
 			testing.expectf(t, false, "out[%d] = %v, want %v", i, v, f64(BS + i))
 			break
 		}
+	}
+}
+
+// ah_start passes its seed to `start` as Start_Args.seed (synth ABI v5): the
+// seed_probe fixture keeps it in its state.
+@(test)
+test_harness_start_seed :: proc(t: ^testing.T) {
+	path := fmt.ctprintf("build/fixtures/seed_probe.%s", core.dylib_ext())
+	lib := ah_open(path, 48000, 64)
+	testing.expectf(t, lib != nil, "ah_open: %s", ah_last_error())
+	if lib == nil {return}
+	defer ah_close(lib)
+	for seed in ([3]u64{0, 12345, max(u64)}) {
+		inst := ah_new(lib, 0)
+		if !testing.expect(t, inst != nil) {return}
+		testing.expect_value(t, ah_start(inst, 0, 0, 0, nil, nil, nil, seed), 0)
+		testing.expect_value(t, (^u64)((^Instance)(inst).state)^, seed)
+		ah_free(inst)
 	}
 }

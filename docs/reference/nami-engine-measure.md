@@ -794,7 +794,7 @@ Examples:
 
 ### run-synthdef
 
-`(lib &rest keys &key (def 0) frames inputs args events (start-offset 0) (block-size nil block-size-p) (ftz t) (simd t simd-p) (sample-rate *sample-rate* sample-rate-p))`
+`(lib &rest keys &key (def 0) frames inputs args events (start-offset 0) (block-size nil block-size-p) (ftz t) (seed 0) (simd t simd-p) (sample-rate *sample-rate* sample-rate-p))`
 
 Runs synthdef DEF (an index) of LIB for FRAMES frames and returns its
 outputs: a list of (simple-array double-float (FRAMES)), one per output
@@ -821,6 +821,10 @@ its fractional part becomes the start frac) is when the instance starts: its
 output is zero before. BLOCK-SIZE must be the one the library was built for;
 any other signals HARNESS-ERROR before any foreign call.
 
+SEED, an (unsigned-byte 64) (default 0; anything else is a TYPE-ERROR), is
+the node's random seed, as PLAY's :SEED: random call K of the synthdef
+draws the numbers of (WHITE-NOISE n :SEED (+ SEED K)).
+
 FTZ (default T) runs the synthdef with flush-to-zero, as the engine does
 (arm64 FPCR.FZ; x86-64 FTZ and DAZ): subnormal results and inputs are zero. The
 harness sets the mode for the duration of ah_start and ah_run and restores the
@@ -838,6 +842,9 @@ Examples:
 => (#(0.0d0 1.0d0 1.2246467991473532d-16 -1.0d0))
 (run-synthdef 'doc-tone :frames 4 :args '(:freq 12000) :start-offset 2)
 => (#(0.0d0 0.0d0 0.0d0 0.25d0))
+(nami:defsynth doc-noise () (out 0 (white-noise)))
+(equalp (run-synthdef 'doc-noise :frames 100 :seed 7) (list (white-noise 100 :seed 7)))
+=> T
 ```
 
 ### silence
@@ -924,10 +931,10 @@ Examples:
 
 ### start-synthdef-instance
 
-`(inst &key args (start-offset 0))`
+`(inst &key args (start-offset 0) (seed 0))`
 
-Runs `start` on INST with ARGS and START-OFFSET, as RUN-SYNTHDEF's, and
-returns INST.
+Runs `start` on INST with ARGS, START-OFFSET and SEED, as RUN-SYNTHDEF's,
+and returns INST.
 
 Examples:
 
@@ -1112,11 +1119,12 @@ Examples:
 
 ### ugen-output
 
-`(ugen-spec frames &key (sample-rate *sample-rate*) inputs)`
+`(ugen-spec frames &key (sample-rate *sample-rate*) inputs (seed 0))`
 
 Channel 0 of UGEN-SPEC's test wrapper run for FRAMES frames at
 SAMPLE-RATE. INPUTS gives the audio inputs in order (missing ones are
 silence). UGEN-SPEC is (ugen-name . param-plist), e.g. (saw :freq 440).
+SEED, an (unsigned-byte 64), is the node's random seed, as RUN-SYNTHDEF's.
 Returns a (simple-array double-float (FRAMES)).
 
 Examples:
@@ -1124,6 +1132,8 @@ Examples:
 ```lisp
 (ugen-output '(sin-osc :freq 12000) 4)
 => #(0.0d0 1.0d0 1.2246467991473532d-16 -1.0d0)
+(ugen-output '(white-noise) 3 :seed 1)
+=> #(0.40584366631770097d0 0.04087323987771385d0 0.148211400039445d0)
 ```
 
 ### ugen-spec
@@ -1237,7 +1247,8 @@ and finite output, (3) block-size independence, (4) sample-rate
 independence of the characteristic frequency, (5) SIMD vs scalar (the
 wrapper at widths 2, 3 (one pad lane) and 4, each lane with its own parameters and noise,
 built with :simd t and :simd nil: bit-equal, and each lane bit-equal to a
-width-1 run with its parameters), (6) determinism. Parameters are drawn with SEED. Each
+width-1 run with its parameters, unless the ugen draws random numbers: each
+channel then has a stream of its own), (6) determinism. Parameters are drawn with SEED. Each
 failure's message names the check, the ugen, the input signal, the
 parameters and the seed. UGENS is not evaluated. Returns the number of tests
 defined.

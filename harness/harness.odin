@@ -19,7 +19,7 @@ package harness
 //   ah_num_defs(lib) -> i32
 //   ah_def_info(lib, i, out: ^Def_Info) -> i32  pointers in Def_Info live as long as lib
 //   ah_new(lib, def) -> inst                    aligned zeroed state, then prepare
-//   ah_start(inst, start_offset, start_frac, nargs, idx, counts, vals) -> i32
+//   ah_start(inst, start_offset, start_frac, nargs, idx, counts, vals, seed) -> i32
 //   ah_set_ftz(inst, enabled) -> i32            flush-to-zero (default) or forced off during this instance's ah_start and ah_run
 //   ah_ftz_enabled() -> i32                     1 if the calling thread flushes subnormals now
 //   ah_run(inst, frames, block_size, inputs, outputs, nevents, ev_pos, ev_param, ev_count, ev_val, ev_frac) -> i32
@@ -45,6 +45,8 @@ package harness
 // `process` has Process_Ctx.start = the offset within that block and
 // start_frac = the sub-sample part (floor carried into the offset, as the
 // engine does). Process_Ctx.sample_time is the counter at the block's frame 0.
+// ah_start's seed is the node seed `start` receives (Start_Args.seed), as the
+// engine computes it for a node (or a node given its own seed).
 //
 // ah_run splits its `frames` into calls of `block_size` frames (the last may be
 // shorter, which is what a free at the end of the run gives in the engine).
@@ -364,7 +366,7 @@ count_problem :: proc(d: ^abi.Synth_Desc, index: u16, count: int) -> string {
 }
 
 @(export)
-ah_start :: proc "c" (inst: rawptr, start_offset: i32, start_frac: f64, nargs: i32, idx: [^]u16, counts: [^]u16, vals: [^]f64) -> i32 {
+ah_start :: proc "c" (inst: rawptr, start_offset: i32, start_frac: f64, nargs: i32, idx: [^]u16, counts: [^]u16, vals: [^]f64, seed: u64) -> i32 {
 	context = runtime.default_context()
 	defer free_all(context.temp_allocator)
 	n := (^Instance)(inst)
@@ -401,6 +403,7 @@ ah_start :: proc "c" (inst: rawptr, start_offset: i32, start_frac: f64, nargs: i
 		indices     = idx,
 		values      = vals,
 		counts      = counts != nil ? counts : raw_data(ones),
+		seed        = seed,
 	}
 	d.start(n.state, n.def.shared, &args)
 	n.started = true

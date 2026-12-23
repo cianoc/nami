@@ -45,16 +45,19 @@ test_param_event_and_start_args_layout :: proc(t: ^testing.T) {
 	testing.expect_value(t, offset_of(abi.Start_Args, indices), 16)
 	testing.expect_value(t, offset_of(abi.Start_Args, values), 24)
 	testing.expect_value(t, offset_of(abi.Start_Args, counts), 32)
-	testing.expect_value(t, size_of(abi.Start_Args), 40)
+	// v5: seed (u64), appended after counts.
+	testing.expect_value(t, offset_of(abi.Start_Args, seed), offset_of(abi.Start_Args, counts) + size_of(rawptr))
+	testing.expect_value(t, size_of(abi.Start_Args), offset_of(abi.Start_Args, seed) + size_of(u64))
 	testing.expect_value(t, abi.MAX_ARRAY_LENGTH, 1024)
 	testing.expect_value(t, core.param_event_size(abi.MAX_ARRAY_LENGTH), 32 + 8 * 1024)
 }
 
 // Synth ABI v3: Param_Desc gained kind and max_length (48 bytes, natural
-// alignment). v4: EVENT_PARAM's payload is count, pad, values.
+// alignment). v4: EVENT_PARAM's payload is count, pad, values. v5:
+// Start_Args gains the node seed.
 @(test)
 test_param_desc_layout :: proc(t: ^testing.T) {
-	testing.expect_value(t, abi.SYNTH_ABI_VERSION, 4)
+	testing.expect_value(t, abi.SYNTH_ABI_VERSION, 5)
 	testing.expect_value(t, offset_of(abi.Param_Desc, name), 0)
 	testing.expect_value(t, offset_of(abi.Param_Desc, default_value), 8)
 	testing.expect_value(t, offset_of(abi.Param_Desc, min), 16)
@@ -88,7 +91,7 @@ test_abi_v2_library_refused :: proc(t: ^testing.T) {
 	defer delete(msg)
 	testing.expect_value(t, err, core.Load_Error.Abi_Mismatch)
 	testing.expect(t, strings.contains(msg, "abi_version 2"), msg)
-	testing.expect(t, strings.contains(msg, "engine supports 4"), msg)
+	testing.expect(t, strings.contains(msg, "engine supports 5"), msg)
 	testing.expect(t, strings.contains(msg, "abi_v2"), msg)
 	testing.expect_value(t, len(out), 0)
 }
@@ -104,12 +107,28 @@ test_abi_v3_library_refused :: proc(t: ^testing.T) {
 	defer delete(msg)
 	testing.expect_value(t, err, core.Load_Error.Abi_Mismatch)
 	testing.expect(t, strings.contains(msg, "abi_version 3"), msg)
-	testing.expect(t, strings.contains(msg, "engine supports 4"), msg)
+	testing.expect(t, strings.contains(msg, "engine supports 5"), msg)
 	testing.expect(t, strings.contains(msg, "abi_v3"), msg)
 	testing.expect_value(t, len(out), 0)
 }
 
-// A v4 library loads, and its Param_Desc kinds and lengths read back as built.
+// A library built for ABI v4 is refused, and the message gives both versions.
+@(test)
+test_abi_v4_library_refused :: proc(t: ^testing.T) {
+	env := abi_test_env()
+	out: [dynamic]^core.Loaded_Def
+	defer delete(out)
+	path := abi_fixture_path("abi_v4")
+	err, msg := core.load_library(path, &env, &out)
+	defer delete(msg)
+	testing.expect_value(t, err, core.Load_Error.Abi_Mismatch)
+	testing.expect(t, strings.contains(msg, "abi_version 4"), msg)
+	testing.expect(t, strings.contains(msg, "engine supports 5"), msg)
+	testing.expect(t, strings.contains(msg, "abi_v4"), msg)
+	testing.expect_value(t, len(out), 0)
+}
+
+// A v5 library loads, and its Param_Desc kinds and lengths read back as built.
 @(test)
 test_abi_v4_param_kinds :: proc(t: ^testing.T) {
 	env := abi_test_env()

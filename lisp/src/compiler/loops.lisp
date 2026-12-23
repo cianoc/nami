@@ -326,6 +326,7 @@ no maximum, as a phrase."
     (:arg (format nil "it depends on input ~D of the ugen, whose range is not known" (1+ (second source))))
     (:input (format nil "it depends on audio input ~D" (second source)))
     (:sample-rate "it depends on the sample rate")
+    (:seed "it depends on the node's random seed")
     (:state (format nil "it depends on the state of ugen ~(~A~)" (second source)))
     (:feedback (format nil "it depends on feedback, in ~S" (second source)))
     (:division (format nil "it depends on a division by a value that can be 0, in ~S" (second source)))
@@ -427,7 +428,8 @@ none."
 variable a value of N channels, the iterations' values: one unique alias
 per channel (so that no other node shares them). NIL when that does not
 compute each iteration on its own (see EXPANSION-DEPENDENTS), tried first
-on a copy of GRAPH."
+on a copy of GRAPH, or when the body draws random numbers: each iteration
+has random calls of its own, also those that do not read a variable."
   (flet ((compile-expanded (graph)
            (let* ((start (fill-pointer (graph-nodes graph)))
                   (bases (mapcar (lambda (c)
@@ -442,7 +444,9 @@ on a copy of GRAPH."
              (values values (expansion-dependents graph start (reduce #'append bases) vars
                                                   (list (car values) (cdr values)) n)))))
     (when (let ((*single-floats* *single-floats*)) ; warned once, by the real compile
-            (nth-value 1 (compile-expanded (copy-graph graph))))
+            (let ((trial (copy-graph graph)))
+              (and (nth-value 1 (compile-expanded trial))
+                   (= (graph-random-calls trial) (graph-random-calls graph)))))
       (multiple-value-bind (values dependent) (compile-expanded graph)
         (flet ((channel (v k)
                  (if (and v (gethash v dependent)) (value-channel graph v k) v)))
@@ -545,7 +549,15 @@ runtime loop's body."
 
 (defun compile-runtime-loop (graph form spec clauses count max statement)
   "The value of a LOOP whose count, the i64 node COUNT, is known at run
-time, MAX its maximum (see the file comment)."
+time, MAX its maximum (see the file comment). A random ugen in its body is
+a compile error: its iterations would all share one stream."
+  (let ((random-calls (graph-random-calls graph)))
+    (prog1 (%compile-runtime-loop graph form spec clauses count max statement)
+      (unless (= random-calls (graph-random-calls graph))
+        (compile-error form "A random ugen inside a runtime LOOP's body is not supported: draw the ~
+                             number outside the loop, or give the loop a constant count.")))))
+
+(defun %compile-runtime-loop (graph form spec clauses count max statement)
   (let* ((kind (loop-spec-kind spec))
          (l (add-node graph :loop (list count max) :intern nil))
          (bindings (mapcar (lambda (c) (cons (loop-clause-var c) (funcall (loop-clause-loop-value c) graph l)))

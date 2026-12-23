@@ -1,6 +1,6 @@
 (in-package #:nami)
 
-;;;; Wire protocol v6, the Lisp side of engine/core/protocol.odin, which it
+;;;; Wire protocol v7, the Lisp side of engine/core/protocol.odin, which it
 ;;;; must match byte for byte.
 ;;;;
 ;;;; Little-endian, packed (no alignment). Header, 16 bytes: size u32 (whole
@@ -10,21 +10,22 @@
 ;;;; equal the length, every field must fit and the payload must be consumed
 ;;;; exactly; anything else signals MALFORMED-MESSAGE.
 
-(defconstant +protocol-version+ 6
+(defconstant +protocol-version+ 7
   "The version of the wire protocol this client speaks. BOOT sends it in
 HELLO, and the engine refuses a client whose version differs from its own
 (an ENGINE-ERROR of kind :PROTOCOL-VERSION naming both). Version 6 (array
 parameters) gave each parameter of NEW_NODE and SET_PARAM a count of
-values.
+values; version 7 (random seeds) added SET_SEED and an optional seed to
+NEW_NODE.
 
 Examples:
 +protocol-version+
-=> 6")
+=> 7")
 (defconstant +header-size+ 16)
 
 (defparameter *command-types*
   '((:hello . 1) (:load-synthdef . 2) (:new-node . 3) (:set-param . 4)
-    (:free-node . 5) (:render . 6) (:quit . 7) (:status . 8))
+    (:free-node . 5) (:render . 6) (:quit . 7) (:status . 8) (:set-seed . 9))
   "Command names and their type codes.")
 
 (defconstant +msg-ok+ 100)
@@ -52,7 +53,7 @@ Examples:
   (:report (lambda (c s) (format s "Malformed Nami message: ~A" (malformed-message-reason c)))))
 
 (defun command-type-code (type)
-  "TYPE is a code (1..8) or a keyword such as :SET-PARAM."
+  "TYPE is a code (1..9) or a keyword such as :SET-PARAM."
   (cond ((and (integerp type) (rassoc type *command-types*)) type)
         ((and (symbolp type) (cdr (assoc type *command-types*))))
         (t (error "Unknown Nami command type ~S." type))))
@@ -155,18 +156,22 @@ keyword; FIELDS are, in order:
   1 :hello          protocol-version
   2 :load-synthdef  entries: a non-empty list of (path descriptor display-name),
                     path a string or pathname, the others strings
-  3 :new-node       node-id def-name time frac params
+  3 :new-node       node-id def-name time frac params [seed]
   4 :set-param      node-id time frac index value
   5 :free-node      node-id time frac
   6 :render         until path format (0 or :f32, 1 or :f64)
   7 :quit
   8 :status
+  9 :set-seed       seed
 
 PARAMS is a flat list of alternating parameter index and value, e.g. (0 220).
 A VALUE (in PARAMS or SET-PARAM) is a real, sent as one value (count 1), or
 a vector of reals, an array parameter's elements, sent as its length (the
 count, at most 65535) and the elements: #(400 800) is count 2, #() count 0.
-TIME is in samples (-1 = as soon as possible). Every f64 field (frac, value)
+SEED, an (unsigned-byte 64), is NEW_NODE's random seed for the node, or
+NIL (the default) for none, so the engine derives it from the global seed;
+SET-SEED's is the global seed. TIME is in samples (-1 = as soon as
+possible). Every f64 field (frac, value)
 accepts any real and is converted to double-float. Conses only the vector
 returned (and the UTF-8 octets of a string with a non-ASCII character).
 Signals an error for an unknown TYPE, the wrong number of FIELDS or a field
@@ -178,15 +183,18 @@ Examples:
 (length (encode-command :set-param 6 1001 -1 0 0 440))
 => 52
 (length (encode-command :set-param 6 1001 -1 0 0 #(400 800 1200)))
-=> 68"
+=> 68
+(length (encode-command :set-seed 7 42))
+=> 24"
   (declare (dynamic-extent fields))
   (let* ((code (command-type-code type))
-         (arity (ecase code (1 1) (2 1) (3 5) (4 5) (5 3) (6 3) (7 0) (8 0))))
-    (unless (= (length fields) arity)
+         (arity (ecase code (1 1) (2 1) (3 5) (4 5) (5 3) (6 3) (7 0) (8 0) (9 1))))
+    ;; NEW_NODE's seed is optional.
+    (unless (or (= (length fields) arity) (and (= code 3) (= (length fields) 6)))
       (error "Command ~S takes ~D field~:P, got ~D: ~S." type arity (length fields)
              (copy-list fields)))
     (check-type request-id (unsigned-byte 64))
-    (destructuring-bind (&optional a b c d e) fields
+    (destructuring-bind (&optional a b c d e seed) fields
       ;; Checked, and the strings prepared, before sizing.
       (case code
         (2 (check-type a cons)
@@ -198,7 +206,9 @@ Examples:
          (unless (evenp (length e))
            (error "NEW_NODE parameters must alternate index and value: ~S." e))
          (loop for (nil value) on e by #'cddr do (check-param-value value))
+         (check-type seed (or null (unsigned-byte 64)))
          (setf b (wire-string b)))
+        (9 (check-type a (unsigned-byte 64)))
         (4 (check-param-value e))
         (6 (setf b (wire-string b))))
       (let* ((size (+ +header-size+
@@ -206,13 +216,14 @@ Examples:
                         (1 4)
                         (2 (+ 2 (loop for entry in a
                                       sum (loop for w in entry sum (wire-string-size w)))))
-                        (3 (+ 8 (wire-string-size b) 8 8 2
+                        (3 (+ 8 (wire-string-size b) 8 8 1 8 2
                               (loop for (nil value) on e by #'cddr
                                     sum (+ 4 (* 8 (param-value-count value))))))
                         (4 (+ 28 (* 8 (param-value-count e))))
                         (5 24)
                         (6 (+ 8 (wire-string-size b) 1))
-                        ((7 8) 0))))
+                        ((7 8) 0)
+                        (9 8))))
              (out (make-array size :element-type '(unsigned-byte 8)))
              (pos 0))
         (declare (type fixnum pos))
@@ -229,6 +240,8 @@ Examples:
            (setf pos (put-str out pos b))
            (setf pos (put-i64 out pos c))
            (setf pos (put-f64 out pos d))
+           (setf pos (put-u8 out pos (if seed 1 0)))
+           (setf pos (put-u64 out pos (or seed 0)))
            (setf pos (put-u16 out pos (floor (length e) 2)))
            (loop for (index value) on e by #'cddr
                  do (setf pos (put-u16 out pos index))
@@ -244,7 +257,8 @@ Examples:
           (6 (setf pos (put-i64 out pos a))
            (setf pos (put-str out pos b))
            (setf pos (put-u8 out pos (render-format-code c))))
-          ((7 8)))
+          ((7 8))
+          (9 (setf pos (put-u64 out pos a))))
         (assert (= pos size))
         out))))
 

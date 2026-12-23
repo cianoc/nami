@@ -22,7 +22,7 @@ Examples:
 
 ### boot
 
-`(&key (driver :miniaudio) (sample-rate 48000) (block-size 64) (outputs 2) device (profile :live) (overrides (quote nil)) report-latency report-period array-pool)`
+`(&key (driver :miniaudio) (sample-rate 48000) (block-size 64) (outputs 2) device (profile :live) (overrides (quote nil)) report-latency report-period array-pool (seed 0))`
 
 Starts an engine process, connects to it and says HELLO. Returns the
 server and sets *SERVER*. DRIVER is :MINIAUDIO or :NULL. DEVICE (a string,
@@ -51,6 +51,10 @@ period: the engine reports the block size as the period and warns at boot
 that the required lead may be understated. Given with :MINIAUDIO, either is
 an error.
 
+SEED, an (unsigned-byte 64) (default 0), is the global random seed, from
+which every node's random ugens are seeded (see SET-RANDOM-SEED); anything
+else is a TYPE-ERROR, before the engine starts.
+
 For example, (boot) starts a real-time engine on the default device and
 (boot :device "BlackHole") one on the device whose name contains
 "BlackHole". The :NULL driver renders offline, with no audio device.
@@ -64,6 +68,10 @@ Examples (engine):
 (boot :driver :null :report-latency 512 :report-period 256)
 (server-required-lead)
 => 768
+(quit)
+(boot :driver :null :seed 42)
+(server-seed)
+=> 42
 (quit)
 ```
 
@@ -185,18 +193,22 @@ keyword; FIELDS are, in order:
   1 :hello          protocol-version
   2 :load-synthdef  entries: a non-empty list of (path descriptor display-name),
                     path a string or pathname, the others strings
-  3 :new-node       node-id def-name time frac params
+  3 :new-node       node-id def-name time frac params [seed]
   4 :set-param      node-id time frac index value
   5 :free-node      node-id time frac
   6 :render         until path format (0 or :f32, 1 or :f64)
   7 :quit
   8 :status
+  9 :set-seed       seed
 
 PARAMS is a flat list of alternating parameter index and value, e.g. (0 220).
 A VALUE (in PARAMS or SET-PARAM) is a real, sent as one value (count 1), or
 a vector of reals, an array parameter's elements, sent as its length (the
 count, at most 65535) and the elements: #(400 800) is count 2, #() count 0.
-TIME is in samples (-1 = as soon as possible). Every f64 field (frac, value)
+SEED, an (unsigned-byte 64), is NEW_NODE's random seed for the node, or
+NIL (the default) for none, so the engine derives it from the global seed;
+SET-SEED's is the global seed. TIME is in samples (-1 = as soon as
+possible). Every f64 field (frac, value)
 accepts any real and is converted to double-float. Conses only the vector
 returned (and the UTF-8 octets of a string with a non-ASCII character).
 Signals an error for an unknown TYPE, the wrong number of FIELDS or a field
@@ -211,6 +223,8 @@ Examples:
 => 52
 (length (encode-command :set-param 6 1001 -1 0 0 #(400 800 1200)))
 => 68
+(length (encode-command :set-seed 7 42))
+=> 24
 ```
 
 ### engine-status
@@ -491,7 +505,7 @@ Examples (engine):
 
 ### play
 
-`(name &key at args (server *server*))`
+`(name &key at args seed (server *server*))`
 
 Starts a node of synthdef NAME at time AT (seconds, (SAMPLES n), or NIL
 for as soon as possible) and returns its node id. ARGS is a plist of
@@ -518,6 +532,11 @@ loaded version is recorded for the synthdef on SERVER, so the next PLAY
 sends the LOAD again: a node started by PLAY never runs a version the client
 has not successfully loaded on that server. Signals an error when no server
 is running.
+
+SEED, an (unsigned-byte 64), is the node's random seed, used as it is;
+with NIL (the default) the engine derives it from the global seed (see
+SET-RANDOM-SEED) and the node ID. Anything else is a TYPE-ERROR naming
+SEED, before anything is sent.
 
 The client remembers the node's synthdef, for SET-PARAM, until the node's
 free time (see FREE) has passed; PLAY first drops the nodes whose free time
@@ -992,6 +1011,24 @@ Examples (engine):
 (quit)
 ```
 
+### server-seed
+
+`(&key (server *server*))`
+
+SERVER's global random seed, an (unsigned-byte 64), as the client last
+set it: 0 after a plain BOOT, BOOT's :SEED, or the last SET-RANDOM-SEED.
+The pattern player takes it as its session seed, so patterns and synths
+share one seed. Signals an error when no server is running.
+
+Examples (engine):
+
+```lisp
+(boot :driver :null)
+(server-seed)
+=> 0
+(quit)
+```
+
 ### server-shm-name
 
 `(instance)`
@@ -1046,6 +1083,30 @@ Examples (engine):
         (handler-case (set-param n :freq 330 :at 2)
           (unknown-node () :refused))))
 => (T :REFUSED)
+(quit)
+```
+
+### set-random-seed
+
+`(n &key (server *server*))`
+
+Sets SERVER's global random seed to N, an (unsigned-byte 64), and
+returns N. Every node started after it seeds its random ugens from N and
+its node ID (or from the :SEED given to PLAY), so a score renders the same
+numbers on every run until the seed changes; nodes already running keep
+theirs. Waits up to 5 s for the engine's reply. Signals a TYPE-ERROR naming
+N for anything but an (unsigned-byte 64), such as -1, 2^64 or 1.5, before
+anything is sent: the seed stays as it was. Signals an error when no
+server is running.
+
+Examples (engine):
+
+```lisp
+(boot :driver :null)
+(set-random-seed 1234)
+=> 1234
+(server-seed)
+=> 1234
 (quit)
 ```
 
@@ -2441,13 +2502,14 @@ The version of the wire protocol this client speaks. BOOT sends it in
 HELLO, and the engine refuses a client whose version differs from its own
 (an ENGINE-ERROR of kind :PROTOCOL-VERSION naming both). Version 6 (array
 parameters) gave each parameter of NEW_NODE and SET_PARAM a count of
-values.
+values; version 7 (random seeds) added SET_SEED and an optional seed to
+NEW_NODE.
 
 Examples:
 
 ```lisp
 +protocol-version+
-=> 6
+=> 7
 ```
 
 ## Conditions

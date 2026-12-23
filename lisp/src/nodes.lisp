@@ -829,7 +829,7 @@ time."
     (remhash node (server-node-synthdefs server))
     (remhash node (server-node-free-times server))))
 
-(defun play (name &key at args (server *server*))
+(defun play (name &key at args seed (server *server*))
   "Starts a node of synthdef NAME at time AT (seconds, (SAMPLES n), or NIL
 for as soon as possible) and returns its node id. ARGS is a plist of
 parameter names and numbers, e.g. (:freq 440 :amp 0.1), or vectors for
@@ -856,6 +856,11 @@ sends the LOAD again: a node started by PLAY never runs a version the client
 has not successfully loaded on that server. Signals an error when no server
 is running.
 
+SEED, an (unsigned-byte 64), is the node's random seed, used as it is;
+with NIL (the default) the engine derives it from the global seed (see
+SET-RANDOM-SEED) and the node ID. Anything else is a TYPE-ERROR naming
+SEED, before anything is sent.
+
 The client remembers the node's synthdef, for SET-PARAM, until the node's
 free time (see FREE) has passed; PLAY first drops the nodes whose free time
 has, so the table holds only nodes not yet past it. If the NEW_NODE send
@@ -868,6 +873,7 @@ Examples (engine):
   (typep (free n :at (+ (now) 6/10)) 'future))
 => T
 (quit)"
+  (check-type seed (or null (unsigned-byte 64)))
   (let* ((server (current-server server))
          (synthdef (find-synthdef name))
          (params (encode-args synthdef args)))
@@ -888,7 +894,7 @@ Examples (engine):
           ;; A failed send (ring full, engine gone) started no node: forget it.
           (unwind-protect
                (progn
-                 (send-command server :new-node id (synthdef-library-name synthdef) time frac params)
+                 (send-command server :new-node id (synthdef-library-name synthdef) time frac params seed)
                  (setf sent t))
             (unless sent
               (forget-node server id)))

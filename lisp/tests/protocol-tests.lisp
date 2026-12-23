@@ -21,14 +21,16 @@
                              #x02 #x00 #x00 #x00 #x00 #x00 #x01 #x00
                              #xa0 #x0f #x00 #x00 #x00 #x00 #x00 #x00
                              #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00)))
-  ;; NEW_NODE (v6), request 9, node #x0001000000000001, "test-tone", time 100,
-  ;; frac 0.5, one parameter entry (index 0, count 1, value 220).
+  ;; NEW_NODE (v7), request 9, node #x0001000000000001, "test-tone", time 100,
+  ;; frac 0.5, no seed (has_seed 0, seed 0), one parameter entry (index 0,
+  ;; count 1, value 220).
   (true (octet-equal (nami:encode-command 3 9 #x0001000000000001 "test-tone" 100 0.5 '(0 220))
-                     (octets #x41 #x00 #x00 #x00 #x03 #x00 #x00 #x00 #x09 #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                     (octets #x4a #x00 #x00 #x00 #x03 #x00 #x00 #x00 #x09 #x00 #x00 #x00 #x00 #x00 #x00 #x00
                              #x01 #x00 #x00 #x00 #x00 #x00 #x01 #x00
                              #x09 #x00 #x74 #x65 #x73 #x74 #x2d #x74 #x6f #x6e #x65
                              #x64 #x00 #x00 #x00 #x00 #x00 #x00 #x00
                              #x00 #x00 #x00 #x00 #x00 #x00 #xe0 #x3f
+                             #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00
                              #x01 #x00
                              #x00 #x00 #x01 #x00
                              #x00 #x00 #x00 #x00 #x00 #x80 #x6b #x40))))
@@ -55,19 +57,22 @@
   (fail (nami:encode-command :load-synthdef 3 '()))
   (fail (nami:encode-command :load-synthdef 3 '(("/a.dylib" "x")))))
 
-(define-test protocol-version-6
-  (is = 6 nami:+protocol-version+))
+(define-test protocol-version-7
+  (is = 7 nami:+protocol-version+))
 
 (define-test protocol-v6
   ;; NEW_NODE: an array parameter is a vector, its entry index, count, then the
-  ;; values; an empty vector is count 0. The engine's VEC_NEW_NODE_ARRAY
-  ;; (engine/core/protocol_test.odin).
-  (true (octet-equal (nami:encode-command :new-node 3 2 "ap" -1 0 (list 1 #(10 20 30) 0 #()))
-                     (octets #x4e #x00 #x00 #x00 #x03 #x00 #x00 #x00 #x03 #x00 #x00 #x00 #x00 #x00 #x00 #x00
+  ;; values; an empty vector is count 0. With a seed (v7): has_seed 1, then
+  ;; the seed. The engine's VEC_NEW_NODE_ARRAY (engine/core/protocol_test.odin).
+  (true (octet-equal (nami:encode-command :new-node 3 2 "ap" -1 0 (list 1 #(10 20 30) 0 #())
+                                          #x0807060504030201)
+                     (octets #x57 #x00 #x00 #x00 #x03 #x00 #x00 #x00 #x03 #x00 #x00 #x00 #x00 #x00 #x00 #x00
                              #x02 #x00 #x00 #x00 #x00 #x00 #x00 #x00
                              #x02 #x00 #x61 #x70
                              #xff #xff #xff #xff #xff #xff #xff #xff
                              #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                             #x01
+                             #x01 #x02 #x03 #x04 #x05 #x06 #x07 #x08
                              #x02 #x00
                              #x01 #x00 #x03 #x00
                              #x00 #x00 #x00 #x00 #x00 #x00 #x24 #x40
@@ -121,12 +126,38 @@
 
 (define-test encode-new-node-no-params
   (true (octet-equal (nami:encode-command :new-node 2 1 "x" -1 0d0 '())
-                     (octets #x2d #x00 #x00 #x00 #x03 #x00 #x00 #x00 #x02 #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                     (octets #x36 #x00 #x00 #x00 #x03 #x00 #x00 #x00 #x02 #x00 #x00 #x00 #x00 #x00 #x00 #x00
                              #x01 #x00 #x00 #x00 #x00 #x00 #x00 #x00
                              #x01 #x00 #x78
                              #xff #xff #xff #xff #xff #xff #xff #xff
                              #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00
-                             #x00 #x00))))
+                             #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                             #x00 #x00)))
+  ;; A seed of NIL is no seed; 0 and 2^64 - 1 are seeds; anything else is
+  ;; refused.
+  (true (octet-equal (nami:encode-command :new-node 2 1 "x" -1 0d0 '() nil)
+                     (nami:encode-command :new-node 2 1 "x" -1 0d0 '())))
+  (let ((m (nami:encode-command :new-node 2 1 "x" -1 0d0 '() 0)))
+    (is = 1 (aref m 43))
+    (true (every #'zerop (subseq m 44 52))))
+  (let ((m (nami:encode-command :new-node 2 1 "x" -1 0d0 '() (1- (expt 2 64)))))
+    (is = 1 (aref m 43))
+    (true (every (lambda (b) (= b 255)) (subseq m 44 52))))
+  (fail (nami:encode-command :new-node 2 1 "x" -1 0d0 '() -1))
+  (fail (nami:encode-command :new-node 2 1 "x" -1 0d0 '() 1.5)))
+
+(define-test encode-set-seed
+  ;; SET_SEED (type 9, v7), request 11, the global seed 2^64 - 1. The
+  ;; engine's VEC_SET_SEED.
+  (true (octet-equal (nami:encode-command :set-seed 11 (1- (expt 2 64)))
+                     (octets #x18 #x00 #x00 #x00 #x09 #x00 #x00 #x00 #x0b #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                             #xff #xff #xff #xff #xff #xff #xff #xff)))
+  (true (octet-equal (nami:encode-command 9 11 0)
+                     (octets #x18 #x00 #x00 #x00 #x09 #x00 #x00 #x00 #x0b #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                             #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00)))
+  (fail (nami:encode-command :set-seed 11 -1))
+  (fail (nami:encode-command :set-seed 11 (expt 2 64)))
+  (fail (nami:encode-command :set-seed 11)))
 
 (define-test encode-set-param
   ;; request 2, node #x0001000000000001, time -1, frac 0, index 3, count 1, value 440

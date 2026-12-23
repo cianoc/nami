@@ -723,8 +723,8 @@ between harmonics is. Fewer than 4 periods of F0, a fit that does not
 converge, or a fitted f0 more than 3 bins from F0 signals MEASUREMENT-ERROR.
 
 Returns (values dB info), info a plist :F0 (the fitted frequency in Hz)
-:HARMONICS :ITERATIONS :SAMPLES. (The spec's sweep form arrives with
-rate-varying wrappers.)
+:HARMONICS :ITERATIONS :SAMPLES. For a fundamental that sweeps, see
+SWEEP-ALIAS-ENERGY.
 
 Examples:
 (let ((x (map 'vector #'+ (bin-sine 4096 64) (bin-sine 4096 100 :amp 1/1000))))
@@ -740,6 +740,504 @@ Examples:
       (declare (ignore fundamental))
       (values (power-db (/ residual total))
               (list :f0 fitted :harmonics harmonics :iterations iterations :samples (length x))))))
+
+;;; Alias energy over a sweep. The harmonics of a swept oscillator are not
+;;; stationary, so FIT-HARMONIC-MODEL cannot remove them (at the defaults below
+;;; f0 rises 48% within a frame). They follow the sweep's own phase instead,
+;;; which is known: in each frame, least squares on DC and, for every harmonic
+;;; k, the columns L_p(t) cos(2 pi k phase[t]) and L_p(t) sin(2 pi k phase[t]),
+;;; p = 0 .. ORDER, L_p the Legendre polynomials over the frame. Harmonic k's
+;;; columns are 0 from the sample where k f0 reaches Nyquist, so that what
+;;; folds back there is not fitted.
+;;;
+;;; At 100 Hz and 48 kHz that is 239 harmonics, 1435 columns at order 2. The
+;;; Gram matrix comes from sums of L_p L_q cos(2 pi s phase) and sin(...), s up
+;;; to twice the highest harmonic (product to sum), so it costs O(frame
+;;; harmonics order^2), not O(frame columns^2). f0 only rises, so the harmonics
+;;; stop from the highest down: the sums up to the sample where harmonic k
+;;; stops are those of its products with every harmonic below it.
+
+(defun sweep-frequencies (from ratio n)
+  "The N values f[0] = FROM, f[i+1] = f[i] RATIO, double-floats."
+  (let ((f (make-signal n)) (v from))
+    (declare (type double-float v ratio) (type dvec f))
+    (dotimes (i n f)
+      (setf (aref f i) v
+            v (* v ratio)))))
+
+(defun sweep-phases (frequencies sr)
+  "The running sum of FREQUENCIES / SR in cycles, from 0 at sample 0, wrapped
+to [0, 1): what an oscillator that adds freq / sr after each sample holds."
+  (declare (type dvec frequencies) (type double-float sr))
+  (let* ((n (length frequencies)) (phases (make-signal n)) (phase 0d0))
+    (declare (type double-float phase))
+    (dotimes (i n phases)
+      (setf (aref phases i) phase)
+      (incf phase (/ (aref frequencies i) sr))
+      (decf phase (ffloor phase)))))
+
+(defun legendre-table (order n)
+  "L_0 .. L_ORDER at N points from -1 to 1: a vector of N-vectors."
+  (let ((table (make-array (1+ order))))
+    (dotimes (p (1+ order) table)
+      (let ((l (make-signal n)))
+        (dotimes (i n)
+          (let ((u (- (/ (* 2d0 i) (max 1 (1- n))) 1d0)))
+            (setf (aref l i)
+                  (case p
+                    (0 1d0)
+                    (1 u)
+                    (t (/ (- (* (- (* 2 p) 1) u (aref (the dvec (aref table (- p 1))) i))
+                             (* (- p 1) (aref (the dvec (aref table (- p 2))) i)))
+                          p))))))
+        (setf (aref table p) l)))))
+
+(defun harmonic-stops (frequencies start frame sr)
+  "A vector whose element k, k from 1 to the harmonics below Nyquist at sample
+START, is the number of samples of the frame at START for which k f0 is below
+Nyquist. (Element 0 is FRAME.) FREQUENCIES must not fall."
+  (declare (type dvec frequencies))
+  (let* ((nyquist (/ sr 2))
+         (harmonics (loop for k from 1 while (< (* k (aref frequencies start)) nyquist)
+                          finally (return (1- k))))
+         (stops (make-array (1+ harmonics) :element-type 'fixnum :initial-element frame)))
+    (loop with end = 0
+          for k from harmonics downto 1
+          do (loop while (and (< end frame) (< (* k (aref frequencies (+ start end))) nyquist))
+                   do (incf end))
+             (setf (aref stops k) end))
+    stops))
+
+(defun fill-harmonics (c s phase top)
+  "C[k], S[k] := cos, sin of 2 pi k PHASE, k = 0 .. TOP."
+  (declare (type dvec c s) (type double-float phase) (type fixnum top) (optimize speed))
+  (let* ((theta (* 2 pi phase)) (c1 (cos theta)) (s1 (sin theta)) (a 1d0) (b 0d0))
+    (declare (type (double-float 0d0 7d0) theta) (type double-float c1 s1 a b))
+    (loop for k of-type fixnum from 0 to top
+          do (setf (aref c k) a (aref s k) b)
+             (psetf a (- (* a c1) (* b s1))
+                    b (+ (* b c1) (* a s1))))))
+
+(defun sweep-gram (phases start stops legendre)
+  "The Gram matrix (row-major, lower triangle) of the frame's columns: DC, then
+for each harmonic and each order the cos and the sin column."
+  (declare (type dvec phases) (type fixnum start) (type (simple-array fixnum (*)) stops)
+           (type simple-vector legendre) (optimize speed))
+  (let* ((orders (length legendre))
+         (harmonics (1- (length stops)))
+         (frame (aref stops 0))
+         (width (* 2 orders))
+         (m (1+ (* harmonics width)))
+         (top (* 2 harmonics))
+         (gram (make-signal (* m m)))
+         (c (make-signal (1+ top)))
+         (s (make-signal (1+ top)))
+         (cos-sums (make-array (* orders orders)))
+         (sin-sums (make-array (* orders orders)))
+         (tt 0))
+    (declare (type (integer 1 1000) orders) (type (integer 0 100000) harmonics top width)
+             (type (integer 0 10000000) m) (type dvec gram c s) (type fixnum frame tt))
+    (dotimes (i (* orders orders))
+      (setf (aref cos-sums i) (make-signal (1+ top))
+            (aref sin-sums i) (make-signal (1+ top))))
+    (flet ((advance (end top)
+             (declare (type fixnum end top))
+             (loop while (< tt end)
+                   do (fill-harmonics c s (aref phases (+ start tt)) top)
+                      (dotimes (p orders)
+                        (loop for q of-type fixnum from p below orders
+                              for w of-type double-float = (* (aref (the dvec (aref legendre p)) tt)
+                                                              (aref (the dvec (aref legendre q)) tt))
+                              for cc of-type dvec = (aref cos-sums (+ (* p orders) q))
+                              for ss of-type dvec = (aref sin-sums (+ (* p orders) q))
+                              do (loop for i of-type fixnum from 0 to top
+                                       do (incf (aref cc i) (* w (aref c i)))
+                                          (incf (aref ss i) (* w (aref s i))))))
+                      (incf tt))))
+      (loop for k of-type fixnum from harmonics downto 1
+            do (advance (aref stops k) (* 2 k))
+               (dotimes (q orders)
+                 (let* ((row (+ 1 (* (- k 1) width) (* 2 q)))
+                        (cos-row (* m row))
+                        (sin-row (+ cos-row m)))
+                   (declare (type fixnum row cos-row sin-row))
+                   (setf (aref gram cos-row) (aref (the dvec (aref cos-sums q)) k)
+                         (aref gram sin-row) (aref (the dvec (aref sin-sums q)) k))
+                   (dotimes (p orders)
+                     (let ((cc (aref cos-sums (+ (* (min p q) orders) (max p q))))
+                           (ss (aref sin-sums (+ (* (min p q) orders) (max p q)))))
+                       (declare (type dvec cc ss))
+                       (loop for j of-type fixnum from 1 to k
+                             for column of-type fixnum = (+ 1 (* (- j 1) width) (* 2 p))
+                             for c- = (aref cc (- k j)) for c+ = (aref cc (+ k j))
+                             for s- = (aref ss (- k j)) for s+ = (aref ss (+ k j))
+                             do (setf (aref gram (+ cos-row column)) (* 0.5d0 (+ c- c+))
+                                      (aref gram (+ cos-row column 1)) (* 0.5d0 (- s+ s-))
+                                      (aref gram (+ sin-row column)) (* 0.5d0 (+ s+ s-))
+                                      (aref gram (+ sin-row column 1)) (* 0.5d0 (- c- c+))))))))))
+    (setf (aref gram 0) (float frame 1d0))
+    gram))
+
+(defun row-product (a i j n)
+  "The sum of A[I + k] A[J + k] for k below N, in four interleaved sums (a
+factorisation is almost all this)."
+  (declare (type dvec a) (type (integer 0 100000000) i j n) (optimize speed (safety 0)))
+  (let ((s0 0d0) (s1 0d0) (s2 0d0) (s3 0d0) (k 0))
+    (declare (type double-float s0 s1 s2 s3) (type (integer 0 100000000) k))
+    (loop while (<= (+ k 4) n)
+          do (incf s0 (* (aref a (+ i k)) (aref a (+ j k))))
+             (incf s1 (* (aref a (+ i k 1)) (aref a (+ j k 1))))
+             (incf s2 (* (aref a (+ i k 2)) (aref a (+ j k 2))))
+             (incf s3 (* (aref a (+ i k 3)) (aref a (+ j k 3))))
+             (incf k 4))
+    (loop while (< k n)
+          do (incf s0 (* (aref a (+ i k)) (aref a (+ j k))))
+             (incf k))
+    (+ (+ s0 s1) (+ s2 s3))))
+
+(defun factor-gram (gram m)
+  "Replaces GRAM's lower triangle by its Cholesky factor, its columns scaled to
+unit norm first, and returns the scales. A column of which all but 1e-5 of the
+energy is a combination of those before it is dropped: scale 0. Those are the
+ones of harmonics with little of the frame left before Nyquist, which a few
+samples cannot tell apart; kept, they make the solution blow up (at orders 3
+and 4 with a threshold of 1e-8). Dropping one can only raise the residual."
+  (declare (type dvec gram) (type (integer 0 10000000) m) (optimize speed))
+  (let ((scale (make-signal m)))
+    (declare (type dvec scale))
+    (dotimes (i m scale)
+      (let ((ri (* i m)) (energy (aref gram (+ (* i m) i))))
+        (declare (type fixnum ri))
+        (when (> energy 0d0)
+          (setf (aref scale i) (/ 1d0 (the (double-float (0d0)) (sqrt energy)))))
+        (dotimes (j i)
+          (let ((rj (* j m)) (sum (* (aref gram (+ ri j)) (aref scale i) (aref scale j))))
+            (declare (type fixnum rj) (type double-float sum))
+            (cond ((= (aref scale j) 0d0) (setf (aref gram (+ ri j)) 0d0))
+                  (t (setf (aref gram (+ ri j))
+                           (/ (- sum (the double-float (row-product gram ri rj j)))
+                              (aref gram (+ rj j))))))))
+        (let ((pivot (- 1d0 (the double-float (row-product gram ri ri i)))))
+          (if (and (> energy 0d0) (> pivot 1d-5))
+              (setf (aref gram (+ ri i)) (sqrt pivot))
+              (setf (aref scale i) 0d0)))))))
+
+(defun solve-factored (l scale rhs)
+  "The solution for RHS of the system FACTOR-GRAM factored into L and SCALE."
+  (declare (type dvec l scale rhs) (optimize speed))
+  (let* ((m (length scale)) (y (make-signal m)))
+    (declare (type (integer 0 10000000) m) (type dvec y))
+    (dotimes (i m)
+      (unless (= (aref scale i) 0d0)
+        (let ((sum (* (aref scale i) (aref rhs i))) (ri (* i m)))
+          (declare (type double-float sum) (type fixnum ri))
+          (dotimes (k i) (decf sum (* (aref l (+ ri k)) (aref y k))))
+          (setf (aref y i) (/ sum (aref l (+ ri i)))))))
+    (loop for i of-type fixnum from (1- m) downto 0
+          do (if (= (aref scale i) 0d0)
+                 (setf (aref y i) 0d0)
+                 (let ((ri (* i m)))
+                   (declare (type fixnum ri))
+                   (setf (aref y i) (/ (aref y i) (aref l (+ ri i))))
+                   (dotimes (k i) (decf (aref y k) (* (aref l (+ ri k)) (aref y i)))))))
+    (dotimes (i m y)
+      (setf (aref y i) (* (aref y i) (aref scale i))))))
+
+(defun sweep-residual (x phases start stops legendre coefs)
+  "The frame of X at START less the model COEFS, and the products of that with
+every column: (values residual projections)."
+  (declare (type dvec x phases coefs) (type fixnum start) (type (simple-array fixnum (*)) stops)
+           (type simple-vector legendre) (optimize speed))
+  (let* ((orders (length legendre))
+         (harmonics (1- (length stops)))
+         (frame (aref stops 0))
+         (residual (make-signal frame))
+         (projections (make-signal (length coefs)))
+         (c (make-signal (1+ harmonics)))
+         (s (make-signal (1+ harmonics)))
+         (active harmonics))
+    (declare (type (integer 1 1000) orders) (type (integer 0 100000) harmonics active)
+             (type dvec residual projections c s) (type fixnum frame))
+    (dotimes (tt frame (values residual projections))
+      (loop while (and (plusp active) (<= (aref stops active) tt)) do (decf active))
+      (fill-harmonics c s (aref phases (+ start tt)) active)
+      (let ((e (- (aref x (+ start tt)) (aref coefs 0))) (i 1))
+        (declare (type double-float e) (type fixnum i))
+        (loop for k of-type fixnum from 1 to active
+              do (dotimes (p orders)
+                   (decf e (* (aref (the dvec (aref legendre p)) tt)
+                              (+ (* (aref coefs i) (aref c k)) (* (aref coefs (1+ i)) (aref s k)))))
+                   (incf i 2)))
+        (setf (aref residual tt) e
+              i 1)
+        (incf (aref projections 0) e)
+        (loop for k of-type fixnum from 1 to active
+              do (dotimes (p orders)
+                   (let ((w (* e (aref (the dvec (aref legendre p)) tt))))
+                     (incf (aref projections i) (* w (aref c k)))
+                     (incf (aref projections (1+ i)) (* w (aref s k))))
+                   (incf i 2)))))))
+
+(defun sweep-frame-residual (x frequencies phases sr start legendre who)
+  "What is left of the frame of X at START once DC and the harmonics are
+removed: least squares by the normal equations, corrected with the residual's
+own projections G until the energy it has above the least possible, G . step, is
+nothing beside its own or the frame's. Signals if that does not happen."
+  (let* ((frame (length (the dvec (aref legendre 0))))
+         (stops (harmonic-stops frequencies start frame sr))
+         (m (1+ (* 2 (length legendre) (1- (length stops))))))
+    (when (> (* 2 m) frame)
+      (measurement-error "~(~A~): at ~,1F Hz ~D harmonics are below Nyquist, ~D unknowns at :order ~D: ~
+too many for a frame of ~D samples (at least ~D are needed). Use a longer :frame, a lower :order or a higher :from."
+                         who (aref frequencies start) (1- (length stops)) m (1- (length legendre))
+                         frame (* 2 m)))
+    (let* ((l (sweep-gram phases start stops legendre))
+           (scale (factor-gram l m))
+           (coefs (make-signal m))
+           (energy (loop for i from start below (+ start frame)
+                         sum (expt (aref (the dvec x) i) 2) of-type double-float)))
+      (loop repeat 8
+            do (multiple-value-bind (residual projections)
+                   (sweep-residual x phases start stops legendre coefs)
+                 (declare (type dvec residual projections))
+                 (let ((step (solve-factored l scale projections)))
+                   (declare (type dvec step))
+                   (when (<= (loop for a across step for b across projections
+                                   sum (* a b) of-type double-float)
+                             (max (* 1d-20 energy)
+                                  (* 1d-6 (loop for v across residual sum (* v v) of-type double-float))))
+                     (return-from sweep-frame-residual residual))
+                   (dotimes (i m) (incf (aref coefs i) (aref step i))))))
+      (measurement-error "~(~A~): the fit of ~D harmonics at :order ~D did not settle at ~,1F Hz. Use a lower :order."
+                         who (1- (length stops)) (1- (length legendre)) (aref frequencies start)))))
+
+(defun check-sweep (from to seconds order frame hop sr who)
+  "Signals unless these describe a sweep that can be measured. Returns (values
+from ratio samples)."
+  (unless (and (realp from) (plusp from))
+    (measurement-error "~(~A~): :from ~S is not a positive frequency." who from))
+  (unless (and (realp to) (> to from))
+    (measurement-error "~(~A~): :to ~S is not a frequency above :from, ~S Hz." who to from))
+  (unless (< to (/ sr 2))
+    (measurement-error "~(~A~): :to ~S Hz is not below Nyquist, ~F Hz." who to (/ sr 2)))
+  (unless (and (realp seconds) (plusp seconds))
+    (measurement-error "~(~A~): :seconds ~S is not a positive number." who seconds))
+  (unless (typep order '(integer 0))
+    (measurement-error "~(~A~): :order ~S is not an integer of at least 0." who order))
+  (unless (typep frame '(integer 2))
+    (measurement-error "~(~A~): :frame ~S is not an integer of at least 2." who frame))
+  (unless (typep hop `(integer 1 ,frame))
+    (measurement-error "~(~A~): :hop ~S is not an integer from 1 to :frame, ~D." who hop frame))
+  (let ((from (spec-double from))
+        (samples (round (* (rational (spec-double seconds)) (rational sr)))))
+    (when (< samples frame)
+      (measurement-error "~(~A~): the sweep has ~D samples: at least ~D, one :frame, are needed."
+                         who samples frame))
+    (values from
+            (expt (/ (spec-double to) from) (/ 1d0 (* (spec-double seconds) sr)))
+            samples)))
+
+(defun sweep-alias-energy-of-signal (signal frequencies phases sr &key (order 2) (frame 8192) (hop 2048)
+                                                                    (who 'sweep-alias-energy))
+  "The energy of SIGNAL that is neither DC nor a harmonic of the sweep, in dB
+relative to SIGNAL's total: see SWEEP-ALIAS-ENERGY. FREQUENCIES and PHASES are
+the sweep's (SWEEP-FREQUENCIES, SWEEP-PHASES), as long as SIGNAL. A sample that
+several frames cover counts once: the mean of its squared residuals."
+  (declare (type dvec signal frequencies phases))
+  (let* ((n (length signal))
+         (legendre (legendre-table order frame))
+         (squares (make-signal n))
+         (covers (make-array n :element-type 'fixnum :initial-element 0))
+         (total (loop for v across signal sum (* v v) of-type double-float)))
+    (unless (stable-p signal :bound 1d100)
+      (measurement-error "~(~A~): the output is not finite." who))
+    (when (zerop total)
+      (measurement-error "~(~A~): the output is silent." who))
+    (flet ((add (start)
+             (let ((e (sweep-frame-residual signal frequencies phases sr start legendre who)))
+               (declare (type dvec e))
+               (dotimes (i frame)
+                 (incf (aref squares (+ start i)) (expt (aref e i) 2))
+                 (incf (aref covers (+ start i)))))))
+      (loop for start from 0 to (- n frame) by hop do (add start))
+      ;; The last samples, where aliasing is at its worst.
+      (when (plusp (mod (- n frame) hop))
+        (add (- n frame))))
+    (power-db (/ (loop for e across squares for c across covers sum (/ e c) of-type double-float)
+                 total))))
+
+(defun named-input (ugen key)
+  "The input of the UGEN object that KEY names, or NIL."
+  (and key (symbolp key)
+       (find (symbol-name key) (nami::ugen-inputs ugen)
+             :key (lambda (i) (symbol-name (nami::input-name i))) :test #'string=)))
+
+(defun sweep-synthdef (ugen param simd)
+  "Defines and builds a synthdef that calls the UGEN object with its input
+PARAM (a list, as UGEN-INPUTS holds it) swept: parameters %SWEEP-FROM and
+%SWEEP-RATIO, and the others of UGEN's test wrapper, whose other inputs it has
+too. Output 0 is the ugen's first, output 1 the frequencies. Returns the
+library's path."
+  (let ((params '()) (ranges '()) (args '()) (channel 0))
+    (loop for input in (nami::ugen-inputs ugen)
+          for channels in (nami::ugen-input-channels ugen)
+          do (cond ((eq input param) (push '%sweep args))
+                   ((nami::input-array-max input)
+                    (push (list (nami::input-name input)
+                                :type (list 'array :max (nami::input-array-max input)))
+                          params)
+                    (push (nami::input-name input) args))
+                   (t
+                    (let ((values
+                            (loop for i below channels
+                                  collect (if (nami::input-range input)
+                                              (let ((name (nami::ugen-test-param-name input 0 1 i channels)))
+                                                (push (list name (nami::ugen-input-default input)) params)
+                                                (push (cons name (nami::input-range input)) ranges)
+                                                name)
+                                              (prog1 `(%input ,channel) (incf channel))))))
+                      (push (if (rest values) `(list ,@values) (first values)) args)))))
+    (let ((name (intern (format nil "SWEEP-TEST/~A" (symbol-name (nami::ugen-name ugen))) '#:nami)))
+      (bt2:with-recursive-lock-held (nami::*definition-lock*)
+        (nami::define-synthdef
+         name
+         (list* '(%sweep-from 100d0) '(%sweep-ratio 1d0) (nreverse params))
+         `((out 0 (let ((%sweep (local-feedback (f :delay 1)
+                                       (if (= f 0) %sweep-from (* f %sweep-ratio)))))
+                         (list (chan (,(nami::ugen-name ugen) ,@(nreverse args)) 0) %sweep))))
+         :param-ranges ranges :internal t :test-wrapper t)
+        (nami:build-synthdef (nami::find-synthdef name) :block-size *block-size* :simd simd)))))
+
+(defun swept-output (ugen-spec param from ratio frames sr who)
+  "Channel 0 of UGEN-SPEC for FRAMES frames with its parameter PARAM swept by
+the ramp in SWEEP-SYNTHDEF, and that ramp."
+  (multiple-value-bind (name args simd) (parse-ugen-spec ugen-spec who)
+    (let* ((ugen (nami::find-ugen name))
+           (input (named-input ugen param))
+           (to (* from (expt ratio frames))))
+      (cond ((null input)
+             (measurement-error "~(~A~): ~A has no parameter ~S; its inputs are ~{~(~A~)~^ ~}."
+                                who name param (mapcar #'nami::input-name (nami::ugen-inputs ugen))))
+            ((not (nami::input-range input))
+             (measurement-error "~(~A~): ~S of ~A is an audio input, not a parameter: give it as :input."
+                                who param name))
+            ((/= 1 (or (nami::input-width input) 1))
+             (measurement-error "~(~A~): ~S of ~A is ~D channels wide: only one channel can be swept."
+                                who param name (nami::input-width input)))
+            ((loop for key in args by #'cddr thereis (string= key param))
+             (measurement-error "~(~A~): ~S gives ~S a value, but the sweep drives it." who ugen-spec param))
+            ((destructuring-bind (lo hi) (nami::input-range input) (or (< from lo) (> (/ to ratio) hi)))
+             (measurement-error "~(~A~): the sweep leaves the range of ~S of ~A, ~{~F to ~F~}."
+                                who param name (nami::input-range input))))
+      (let ((lib (open-synthdef-library (sweep-synthdef ugen input simd)
+                                        :sample-rate sr :block-size *block-size*)))
+        (unwind-protect
+             (values-list (run-synthdef lib :frames frames
+                                            :args (list* :%sweep-from from :%sweep-ratio ratio
+                                                         (wide-args name args 1))))
+          (close-synthdef-library lib))))))
+
+(defun processed-sweep (ugen-spec input phases level sr who)
+  "Channel 0 of UGEN-SPEC with LEVEL sin(2 pi PHASES) on its audio input INPUT
+and silence on the others."
+  (let* ((name (parse-ugen-spec ugen-spec who))
+         (ugen (nami::find-ugen name))
+         (swept (named-input ugen input))
+         (n (length phases))
+         (sine (make-signal n)))
+    (declare (type dvec phases))
+    (cond ((null swept)
+           (measurement-error "~(~A~): ~A has no input ~S; its inputs are ~{~(~A~)~^ ~}."
+                              who name input (mapcar #'nami::input-name (nami::ugen-inputs ugen))))
+          ((or (nami::input-range swept) (nami::input-array-max swept))
+           (measurement-error "~(~A~): ~S of ~A is a parameter, not an audio input~:[~;: give it as :param~]."
+                              who input name (nami::input-range swept))))
+    (dotimes (i n) (setf (aref sine i) (* level (sin (* 2 pi (aref phases i))))))
+    (let ((channels (loop for i in (nami::ugen-inputs ugen)
+                          for width in (nami::ugen-input-channels ugen)
+                          unless (or (nami::input-range i) (nami::input-array-max i))
+                            append (loop repeat width collect (eq i swept)))))
+      (ugen-output ugen-spec n :sample-rate sr
+                               :inputs (loop for swept-p in channels
+                                             collect (if swept-p sine (silence n)))))))
+
+(defun sweep-alias-energy (ugen-spec &key param input level (from 100) (to 10000)
+                                       (seconds 2) (order 2) (frame 8192) (hop 2048)
+                                       (sample-rate *sample-rate*))
+  "The energy of a ugen's output that is neither DC nor a harmonic of its
+fundamental, while that sweeps exponentially from FROM to TO Hz over SECONDS,
+in dB relative to the output's total energy: its aliasing, if it is otherwise
+clean. UGEN-SPEC is (ugen-name . param-plist), as for UGEN-OUTPUT; channel 0 of
+the output is measured. The sweep drives one of:
+- PARAM (default :FREQ), the parameter that sets an oscillator's fundamental.
+  The oscillator must add freq / sample-rate to its phase each sample; the
+  phase may start anywhere;
+- INPUT, an audio input of a processor such as a waveshaper, which gets a sine
+  of amplitude LEVEL (default 1; only with INPUT). Its other audio inputs are
+  silent.
+
+The function makes the sweep itself, so the harmonics' phases are known, and
+takes no signal. In each FRAME of samples, one every HOP and one at the end,
+it fits DC and every harmonic by least squares and subtracts them. Harmonic k
+stops at the sample where k times the fundamental reaches Nyquist; what an
+oscillator folds back from there is left, and counts. ORDER is the order of the
+polynomial in time that each harmonic's amplitude may follow within a frame, so
+that a filter's changing gain is not read as aliasing. Every sample counts
+once, however many frames cover it.
+
+The floor. A ugen whose gain or delay changes with frequency does not read as
+clean even with no aliasing at all. At the defaults a sine reads about -79 dB
+through a mean of two samples, -61 dB through ONEPOLE, -55 dB through LPF and
+-50 dB through BPF (each at 1 kHz), and a band-limited saw through a one-pole
+at 1 kHz -39 dB. A reading at or below the floor of a comparable filter means
+nothing: the aliasing may be far lower. A higher ORDER lowers the floor, but
+not what the ugen's start-up from silence leaves, most of it for the one-pole.
+A delay reads as aliasing unless the ugen declares it as its :latency, which is
+allowed for: a sine one sample late reads about -73 dB, 16 samples late about
+-15 dB. Aliasing that falls on a harmonic, or that the fit can imitate, is
+missed: a naive saw reads 0.02 dB low at ORDER 0 and 0.06 dB low at ORDER 3, and
+a steady tone 0.2 dB low at the defaults.
+
+The fit has 2 (ORDER + 1) unknowns per harmonic below Nyquist, and FRAME must
+be at least twice their number. The default sweep takes a few seconds, most of
+it at the low end: a higher FROM is much faster.
+
+Signals MEASUREMENT-ERROR when both PARAM and INPUT are given, when UGEN-SPEC
+gives PARAM a value, for a name the ugen does not have, for a sweep that does
+not rise, reaches Nyquist, leaves PARAM's range or is shorter than FRAME, for a
+FRAME too short for the harmonics, and for an output that is silent or not
+finite.
+
+Examples:
+(> (sweep-alias-energy '(saw) :from 1000) (sweep-alias-energy '(sin-osc) :from 1000))
+=> T
+(handler-case (sweep-alias-energy '(onepole :freq 1000) :input :in :to 24000)
+  (measurement-error (c) (princ-to-string c)))
+=> \"sweep-alias-energy: :to 24000 Hz is not below Nyquist, 24000.0 Hz.\""
+  (let* ((who 'sweep-alias-energy)
+         (sr (positive-rate sample-rate who)))
+    (when (and param input)
+      (measurement-error "~(~A~): both :param ~S and :input ~S are given; the sweep drives one." who param input))
+    (when (and level (not input))
+      (measurement-error "~(~A~): :level ~S is the amplitude of the sine on :input, and no :input is given." who level))
+    (unless (typep level '(or null (real (0))))
+      (measurement-error "~(~A~): :level ~S is not a positive number." who level))
+    (multiple-value-bind (from ratio samples) (check-sweep from to seconds order frame hop sr who)
+      (let* ((latency (nami::ugen-latency (nami::find-ugen (parse-ugen-spec ugen-spec who))))
+             ;; Output sample i + LATENCY belongs to sweep sample i.
+             (frames (+ samples latency))
+             (frequencies (sweep-frequencies from ratio frames))
+             (phases (sweep-phases frequencies sr))
+             (out (if input
+                      (processed-sweep ugen-spec input phases (spec-double (or level 1)) sr who)
+                      (multiple-value-bind (out ramp)
+                          (swept-output ugen-spec (or param :freq) from ratio frames sr who)
+                        (unless (equalp ramp frequencies)
+                          (measurement-error "~(~A~): the synthdef's sweep differs from the measurement's." who))
+                        out))))
+        (sweep-alias-energy-of-signal (subseq out latency)
+                                      (subseq frequencies 0 samples) (subseq phases 0 samples) sr
+                                      :order order :frame frame :hop hop :who who)))))
 
 (defun thd+n (signal sr f0)
   "Total harmonic distortion plus noise of SIGNAL, in dB relative to the

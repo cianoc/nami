@@ -890,6 +890,149 @@ breakage such as a debug build or the wrong library."
     (let ((got (am:alias-energy x 48000 300)))
       (true (< got -120) "pure 300 Hz sine alias energy ~A dB" got))))
 
+;;; SWEEP-ALIAS-ENERGY. Its numbers are printed, not asserted, until they are
+;;; agreed (plan 3b2, M1).
+
+(defun finite-p (x)
+  (and (floatp x) (not (sb-ext:float-infinity-p x)) (not (sb-ext:float-nan-p x))))
+
+(defun sweep-parts (from to samples sr)
+  "The frequencies and phases of a sweep of SAMPLES samples, as the measurement makes them."
+  (let ((f (am::sweep-frequencies (float from 1d0) (expt (/ (float to 1d0) from) (/ 1d0 samples)) samples)))
+    (values f (am::sweep-phases f (float sr 1d0)))))
+
+(defun harmonic-sweep (frequencies phases sr harmonics &key (gated t))
+  "Harmonics 1 to HARMONICS of amplitude 1/k, each stopping at Nyquist unless
+GATED is NIL (it then folds back)."
+  (let ((x (make-array (length phases) :element-type 'double-float :initial-element 0d0)))
+    (dotimes (i (length x) x)
+      (loop for k from 1 to harmonics
+            when (or (not gated) (< (* k (aref frequencies i)) (/ sr 2)))
+              do (incf (aref x i) (/ (sin (* 2 pi k (aref phases i))) k))))))
+
+(defun add-tone (x hz db sr)
+  "X plus a sine of HZ whose energy is DB relative to X's."
+  (let* ((tone (map-into (make-array (length x) :element-type 'double-float)
+                         (let ((i -1)) (lambda () (sin (/ (* 2 pi hz (incf i)) sr))))))
+         (gain (sqrt (/ (* (energy x) (expt 10d0 (/ db 10))) (energy tone)))))
+    (map '(simple-array double-float (*)) (lambda (a b) (+ a (* gain b))) x tone)))
+
+(define-test sweep-alias-known-answer
+  ;; 100 Hz to 10 kHz in 2 s, 20 harmonics, and a tone at 7777.7 Hz (on no
+  ;; harmonic for long) 60 dB below them.
+  (multiple-value-bind (f p) (sweep-parts 100 10000 96000 48000)
+    (let* ((x (harmonic-sweep f p 48000 20))
+           (clean (am::sweep-alias-energy-of-signal x f p 48000d0))
+           (toned (am::sweep-alias-energy-of-signal (add-tone x 7777.7d0 -60 48000) f p 48000d0)))
+      (format t "~&sweep-alias-known-answer (M1, not asserted): ~,4F dB with a tone at -60 dB, ~,4F dB without~%"
+              toned clean)
+      (true (finite-p clean))
+      (true (finite-p toned)))))
+
+(define-test sweep-alias-harmonics-stop-at-nyquist
+  ;; The same harmonics, folding back at Nyquist instead of stopping there:
+  ;; the fit must not take the folded part for the harmonic.
+  (multiple-value-bind (f p) (sweep-parts 1000 10000 24000 48000)
+    (flet ((reading (gated)
+             (am::sweep-alias-energy-of-signal (harmonic-sweep f p 48000 5 :gated gated) f p 48000d0)))
+      (true (< (reading t) (reading nil))))
+    ;; Harmonic 3 stops at the first sample where it is not below Nyquist.
+    (let ((stops (am::harmonic-stops f 10000 8192 48000d0)))
+      (is = 8192 (aref stops 1))
+      (loop for k from 1 below (length stops)
+            do (is = (loop for i below 8192 count (< (* k (aref f (+ 10000 i))) 24000)) (aref stops k)))
+      (true (<= 24000 (* (length stops) (aref f 10000)))))))
+
+(define-test sweep-alias-counts-every-sample-once
+  ;; 20000 samples, frames of 4096 every 1500: starts 0, 1500 .. 15000, and
+  ;; 15904 for the last samples. By hand from the frames' residuals.
+  (multiple-value-bind (f p) (sweep-parts 1000 10000 20000 48000)
+    (let* ((x (add-tone (harmonic-sweep f p 48000 5) 7777.7d0 -20 48000))
+           (legendre (am::legendre-table 1 4096))
+           (starts (append (loop for s from 0 to 15000 by 1500 collect s) '(15904)))
+           (residuals (mapcar (lambda (s) (am::sweep-frame-residual x f p 48000d0 s legendre 'test)) starts))
+           (sum 0d0))
+      (dotimes (i 20000)
+        (let ((values (loop for s in starts for r in residuals
+                            when (< -1 (- i s) 4096) collect (expt (aref r (- i s)) 2))))
+          (true (or values (error "sample ~D is in no frame" i)))
+          (incf sum (/ (reduce #'+ values) (length values)))))
+      (is = (am::power-db (/ sum (energy x)))
+          (am::sweep-alias-energy-of-signal x f p 48000d0 :order 1 :frame 4096 :hop 1500)))))
+
+(define-test sweep-alias-phase-matches-oscillators
+  ;; The sweep in the synthdef, and the phases it drives an oscillator
+  ;; through, are the measurement's bit for bit, first and last sample included.
+  (with-measurement-cache
+    (let ((ratio (expt 10d0 (/ 1d0 48000))))
+      (multiple-value-bind (f p) (sweep-parts 1000 10000 48000 48000)
+        (flet ((bits= (a b) (and (= (length a) (length b))
+                                 (every (lambda (x y) (= (nami::double-bits x) (nami::double-bits y))) a b))))
+          (multiple-value-bind (saw ramp) (am::swept-output '(saw) :freq 1000d0 ratio 48000 48000d0 'test)
+            (true (bits= f ramp))
+            (true (bits= saw (map 'vector (lambda (v) (- (* 2 v) 1)) p))))
+          (true (bits= (am::swept-output '(sin-osc :simd nil) :freq 1000d0 ratio 48000 48000d0 'test)
+                       (map 'vector (lambda (v) (sin (* 2 pi v))) p))))))))
+
+(define-test sweep-alias-drives
+  (with-measurement-cache
+    (unwind-protect
+         (progn
+           (eval '(nami:defugen sweep-clip (other in (drive :range (0 10) :default 1))
+                   (let ((x (* drive in))) (+ other (/ x (+ 1 (abs x)))))))
+           (eval '(nami:defugen sweep-clip-late (other in (drive :range (0 10) :default 1))
+                   :latency 16
+                   (delay-n (sweep-clip other in drive) (/ 16 (sample-rate)) :max 0.001d0)))
+           (flet ((reading (spec &rest keys)
+                    (apply #'am:sweep-alias-energy spec :from 2000 :seconds 1/2 keys)))
+             ;; A naive oscillator aliases, a sine does not.
+             (true (> (reading '(saw)) (reading '(sin-osc))))
+             (is = (reading '(saw)) (reading '(saw) :param :freq))
+             (is = (reading '(saw)) (reading '(saw :simd nil)))
+             ;; A waveshaper on its second audio input; driven harder it aliases more.
+             (true (> (reading '(sweep-clip :drive 8) :input :in) (reading '(sweep-clip) :input :in)))
+             ;; :LEVEL is the sine's amplitude: 1 by default, 4 like a drive of 4.
+             (is = (reading '(sweep-clip) :input :in) (reading '(sweep-clip) :input :in :level 1))
+             (is = (reading '(sweep-clip :drive 4) :input :in) (reading '(sweep-clip) :input :in :level 4))
+             ;; A declared latency changes nothing.
+             (is = (reading '(sweep-clip) :input :in) (reading '(sweep-clip-late) :input :in))))
+      (remhash "SWEEP-CLIP" nami::*ugens*)
+      (remhash "SWEEP-CLIP-LATE" nami::*ugens*))))
+
+(define-test sweep-alias-errors
+  (with-measurement-cache
+    (flet ((check (part spec &rest keys)
+             (let ((msg (error-message (lambda () (apply #'am:sweep-alias-energy spec keys)))))
+               (true (and msg (search "sweep-alias-energy: " msg) (search part msg))
+                     "~S ~S: ~S does not say ~S" spec keys msg part))))
+      (check "both :param :FREQ and :input :IN" '(onepole) :param :freq :input :in)
+      (check "SAW has no parameter :CUTOFF; its inputs are freq." '(saw) :param :cutoff)
+      (check "ONEPOLE has no input :X; its inputs are in freq." '(onepole) :input :x)
+      (check ":IN of ONEPOLE is an audio input, not a parameter" '(onepole) :param :in)
+      (check ":FREQ of ONEPOLE is a parameter, not an audio input" '(onepole) :input :freq)
+      (check "gives :FREQ a value, but the sweep drives it" '(saw :freq 100))
+      (check "no :input is given" '(saw) :level 1)
+      (check ":level 0 is not a positive number" '(onepole) :input :in :level 0)
+      (check "no ugen named NO-SUCH-UGEN" '(no-such-ugen))
+      (dolist (from '(0 -1 :a)) (check (format nil ":from ~S is not a positive frequency" from) '(saw) :from from))
+      (dolist (to '(100 50 nil)) (check (format nil ":to ~S is not a frequency above :from" to) '(saw) :to to))
+      (check "is not below Nyquist, 24000.0 Hz" '(saw) :to 24000)
+      (check "leaves the range of :FREQ of SAW, 0.0 to 24000.0" '(saw) :to 30000 :sample-rate 96000)
+      (check ":seconds 0 is not a positive number" '(saw) :seconds 0)
+      (check ":order -1 is not an integer" '(saw) :order -1)
+      (check ":hop 8193 is not an integer from 1 to :frame, 8192" '(saw) :hop 8193)
+      (check ":hop 0 is not" '(saw) :hop 0)
+      ;; Shorter than one frame; one frame exactly is enough.
+      (check "8191 samples: at least 8192" '(saw) :from 2000 :seconds 8191/48000)
+      (true (finite-p (am:sweep-alias-energy '(saw) :from 2000 :seconds 8192/48000)))
+      ;; 240 harmonics below Nyquist, 1435 unknowns.
+      (check "too many for a frame of 2048 samples" '(saw) :frame 2048)
+      (check "the output is silent" '(onepole) :param :freq))
+    (multiple-value-bind (f p) (sweep-parts 1000 10000 8192 48000)
+      (let ((x (harmonic-sweep f p 48000 1)))
+        (setf (aref x 8191) (sb-kernel:make-double-float #x7ff80000 0))
+        (fail (am::sweep-alias-energy-of-signal x f p 48000d0) am:measurement-error)))))
+
 ;;; Several synthdefs in one library (%BUILD-BATCH, BUILD-SYNTHDEFS's batch
 ;;; builder).
 

@@ -1006,6 +1006,10 @@ which SAMPLES, a function, returns true."
                     (three-13 (in (a :range (0 1) :default 0) (b :range (0 1) :default 0) (c :range (0 1) :default 0))
                       :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (destructuring-bind (i a b c) x (+ i (* 2 c) (* 3 b) (* 5 a)))))
                       (+ in (* 2 a) (* 3 b) (* 5 c)))
+                    ;; Right, with two parameters alike.
+                    (alike (in (a :range (0 1) :default 0) (b :range (0 1) :default 0))
+                      :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (destructuring-bind (i a b) x (+ i (* 2 a) (* 3 b)))))
+                      (+ in (* 2 a) (* 3 b)))
                     (many (in (p :range (0 1) :default 1/2 :expand nil :width 9) (q :range (0 1) :default 3/8 :expand nil :width 9)
                               (one :range (2 2) :default 2) (two :range (2 2) :default 2))
                       (+ in (mix p) (mix q) one two)))
@@ -1013,6 +1017,9 @@ which SAMPLES, a function, returns true."
       (let ((failed (run-check-7 ugen)))
         (check-only-fails failed 7 "first differ at sample 1000:")
         (is = 1 (length failed))))
+    (multiple-value-bind (failed passed) (run-check-7 'alike)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "contract 7 (" "bit-identical on 8192 samples"))))
     ;; The message gives the values used.
     (true (with-text (run-check-7 'three-12) "moved at sample 1000 to (:a 0.25 :b 0.5 :c 0.75)"))
     ;; Any number of them: distinct, in the range, and not the default.

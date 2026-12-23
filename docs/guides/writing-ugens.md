@@ -351,6 +351,26 @@ while the driven one leaves about −14 dB of aliasing at this frequency; a
 fundamental of 1234.5 Hz gives about −48 dB, since fewer harmonics fold.
 Oversampling the clipper (plan 4) is the usual cure.
 
+One fundamental can flatter a ugen or be unkind to it.
+`measure:sweep-alias-energy` sweeps it instead, from 100 Hz to 10 kHz over
+two seconds unless told otherwise. It makes the sweep itself: `:input` names
+the audio input that gets it, as a sine, and `:level` sets the sine's
+amplitude. (For an oscillator, `:param` names the parameter to sweep, `:freq`
+if you give neither.)
+
+```lisp
+(> (measure:sweep-alias-energy '(my-drive :freq 1000 :drive 8) :input :in)
+   (measure:sweep-alias-energy '(my-lowpass :freq 1000) :input :in))
+=> T
+```
+
+On an Apple M-series Mac the driven filter reads about −32 dB, and the plain
+one, which cannot alias, about −61 dB. That second figure is the floor of the
+measurement for this filter: its gain changes as the sweep passes, and it
+starts from silence, and neither is quite a steady harmonic. A reading at the
+floor says nothing about how much lower the aliasing is, so measure a clean
+ugen of the same kind before you trust a low number.
+
 Last, cost: `measure:cost-ns-per-sample` times the wrapper over a million
 samples of white noise and returns the best of five runs, in nanoseconds
 per sample.

@@ -23,8 +23,8 @@ between harmonics is. Fewer than 4 periods of F0, a fit that does not
 converge, or a fitted f0 more than 3 bins from F0 signals MEASUREMENT-ERROR.
 
 Returns (values dB info), info a plist :F0 (the fitted frequency in Hz)
-:HARMONICS :ITERATIONS :SAMPLES. (The spec's sweep form arrives with
-rate-varying wrappers.)
+:HARMONICS :ITERATIONS :SAMPLES. For a fundamental that sweeps, see
+SWEEP-ALIAS-ENERGY.
 
 Examples:
 
@@ -985,6 +985,64 @@ Examples:
 ```lisp
 (step-signal 4 :at 2)
 => #(0.0d0 0.0d0 1.0d0 1.0d0)
+```
+
+### sweep-alias-energy
+
+`(ugen-spec &key param input level (from 100) (to 10000) (seconds 2) (order 2) (frame 8192) (hop 2048) (sample-rate *sample-rate*))`
+
+The energy of a ugen's output that is neither DC nor a harmonic of its
+fundamental, while that sweeps exponentially from FROM to TO Hz over SECONDS,
+in dB relative to the output's total energy: its aliasing, if it is otherwise
+clean. UGEN-SPEC is (ugen-name . param-plist), as for UGEN-OUTPUT; channel 0 of
+the output is measured. The sweep drives one of:
+- PARAM (default :FREQ), the parameter that sets an oscillator's fundamental.
+  The oscillator must add freq / sample-rate to its phase each sample; the
+  phase may start anywhere;
+- INPUT, an audio input of a processor such as a waveshaper, which gets a sine
+  of amplitude LEVEL (default 1; only with INPUT). Its other audio inputs are
+  silent.
+
+The function makes the sweep itself, so the harmonics' phases are known, and
+takes no signal. In each FRAME of samples, one every HOP and one at the end,
+it fits DC and every harmonic by least squares and subtracts them. Harmonic k
+stops at the sample where k times the fundamental reaches Nyquist; what an
+oscillator folds back from there is left, and counts. ORDER is the order of the
+polynomial in time that each harmonic's amplitude may follow within a frame, so
+that a filter's changing gain is not read as aliasing. Every sample counts
+once, however many frames cover it.
+
+The floor. A ugen whose gain or delay changes with frequency does not read as
+clean even with no aliasing at all. At the defaults a sine reads about -79 dB
+through a mean of two samples, -61 dB through ONEPOLE, -55 dB through LPF and
+-50 dB through BPF (each at 1 kHz), and a band-limited saw through a one-pole
+at 1 kHz -39 dB. A reading at or below the floor of a comparable filter means
+nothing: the aliasing may be far lower. A higher ORDER lowers the floor, but
+not what the ugen's start-up from silence leaves, most of it for the one-pole.
+A delay reads as aliasing unless the ugen declares it as its :latency, which is
+allowed for: a sine one sample late reads about -73 dB, 16 samples late about
+-15 dB. Aliasing that falls on a harmonic, or that the fit can imitate, is
+missed: a naive saw reads 0.02 dB low at ORDER 0 and 0.06 dB low at ORDER 3, and
+a steady tone 0.2 dB low at the defaults.
+
+The fit has 2 (ORDER + 1) unknowns per harmonic below Nyquist, and FRAME must
+be at least twice their number. The default sweep takes a few seconds, most of
+it at the low end: a higher FROM is much faster.
+
+Signals MEASUREMENT-ERROR when both PARAM and INPUT are given, when UGEN-SPEC
+gives PARAM a value, for a name the ugen does not have, for a sweep that does
+not rise, reaches Nyquist, leaves PARAM's range or is shorter than FRAME, for a
+FRAME too short for the harmonics, and for an output that is silent or not
+finite.
+
+Examples:
+
+```lisp
+(> (sweep-alias-energy '(saw) :from 1000) (sweep-alias-energy '(sin-osc) :from 1000))
+=> T
+(handler-case (sweep-alias-energy '(onepole :freq 1000) :input :in :to 24000)
+  (measurement-error (c) (princ-to-string c)))
+=> "sweep-alias-energy: :to 24000 Hz is not below Nyquist, 24000.0 Hz."
 ```
 
 ### synthdef-info-latency

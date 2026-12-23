@@ -6,7 +6,7 @@
 
 **Tier:** Full (Opus implementers, a fresh agent per task, per-task reviews where marked, a whole-branch review at the end).
 
-**Status:** approved by Cian 2026-12-23: the split, the 12 tasks and their reviews, the recommendations of Q1–Q6 and Q9, S1–S8, S10 and S11, and M1–M7 as targets (the final numbers are still proposed before they are added). **Still open: S9, and with it Q7 and Q8 (which kernel).** Task 10 doesn't start until Cian has ruled on them from the peak table below.
+**Status:** approved by Cian 2026-12-23: the split, the 12 tasks and their reviews, the recommendations of Q1–Q6 and Q9, S1–S11, and M1–M7 as targets (the final numbers are still proposed before they are added). Q7 and Q8 were settled from the peak table below: the 32-point, zero-latency kernel.
 
 **Architecture:**
 - **Compiler front end** (`graph.lisp`, `defugen.lisp`, new `conditions.lisp`): `select` takes over today's `:if` IR op, so emitted code doesn't change. `if` and its relatives choose a branch while the form compiles and add no IR. A ugen's templates are cached by input widths and literal values.
@@ -35,7 +35,7 @@ The whole scope is about 18 tasks. This plan (**3b3**) has 12. The rest becomes 
 - **Q5. NaN sent to a clamped parameter.** Ignored: the parameter keeps its value.
 - **Q6. The lowest supported sample rate,** for worst-case analysis: 8 kHz. (Bluetooth headsets run at 16 kHz.) The engine still boots at any rate.
 - **Q7. The oscillators' kernel:** 32 points, minimum phase. Flat to about 16 kHz, −1 dB at about 17.75 kHz (48 kHz rate); `saw` costs about 29 ns a sample and `pulse` 50, against 7 for the naive ones (M-series Mac). A 48-point kernel is flat to about 19 kHz at 39 ns, but its sweep reading stops at −86 dB, so −90 couldn't be shown on a sweep.
-- **Q8. Peaks.** Zero latency, with higher peaks, or a symmetric kernel, with 16 samples of latency. See "Peak against pitch". Open.
+- **Q8. Peaks.** Zero latency, with higher peaks, or a symmetric kernel, with 16 samples of latency. See "Peak against pitch". **Ruling (Cian, 2026-12-23): zero latency.** Until plan 4 nothing compensates 16 samples, so `saw` and `pulse` would be misaligned with other oscillators and in feedback, which is worse than the headroom cost. An opt-in symmetric kernel is noted in the roadmap's plan 4 row.
 - **Q9. The small leftovers from 3b2's review** (Task 3, Step 5). Include them.
 
 ## Measurements behind the plan (macOS arm64, 2026-12-23; prototypes, not in the repo)
@@ -90,7 +90,7 @@ Between those rows (500 pitches), zero latency exceeds 1.5 for a `saw` never; fo
 - `random-contracts` runs again seven whole contract tests that the contract suite has just run (13 s on CI).
 - One `odin build` per test synthdef: 542 builds and 145 s of 324 s in `measure-tests` (three suites running at once).
 
-## Spec changes (S1–S8, S10 and S11 approved 2026-12-23; each lands with its task's code)
+## Spec changes (S1–S11 approved 2026-12-23; each lands with its task's code)
 
 - **S1 (Task 5), replacing the paragraph "`if` is a function…":**
   > **`select`** chooses per sample: `(select c a b)` is a where c is not 0 (NaN included), otherwise b. Both are computed on every sample, as with SuperCollider's `Select` and Faust's `select2` (which takes its two values in the opposite order), so stateful ugens in either keep advancing whichever is selected, and `select` vectorises like any other operator. `(select-nth i a b ...)` chooses among two or more values by index: i is truncated to an integer and clamped to the values given (NaN is 0), and every value is computed.
@@ -107,7 +107,7 @@ Between those rows (500 pitches), zero latency exceeds 1.5 for a `saw` never; fo
   > **Clamping.** A parameter with a range is clamped to it where its value enters the synth, at the start and at every change, before `:convert`. Inside the synth it is therefore always within its range, and range analysis relies on that. The default is clamped too. NaN is ignored: the parameter keeps the value it had (its default, at the start). `:clamp nil`, on the parameter or its type, passes values as sent; the range is then metadata, and still sizes delay lines and loops, which clamp their own times and counts. A `:bool` or an `:enum` is always clamped to its values. The elements of an array have no range and are not clamped.
 - **S7 (Task 8), appended to the Spec note on `Param_Desc`:** "The range it holds is the widest over the supported sample rates."
 - **S8 (Task 4), in "Contract tests for every ugen":** "measured latency equals declared latency" becomes "measured latency from each audio input equals declared latency"; and appended: "The :reference comparison runs with array inputs of 0, 1, max − 1 and max elements, and the reference receives a vector of the current elements."
-- **S9 (Task 10), a new paragraph after S2. Waiting for Cian's ruling on Q8.** The wording first proposed ("they peak at about 1.4 at most pitches and never above 2.4") was wrong for narrow pulses. For the zero-latency kernel it would be:
+- **S9 (Task 10), a new paragraph after S2** (approved with these peak figures, which replace the wording first proposed):
   > **Oscillators.** `saw` and `pulse` are band-limited: aliasing at least 90 dB below the signal, a spectrum flat to 15 kHz at a 48 kHz sample rate, and no latency. Their edges ring, so a held `saw` peaks at up to 1.43, and a held `pulse` at about 1.43, rising to 1.7 where the pulse (or the gap between pulses) is only a few samples long, and to 1.9 above 5 kHz. `lf-saw` and `lf-pulse` are the naive shapes, exactly −1 to 1, for modulation.
 - **S10 (Task 10), the test example:**
   > `(deftest-ugen saw-aliasing (assert-db (sweep-alias-energy '(saw) :from 400 :to 10000 :order 5 :frame 2048 :hop 1024) -90 :at-most t))`
@@ -317,7 +317,7 @@ Per-task review: **yes** (changes output bits; real-time code).
 
 ### Task 10: Band-limited `saw` and `pulse`
 
-Per-task review: **yes**. **Waits for Cian's ruling on S9;** the text below assumes the zero-latency kernel.
+Per-task review: **yes**. The kernel is the zero-latency one (Q8).
 
 **This changes the output of every existing synth that uses `saw` or `pulse`** (Cian, 2026-12-23), so every use is listed and decided on, and `*compiler-version*` is bumped, so that no cached library keeps the old sound.
 

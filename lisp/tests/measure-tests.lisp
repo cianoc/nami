@@ -197,6 +197,20 @@
                   nil "hann" 1))
     (fail (am:window kind 8) am:harness-error "~S accepted" kind)))
 
+;;; Both libraries are loaded into this process. On Linux, a symbol both export
+;;; is bound to whichever loaded first, so the harness ran the client's copy of
+;;; Odin's runtime (tools/shared-library-exports.map).
+#+linux
+(define-test shared-libraries-export-only-their-c-functions
+  (loop for (library prefix) in '(("client" "ac_") ("harness" "ah_"))
+        for path = (merge-pathnames (format nil "build/libnami_~A.so" library) (nami:repository-root))
+        for symbols = (mapcar (lambda (line) (subseq line (1+ (position #\Space line :from-end t))))
+                              (uiop:run-program (list "nm" "-D" "--defined-only" (uiop:native-namestring path))
+                                                :output :lines))
+        do (true symbols "~A exports nothing" library)
+           (is equal '() (remove-if (lambda (s) (uiop:string-prefix-p prefix s)) symbols)
+               "~A exports more than ~A*" library prefix)))
+
 ;;; Test wrappers of ugens (lisp/src/compiler/wrap.lisp), run in the harness.
 
 (defun input-spec (ugen name)

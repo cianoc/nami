@@ -1134,6 +1134,117 @@ SRC/stretch ops exist."
                                       (muffling (trim s (fr 2) (fr 3)))))))
       (is equal '((0 2)) (loop-spans joined)))))
 
+(define-test nested-region-function-regression-tests
+  :parent nami-sound/tests
+  ;; 1. Stretch tag is ignored when channels are mixed mid-edit.
+  ;;    Stereo, 2 frames; on channel 0 of [0, 1): repeat, scale to 1; then blend.
+  (let* ((s (add-region (silent-sound 2 :channels 2) :all (fr 0) (fr 2)))
+         (out (apply-to-region
+               s nil
+               (lambda (x)
+                 (let ((y (apply-to-region x (make-selection 0 1 :channels '(0))
+                                           (lambda (sub) (test-scale-sound (repeat sub 2) 1))
+                                           :crossfade 0)))
+                   (remix y '((0.8d0 0.2d0) (0.2d0 0.8d0))))))))
+    (is equal '((:all 0 2 nil)) (region-rows out)))
+
+  ;; 2a. Each cut through a sliver decides separately (earlier output keeps it).
+  ;;     Mono, 3 frames, function on [0, 2); on [1, 2): join to itself, scale to 1;
+  ;;     on [0, 1): replace [0, 1) with itself; then cut [1, 2).
+  (let* ((s (add-region (silent-sound 3) :all (fr 0) (fr 3)))
+         (out (apply-to-region
+               s (span 0 2)
+               (lambda (x)
+                 (let* ((y (apply-to-region x (span 1 2)
+                                            (lambda (sub) (test-scale-sound (join-sounds (list sub sub)) 1))
+                                            :crossfade 0))
+                        (z (apply-to-region y (span 0 1) #'identity :crossfade 0)))
+                   (cut z (fr 1) (fr 2))))
+               :crossfade 0)))
+    (is equal '((:all 0 2 nil)) (region-rows out)))
+
+  ;; 2b. Smaller chain for per-cut sliver sides (also keeps loop [0, 1)).
+  ;;     Mono, 3 frames, loop [0, 2); in one whole-sound region function:
+  ;;     scale [1, 3) to 1; trim to [0, 1); insert the piece into itself at 0; trim to [1, 2).
+  (let ((s (looped-sound 3 '(0 2))))
+    (multiple-value-bind (out warnings)
+        (collecting-warnings
+          (apply-to-region
+           s nil
+           (lambda (x)
+             (let* ((y (apply-to-region x (span 1 3)
+                                        (lambda (sub) (test-scale-sound sub 1))
+                                        :crossfade 0))
+                    (p (trim y (fr 0) (fr 1)))
+                    (ins (insert p p (fr 0))))
+               (trim ins (fr 1) (fr 2))))))
+      (is equal '((0 1)) (loop-spans out))
+      (is equal '() warnings)))
+
+  ;; 3a. A no-op step must not leak stretch tags across channels.
+  ;;     Stereo, 3 frames, function on [1, 3); on channel 0 of [1, 2): scale to 2, then 1;
+  ;;     on [1, 2): trim to all of itself; then scale to 1.
+  (let* ((s (add-region (silent-sound 3 :channels 2) :all (fr 0) (fr 3)))
+         (out (apply-to-region
+               s (span 1 3)
+               (lambda (x)
+                 (let* ((y (apply-to-region x (make-selection 0 1 :channels '(0))
+                                            (lambda (sub) (test-scale-sound (test-scale-sound sub 2) 1))
+                                            :crossfade 0))
+                        (z (apply-to-region y (span 0 1)
+                                            (lambda (sub) (trim sub (fr 0) (fr 1)))
+                                            :crossfade 0)))
+                   (test-scale-sound z 1)))
+               :crossfade 0)))
+    (is equal '((:all 0 2 (0)) (:all 0 2 (1))) (region-rows out)))
+
+  ;; 3b. A step on channel 0 must not change channel 1.
+  ;;     Stereo, 2 frames, function on channel 1 of [1, 2): scale to 2;
+  ;;     on channel 0 of [1, 2): swap, repeat, scale to 1; reverse [1, 2), scale to 1.
+  (let* ((s (add-region (silent-sound 2 :channels 2) :all (fr 0) (fr 2)))
+         (out (apply-to-region
+               s (make-selection 1 2 :channels '(1))
+               (lambda (sub)
+                 (let* ((x (test-scale-sound sub 2))
+                        (y (apply-to-region x (make-selection 1 2 :channels '(0))
+                                            (lambda (c0)
+                                              (test-scale-sound
+                                               (repeat (remix c0 '((0 1) (1 0))) 2) 1))
+                                            :crossfade 0))
+                        (z (reverse-sound y :region (span 1 2) :crossfade 0)))
+                   (test-scale-sound z 1)))
+               :crossfade 0)))
+    (is equal '((:all 0 2 nil)) (region-rows out)))
+
+  ;; 3b (smaller chain, no blend or swap): stereo, 3 frames, :all over everything.
+  ;;     In one whole-sound region function: on channel 0 of [0, 1), join three copies
+  ;;     and scale to 1; scale [1, 2) to 2, reversed; trim to [1, 4).
+  (let* ((s (add-region (silent-sound 3 :channels 2) :all (fr 0) (fr 3)))
+         (out (apply-to-region
+               s nil
+               (lambda (x)
+                 (let* ((y (apply-to-region x (make-selection 0 1 :channels '(0))
+                                            (lambda (sub)
+                                              (test-scale-sound (join-sounds (list sub sub sub)) 1))
+                                            :crossfade 0))
+                        (z (apply-to-region y (span 1 2)
+                                            (lambda (sub) (test-scale-sound sub 2 :reversed-p t))
+                                            :crossfade 0)))
+                   (trim z (fr 1) (fr 4)))))))
+    (is equal '((:all 0 2 nil) (:all 2 3 nil)) (region-rows out)))
+
+  ;; 4. A loop keeps its identity inside a region function.
+  ;;    Mono, 1 frame, loop [0, 1); region function: join to itself, scale to 1;
+  ;;    then replace [0, 1) of the original with the result -> no warning.
+  (let* ((s (looped-sound 1 '(0 1)))
+         (res (apply-to-region s nil
+                               (lambda (x) (test-scale-sound (join-sounds (list x x)) 1)))))
+    (multiple-value-bind (out warnings)
+        (collecting-warnings
+          (apply-to-region s (span 0 1) (constantly res) :crossfade 0))
+      (is equal '((0 1)) (loop-spans out))
+      (is equal '() warnings))))
+
 (define-test reversed-marks-mirror-tests
   :parent nami-sound/tests
   ;; Reversed marks use the true mirror of forward scaling: scale-then-reverse

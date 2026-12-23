@@ -91,7 +91,7 @@ import "engine:abi"
 //   read here; they arrive with the bus plan (plan 1 has no bus parameters).
 //   Channels on buses >= num_outputs are ignored.
 // - Inputs: nodes get num_in zeroed input buffers (bus inputs come later).
-// - Process_Ctx.flags is 0 (no flag bits are defined in ABI v4 yet).
+// - Process_Ctx.flags is 0 (no flag bits are defined in ABI v5 yet).
 
 DEFAULT_SAMPLE_RATE :: 48000.0
 DEFAULT_BLOCK_SIZE :: 64
@@ -138,6 +138,7 @@ Node :: struct {
 	def:            ^Loaded_Def, // the version it started with; the node holds a reference on it
 	def_name:       string, // display name it was started with (owned; control side only, for messages)
 	state:          rawptr,
+	seed:           u64, // the random seed its start received (Start_Args.seed)
 	start_time:     i64, // render time; RT_ASAP = as soon as possible
 	start_frac:     f64,
 	end_time:       i64, // -1 = none; set when a free is applied
@@ -269,7 +270,7 @@ Param_Value :: struct {
 @(private = "file")
 no_extension :: proc "c" (id: cstring) -> rawptr {return nil}
 
-// The Engine_Services every Process_Ctx points at (no extensions in ABI v4).
+// The Engine_Services every Process_Ctx points at (no extensions in ABI v5).
 // Shared with the offline harness (harness/harness.odin).
 default_services :: proc "contextless" () -> abi.Engine_Services {
 	return {struct_size = size_of(abi.Engine_Services), version = 1, get_extension = no_extension}
@@ -452,6 +453,7 @@ node_buffer_name :: proc(b: Node_Buffer) -> string {
 // If an allocation fails it frees what it allocated for the node and returns
 // nil with the failed buffer and its byte count; prepare and start are not
 // called, the def's refcount and e.node_bytes_touched are unchanged.
+// `seed` is the node's random seed, passed to start (Start_Args.seed).
 engine_make_node :: proc(
 	e: ^Engine,
 	def: ^Loaded_Def,
@@ -459,6 +461,7 @@ engine_make_node :: proc(
 	params: []Param_Value,
 	time: i64 = RT_ASAP,
 	frac: f64 = 0,
+	seed: u64 = 0,
 ) -> (
 	node: ^Node,
 	fail: Node_Alloc_Failure,
@@ -542,7 +545,9 @@ engine_make_node :: proc(
 		indices     = raw_data(indices),
 		values      = raw_data(values),
 		counts      = raw_data(counts),
+		seed        = seed,
 	}
+	n.seed = seed
 	d.start(n.state, def.shared, &args)
 	def.refcount += 1
 	return n, {}

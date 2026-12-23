@@ -879,7 +879,7 @@ test_hello :: proc(t: ^testing.T) {
 
 	control_handle_command(&h.c, 8, Cmd_Hello{protocol_version = 99})
 	if msg, eok := expect_error(t, &h, 8, .protocol_version, 0); eok {
-		testing.expectf(t, strings.contains(msg, "99") && strings.contains(msg, "engine speaks 6"), "message %q does not name both versions", msg)
+		testing.expectf(t, strings.contains(msg, "99") && strings.contains(msg, "engine speaks 7"), "message %q does not name both versions", msg)
 	}
 }
 
@@ -1167,4 +1167,50 @@ test_array_pool_full_refused :: proc(t: ^testing.T) {
 		control_poll(&h.c)
 	}
 	testing.expect_value(t, h.c.engine.free_chunk_count, 1)
+}
+
+// Synth ABI v5, protocol v7: a node's seed is splitmix64 once of the global
+// seed XOR (node id * 0x9E3779B97F4A7C15), or NEW_NODE's seed when it has
+// one; SET_SEED sets the global seed (0 at first). start receives it in
+// Start_Args.seed (the seed_probe fixture keeps it in its state). Known
+// answers from tools/xoshiro-ref.c (node GLOBAL ID).
+@(test)
+test_node_seeds :: proc(t: ^testing.T) {
+	tr: mem.Tracking_Allocator
+	context.allocator = track_begin(&tr)
+	defer track_end(t, &tr)
+	ID1 :: u64(0x0001000000000001)
+	ID2 :: u64(0x0001000000000002)
+	testing.expect_value(t, node_seed(0, ID1), 1934642756139019538)
+	testing.expect_value(t, node_seed(42, ID1), 5335821781813837760)
+	testing.expect_value(t, node_seed(42, ID2), 7307076197594919500)
+	testing.expect_value(t, node_seed(max(u64), ID1), 16451716595997072789)
+
+	h: Harness
+	harness_init(&h)
+	defer harness_destroy(&h)
+	path := fixture_path("seed_probe")
+	if !load_entries(t, &h, 1, {{path, "seed_probe", "seed_probe"}}) {return}
+	probe :: proc(h: ^Harness, id: u64) -> u64 {return (^u64)(h.c.nodes[id].state)^}
+
+	new_node(&h, 2, ID1, "seed_probe")
+	expect_ok(t, &h, 2)
+	testing.expect_value(t, probe(&h, ID1), 1934642756139019538)
+	testing.expect_value(t, h.c.nodes[ID1].seed, 1934642756139019538)
+
+	control_handle_command(&h.c, 3, Cmd_Set_Seed{seed = 42})
+	expect_ok(t, &h, 3)
+	testing.expect_value(t, h.c.global_seed, 42)
+	new_node(&h, 4, ID2, "seed_probe")
+	expect_ok(t, &h, 4)
+	testing.expect_value(t, probe(&h, ID2), 7307076197594919500)
+
+	// An explicit seed is used as it is, whatever the global seed.
+	control_handle_command(&h.c, 5, Cmd_New_Node{node_id = 3, def_name = "seed_probe", time = -1, has_seed = true, seed = max(u64)})
+	expect_ok(t, &h, 5)
+	testing.expect_value(t, probe(&h, 3), max(u64))
+	control_handle_command(&h.c, 6, Cmd_New_Node{node_id = 4, def_name = "seed_probe", time = -1, has_seed = true, seed = 0})
+	expect_ok(t, &h, 6)
+	testing.expect_value(t, probe(&h, 4), 0)
+	rt_tick(&h.c)
 }

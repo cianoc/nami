@@ -1,4 +1,4 @@
-// Synthdef ABI v4, shared by the engine and every synthdef library.
+// Synthdef ABI v5, shared by the engine and every synthdef library.
 // Natural alignment, no #packed. The structs passed one at a time (Synth_Desc,
 // Load_Env, Start_Args, Process_Ctx, Engine_Services) start with their size
 // and are only ever appended to. The arrays of Param_Desc and Port_Desc have
@@ -6,7 +6,7 @@
 // either struct bumps the version, and the loader refuses any other version.
 package abi
 
-SYNTH_ABI_VERSION :: 4 // 2: reset takes shared; 3: Param_Desc gains kind and max_length; 4: EVENT_PARAM's payload is count, pad, values
+SYNTH_ABI_VERSION :: 5 // 2: reset takes shared; 3: Param_Desc gains kind and max_length; 4: EVENT_PARAM's payload is count, pad, values; 5: Start_Args gains seed
 
 // CPU feature bits for Synth_Desc.cpu_features.
 CPU_NEON  :: u64(1) << 0
@@ -78,13 +78,17 @@ Load_Env :: struct {
 // (an array parameter's elements, a scalar's one value), so parameter i's
 // start at the sum of the counts before it. `counts` was appended in plan 3b
 // (array parameters): a synthdef reads it only when struct_size covers it,
-// and otherwise takes every count as 1.
+// and otherwise takes every count as 1. `seed` (v5, plan 3b2) is the node's
+// random seed: splitmix64 of the global seed and the node ID, or the seed
+// given to the node (docs/spec.md, "Random numbers"); a synthdef reads it
+// only when struct_size covers it, and otherwise takes 0.
 Start_Args :: struct {
 	struct_size: u32,
 	count:       int,
 	indices:     [^]u16,
 	values:      [^]f64,
 	counts:      [^]u16,
+	seed:        u64,
 }
 
 Synth_Desc :: struct {

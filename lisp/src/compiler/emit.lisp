@@ -1,6 +1,6 @@
 (in-package #:nami)
 
-;;;; Loop IR -> Odin source for one synthdef library (synthdef ABI v4, see
+;;;; Loop IR -> Odin source for one synthdef library (synthdef ABI v5, see
 ;;;; engine/abi/abi.odin). Every exported proc is "c" and every helper
 ;;;; "contextless": nothing touches Odin's context or allocates.
 ;;;;
@@ -871,6 +871,8 @@ library."
                                  ((eq (aref rates id) :block) (format nil "s.~A" (channel-base lir id k)))
                                  (t (channel-base lir id k)))))))
          (initial-values (loop-ir-state-initial-values lir))
+         ;; The random generators' state words, ((field call word) ...).
+         (seeded-fields (loop-ir-seeded-fields lir))
          (shared-fields (loop-ir-shared-fields lir))
          (state-fields (loop-ir-state-fields lir))
          ;; Delay lines (delays.lisp), ((base kind max) ...).
@@ -1112,7 +1114,23 @@ library."
                do (out "		if s.a~D_len != sh.image.a~D_len || transmute([~D]u64)s.a~D != transmute([~D]u64)sh.image.a~D {$update(s, sh, ~D)}~%"
                        index index max index max index index))
          (out "	}~%")))
+      (when seeded-fields
+        ;; The random calls' generators: call k's from the node's seed + k.
+        ;; A host whose Start_Args has no seed (struct_size) gives 0.
+        (out "	r := (^$State)(state)~%")
+        (out "	seed: u64 = 0~%")
+        (out "	if args != nil && int(args.struct_size) >= int(offset_of(abi.Start_Args, seed)) + size_of(u64) {seed = args.seed}~%")
+        (loop for (f call word) in seeded-fields
+              do (out "	r.~A = $rng_seed(seed + ~D, ~D)~%" f call word)))
       (out "}~%~%")
+      (when seeded-fields
+        (out "// Output j + 1 of splitmix64 (Sebastiano Vigna, public domain) started at x.~%")
+        (out "$rng_seed :: proc \"contextless\" (x, j: u64) -> u64 {~%")
+        (out "	z := x + (j + 1) * 0x9E3779B97F4A7C15~%")
+        (out "	z = (z ~~ (z >> 30)) * 0xBF58476D1CE4E5B9~%")
+        (out "	z = (z ~~ (z >> 27)) * 0x94D049BB133111EB~%")
+        (out "	return z ~~ (z >> 31)~%")
+        (out "}~%~%"))
       (when arrays
         ;; Sets parameter idx from n values: an array takes up to its max,
         ;; the rest of its elements 0; a scalar takes exactly one.
@@ -1186,6 +1204,27 @@ library."
               do (dolist (id (region-nodes region)) (setf (gethash id region-of) region)))
         (labels ((region-outputs (region)
                    (remove-if-not (lambda (oc) (eq (gethash (second oc) region-of) region)) out-channels))
+                 (vector-region-lines (region)
+                   ;; REGION's nodes and outputs, four samples at a time, as
+                   ;; (values lines outer). A slower-rate operand is read as
+                   ;; b_<base>, broadcast before the loop; OUTER lists them,
+                   ;; (base . element), most recently first.
+                   (let* ((outer '())
+                          (vref (lambda (id k)
+                                  (multiple-value-bind (id k) (resolve-channel lir id k)
+                                    (let ((base (channel-base lir id k)))
+                                      (if (eq (aref rates id) :sample)
+                                          base
+                                          (progn (pushnew (cons base (loop-ir-element lir id)) outer
+                                                          :test #'equal)
+                                                 (format nil "b_~A" base))))))))
+                     (values (append (loop for id in (region-nodes region)
+                                           append (loop for k below (loop-ir-width lir id)
+                                                        append (vector-node-lines lir id k vref)))
+                                     (loop for (c id k) in (region-outputs region)
+                                           collect (format nil "intrinsics.unaligned_store((^f64x4)(&o~D[i]), ~A)"
+                                                           c (channel-base lir id k))))
+                             outer)))
                  (emit-scalar-loop (region indent header)
                    ;; HEADER, then REGION's nodes and outputs, one sample at a time.
                    (emit-lines stream indent (list header))
@@ -1215,22 +1254,11 @@ library."
                                                (region-nodes region)))
                           (vector (and (vectorize-across-time-p) (eq (region-kind region) :chunked)))
                           (outer '())
-                          (vref (lambda (id k)
-                                  (multiple-value-bind (id k) (resolve-channel lir id k)
-                                    (let ((base (channel-base lir id k)))
-                                      (if (eq (aref rates id) :sample)
-                                          base
-                                          (progn (pushnew (cons base (loop-ir-element lir id)) outer
-                                                          :test #'equal)
-                                                 (format nil "b_~A" base)))))))
                           (vector-lines
                             (and vector
-                                 (append (loop for id in (region-nodes region)
-                                               append (loop for k below (loop-ir-width lir id)
-                                                            append (vector-node-lines lir id k vref)))
-                                         (loop for (c id k) in (region-outputs region)
-                                               collect (format nil "intrinsics.unaligned_store((^f64x4)(&o~D[i]), ~A)"
-                                                               c (channel-base lir id k))))))
+                                 (multiple-value-bind (lines o) (vector-region-lines region)
+                                   (setf outer o)
+                                   lines)))
                           (length-of (lambda (id)
                                        (third (find id feedback-lines :key #'second)))))
                      (out "	{~%")
@@ -1264,22 +1292,7 @@ library."
                  (emit-simd-region stream lir region (region-outputs region) local))
                 ((and (vectorize-across-time-p) (eq (region-kind region) :vector))
                   ;; Prologue, four samples at a time from a multiple of 4, epilogue.
-                  (let* ((outer '())
-                         (vref (lambda (id k)
-                                 (multiple-value-bind (id k) (resolve-channel lir id k)
-                                   (let ((base (channel-base lir id k)))
-                                     (if (eq (aref rates id) :sample)
-                                         base
-                                         (progn (pushnew (cons base (loop-ir-element lir id)) outer
-                                                         :test #'equal)
-                                                (format nil "b_~A" base)))))))
-                         (vector-lines
-                           (append (loop for id in (region-nodes region)
-                                         append (loop for k below (loop-ir-width lir id)
-                                                      append (vector-node-lines lir id k vref)))
-                                   (loop for (c id k) in (region-outputs region)
-                                         collect (format nil "intrinsics.unaligned_store((^f64x4)(&o~D[i]), ~A)"
-                                                         c (channel-base lir id k))))))
+                  (multiple-value-bind (vector-lines outer) (vector-region-lines region)
                     (out "	{~%")
                     (loop for (base . element) in (reverse outer)
                           do (out "		b_~A := ~A(~A)~%" base (vector-type element 4) base))

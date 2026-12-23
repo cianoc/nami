@@ -19,7 +19,7 @@ package harness
 //   ah_num_defs(lib) -> i32
 //   ah_def_info(lib, i, out: ^Def_Info) -> i32  pointers in Def_Info live as long as lib
 //   ah_new(lib, def) -> inst                    aligned zeroed state, then prepare
-//   ah_start(inst, start_offset, start_frac, nargs, idx, counts, vals) -> i32
+//   ah_start(inst, start_offset, start_frac, nargs, idx, counts, vals, seed) -> i32
 //   ah_set_ftz(inst, enabled) -> i32            flush-to-zero (default) or forced off during this instance's ah_start and ah_run
 //   ah_ftz_enabled() -> i32                     1 if the calling thread flushes subnormals now
 //   ah_run(inst, frames, block_size, inputs, outputs, nevents, ev_pos, ev_param, ev_count, ev_val, ev_frac) -> i32
@@ -45,6 +45,8 @@ package harness
 // `process` has Process_Ctx.start = the offset within that block and
 // start_frac = the sub-sample part (floor carried into the offset, as the
 // engine does). Process_Ctx.sample_time is the counter at the block's frame 0.
+// ah_start's seed is the node seed `start` receives (Start_Args.seed), as the
+// engine computes it for a node (or a node given its own seed).
 //
 // ah_run splits its `frames` into calls of `block_size` frames (the last may be
 // shorter, which is what a free at the end of the run gives in the engine).
@@ -77,6 +79,17 @@ package harness
 //
 // Every export that sets up a context frees its temporary allocator on return
 // (load_library and set_error format with it).
+//
+// Floating-point environment. The caller may be SBCL, which enables the
+// invalid, divide-by-zero and overflow traps, and they apply to foreign code
+// too. Every export that runs synthdef code (ah_open, ah_new, ah_start,
+// ah_run, ah_run_timed, ah_run_grouped, ah_reset, and ah_state_equals_image
+// for the synthdef's two sizes) therefore saves the
+// caller's environment on entry, masks those traps and sets the instance's
+// flush-to-zero mode (fpenv.enable_ftz_masked or fpenv.disable_ftz_masked),
+// and restores the caller's environment, traps included, on every return
+// (a deferred fpenv.restore). So the synthdef computes NaN and infinity as
+// values, as in the engine, and the caller's traps are as they were after.
 
 import "base:runtime"
 import "core:fmt"
@@ -147,6 +160,10 @@ ah_now_ns :: proc "c" () -> u64 {
 ah_open :: proc "c" (path: cstring, sample_rate: f64, block_size: i32) -> rawptr {
 	context = runtime.default_context()
 	defer free_all(context.temp_allocator)
+	// As the engine's main thread: descriptor `load` code runs with
+	// flush-to-zero, and with traps masked (see "Floating-point environment").
+	old_fp := fpenv.enable_ftz_masked()
+	defer fpenv.restore(old_fp)
 	if path == nil {
 		set_error(AH_ERR_ARG, "ah_open: path is null")
 		return nil
@@ -166,10 +183,7 @@ ah_open :: proc "c" (path: cstring, sample_rate: f64, block_size: i32) -> rawptr
 		sample_rate = sample_rate,
 		block_size  = int(block_size),
 	}
-	// As the engine's main thread: descriptor `load` code runs with flush-to-zero.
-	old_fp := fpenv.enable_ftz()
 	err, msg := core.load_library(string(path), &lib.env, &lib.defs)
-	fpenv.restore(old_fp)
 	defer delete(msg)
 	if err != .None {
 		set_error(AH_ERR_ARG, "%s", msg)
@@ -230,6 +244,10 @@ ah_def_info :: proc "c" (lib: rawptr, i: i32, out: ^Def_Info) -> i32 {
 ah_new :: proc "c" (lib: rawptr, def: i32) -> rawptr {
 	context = runtime.default_context()
 	defer free_all(context.temp_allocator)
+	// As the engine: `state_size` and `prepare` run with flush-to-zero (the
+	// instance's default), and with traps masked.
+	old_fp := fpenv.enable_ftz_masked()
+	defer fpenv.restore(old_fp)
 	l := (^Lib)(lib)
 	if l == nil {
 		set_error(AH_ERR_ARG, "ah_new: library is null")
@@ -248,10 +266,7 @@ ah_new :: proc "c" (lib: rawptr, def: i32) -> rawptr {
 	if size := ld.desc.state_size(l.sample_rate); size > 0 {
 		inst.state, _ = mem.alloc(size, max(ld.desc.state_align, core.BUFFER_ALIGN)) // zeroed
 	}
-	// As the engine: `prepare` runs with flush-to-zero (the instance's default).
-	old_fp := fpenv.enable_ftz()
 	ld.desc.prepare(inst.state, ld.shared)
-	fpenv.restore(old_fp)
 	return inst
 }
 
@@ -271,12 +286,12 @@ ah_free :: proc "c" (inst: rawptr) {
 ah_reset :: proc "c" (inst: rawptr) -> i32 {
 	context = runtime.default_context()
 	defer free_all(context.temp_allocator)
+	// As `prepare` in ah_new: always with flush-to-zero, traps masked.
+	old_fp := fpenv.enable_ftz_masked()
+	defer fpenv.restore(old_fp)
 	n := (^Instance)(inst)
 	if n == nil {return set_error(AH_ERR_ARG, "ah_reset: instance is null")}
-	// As `prepare` in ah_new: always with flush-to-zero.
-	old_fp := fpenv.enable_ftz()
 	n.def.desc.reset(n.state, n.def.shared)
-	fpenv.restore(old_fp)
 	n.started = false
 	n.running = false
 	n.start_time = 0
@@ -290,6 +305,10 @@ ah_reset :: proc "c" (inst: rawptr) -> i32 {
 ah_state_equals_image :: proc "c" (inst: rawptr) -> i32 {
 	context = runtime.default_context()
 	defer free_all(context.temp_allocator)
+	// `state_size` and `shared_size` run as in ah_new: with flush-to-zero,
+	// traps masked.
+	old_fp := fpenv.enable_ftz_masked()
+	defer fpenv.restore(old_fp)
 	n := (^Instance)(inst)
 	if n == nil {return set_error(AH_ERR_ARG, "ah_state_equals_image: instance is null")}
 	d := n.def.desc
@@ -308,8 +327,9 @@ ah_state_equals_image :: proc "c" (inst: rawptr) -> i32 {
 
 // Sets the mode of this instance's ah_start and ah_run: flush-to-zero on
 // (enabled nonzero, the default) or forced off, whatever the caller's mode;
-// the caller's mode is restored on return. (ah_new always runs prepare with
-// flush-to-zero, as the engine does; ah_reset runs reset the same way.)
+// the caller's mode and trap masks are restored on return. (ah_new always runs
+// prepare with flush-to-zero, as the engine does; ah_reset runs reset the
+// same way.)
 @(export)
 ah_set_ftz :: proc "c" (inst: rawptr, enabled: i32) -> i32 {
 	context = runtime.default_context()
@@ -351,18 +371,18 @@ count_problem :: proc(d: ^abi.Synth_Desc, index: u16, count: int) -> string {
 }
 
 @(export)
-ah_start :: proc "c" (inst: rawptr, start_offset: i32, start_frac: f64, nargs: i32, idx: [^]u16, counts: [^]u16, vals: [^]f64) -> i32 {
+ah_start :: proc "c" (inst: rawptr, start_offset: i32, start_frac: f64, nargs: i32, idx: [^]u16, counts: [^]u16, vals: [^]f64, seed: u64) -> i32 {
 	context = runtime.default_context()
 	defer free_all(context.temp_allocator)
 	n := (^Instance)(inst)
+	old_fp := fp_enter(n)
+	defer fpenv.restore(old_fp)
 	if n == nil {return set_error(AH_ERR_ARG, "ah_start: instance is null")}
 	if n.started {return set_error(AH_ERR_STATE, "ah_start: the instance was already started")}
 	if start_offset < 0 {return set_error(AH_ERR_ARG, "ah_start: negative start offset %d", start_offset)}
 	if nargs < 0 || (nargs > 0 && (idx == nil || vals == nil)) {
 		return set_error(AH_ERR_ARG, "ah_start: bad arguments (nargs %d)", nargs)
 	}
-	old_fp := n.ftz ? fpenv.enable_ftz() : fpenv.disable_ftz()
-	defer fpenv.restore(old_fp)
 	d := n.def.desc
 	for i in 0 ..< int(nargs) {
 		if int(idx[i]) >= d.num_params {
@@ -388,6 +408,7 @@ ah_start :: proc "c" (inst: rawptr, start_offset: i32, start_frac: f64, nargs: i
 		indices     = idx,
 		values      = vals,
 		counts      = counts != nil ? counts : raw_data(ones),
+		seed        = seed,
 	}
 	d.start(n.state, n.def.shared, &args)
 	n.started = true
@@ -395,6 +416,14 @@ ah_start :: proc "c" (inst: rawptr, start_offset: i32, start_frac: f64, nargs: i
 	// (ah_run reserves more up front if a call brings more).
 	reserve(&n.held, core.NODE_EVENT_CAPACITY)
 	return 0
+}
+
+// Saves the caller's floating-point environment and sets the one synthdef code
+// runs in: traps masked, and flush-to-zero as instance n's ah_set_ftz says (on
+// when n is nil). Returns the saved environment, for a deferred fpenv.restore.
+@(private)
+fp_enter :: proc "contextless" (n: ^Instance) -> u64 {
+	return fpenv.enable_ftz_masked() if n == nil || n.ftz else fpenv.disable_ftz_masked()
 }
 
 @(private)
@@ -479,10 +508,10 @@ run_blocks :: proc(
 	block_ns: [^]u64,
 ) -> i32 {
 	n := (^Instance)(inst)
+	old_fp := fp_enter(n)
+	defer fpenv.restore(old_fp)
 	if n == nil {return set_error(AH_ERR_ARG, "%s: instance is null", who)}
 	if !n.started {return set_error(AH_ERR_STATE, "%s: ah_start was not called", who)}
-	old_fp := n.ftz ? fpenv.enable_ftz() : fpenv.disable_ftz()
-	defer fpenv.restore(old_fp)
 	if frames < 0 || frames > i64(max(i32)) {return set_error(AH_ERR_ARG, "%s: frames %d out of range", who, frames)}
 	bs := int(block_size)
 	if !is_pow2(bs) {return set_error(AH_ERR_ARG, "%s: block size %d is not a power of two", who, block_size)}
@@ -656,6 +685,8 @@ ah_run_grouped :: proc "c" (
 	context = runtime.default_context()
 	defer free_all(context.temp_allocator)
 	n := (^Instance)(inst)
+	old_fp := fp_enter(n)
+	defer fpenv.restore(old_fp)
 	if n == nil {return set_error(AH_ERR_ARG, "ah_run_grouped: instance is null")}
 	if !n.started || !n.running {
 		return set_error(AH_ERR_STATE, "ah_run_grouped: the instance is not running (start it and run past its start offset with ah_run first)")
@@ -675,9 +706,6 @@ ah_run_grouped :: proc "c" (
 			if outputs[c] == nil {return set_error(AH_ERR_ARG, "ah_run_grouped: output %d is null", c)}
 		}
 	}
-	old_fp := n.ftz ? fpenv.enable_ftz() : fpenv.disable_ftz()
-	defer fpenv.restore(old_fp)
-
 	// Staging: one group of frames per channel, and each block's channel pointers.
 	nb := int(group_blocks)
 	num_ch := d.num_in + d.num_out

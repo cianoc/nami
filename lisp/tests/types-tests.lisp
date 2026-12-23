@@ -341,8 +341,11 @@ channels). Returns the number of outputs per op, in order."
                                ((out 0 (let ((z 0)) (mod (i64 x) z))) "MOD")
                                ((out 0 (let* ((z 0) (w z)) (/ (u16 x) w))) "Division")
                                ((out 0 (/ x 0)) "Division"))
-          do (let ((m (error-p (list body))))
-               (true (and m (search word m)) "~S: ~S does not name ~A" body m word)))
+          ;; The message begins with the operation's name, matched
+          ;; exactly: "MOD by zero in ...", not MOD anywhere in the form.
+          do (let ((m (error-p (list body)))
+                   (prefix (format nil "~A by zero in " word)))
+               (true (and m (eql 0 (search prefix m))) "~S: ~S does not begin ~S" body m prefix)))
     (false (error-p '((out 0 (/ (i32 x) (i32 y)))) '((x 0d0) (y 0d0)))
            "a computed integer divisor compiles")))
 
@@ -385,6 +388,63 @@ channels). Returns the number of outputs per op, in order."
         (true bare)
         (is equal bare named)
         (is equal bare named*)))))
+
+;;; Integer operations on integer literals alone (3b2 Task 3, [9]): a
+;;; literal is f64 unless it meets an integer value, so the error says an
+;;; integer type is needed and suggests one for the first literal.
+
+(define-test literal-int-errors
+  (loop for (body suggestion) in '(((ash 1 3) "(i32 1)")
+                                   ((mod 7 3) "(i32 7)")
+                                   ((rem 7 3) "(i32 7)")
+                                   ((logand 12 10) "(i32 12)")
+                                   ((lognot 5) "(i32 5)")
+                                   ((let ((k 1)) (ash k 3)) "(i32 1)"))
+        do (let ((m (compile-message '() `((out 0 ,body)))))
+             (true (and m (search "integer type" m) (search suggestion m))
+                   "~S: ~S does not ask for an integer type and suggest ~A" body m suggestion)))
+  ;; With a typed operand the literal takes its type, as before.
+  (false (compile-message '((x 0d0)) '((out 0 (ash (i32 x) 3)))))
+  (false (compile-message '((x 0d0)) '((out 0 (mod 7 (i32 x)))))))
+
+;;; A divisor that is 0 only after a conversion is a computed zero, not a
+;;; literal: it compiles, and the division gives 0 (3b2 Task 3, [15]).
+
+(define-test int-computed-zero-divisor
+  (at::with-scratch-synthdef-cache (cache)
+    (nami::define-synthdef 'int-czero '() '((out 0 (/ (i32 (%input 0)) (i32 0d0)))) :internal t)
+    (is equal '(:i32) (ir-elements 'int-czero :/))
+    (let ((in (make-array 8 :element-type 'double-float
+                            :initial-contents '(0d0 1d0 -1d0 7d0 -2147483648d0 2147483647d0 3.5d0 -9d0))))
+      (dolist (simd '(t nil))
+        (let ((got (first (am:run-synthdef 'int-czero :frames 8 :inputs (list in) :simd simd))))
+          (true (every (lambda (v) (= (f64-bits v) (f64-bits 0d0))) got)
+                "~:[scalar~;SIMD~]: ~S" simd got))))))
+
+;;; A let-bound literal shadowed by FB's variable, or by a parallel LET, is
+;;; no longer the literal; a parallel LET's init forms still see the outer
+;;; binding (3b2 Task 3, [18]).
+
+(define-test int-let-literal-shadowing
+  (at::with-scratch-synthdef-cache (cache)
+    ;; FB's k is the f64 fed back: f64 arithmetic, not i32.
+    (nami::define-synthdef 'int-shadow '() '((out 0 (let ((k 3)) (fb (k) (* (i32 (%input 0)) k)))))
+      :internal t)
+    (is equal '(:f64) (ir-elements 'int-shadow :*))
+    ;; In a parallel LET the inner k is the input (f64), while j is bound
+    ;; from the outer k, the literal 3 (i32).
+    (nami::define-synthdef 'int-shadow '()
+      '((out 0 (let ((k 3))
+                 (let ((k (%input 0)) (j k))
+                   (list (* (i32 (%input 0)) k) (* (i32 (%input 0)) j))))))
+      :internal t)
+    (is equal '(:f64 :i32) (sort (ir-elements 'int-shadow :*) #'string<))
+    ;; 2^30 * 2^30 in f64, and 2^30 * 3 wrapping to -2^30 in i32.
+    (let ((in (make-array 2 :element-type 'double-float :initial-contents '(1073741824d0 5d0))))
+      (dolist (simd '(t nil))
+        (let ((got (am:run-synthdef 'int-shadow :frames 2 :inputs (list in) :simd simd)))
+          (is equalp #(1152921504606846976d0 25d0) (first got) "~:[scalar~;SIMD~]" simd)
+          (is equalp #(-1073741824d0 15d0) (second got) "~:[scalar~;SIMD~]" simd))))))
 
 ;;; Integer to f64 rounds to nearest, ties to even: i64 and u64 values
 ;;; halfway between two doubles, made by adding to an exact input.

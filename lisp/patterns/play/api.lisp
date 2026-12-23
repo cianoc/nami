@@ -90,7 +90,7 @@ Examples:
         (sym (find-symbol "SERVER-SEED" "NAMI")))
     (cond
       ((and server sym (fboundp sym))
-       (funcall sym server))
+       (funcall sym :server server))
       (server
        (maybe-warn-missing-server-seed)
        *session-seed*)

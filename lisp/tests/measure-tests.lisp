@@ -101,6 +101,52 @@
     (fail (am:run-synthdef lib :frames 64 :args '(:nope 1d0)) am:harness-error)
     (fail (am:run-synthdef lib :frames 64 :events '((10 :nope 1d0))) am:harness-error)))
 
+;;; Floating-point traps. SBCL enables the :invalid, :divide-by-zero and
+;;; :overflow traps, and they apply to foreign code too; the harness masks
+;;; them itself around synthdef code and restores Lisp's on every return.
+
+(declaim (notinline fp-zero))
+(defun fp-zero ()
+  "0d0, from a call SBCL cannot fold, so (/ 1d0 (fp-zero)) divides at run time."
+  0d0)
+
+(defun lisp-traps-division-by-zero-p ()
+  "True when (/ 1d0 0d0) computed in Lisp now signals DIVISION-BY-ZERO."
+  (handler-case (progn (/ 1d0 (fp-zero)) nil)
+    (division-by-zero () t)))
+
+(define-test traps-masked-in-harness
+  ;; No with-float-traps-masked anywhere in these calls: Lisp's default traps
+  ;; are on. An init-rate (load) 1 / 0 opens as +inf; a block-rate sqrt of -1
+  ;; runs and outputs NaN.
+  (true (lisp-traps-division-by-zero-p) "Lisp's divide-by-zero trap is not enabled to begin with")
+  (at::with-scratch-synthdef-cache (cache)
+    (nami:defsynth trap-init () (out 0 (/ 1 (- (sample-rate) (sample-rate)))))
+    (nami:defsynth trap-body ((x -1)) (out 0 (sqrt x)))
+    (flet ((run (name)
+             (let ((lib (am:open-synthdef-library (nami:build-synthdef name :block-size 64)
+                                                  :block-size 64)))
+               (unwind-protect (first (am:run-synthdef lib :frames 64))
+                 (am:close-synthdef-library lib)))))
+      (let ((out (run 'trap-init)))
+        (true (every (lambda (v) (= v sb-ext:double-float-positive-infinity)) out)
+              "1 / 0 at init is not +inf on every sample"))
+      (let ((out (run 'trap-body)))
+        (true (every #'sb-ext:float-nan-p out) "sqrt of -1 is not NaN on every sample"))))
+  (true (lisp-traps-division-by-zero-p) "Lisp's divide-by-zero trap is off after the harness calls"))
+
+(define-test traps-restored-after-error
+  ;; Review Focus 4: ah_start and ah_run fail (the instance started twice; run
+  ;; before it is started), HARNESS-ERROR is signalled, and Lisp's traps are
+  ;; still on after: the error paths restore the environment too.
+  (with-test-tone-library (lib 64)
+    (am:with-synthdef-instance (inst lib)
+      (fail (am:render-synthdef-instance inst :frames 64) am:harness-error)
+      (true (lisp-traps-division-by-zero-p) "traps off after a failing ah_run")
+      (am:start-synthdef-instance inst)
+      (fail (am:start-synthdef-instance inst) am:harness-error)
+      (true (lisp-traps-division-by-zero-p) "traps off after a failing ah_start"))))
+
 (define-test fft-from-lisp
   (let* ((n 1024)
          (x (make-array n :element-type 'double-float)))
@@ -844,6 +890,282 @@ breakage such as a debug build or the wrong library."
     (let ((got (am:alias-energy x 48000 300)))
       (true (< got -120) "pure 300 Hz sine alias energy ~A dB" got))))
 
+;;; SWEEP-ALIAS-ENERGY. The only measured numbers asserted are M1's (plan 3b2).
+
+(defun finite-p (x)
+  (and (floatp x) (not (sb-ext:float-infinity-p x)) (not (sb-ext:float-nan-p x))))
+
+(defun sweep-parts (from to samples sr)
+  "The frequencies and phases of a sweep of SAMPLES samples, as the measurement makes them."
+  (let ((f (am::sweep-frequencies (float from 1d0) (expt (/ (float to 1d0) from) (/ 1d0 samples)) samples)))
+    (values f (am::sweep-phases f (float sr 1d0)))))
+
+(defun harmonic-sweep (frequencies phases sr harmonics &key (gated t))
+  "Harmonics 1 to HARMONICS of amplitude 1/k, each stopping at Nyquist unless
+GATED is NIL (it then folds back)."
+  (let ((x (make-array (length phases) :element-type 'double-float :initial-element 0d0)))
+    (dotimes (i (length x) x)
+      (loop for k from 1 to harmonics
+            when (or (not gated) (< (* k (aref frequencies i)) (/ sr 2)))
+              do (incf (aref x i) (/ (sin (* 2 pi k (aref phases i))) k))))))
+
+(defun add-tone (x hz db sr)
+  "X plus a sine of HZ whose energy is DB relative to X's."
+  (let* ((tone (map-into (make-array (length x) :element-type 'double-float)
+                         (let ((i -1)) (lambda () (sin (/ (* 2 pi hz (incf i)) sr))))))
+         (gain (sqrt (/ (* (energy x) (expt 10d0 (/ db 10))) (energy tone)))))
+    (map '(simple-array double-float (*)) (lambda (a b) (+ a (* gain b))) x tone)))
+
+(define-test sweep-alias-known-answer
+  ;; 100 Hz to 10 kHz in 2 s, 20 harmonics, and a tone at 7777.7 Hz (on no
+  ;; harmonic for long) 60 dB below them. The limits are M1 of plan 3b2, on the
+  ;; whole signal; what is left after the default settle is printed.
+  (multiple-value-bind (f p) (sweep-parts 100 10000 96000 48000)
+    (let* ((x (harmonic-sweep f p 48000 20))
+           (with-tone (add-tone x 7777.7d0 -60 48000))
+           (clean (am::sweep-alias-energy-of-signal x f p 48000d0))
+           (toned (am::sweep-alias-energy-of-signal with-tone f p 48000d0)))
+      (format t "~&sweep-alias-known-answer (M1): ~,4F dB with a tone at -60 dB, ~,4F dB without; ~
+from sample 8192 on, ~,4F and ~,4F dB~%"
+              toned clean
+              (am::sweep-alias-energy-of-signal (subseq with-tone 8192) (subseq f 8192) (subseq p 8192) 48000d0)
+              (am::sweep-alias-energy-of-signal (subseq x 8192) (subseq f 8192) (subseq p 8192) 48000d0))
+      (true (<= (abs (- toned -60)) 0.5d0) "~A dB with a tone at -60 dB" toned)
+      (true (<= clean -120) "~A dB without a tone" clean))))
+
+(define-test sweep-alias-settle
+  (with-measurement-cache
+    (multiple-value-bind (f p) (sweep-parts 2000 10000 24000 48000)
+      (flet ((reading (spec &rest keys)
+               (apply #'am:sweep-alias-energy spec :from 2000 :seconds 1/2 keys))
+             (from-sample (start &rest keys)
+               ;; The saw is exact: SWEEP-ALIAS-PHASE-MATCHES-OSCILLATORS.
+               (apply #'am::sweep-alias-energy-of-signal
+                      (map '(simple-array double-float (*)) (lambda (v) (- (* 2 v) 1)) (subseq p start))
+                      (subseq f start) (subseq p start) 48000d0 keys)))
+        ;; Counted from the first sample at 0, else from the sample SETTLE
+        ;; gives, in the residual, the total and every frame; one FRAME by default.
+        (is = (from-sample 0) (reading '(saw) :settle 0))
+        (is = (from-sample 8192) (reading '(saw)))
+        (is = (from-sample 4096 :frame 4096 :hop 1024) (reading '(saw) :frame 4096 :hop 1024))
+        (is = (from-sample 4800) (reading '(saw) :settle 1/10))
+        ;; To the nearest sample.
+        (is = (from-sample 4800) (reading '(saw) :settle 0.10001d0)))
+      (unwind-protect
+           (progn
+             (eval '(nami:defugen settle-late (in)
+                     :latency 16 (delay-n (onepole in 1000) (/ 16 (sample-rate)) :max 0.001d0)))
+             (flet ((reading (spec &rest keys)
+                      (apply #'am:sweep-alias-energy spec :input :in :from 1000 :seconds 1/2 keys)))
+               ;; A one-pole starting from silence has a transient and no aliasing.
+               (true (< (reading '(onepole)) (reading '(onepole) :settle 0)))
+               ;; An infinity is an error even where nothing counts.
+               (eval '(nami:defugen settle-infinite (in)
+                       (state (n 0)) (let ((y (/ in n))) (setf n (+ n 1)) (+ (/ 1 n) (/ 1 (- n 1)) (* 0 y)))))
+               (fail (reading '(settle-infinite)) am:measurement-error)
+               ;; The declared latency is allowed for as well.
+               (dolist (settle '(0 1/10))
+                 (is = (reading '(onepole) :settle settle) (reading '(settle-late) :settle settle)))))
+        (remhash "SETTLE-LATE" nami::*ugens*)
+        (remhash "SETTLE-INFINITE" nami::*ugens*)))))
+
+(define-test sweep-alias-harmonics-stop-at-nyquist
+  ;; The same harmonics, folding back at Nyquist instead of stopping there:
+  ;; the fit must not take the folded part for the harmonic.
+  (multiple-value-bind (f p) (sweep-parts 1000 10000 24000 48000)
+    (flet ((reading (gated)
+             (am::sweep-alias-energy-of-signal (harmonic-sweep f p 48000 5 :gated gated) f p 48000d0)))
+      (true (< (reading t) (reading nil))))
+    ;; Harmonic 3 stops at the first sample where it is not below Nyquist.
+    (let ((stops (am::harmonic-stops f 10000 8192 48000d0)))
+      (is = 8192 (aref stops 1))
+      (loop for k from 1 below (length stops)
+            do (is = (loop for i below 8192 count (< (* k (aref f (+ 10000 i))) 24000)) (aref stops k)))
+      (true (<= 24000 (* (length stops) (aref f 10000)))))))
+
+(define-test sweep-alias-counts-every-sample-once
+  ;; 20000 samples, frames of 4096 every 1500: starts 0, 1500 .. 15000, and
+  ;; 15904 for the last samples. By hand from the frames' residuals, over the
+  ;; energy of X less its mean.
+  (multiple-value-bind (f p) (sweep-parts 1000 10000 20000 48000)
+    (let* ((x (add-tone (harmonic-sweep f p 48000 5) 7777.7d0 -20 48000))
+           (legendre (am::legendre-table 1 4096))
+           (starts (append (loop for s from 0 to 15000 by 1500 collect s) '(15904)))
+           (residuals (mapcar (lambda (s) (am::sweep-frame-residual x f p 48000d0 s legendre 'test)) starts))
+           (mean (/ (reduce #'+ x) 20000))
+           (sum 0d0))
+      (dotimes (i 20000)
+        (let ((values (loop for s in starts for r in residuals
+                            when (< -1 (- i s) 4096) collect (expt (aref r (- i s)) 2))))
+          (true (or values (error "sample ~D is in no frame" i)))
+          (incf sum (/ (reduce #'+ values) (length values)))))
+      (is = (am::power-db (/ sum (loop for v across x sum (expt (- v mean) 2))))
+          (am::sweep-alias-energy-of-signal x f p 48000d0 :order 1 :frame 4096 :hop 1500)))))
+
+(define-test sweep-alias-phase-matches-oscillators
+  ;; The sweep in the synthdef, and the phases it drives an oscillator
+  ;; through, are the measurement's bit for bit, first and last sample included.
+  (with-measurement-cache
+    (let ((ratio (expt 10d0 (/ 1d0 48000))))
+      (multiple-value-bind (f p) (sweep-parts 1000 10000 48000 48000)
+        (flet ((bits= (a b) (and (= (length a) (length b))
+                                 (every (lambda (x y) (= (nami::double-bits x) (nami::double-bits y))) a b))))
+          (multiple-value-bind (saw ramp) (am::swept-output '(saw) :freq 1000d0 ratio 48000 48000d0 'test)
+            (true (bits= f ramp))
+            (true (bits= saw (map 'vector (lambda (v) (- (* 2 v) 1)) p))))
+          (true (bits= (am::swept-output '(sin-osc :simd nil) :freq 1000d0 ratio 48000 48000d0 'test)
+                       (map 'vector (lambda (v) (sin (* 2 pi v))) p))))))))
+
+(define-test sweep-alias-drives
+  (with-measurement-cache
+    (unwind-protect
+         (progn
+           (eval '(nami:defugen sweep-clip (other in (drive :range (0 10) :default 1))
+                   (let ((x (* drive in))) (+ other (/ x (+ 1 (abs x)))))))
+           (eval '(nami:defugen sweep-clip-late (other in (drive :range (0 10) :default 1))
+                   :latency 16
+                   (delay-n (sweep-clip other in drive) (/ 16 (sample-rate)) :max 0.001d0)))
+           (flet ((reading (spec &rest keys)
+                    (apply #'am:sweep-alias-energy spec :from 2000 :seconds 1/2 keys)))
+             ;; A naive oscillator aliases, a sine does not.
+             (true (> (reading '(saw)) (reading '(sin-osc))))
+             (is = (reading '(saw)) (reading '(saw) :param :freq))
+             (is = (reading '(saw)) (reading '(saw :simd nil)))
+             ;; A waveshaper on its second audio input; driven harder it aliases more.
+             (true (> (reading '(sweep-clip :drive 8) :input :in) (reading '(sweep-clip) :input :in)))
+             ;; :LEVEL is the sine's amplitude: 1 by default, 4 like a drive of 4.
+             (is = (reading '(sweep-clip) :input :in) (reading '(sweep-clip) :input :in :level 1))
+             (is = (reading '(sweep-clip :drive 4) :input :in) (reading '(sweep-clip) :input :in :level 4))
+             ;; A declared latency changes nothing.
+             (is = (reading '(sweep-clip) :input :in) (reading '(sweep-clip-late) :input :in))))
+      (remhash "SWEEP-CLIP" nami::*ugens*)
+      (remhash "SWEEP-CLIP-LATE" nami::*ugens*))))
+
+(defparameter *not-finite*
+  (list sb-ext:double-float-positive-infinity sb-ext:single-float-positive-infinity
+        (sb-kernel:make-double-float #x7ff80000 0) (sb-kernel:make-single-float #x7fc00000))
+  "Infinities and NaNs. In a variable: SBCL can't compile a loop over the literal NaNs.")
+
+(define-test sweep-alias-errors
+  (with-measurement-cache
+    (flet ((check (part spec &rest keys)
+             (let ((msg (error-message (lambda () (apply #'am:sweep-alias-energy spec keys)))))
+               (true (and msg (search "sweep-alias-energy: " msg) (search part msg))
+                     "~S ~S: ~S does not say ~S" spec keys msg part))))
+      (check "both :param :FREQ and :input :IN" '(onepole) :param :freq :input :in)
+      (check "SAW has no parameter :CUTOFF; its inputs are freq." '(saw) :param :cutoff)
+      (check "ONEPOLE has no input :X; its inputs are in freq." '(onepole) :input :x)
+      (check ":IN of ONEPOLE is an audio input, not a parameter" '(onepole) :param :in)
+      (check ":FREQ of ONEPOLE is a parameter, not an audio input" '(onepole) :input :freq)
+      (check "gives :FREQ a value, but the sweep drives it" '(saw :freq 100))
+      (check "no :input is given" '(saw) :level 1)
+      (check ":level 0 is not a positive number" '(onepole) :input :in :level 0)
+      (check "no ugen named NO-SUCH-UGEN" '(no-such-ugen))
+      (dolist (from '(0 -1 :a)) (check (format nil ":from ~S is not a positive frequency" from) '(saw) :from from))
+      (dolist (to '(100 50 nil)) (check (format nil ":to ~S is not a frequency above :from" to) '(saw) :to to))
+      (check "is not below Nyquist, 24000.0 Hz" '(saw) :to 24000)
+      (check "leaves the range of :FREQ of SAW, 0.0 to 24000.0" '(saw) :to 30000 :sample-rate 96000)
+      (check ":seconds 0 is not a positive number" '(saw) :seconds 0)
+      (check ":order -1 is not an integer" '(saw) :order -1)
+      (check ":hop 8193 is not an integer from 1 to :frame, 8192" '(saw) :hop 8193)
+      (check ":hop 0 is not" '(saw) :hop 0)
+      (dolist (settle '(-1 :a #c(1 1)))
+        (check (format nil ":settle ~S is not a number of seconds" settle) '(saw) :settle settle))
+      ;; An infinity or a NaN, single or double.
+      (dolist (bad *not-finite*)
+        (check ":SECONDS" '(saw) :seconds bad)
+        (check "is not a finite number of seconds" '(saw) :seconds bad)
+        (check ":SETTLE" '(saw) :settle bad)
+        (check "is not a finite number of seconds" '(saw) :settle bad))
+      (check "is not a finite number of seconds" '(saw) :settle sb-ext:double-float-negative-infinity)
+      ;; An array input can't be swept, whichever way it is named.
+      (unwind-protect
+           (progn
+             (eval '(nami:defugen sweep-array (in (gains :type (array :max 4)))
+                     (* in (aref gains 0))))
+             (dolist (how '(:param :input))
+               (check ":GAINS of SWEEP-ARRAY is an array input: it cannot be swept" '(sweep-array) how :gains)))
+        (remhash "SWEEP-ARRAY" nami::*ugens*))
+      ;; Shorter than one frame; one frame exactly is enough.
+      (check "8191 samples: at least 8192" '(saw) :from 2000 :seconds 8191/48000 :settle 0)
+      (true (finite-p (am:sweep-alias-energy '(saw) :from 2000 :seconds 8192/48000 :settle 0)))
+      ;; After the settle, one frame by default.
+      (check "leaves 8191 samples: at least 8192" '(saw) :from 2000 :seconds 16383/48000)
+      (true (finite-p (am:sweep-alias-energy '(saw) :from 2000 :seconds 16384/48000)))
+      (check "leaves 0 samples: at least 8192" '(saw) :settle 3)
+      ;; 240 harmonics below Nyquist, 1435 unknowns.
+      (check "too many for a frame of 2048 samples" '(saw) :frame 2048)
+      (check "the output is silent" '(onepole) :param :freq))
+    (multiple-value-bind (f p) (sweep-parts 1000 10000 8192 48000)
+      (let ((x (harmonic-sweep f p 48000 1)))
+        (setf (aref x 8191) (sb-kernel:make-double-float #x7ff80000 0))
+        (fail (am::sweep-alias-energy-of-signal x f p 48000d0) am:measurement-error)))))
+
+;;; An offset is in neither energy: the readings below are compared with the
+;;; same signal's without one, to 1e-6 dB (rounding only).
+
+(defun offset-by (x offset)
+  (map '(simple-array double-float (*)) (lambda (v) (+ v offset)) x))
+
+(define-test alias-energy-ignores-an-offset
+  ;; Naive saws, steady and swept. At 1e4 the offset holds 3e8 times the saw's
+  ;; energy: the saw's must not come from the difference of two such numbers.
+  (flet ((check (who saw reading)
+           (let ((plain (funcall reading saw)))
+             (dolist (offset '(1d0 10d0 -10d0 1d4))
+               (let ((got (funcall reading (offset-by saw offset))))
+                 (true (<= (abs (- got plain)) 1d-6) "~A, offset ~A: ~A dB, without it ~A"
+                       who offset got plain))))))
+    (check "alias-energy" (map '(simple-array double-float (*)) (lambda (p) (- (* 2 p) 1))
+                               (loop for i below 16384 collect (mod (/ (* 1234.5d0 i) 48000) 1)))
+           (lambda (x) (am:alias-energy x 48000 1234.5d0)))
+    (multiple-value-bind (f p) (sweep-parts 1000 10000 24000 48000)
+      (check "sweep-alias-energy" (map '(simple-array double-float (*)) (lambda (p) (- (* 2 p) 1)) p)
+             (lambda (x) (am::sweep-alias-energy-of-signal x f p 48000d0)))))
+  ;; Through a ugen.
+  (with-measurement-cache
+    (unwind-protect
+         (progn
+           (eval '(nami:defugen offset-saw ((freq :range (0 24000) :default 440) (offset :range (0 10) :default 0))
+                   (+ (saw freq) offset)))
+           (flet ((reading (offset)
+                    (am:sweep-alias-energy (list 'offset-saw :offset offset) :from 2000 :seconds 1/2)))
+             (dolist (offset '(1 10))
+               (true (<= (abs (- (reading offset) (reading 0))) 1d-6) "offset ~A: ~A dB, without it ~A"
+                     offset (reading offset) (reading 0)))))
+      (remhash "OFFSET-SAW" nami::*ugens*))))
+
+(define-test alias-energy-of-only-an-offset-errors
+  (multiple-value-bind (f p) (sweep-parts 1000 10000 24000 48000)
+    (flet ((messages (x)
+             (list (error-message (lambda () (am:alias-energy x 48000 1000)))
+                   (error-message (lambda () (am::sweep-alias-energy-of-signal x f p 48000d0)))))
+           (constant (c) (make-array 24000 :element-type 'double-float :initial-element c))
+           (sine (amp) (map '(simple-array double-float (*)) (lambda (p) (* amp (sin (* 2 pi p)))) p)))
+      ;; Constants, 0.1 and 1/3 not exactly representable; then ones whose last
+      ;; bit flickers, as a computed constant's may.
+      (dolist (x (list (constant 1d0) (constant 0.1d0) (constant (/ 3d0)) (constant -1d5) (constant 1d-9)
+                       (map '(simple-array double-float (*))
+                            (lambda (v) (if (plusp v) (* 0.1d0 (+ 1 double-float-epsilon)) 0.1d0))
+                            (am:white-noise 24000))))
+        (loop for m in (messages x) for who in '("alias-energy: " "sweep-alias-energy: ")
+              do (true (and m (search who m) (search "nothing but an offset" m)) "~A at ~A: ~S" who (aref x 0) m)))
+      ;; Silence keeps its own error.
+      (dolist (m (messages (constant 0d0)))
+        (true (and m (search "silent" m)) "~S" m))
+      ;; A quiet signal on a large offset is still a signal.
+      (is eq nil (second (messages (offset-by (sine 1d-9) 1000d0))))
+      (is eq nil (error-message (lambda () (am:alias-energy (offset-by (sine-1000 24000 :amp 1d-3) 1000d0)
+                                                            48000 1000))))))
+  ;; Through a ugen whose output does not move.
+  (with-measurement-cache
+    (unwind-protect
+         (progn
+           (eval '(nami:defugen offset-only (in) (+ 0.1d0 (* 0 in))))
+           (let ((m (error-message (lambda () (am:sweep-alias-energy '(offset-only) :input :in :from 2000 :seconds 1/2)))))
+             (true (and m (search "nothing but an offset" m)) "~S" m)))
+      (remhash "OFFSET-ONLY" nami::*ugens*))))
+
 ;;; Several synthdefs in one library (%BUILD-BATCH, BUILD-SYNTHDEFS's batch
 ;;; builder).
 
@@ -1387,6 +1709,49 @@ output."
     (am:with-synthdef-instance (inst lib)
       (am:start-synthdef-instance inst :args '(:cutoff 2000d0))
       (false (am:state-equals-image-p inst) "a changed cutoff left the image as it was"))))
+
+(define-test state-equals-image-refuses-delay-lines
+  ;; 3b2 Task 4 (S9): a synthdef with delay lines (a delay, or local
+  ;; feedback through a line) keeps them after the state, outside the image,
+  ;; so STATE-EQUALS-IMAGE-P refuses it with a HARNESS-ERROR naming the
+  ;; synthdef and plan 3b3, rather than answering wrongly. One without
+  ;; lines still compares.
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (progn
+           (nami::define-synthdef 'sei-delay '((tm :range (0 1/1000)))
+                                  '((out 0 (nami::delay-n (%input 0) tm))) :internal t)
+           (nami::define-synthdef 'sei-lfb '()
+                                  '((out 0 (local-feedback (y :delay 5) (+ (%input 0) (* 0.5d0 y)))))
+                                  :internal t)
+           (nami::define-synthdef 'sei-plain '((g 1d0)) '((out 0 (z1 (* g (%input 0))))) :internal t)
+           (dolist (name '(sei-delay sei-lfb))
+             (let ((lib (am:open-synthdef-library (nami:build-synthdef name :block-size 64)
+                                                  :block-size 64)))
+               (unwind-protect
+                    (am:with-synthdef-instance (inst lib)
+                      (am:start-synthdef-instance inst)
+                      (let ((c (handler-case (progn (am:state-equals-image-p inst) nil)
+                                 (am:harness-error (e) e))))
+                        (true c "~S: no harness-error" name)
+                        (when c
+                          (let ((m (princ-to-string c)))
+                            (true (and (search (string-downcase (symbol-name name)) m)
+                                       (search "delay lines" m) (search "3b3" m))
+                                  "~A" m)))))
+                 (am:close-synthdef-library lib))))
+           (let ((lib (am:open-synthdef-library (nami:build-synthdef 'sei-plain :block-size 64)
+                                                :block-size 64)))
+             (unwind-protect
+                  (am:with-synthdef-instance (inst lib)
+                    (am:start-synthdef-instance inst)
+                    (true (am:state-equals-image-p inst) "start changed the state")
+                    (am:render-synthdef-instance inst :frames 64 :inputs (list (make-array 64 :element-type 'double-float :initial-element 1d0)))
+                    (false (am:state-equals-image-p inst) "rendering left the state at the image")
+                    (am:reset-synthdef-instance inst)
+                    (true (am:state-equals-image-p inst) "reset did not restore the image"))
+               (am:close-synthdef-library lib))))
+      (dolist (name '(sei-delay sei-lfb sei-plain)) (remhash name nami::*synthdefs*)))))
 
 (define-test start-args-equal-defaults
   (with-test-tone-library (lib 64)

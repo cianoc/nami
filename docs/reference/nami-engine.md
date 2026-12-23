@@ -22,7 +22,7 @@ Examples:
 
 ### boot
 
-`(&key (driver :miniaudio) (sample-rate 48000) (block-size 64) (outputs 2) device (profile :live) (overrides (quote nil)) report-latency report-period array-pool)`
+`(&key (driver :miniaudio) (sample-rate 48000) (block-size 64) (outputs 2) device (profile :live) (overrides (quote nil)) report-latency report-period array-pool (seed 0))`
 
 Starts an engine process, connects to it and says HELLO. Returns the
 server and sets *SERVER*. DRIVER is :MINIAUDIO or :NULL. DEVICE (a string,
@@ -51,6 +51,10 @@ period: the engine reports the block size as the period and warns at boot
 that the required lead may be understated. Given with :MINIAUDIO, either is
 an error.
 
+SEED, an (unsigned-byte 64) (default 0), is the global random seed, from
+which every node's random ugens are seeded (see SET-RANDOM-SEED); anything
+else is a TYPE-ERROR, before the engine starts.
+
 For example, (boot) starts a real-time engine on the default device and
 (boot :device "BlackHole") one on the device whose name contains
 "BlackHole". The :NULL driver renders offline, with no audio device.
@@ -64,6 +68,10 @@ Examples (engine):
 (boot :driver :null :report-latency 512 :report-period 256)
 (server-required-lead)
 => 768
+(quit)
+(boot :driver :null :seed 42)
+(server-seed)
+=> 42
 (quit)
 ```
 
@@ -185,18 +193,22 @@ keyword; FIELDS are, in order:
   1 :hello          protocol-version
   2 :load-synthdef  entries: a non-empty list of (path descriptor display-name),
                     path a string or pathname, the others strings
-  3 :new-node       node-id def-name time frac params
+  3 :new-node       node-id def-name time frac params [seed]
   4 :set-param      node-id time frac index value
   5 :free-node      node-id time frac
   6 :render         until path format (0 or :f32, 1 or :f64)
   7 :quit
   8 :status
+  9 :set-seed       seed
 
 PARAMS is a flat list of alternating parameter index and value, e.g. (0 220).
 A VALUE (in PARAMS or SET-PARAM) is a real, sent as one value (count 1), or
 a vector of reals, an array parameter's elements, sent as its length (the
 count, at most 65535) and the elements: #(400 800) is count 2, #() count 0.
-TIME is in samples (-1 = as soon as possible). Every f64 field (frac, value)
+SEED, an (unsigned-byte 64), is NEW_NODE's random seed for the node, or
+NIL (the default) for none, so the engine derives it from the global seed;
+SET-SEED's is the global seed. TIME is in samples (-1 = as soon as
+possible). Every f64 field (frac, value)
 accepts any real and is converted to double-float. Conses only the vector
 returned (and the UTF-8 octets of a string with a non-ASCII character).
 Signals an error for an unknown TYPE, the wrong number of FIELDS or a field
@@ -211,6 +223,8 @@ Examples:
 => 52
 (length (encode-command :set-param 6 1001 -1 0 0 #(400 800 1200)))
 => 68
+(length (encode-command :set-seed 7 42))
+=> 24
 ```
 
 ### engine-status
@@ -491,7 +505,7 @@ Examples (engine):
 
 ### play
 
-`(name &key at args (server *server*))`
+`(name &key at args seed (server *server*))`
 
 Starts a node of synthdef NAME at time AT (seconds, (SAMPLES n), or NIL
 for as soon as possible) and returns its node id. ARGS is a plist of
@@ -518,6 +532,11 @@ loaded version is recorded for the synthdef on SERVER, so the next PLAY
 sends the LOAD again: a node started by PLAY never runs a version the client
 has not successfully loaded on that server. Signals an error when no server
 is running.
+
+SEED, an (unsigned-byte 64), is the node's random seed, used as it is;
+with NIL (the default) the engine derives it from the global seed (see
+SET-RANDOM-SEED) and the node ID. Anything else is a TYPE-ERROR naming
+SEED, before anything is sent.
 
 The client remembers the node's synthdef, for SET-PARAM, until the node's
 free time (see FREE) has passed; PLAY first drops the nodes whose free time
@@ -709,14 +728,17 @@ Examples:
 
 ### render-offline
 
-`(thunk path &key (duration 1) (sample-rate 48000) (block-size 64) (format :f64))`
+`(thunk path &key (duration 1) (sample-rate 48000) (block-size 64) (format :f64) (seed 0))`
 
 Boots an engine with the offline :NULL driver, calls THUNK with *SERVER*
 bound to it (THUNK schedules with absolute times, e.g. PLAY with :AT),
 renders DURATION (seconds, or (SAMPLES n)) from time 0 to the WAV file PATH
 in FORMAT (:F32 or :F64), awaits the render, quits the engine and returns
 PATH. The global *SERVER* is left as it was. The WAV file has one channel
-per engine output (2).
+per engine output (2). SEED, an (unsigned-byte 64), 0 by default, is the
+global random seed of the engine it boots, whatever the seed of a live
+server: give (SERVER-SEED) to use the live session's. Signals a TYPE-ERROR
+naming SEED for anything else, before an engine starts.
 
 Examples (engine):
 
@@ -730,6 +752,15 @@ Examples (engine):
   (with-open-file (s path :element-type '(unsigned-byte 8))
     (file-length s)))
 => 768056
+
+;; With the seed of the live session, for its random ugens:
+(boot :driver :null :seed 42)
+(defsynth doc-hiss () (out 0 (* 1/10 (white-noise))))
+(let ((path (merge-pathnames "build/doc-render-seed.wav" (repository-root))))
+  (equal path (render-offline (lambda () (play 'doc-hiss :at 0)) path
+                              :duration 1/10 :seed (server-seed))))
+=> T
+(quit)
 ```
 
 ### repository-root
@@ -992,6 +1023,24 @@ Examples (engine):
 (quit)
 ```
 
+### server-seed
+
+`(&key (server *server*))`
+
+SERVER's global random seed, an (unsigned-byte 64), as the client last
+set it: 0 after a plain BOOT, BOOT's :SEED, or the last SET-RANDOM-SEED.
+The pattern player takes it as its session seed, so patterns and synths
+share one seed. Signals an error when no server is running.
+
+Examples (engine):
+
+```lisp
+(boot :driver :null)
+(server-seed)
+=> 0
+(quit)
+```
+
 ### server-shm-name
 
 `(instance)`
@@ -1046,6 +1095,33 @@ Examples (engine):
         (handler-case (set-param n :freq 330 :at 2)
           (unknown-node () :refused))))
 => (T :REFUSED)
+(quit)
+```
+
+### set-random-seed
+
+`(n &key (server *server*))`
+
+Sets SERVER's global random seed to N, an (unsigned-byte 64), and
+returns N. It applies to nodes whose PLAY the engine receives after it:
+each seeds its random ugens from N and its node ID (or from the :SEED given
+to PLAY), so a score renders the same numbers on every run until the seed
+changes. Nodes already running, and one already scheduled for a later time,
+keep the seed they were given. Waits up to 5 s for the engine's reply.
+Signals a TYPE-ERROR naming N for anything but an (unsigned-byte 64), such
+as -1, 2^64 or 1.5, before anything is sent: the seed stays as it was.
+Signals an error when no server is running. If the reply doesn't come in time the wait's error is
+signalled and the engine may or may not have taken N, while SERVER-SEED
+still returns the old seed: call SET-RANDOM-SEED again.
+
+Examples (engine):
+
+```lisp
+(boot :driver :null)
+(set-random-seed 1234)
+=> 1234
+(server-seed)
+=> 1234
 (quit)
 ```
 
@@ -1288,9 +1364,11 @@ Examples:
 `(name)`
 
 A plist describing ugen NAME (a symbol, matched by name), or NIL: :NAME
-:INPUTS (each (name :range :default :units :expand)) :STATE (the state
+:INPUTS (each (name :range :default :units :expand), then :TYPE or :WIDTH
+when declared) :STATE (the state
 variables' names) :TEMPLATE (the IR template with every input one channel
-wide, see TEMPLATE-FORM; NIL for a ugen whose :EXPAND NIL input must be wider)
+wide, or as wide as the :WIDTH it declares, see TEMPLATE-FORM; NIL for a ugen
+whose :EXPAND NIL input declares no :WIDTH and must be wider)
 :REFERENCE :LATENCY :MIN-BLOCK-SIZE :CHARACTERISTIC :MAX-OUTPUT
 :DESCRIPTION :VERSION :LIBM (the libm functions the template calls, in
 order of first use) :OUTPUT-RANGE (NIL, or the declared (lo hi) in
@@ -1309,7 +1387,7 @@ Examples:
 
 ### ugen-test-synthdef
 
-`(ugen-name &key (block-size 64) (width 1) (simd *simd*))`
+`(ugen-name &key (block-size 64) (width 1) (simd *simd*) input-widths)`
 
 Defines and builds (for BLOCK-SIZE, with BUILD-SYNTHDEF's SIMD) the test
 wrapper of ugen UGEN-NAME (a symbol, matched by name), of WIDTH lanes (see
@@ -1318,7 +1396,14 @@ is cached by content hash like any synthdef's. The wrapper is made afresh
 on each call; redefining a ugen it uses drops it from the registry (it is
 not a dependent; see propagate.lisp). The wrapper has a parameter for each
 ranged input, named like it, and reads each unranged input from the
-harness's input channels.
+harness's input channels. It writes all the ugen's output channels, lane by
+lane.
+
+An input declared :expand nil gets the channels its :width declares, else its
+width in INPUT-WIDTHS, a plist from input name to width, else 1. A ranged one
+N channels wide, N above 1, is the parameters NAME/0 to NAME/N-1. It is an
+error for INPUT-WIDTHS to name any other input, or to give a width that
+differs from the declared one.
 
 Examples:
 
@@ -1328,6 +1413,9 @@ Examples:
 => (NAMI::UGEN-TEST/LPF T)
 (synthdef-params 'nami::ugen-test/lpf)
 => (("freq" 1000.0d0) ("q" 0.707d0))
+(defugen doc-spread ((x :expand nil)) (- x (mix x)))
+(synthdef-num-outputs (ugen-test-synthdef 'doc-spread :input-widths '(:x 5)))
+=> 5
 ```
 
 ## Macros
@@ -1348,9 +1436,24 @@ without a default, and without a type to take one from, its default.
 CONVERT designates a ugen of one input, as 'db->amp or #'db->amp: a
 parameter of this type is that ugen applied to the value sent, inlined at
 the parameter, so it runs when the parameter changes rather than every
-sample. Types are matched by name, from any package; a new definition
-replaces the old one for synthdefs defined after it. The names buffer and
-bus are reserved for plan 3c. Signals an error for an invalid argument.
+sample. Types are matched by name, from any package. A new definition
+replaces the old one. When it changes the type, under the profile setting
+:PROPAGATE :AUTO, every synthdef that uses the type is compiled again from
+its source, built and loaded where it is loaded, as a ugen's redefinition
+propagates (see PROPAGATE-UGEN): all or nothing, so if any of them fails the
+old definition stays and nothing changes. Under :EXPLICIT (the
+:INSTALLATION profile) the new definition is for synthdefs defined after
+it; the others keep the old one until they are redefined. If the change
+fails, the error is a PARAM-TYPE-PROPAGATION-ERROR naming each failing
+synthdef with its error; if a server's LOAD of the new synthdefs fails,
+the warning PROPAGATION-LOAD-FAILED (of kind :PARAM-TYPE). Single floats in DEFAULT or
+RANGE give the style warning SINGLE-FLOAT-LITERAL once the definition is
+valid and installed. DEFAULT and RANGE are literals, so a single float in
+them converts through its printed form, as a DEFSYNTH literal does
+(docs/spec.md, "Float literals"): a default of 3.0e10 is 3.0d10. A value
+sent at run time (PLAY, SET-PARAM) converts the same way, so a single float
+always means the number it prints as. The names buffer and bus are reserved
+for plan 3c. Signals an error for an invalid argument.
 Returns NAME.
 
 The built-in types: freq (20 to 20000, :exp, "Hz", default 440), db (-90
@@ -1370,6 +1473,10 @@ Examples:
 => (("cutoff" 1000.0d0))
 (defparam-type doc-shape :base (:enum :sine :saw :square) :default :saw)
 => DOC-SHAPE
+(defparam-type doc-cutoff :range (20 10000) :curve :exp :units "Hz" :default 1000)
+=> DOC-CUTOFF
+(getf (first (synthdef-param-info 'doc-filter)) :range)
+=> (20.0d0 10000.0d0)
 ```
 
 ### defsynth
@@ -1459,7 +1566,8 @@ wider signal is nested. A call with a multichannel argument is computed on
 every channel (one-channel arguments are used by every channel, and shorter
 lists wrap), and a nested argument expands the call into one per element,
 recursively. (chan signal i), I a literal, is element I of a nested signal
-or channel I of a flat one; (mix signal) sums the channels left to right;
+or channel I of a flat one; (length signal) is a flat signal's number of
+channels, an i64 constant; (mix signal) sums the channels left to right;
 (splay signal &key (spread 1) (level 1) (center 0) (level-comp t)) spreads
 the channels across two, as SuperCollider's Splay.ar. OUT takes a flat
 signal only.
@@ -1542,11 +1650,21 @@ required. Returns NAME.
     [:max-output x] [:min-block-size n] [:reference fn] [:output-range (lo hi)]
     form ...)
 
-An INPUT-SPEC is NAME or (NAME &key range default units (expand t) type):
+An INPUT-SPEC is NAME or (NAME &key range default units (expand t) type width):
 RANGE is (lo hi), DEFAULT a number. An input declared :EXPAND NIL takes no
 part in multichannel expansion: the body gets its whole value, and is
 compiled for its width at each call (a body that needs it wider than one
-channel is checked there, not at definition). An input declared :TYPE
+channel is checked there, not at definition). In the body, (length x) of
+such an input X is its number of channels, an i64 constant (F64 converts
+it, as integer division truncates); of an input that expands it is 1, as
+each channel is an instance of its own. A LOOP over (length x) needs no
+:MAX, but is a runtime loop, not one of constant count, with a runtime
+loop's limits: no random ugen, delay line or other runtime loop in its body,
+for example. CHAN takes a literal index, so not (length x). An :EXPAND NIL input may declare
+:WIDTH n, a positive integer: every call must give it exactly n channels,
+else a compile error names the input and both widths, and the body is
+compiled at that width at definition. With N above 1 every call must give
+the input, as its DEFAULT, one number, is one channel. An input declared :TYPE
 (array :max n) takes an array whole (see DEFSYNTH, Arrays): in the body it
 is an array of N f64 elements and its current length, padded with zeros
 past the array given; it has no range, default or expansion, and any
@@ -1592,6 +1710,9 @@ the new synthdefs on every live server where any of them is loaded, whatever
 that server's profile. Definitions are serialised: concurrent DEFUGEN and
 DEFSYNTH forms run one at a time.
 
+DESCRIPTION is the ugen's documentation, (DOCUMENTATION name 'UGEN) (see
+UGEN): a redefinition without it clears it.
+
 Metadata, for the test framework (nami-engine/measure): DESCRIPTION; VERSION,
 part of the hash of every synthdef using the ugen; LATENCY in samples;
 CHARACTERISTIC, NIL or (:fundamental input), (:cutoff input) or (:center
@@ -1599,7 +1720,12 @@ input); MAX-OUTPUT, the bound on |output| (default 1e6); MIN-BLOCK-SIZE,
 the smallest block size it allows (default 1); REFERENCE, NIL or (lambda
 (sample-rate) -> (lambda (inputs) -> y)): a fresh closure per run taking
 the list of every input's value at one sample, in declaration order, and
-computing the same equations in the same order as the body.
+computing the same equations in the same order as the body. An :EXPAND NIL
+input of W channels, W above 1, is a list of W values there, and an array
+input the vector the body sees, padded with zeros to its :max elements. The
+closure returns a number, or a list of K numbers for K output channels. The
+contract tests compare it with the compiled output bit for bit, but for the
+sign of a zero: the output is read from a bus, which turns -0.0 into 0.0.
 
 OUTPUT-RANGE, (lo hi), declares that every output sample lies in [lo, hi]
 when every input is finite. Range analysis (SYNTHDEF-VALUE-RANGE,
@@ -1637,6 +1763,18 @@ Examples:
 => DOC-LFSR
 (defugen doc-sum ((xs :type (array :max 8))) (mix (channels xs)))
 => DOC-SUM
+(defugen doc-remove-mean ((x :expand nil))
+  :description "The channels of X, less their mean."
+  (- x (/ (mix x) (f64 (length x)))))
+(defsynth doc-centred () (out 0 (doc-remove-mean (list 1 2 6))))
+(synthdef-num-outputs 'doc-centred)
+=> 3
+(defugen doc-mid-side ((x :expand nil :width 2))
+  :description "Mid and side of a stereo pair."
+  (list (+ (chan x 0) (chan x 1)) (- (chan x 0) (chan x 1))))
+(handler-case (defsynth doc-ms () (out 0 (doc-mid-side (list 1 2 3))))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "Input X of DOC-MID-SIDE is declared :width 2: every call must give it exactly 2 channels, and this one gives it 3."
 (defugen doc-delay4 (x)
   :description "X four samples late: a state array as a ring buffer."
   (state (buf #(0 0 0 0)) (pos 0 :type i64))
@@ -1846,6 +1984,39 @@ Examples:
 => 1
 ```
 
+### param-type-propagation-error-type
+
+`(condition)`
+
+Returns the name (a symbol) of the parameter type whose change
+failed, from the PARAM-TYPE-PROPAGATION-ERROR C.
+
+Examples:
+
+```lisp
+(param-type-propagation-error-type
+ (make-condition 'param-type-propagation-error :param-type 'doc-level :failures '()))
+=> DOC-LEVEL
+```
+
+### propagation-error-failures
+
+`(condition)`
+
+Returns the failures of the PROPAGATION-ERROR C: a plist per failure
+with :KIND (:UGEN or :SYNTHDEF), :NAME (a symbol), :FORMS (the forms
+naming the changed definition: call sites for a ugen, parameter specs for
+a parameter type) and :ERROR (the SYNTH-COMPILE-ERROR or
+SYNTH-BUILD-ERROR); ugens first, then synthdefs, each sorted by name.
+
+Examples:
+
+```lisp
+(propagation-error-failures
+ (make-condition 'param-type-propagation-error :param-type 'doc-level :failures '()))
+=> NIL
+```
+
 ### propagation-load-failed-failures
 
 `(condition)`
@@ -1861,12 +2032,29 @@ Examples:
 => NIL
 ```
 
+### propagation-load-failed-kind
+
+`(condition)`
+
+Returns :UGEN or :PARAM-TYPE, the kind of definition whose change
+was installed, from the PROPAGATION-LOAD-FAILED C (:UGEN unless given).
+
+Examples:
+
+```lisp
+(propagation-load-failed-kind
+ (make-condition 'propagation-load-failed :ugen 'doc-level :kind :param-type
+                                          :failures '()))
+=> :PARAM-TYPE
+```
+
 ### propagation-load-failed-ugen
 
 `(condition)`
 
-Returns the name (a symbol) of the ugen whose change was installed,
-from the PROPAGATION-LOAD-FAILED C.
+Returns the name (a symbol) of the ugen or parameter type whose
+change was installed (see PROPAGATION-LOAD-FAILED-KIND), from the
+PROPAGATION-LOAD-FAILED C.
 
 Examples:
 
@@ -2369,13 +2557,14 @@ The version of the wire protocol this client speaks. BOOT sends it in
 HELLO, and the engine refuses a client whose version differs from its own
 (an ENGINE-ERROR of kind :PROTOCOL-VERSION naming both). Version 6 (array
 parameters) gave each parameter of NEW_NODE and SET_PARAM a count of
-values.
+values; version 7 (random seeds) added SET_SEED and an optional seed to
+NEW_NODE.
 
 Examples:
 
 ```lisp
 +protocol-version+
-=> 6
+=> 7
 ```
 
 ## Conditions
@@ -2497,21 +2686,22 @@ Examples:
 ### param-type-error
 
 Signalled by PLAY and SET-PARAM, before anything is sent,
-for a value its parameter's kind does not take (see SYNTHDEF-PARAM-INFO):
-anything but a whole number the synth receives exactly for an :int: an
-integer or a float with no fractional part (60d0 counts as 60), that fits
-in an i64 and that a double holds exactly, since values travel as doubles
-(10^300, -10^300 and 2^53 + 1 are refused; saturation applies only to
-arithmetic inside a synth). Outside the parameter's range, 200d0 for a 0 to
-127 midinote, it is sent as the integer 200 is, unchanged. Anything
-but a member keyword for an
-:enum, anything but T or NIL for a :bool, and anything but a real for an
-f64. An array parameter takes a vector of at most its :max reals (#(400
-800), whole numbers for an integer element type); a number, a list or a
-longer vector is refused, as is a vector given to any other parameter.
-An f64 outside its range is sent as it is. PARAM-TYPE-ERROR-PARAM is
-the parameter name given, -SYNTHDEF the synthdef's name, -VALUE the value
-and -EXPECTED the kind: :f64, :int, :bool, (:enum key ...), or for an array
+for a value its parameter's kind does not take (see SYNTHDEF-PARAM-INFO).
+An :int takes a whole number as the synth receives it: an integer, or a
+float whose double as sent has no fractional part (60d0 counts as 60; a
+single float counts as the number it prints as), that fits in an i64 and
+that a double holds exactly, since values travel as doubles (10^300, -10^300
+and 2^53 + 1 are refused; saturation applies only to arithmetic inside a
+synth). Outside the parameter's range, 200d0 for a 0 to 127 midinote, it is
+sent as the integer 200 is, unchanged. An :enum takes a member keyword, a
+:bool T or NIL, and an f64 a real that fits in a double-float (10^400 is
+refused); an f64 outside its range is sent as it is. An array parameter
+takes a vector of at most its :max reals (#(400 800), whole numbers for an
+integer element type, each fitting in a double-float); a number, a list
+or a longer vector is refused, as is a vector given to any other
+parameter. PARAM-TYPE-ERROR-PARAM is the
+parameter name given, -SYNTHDEF the synthdef's name, -VALUE the value and
+-EXPECTED the kind: :f64, :int, :bool, (:enum key ...), or for an array
 (:array :max n), with :element e after it for an integer element type E.
 
 Examples (engine):
@@ -2535,17 +2725,63 @@ Examples (engine):
 (quit)
 ```
 
+### param-type-propagation-error
+
+Signalled when a parameter type's change (DEFPARAM-TYPE
+under :PROPAGATE :AUTO) breaks a synthdef that uses it, when the synthdef
+is compiled again or built; a PROPAGATION-ERROR. Nothing was changed: the
+old type and synthdefs stay. PARAM-TYPE-PROPAGATION-ERROR-TYPE is the type,
+and PROPAGATION-ERROR-FAILURES lists each failure, a plist: :KIND :SYNTHDEF,
+:NAME (a symbol), :FORMS (its parameter specs of that type, as written) and
+:ERROR (the SYNTH-COMPILE-ERROR or SYNTH-BUILD-ERROR), sorted by name.
+
+Examples:
+
+```lisp
+(defparam-type doc-level :range (0 1))
+(defsynth doc-ranged ((level :type doc-level :range (0 4))) (out 0 level))
+(handler-case (defparam-type doc-level :base :bool)
+  (param-type-propagation-error (c)
+    (list (param-type-propagation-error-type c)
+          (getf (first (propagation-error-failures c)) :forms))))
+=> (DOC-LEVEL ((LEVEL :TYPE DOC-LEVEL :RANGE (0 4))))
+```
+
+### propagation-error
+
+The parent of the errors a failed propagation signals:
+UGEN-PROPAGATION-ERROR, when a ugen's change (DEFUGEN under :PROPAGATE
+:AUTO, or PROPAGATE-UGEN) breaks a ugen or synthdef that uses it, and
+PARAM-TYPE-PROPAGATION-ERROR, when a parameter type's change (DEFPARAM-TYPE
+under :PROPAGATE :AUTO) breaks a synthdef that uses it. Nothing was changed:
+the old definitions stay. PROPAGATION-ERROR-FAILURES lists each failure.
+A failed LOAD after a change was installed is the warning
+PROPAGATION-LOAD-FAILED instead.
+
+Examples:
+
+```lisp
+(defparam-type doc-level :range (0 1))
+(defsynth doc-ranged ((level :type doc-level :range (0 4))) (out 0 level))
+(handler-case (defparam-type doc-level :base :bool)
+  (propagation-error (c)
+    (mapcar (lambda (f) (getf f :name)) (propagation-error-failures c))))
+=> (DOC-RANGED)
+```
+
 ### propagation-load-failed
 
-Signalled (with WARN) by DEFUGEN or PROPAGATE-UGEN when a
-ugen's change was installed (the ugens and synthdefs switched) but one or
+Signalled (with WARN) by DEFUGEN, PROPAGATE-UGEN or
+DEFPARAM-TYPE when a ugen's or parameter type's change was installed (the
+definitions and synthdefs switched) but one or
 more servers' LOAD of the new synthdefs failed (rejected, timed out or
 unreachable). The other servers were loaded. Such a server forgot the names' bindings, so its next PLAY of
 any of them tries the LOAD again, and if that fails too signals an error
 (SYNTHDEF-LOAD-REFUSED for a rejection, else the timeout or connection
 error) and starts no node: never the old version.
-PROPAGATION-LOAD-FAILED-UGEN and PROPAGATION-LOAD-FAILED-FAILURES read the
-ugen and the failures.
+PROPAGATION-LOAD-FAILED-UGEN, PROPAGATION-LOAD-FAILED-KIND and
+PROPAGATION-LOAD-FAILED-FAILURES read the changed definition's name, its
+kind (:UGEN or :PARAM-TYPE) and the failures.
 
 Examples:
 
@@ -2559,9 +2795,13 @@ Examples:
 
 A style warning signalled by DEFSYNTH and DEFUGEN for a body
 holding single-float literals, such as 0.5 read with the default
-*READ-DEFAULT-FLOAT-FORMAT*. Each is converted to a double-float through its
+*READ-DEFAULT-FLOAT-FORMAT*, and by DEFSYNTH and DEFPARAM-TYPE for a
+parameter's default or range holding them (DEFPARAM-TYPE warns only once the
+definition is valid). Each is converted to a double-float through its
 printed form, so 0.707 becomes 0.707d0. Write 0.5d0 or 1/2, or bind
-*READ-DEFAULT-FLOAT-FORMAT* to DOUBLE-FLOAT, to avoid it.
+*READ-DEFAULT-FLOAT-FORMAT* to DOUBLE-FLOAT, to avoid it. The report begins
+with what is being defined: "Synthdef NAME:", "Ugen NAME:" or
+"Parameter type NAME:".
 
 Examples:
 
@@ -2645,8 +2885,8 @@ Examples:
 ### ugen-propagation-error
 
 Signalled when a ugen's change (DEFUGEN under :PROPAGATE
-:AUTO, or PROPAGATE-UGEN) breaks a ugen or synthdef that uses it. Nothing
-was changed. UGEN-PROPAGATION-ERROR-UGEN is the changed ugen and
+:AUTO, or PROPAGATE-UGEN) breaks a ugen or synthdef that uses it; a
+PROPAGATION-ERROR. Nothing was changed. UGEN-PROPAGATION-ERROR-UGEN is the changed ugen and
 UGEN-PROPAGATION-ERROR-FAILURES lists each failure.
 
 Examples:
@@ -2734,6 +2974,35 @@ Examples (engine):
 (typep (boot :driver :null) 'server)
 => T
 (quit)
+```
+
+### ugen
+
+A ugen defined by DEFUGEN. NAMI:UGEN is also a documentation type: (DOCUMENTATION
+name 'UGEN) is the :DESCRIPTION of the ugen NAME names (matched by name, as in
+DEFSYNTH bodies), or NIL when it has none or NAME names no ugen; a ugen is not
+a Lisp function, and a function of the same name keeps its own docstring.
+Redefining a ugen replaces its documentation with the new definition's
+:DESCRIPTION. (SETF (DOCUMENTATION name 'UGEN) string-or-nil) sets it for
+the ugen as defined now, and returns the new value; it is an error when NAME
+names no ugen. The documentation is metadata: it does not change the ugen's
+code or content hash.
+
+Examples:
+
+```lisp
+(documentation 'saw 'ugen)
+=> "Naive (aliasing) sawtooth from -1 to 1, rising."
+(defugen doc-thrice (x) :description "Triples X." (* 3 x))
+=> DOC-THRICE
+(documentation 'doc-thrice 'ugen)
+=> "Triples X."
+(setf (documentation 'doc-thrice 'ugen) "Thrice X.")
+=> "Thrice X."
+(getf (ugen-metadata 'doc-thrice) :description)
+=> "Thrice X."
+(documentation 'no-such-ugen 'ugen)
+=> NIL
 ```
 
 ---

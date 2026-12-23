@@ -148,7 +148,7 @@ Sizes never depend on runtime arguments: a parameter that bounds a size uses its
 - Push notifications when anything grows, and especially when the RT thread had to refuse something (pool exhausted, spawn refused).
 - An optional periodic stats stream for dashboards and meters.
 
-**Errors.** Every error is structured: kind, node ID, synthdef name and version, source location of the Lisp form, and a suggested fix. Over the wire it resolves the request's future as a Lisp condition, or arrives as a notification. The engine's error kinds (`engine-error-kind`) are `:bad-message`, `:protocol-version`, `:load-failed`, `:unknown-synthdef`, `:unknown-node`, `:bad-param`, `:not-offline`, `:io-error`, `:invalid-argument` and `:array-pool-full` (wire codes 1 to 10, protocol v6).
+**Errors.** Every error is structured: kind, node ID, synthdef name and version, source location of the Lisp form, and a suggested fix. Over the wire it resolves the request's future as a Lisp condition, or arrives as a notification. The engine's error kinds (`engine-error-kind`) are `:bad-message`, `:protocol-version`, `:load-failed`, `:unknown-synthdef`, `:unknown-node`, `:bad-param`, `:not-offline`, `:io-error`, `:invalid-argument` and `:array-pool-full` (wire codes 1 to 10, protocol v7).
 
 **Spec note:** synth memory has no budget yet. If the engine cannot allocate a new synth's memory it refuses the synth with `:bad-message`, naming the synth and the bytes requested. The `:out-of-memory` error kind and the memory budget come in plan 3c.
 
@@ -188,7 +188,7 @@ The engine's sample counter is the only source of time; seconds, beats and host 
 (play 'pad :dur (bars 1))                  ; uses the default clock's quantum
 (play 'pad :dur (bars 1 :clock :seven))   ; another clock's quantum (polymeter)
 (play 'pad :dur (samples 4800))
-(at (beats 16) (play 'pad))                ; beat 16 on the default clock (absolute)
+(at (beats 16) (play 'pad))                ; 16 beats on the default clock (absolute)
 
 ;; at = an absolute position, in = relative to now, next = the next boundary
 (at (bar 5) (play 'pad))                   ; downbeat of bar 5 (follows the meter map)
@@ -200,7 +200,7 @@ The engine's sample counter is the only source of time; seconds, beats and host 
 (at (next (beats 1/4)) (play 'pad))        ; the next 16th
 ```
 
-**Clocks** are engine objects, not ugens, so synths, Lisp, Link and quantised swaps all share one beat. A clock has a tempo, a beat position, a quantum (bar length in beats), a meter, and a source:
+**Clocks** are engine objects, not ugens, so synths, Lisp, Link and quantised swaps all share one beat. A clock has a tempo, a position in beats, a quantum (bar length in beats), a meter, and a source:
 
 | Source | Meaning |
 | --- | --- |
@@ -214,7 +214,7 @@ Clock sources implement a small C-ABI clock-source interface, so Link, MIDI cloc
 
 **Client time sync.** Each client keeps a clock mirror so it can schedule without round trips.
 
-- **Shared-memory clients** (Lisp, anything using the C client library): every block the engine publishes a timing record (sample time, the monotonic host time at which that block reaches the speakers, each clock's current tempo segment and beat position, and a tempo-map version) behind a seqlock, so reading never blocks. The client library smooths it with a DLL filter and answers "what sample, second or beat is it at host time t?" locally. Tempo-map changes also arrive as notifications, so the mirror holds the same map as the engine.
+- **Shared-memory clients** (Lisp, anything using the C client library): every block the engine publishes a timing record (sample time, the monotonic host time at which that block reaches the speakers, each clock's current tempo segment and position in beats, and a tempo-map version) behind a seqlock, so reading never blocks. The client library smooths it with a DLL filter and answers "what sample, second or beat is it at host time t?" locally. Tempo-map changes also arrive as notifications, so the mirror holds the same map as the engine.
 - **A Lisp scheduling thread** converts each target (beat or second) to speaker time through the mirror, wakes at that time minus its latency on the monotonic clock, and sends the event timestamped. It never drifts, because the mapping is re-anchored every block.
 - **OSC clients** get the same record as a periodic `/clock` bundle (rate configurable, e.g. 20 Hz, plus on every tempo change) with NTP timestamps, and can request a one-shot `/time`. The same filter applies.
 
@@ -223,14 +223,14 @@ Clock sources implement a small C-ABI clock-source interface, so Link, MIDI cloc
 ```lisp
 (now)                              ; seconds on the session timeline
 (now :beats :clock :drums)         ; or :samples, :bars
-(beats->seconds 16 :clock :main)   ; when beat 16 reaches the speakers
+(beats->seconds 16 :clock :main)   ; when 16 beats reaches the speakers
 (seconds->beats 42.0)
 (elapsed node :seconds)            ; time since a node started (or :samples, :beats, :bars)
 ```
 
 Conversions of future times use the current tempo map and return its version; a later tempo change sends a notification so you can recompute.
 
-**Time inside synths:** `(sample-time)`, `(session-seconds)`, `(node-elapsed :bars :clock :main)`, `(beat-position :main)`, `(beat-phase :main 4)`, `(tempo :main)` and `(beats->samples 1/4 :clock :main)` are ordinary values in the language. Elapsed time (in synths and in Lisp) is available as seconds, samples (int64 plus fraction, so sub-sample starts are exact), beats or bars on any clock. Beats and bars are measured as a difference of positions on the clock, so they follow tempo and meter changes rather than assuming a fixed tempo; bar positions, from (bar-position :main), are fractional (bar 1 starts at 1.0, so 2.5 is halfway through bar 2). Buffers with a length in beats can play tempo-synced, `(play-buf b :sync :main)`, by rate (repitching) or through the time-stretcher (keeping pitch).
+**Time inside synths:** `(sample-time)`, `(session-seconds)`, `(node-elapsed :bars :clock :main)`, `(clock-beats :main)`, `(beat-phase :main 4)`, `(tempo :main)` and `(beats->samples 1/4 :clock :main)` are ordinary values in the language. Elapsed time (in synths and in Lisp) is available as seconds, samples (int64 plus fraction, so sub-sample starts are exact), beats or bars on any clock. Beats and bars are measured as a difference of positions on the clock, so they follow tempo and meter changes rather than assuming a fixed tempo; bar positions, from (bar-position :main), are fractional (bar 1 starts at 1.0, so 2.5 is halfway through bar 2). Buffers with a length in beats can play tempo-synced, `(play-buf b :sync :main)`, by rate (repitching) or through the time-stretcher (keeping pitch).
 
 **External sync** (VJ software, other machines): Ableton Link where the other side supports it; MIDI clock output (24 ppqn) generated sample-accurately from any clock and latency-compensated per device; and optional OSC beat messages (`/beat`, `/bar`, at a chosen subdivision) sent ahead and timestamped with the NTP time at which the beat reaches the speakers.
 
@@ -238,12 +238,12 @@ Conversions of future times use the current tempo map and return its version; a 
 
 - `(set-tempo-map :main points :from T)` atomically replaces the map from T onward, all points at once, applied at a block boundary.
 - Segments are `:step`, `:linear` or `:exponential`; all have closed-form integrals, so beat ↔ sample conversion is exact both ways. Other curves are sent as many linear segments.
-- If T has already passed when the map arrives, the whole map starts from its first point at the current beat position, shifted later by how late it was, and a late notification is sent; no part of the curve is skipped. Maps whose points are pinned to absolute beat positions (:anchor :absolute) keep those positions instead and skip the part already passed. Either way tempo may jump, beats never do.
+- If T has already passed when the map arrives, the whole map starts from its first point at the current position in beats, shifted later by how late it was, and a late notification is sent; no part of the curve is skipped. Maps whose points are pinned to absolute positions in beats (:anchor :absolute) keep those positions instead and skip the part already passed. Either way tempo may jump, beats never do.
 - Synths cannot change tempo. Only clients and clock sources can.
 
-**Beat-scheduled events stay in beats** inside the engine and are converted to a sample offset only in the block where they fall, so tempo changes, ramps and Link adjustments after scheduling are always honoured. Note durations given in beats follow tempo changes too: (play 'pad :dur (beats 2)) schedules the node's release event at start beat + 2 on its clock, held in beats like any other beat event, so the release lands on the right beat whatever the tempo does in between (if the transport stops or jumps, the remaining time switches to seconds; see Transport). (note-duration) is an init-time estimate in seconds at the tempo when the note starts; envelopes that must stretch with later tempo changes use :fit :beats, which drives them from the clock's beat position instead.
+**Beat-scheduled events stay in beats** inside the engine and are converted to a sample offset only in the block where they fall, so tempo changes, ramps and Link adjustments after scheduling are always honoured. Note durations given in beats follow tempo changes too: (play 'pad :dur (beats 2)) schedules the node's release event at start beat + 2 on its clock, held in beats like any other beat event, so the release lands on the right beat whatever the tempo does in between (if the transport stops or jumps, the remaining time switches to seconds; see Transport). (note-duration) is an init-time estimate in seconds at the tempo when the note starts; envelopes that must stretch with later tempo changes use :fit :beats, which drives them from the clock's position in beats instead.
 
-**Where future events wait.** The control thread keeps every event further ahead than a short horizon (default 4 blocks before it must be rendered, counting pre-roll; adjustable) in its own time-ordered queue and forwards it to the RT thread as it comes within the horizon; beat events keep their beat positions when forwarded. The RT thread's queue therefore holds only a few blocks of events, however far ahead clients schedule and however large a score is.
+**Where future events wait.** The control thread keeps every event further ahead than a short horizon (default 4 blocks before it must be rendered, counting pre-roll; adjustable) in its own time-ordered queue and forwards it to the RT thread as it comes within the horizon; beat events keep their positions in beats when forwarded. The RT thread's queue therefore holds only a few blocks of events, however far ahead clients schedule and however large a score is.
 
 **Quantum and meter.** Quantum is bar length in beats (Link's notion, used for phase alignment). Meter adds the denominator and grouping (6/8 vs 3/4) for `bar-trig`, accents and subdivision defaults. Meter changes go in a meter map that takes effect at bar boundaries. Each clock has its own quantum and meter, so polymeter is two clocks at the same tempo with different bar lengths, e.g. (make-clock :seven :from :main :ratio 1 :quantum 7) beside a 4-beat :main. Every form that takes bars, beats or :quant (bars, beats, bar-trig, beat-trig, quantised swaps and starts) accepts :clock.
 
@@ -266,7 +266,7 @@ Changes to bar length (quantum or meter) always take effect on a bar boundary, s
 Transport is deliberately simple. A live engine rarely needs it, so it covers stopping, playing and jumping to a position, costs one flag per clock when unused, and changes nothing that isn't driven by beats.
 
 - **Per clock.** Each independent clock has its own transport: `(stop :main)`, `(play :main)`, `(locate :main (bars 32))`, which can be scheduled and quantised like other clock changes. Derived clocks follow their parent, so a polymeter clock stops with `:main`.
-- **Numbering.** Bars are numbered from 1, as in notation and DAWs. Absolute beat positions start at 0, so bar 1 starts at beat 0.
+- **Numbering.** Bars are numbered from 1, as in notation and DAWs, and so is `beat`, the beat within a bar. Positions on a clock are counted in `beats` from 0, so bar 1 starts at 0 beats.
 - **Stop.** Beats and bars stop advancing. Beat-scheduled events wait and fire when play resumes and reaches them. Anything driven by beats (`beat-phase`, `bar-trig`, demand streams paced by beats) holds still. Everything timed in seconds or samples carries on: sounds keep playing, and stopping them is up to the user, through `transport-playing`. Nodes already sounding keep their shape: their `:fit :beats` envelopes, like their releases (below), continue in seconds at the tempo when the transport stopped, so no note freezes halfway through its envelope.
 - **Locate.** The position jumps to the target, and tempo, quantum and meter are taken from the maps at that position, so scheduled tempo and meter changes are respected. The control thread re-sorts the beat events it holds and flushes the RT thread's few blocks of events; nothing else changes.
 - **Skipped events.** On a forward jump, events between the old and new positions follow the `:skipped` option of `locate`:
@@ -317,7 +317,7 @@ Synthdefs are C-ABI shared libraries that never allocate; the engine owns every 
 **Synthdef ABI**
 
 ```odin
-SYNTH_ABI_VERSION :: 4
+SYNTH_ABI_VERSION :: 5
 
 Synth_Desc :: struct {
     struct_size:   u32,                 // size_of(Synth_Desc) when built; fields are only ever appended
@@ -381,6 +381,7 @@ Start_Args :: struct {    // the start arguments: count parameters, parameter i 
     indices:     [^]u16,
     values:      [^]f64,  // back to back: parameter i's values start at the sum of the counts before it
     counts:      [^]u16,  // appended for array parameters (plan 3b): read only when struct_size covers it, else every count is 1
+    seed:        u64,     // appended in version 5: the node's random seed (see Random numbers); read only when struct_size covers it, else 0
 }
 
 Event_Header :: struct {          // 24 bytes; a typed payload follows
@@ -416,7 +417,7 @@ Engine_Services :: struct {
 
 - Built with `-default-to-nil-allocator -no-crt -no-thread-local` and linked with -z now. The engine opens libraries with RTLD\_NOW on the control thread, so every symbol is resolved there and the RT thread never enters the dynamic loader or waits on its lock; it then touches every code page, so a new synthdef's first block doesn't page-fault; exported procs are `"c"`/contextless and never touch Odin's `context`.
 
-  **Versioning.** Synth_Desc, Process_Ctx, Load_Env, Start_Args and Engine_Services start with their size and are only appended to. Arrays of Param_Desc and Port_Desc have no size: their layout is fixed by SYNTH_ABI_VERSION, so the loader refuses a library built for any other version, and the client rebuilds it by hash. Newer optional features are found through `get_extension`. The engine refuses a library built for another ABI version or needing CPU features the machine lacks, with an error naming the synthdef, instead of crashing. Appending `counts` to Start_Args needed no new SYNTH_ABI_VERSION: Start_Args starts with its size, so a synthdef reads `counts` only when `struct_size` covers it and otherwise takes one value per parameter, and the engine always passes the whole struct. Version 4 changed EVENT_PARAM's payload to `count, pad, values` (a parameter event's value used to follow the header directly), so a library built for version 3 is refused and rebuilt. Events have a fixed header and a type registry, so new event kinds don't change the struct and readers skip types they don't know; the MIDI payload is a MIDI 2.0 UMP packet. The client protocol is versioned the same way: client and engine exchange protocol versions and capability lists when connecting, so older clients keep working.
+  **Versioning.** Synth_Desc, Process_Ctx, Load_Env, Start_Args and Engine_Services start with their size and are only appended to. Arrays of Param_Desc and Port_Desc have no size: their layout is fixed by SYNTH_ABI_VERSION, so the loader refuses a library built for any other version, and the client rebuilds it by hash. Newer optional features are found through `get_extension`. The engine refuses a library built for another ABI version or needing CPU features the machine lacks, with an error naming the synthdef, instead of crashing. Appending `counts` to Start_Args needed no new SYNTH_ABI_VERSION: Start_Args starts with its size, so a synthdef reads `counts` only when `struct_size` covers it and otherwise takes one value per parameter, and the engine always passes the whole struct. Version 4 changed EVENT_PARAM's payload to `count, pad, values` (a parameter event's value used to follow the header directly), so a library built for version 3 is refused and rebuilt. Version 5 appended `seed` to Start_Args; the version changed so that a library built before it, whose random ugens would ignore the seed, is refused and rebuilt. Events have a fixed header and a type registry, so new event kinds don't change the struct and readers skip types they don't know; the MIDI payload is a MIDI 2.0 UMP packet. The client protocol is versioned the same way: client and engine exchange protocol versions and capability lists when connecting, so older clients keep working.
 
   **Spec note:** native ugens and Faust libraries cannot be rebuilt by hash, so whether they load across ABI versions is decided in plan 8b.
 - Synthdefs reach the outside world only through `Engine_Services`, and hold no global state. A synth never addresses buses itself: it reads its inputs and writes its outputs, and the engine copies them from and sums them into buses as its ports declare. This is what lets the engine know the bus graph (for ordering checks and delay compensation). This keeps plugin export possible.
@@ -433,7 +434,7 @@ Engine_Services :: struct {
 - A node is done when every lifecycle-bound envelope has finished. No `doneAction`.
 - `(release n)` ends a note; `(free n)` stops immediately, optionally `(free n :fade 0.01)`.
 - The client remembers each node's synthdef, so that `set-param` can check parameter names before anything is sent. The rules use scheduled times, not the time a command is sent. A node's free time is the time its `free` is scheduled for (the earliest, if it was freed more than once); a `free` with no time is scheduled for now. A `set-param` scheduled at or after the node's free time is refused with `unknown-node` before anything is sent, and so is any `set-param` sent once that free time has passed. A `free` scheduled at or after the node's free time, or sent once that time has passed, does nothing and returns nil: its goal is already met. `set-param` or `free` on a node `play` never started is refused with `unknown-node`. The client drops a node's entry once its free time has passed, so the table holds only nodes that are running and not yet past their free time. A node that ends on its own (its envelopes finish, or `:dur` releases it) stays in the table until the engine reports node ends (plan 3c).
-- `:dur` at start makes the engine release the node itself, sample-accurately. It takes any time value: seconds (a bare number), (beats 2), (bars 1) or (samples n); beats and bars follow tempo changes during the note. `(note-duration)` is available as an init-time value, and `(env '(0 1 0) '(1/2 1/2) :fit :duration)` stretches an envelope to it, as fixed at note start; :fit :beats instead follows the clock's beat position, so the envelope stretches with tempo changes during the note (see Time, scheduling and clocks).
+- `:dur` at start makes the engine release the node itself, sample-accurately. It takes any time value: seconds (a bare number), (beats 2), (bars 1) or (samples n); beats and bars follow tempo changes during the note. `(note-duration)` is available as an init-time value, and `(env '(0 1 0) '(1/2 1/2) :fit :duration)` stretches an envelope to it, as fixed at note start; :fit :beats instead follows the clock's position in beats, so the envelope stretches with tempo changes during the note (see Time, scheduling and clocks).
 - MIDI: note-on spawns, note-off releases (delayed while the sustain pedal is down); `(release-velocity)` is available.
 - Percussive envelopes end on their own; an early release either does nothing or shortens the tail (per synthdef).
 - `(node-state n)` returns `:running`, `:releasing` or `:done`.
@@ -625,7 +626,7 @@ One s-expression language serves both ugens and synthdefs: a synthdef is a ugen 
 
 **Sample rate and block size.** Ugens are cached as IR, not machine code, so they never need recompiling for either. Compiled synthdefs do not depend on sample rate: rate-dependent values are computed in the load phase. They do depend on block size, which is compiled in for speed and is part of the hash, so the first boot at a new block size recompiles the synthdefs it uses (in one batched library: about 200 ms plus about 11 ms per synthdef on a 10-core Mac, 90 ms plus 12 ms in a Linux arm64 VM) and caches them alongside the others. A baked installation can ship libraries for every block size it may use.
 
-**Float literals.** Lisp reads `440.1` as a single float by default (440.1000061), and a `defsynth` body has already been read by the time the macro sees it. So the compiler converts every single-float literal through its printed form, giving the double the user typed (`440.1` becomes 440.1, not 440.1000061), with a style warning suggesting `(setf *read-default-float-format* 'double-float)`. The client API converts every number it sends to `double-float`; a single float that reaches it at run time is converted exactly, with a style warning naming the form.
+**Float literals.** Lisp reads `440.1` as a single float by default (440.1000061), and a `defsynth` body has already been read by the time the macro sees it. So the compiler converts every single-float literal through its printed form, giving the double the user typed (`440.1` becomes 440.1, not 440.1000061), with a style warning suggesting `(setf *read-default-float-format* 'double-float)`. This includes a parameter's default or range bound in `defsynth` or `defparam-type`, whatever its size. The client API converts every number it sends to `double-float`. A single float that reaches it at run time converts through its printed form too, whatever its size, so every single float means the number it prints as; there is no warning at run time.
 
 **Debug builds.** `:debug t` on a synthdef, or a global setting, compiles bounds checks on buffer, delay and array indexing and NaN checks after each region; a failed check mutes the node and reports the synthdef, region and source form while the engine keeps running. The compiler also emits a line table, so a real crash in generated code produces a report naming the synthdef and source form, which Lisp shows after crash recovery.
 
@@ -738,6 +739,8 @@ A delay time is unbounded when the compiler cannot know its range: read from a b
 
 **Spec note:** A `local-feedback` inside a runtime loop body is a compile error, lifted when first needed.
 
+**Spec note:** A random ugen inside a runtime loop body is a compile error, because the loop's iterations would share one random stream; lifted when first needed. In a loop with a constant count each iteration makes a random call of its own.
+
 **Voice pools.** `(voices :max 64 :trigger trig ...)` runs a fixed-size pool of lightweight voices inside one synth: grains and internal polyphony without spawning synths. Voices can write to and read from a pool-wide shared signal (the sum of all voices' contributions from the previous sample), which gives sympathetic resonance, coupled oscillators and shared soundboards without a block of latency.
 
 Voice pools use the same voice-management policies as nodes (see Nodes): stealing order, same-note retrigger, mono modes and choke groups, with the same short fade on a stolen or choked voice. A choke group is chosen per voice from its trigger, e.g. `(voices (:max 16 :trigger (midi-note) :choke (case (voice-note) ((42 44) :hats) (46 :hats) (t nil)))) ...)`, so a closed hi-hat cuts an open one inside a single drum-kit synth.
@@ -840,7 +843,7 @@ The values of a `set-param` wait in the array pool from when the engine receives
 **Arrays.** A vector literal such as `#(400 800 1200)` in a synth body is one constant array, and a list is still a multichannel value. An array never expands: it is one value of up to its maximum elements with a current length, and only these take one: `let` and `let*` bindings, `(aref a i)`, `(length a)`, `(channels a)` and a ugen input declared `:type (array :max n)`. Anywhere else, including a ugen input not declared so, it is a compile error naming the ugen and the input.
 
 - `(aref a i)`: I is an integer literal or an integer value, clamped to \[0, length − 1\]; an empty array gives 0. An f64 index is a compile error. A literal index into a literal array is picked at compile time.
-- `(length a)` is an i64.
+- `(length a)` is an i64. `(length x)` of a multichannel value, such as a list or an input declared `:expand nil`, is its number of channels, an i64 known when the call compiles. An `:expand nil` input may declare `:width n`: every call must give it exactly n channels, else a compile error names the input and both widths.
 - `(channels a)` is a flat value of the maximum's channels, the elements; those at or past the current length are 0.
 - A ugen input `(xs :type (array :max 8))` receives the array whole: in the body, `xs` is an array of 8 f64 elements and its current length. A call passes an array of at most 8 elements (a longer one is a compile error), padded with zeros.
 
@@ -859,6 +862,8 @@ The values of a `set-param` wait in the array pool from when the engine receives
 
   **OSC.** `(osc-in "/fader/1")` reads incoming OSC messages on an address as an event stream, with typed arguments (`(osc-in "/xy" :arg 1)` picks one). Bundle timetags give sample-accurate placement; untimed messages land at the next block. `(osc-out "/beat" (list bar beat) :to :vj)` sends OSC from a synth with sample offsets to a named destination configured in Lisp, sent ahead and timestamped for speaker time (like SuperCollider's SendReply, but to any destination). Both go through the OSC gateway, so they work only when OSC is enabled; using them while it is off is a clear error at synth start.
 - **Random numbers.** Every random ugen draws from a per-node generator seeded from a global seed plus the node's ID. The same score therefore renders identically every time; change the global seed for a different but still repeatable result, or seed a node explicitly with `:seed`.
+
+  The generator is xoshiro256\*\*, the one the measurement tools use, so `(white-noise)` in a synth matches the measurement tools' `white-noise` exactly. The node seed is splitmix64 of the global seed and the node ID (one step, from `global-seed XOR (node-id × 0x9E3779B97F4A7C15)`), or the `:seed` given to `play`. Each random ugen call gets its own stream from the node seed and the call's index (call k is seeded with node seed + k, calls numbered in the order they are inlined), so calls vectorise independently and adding a call after them does not change the others; inserting a call earlier renumbers the later ones, which changes their streams. In a multichannel call each channel is a call of its own. The global seed is `(boot :seed n)` (default 0) and `(set-random-seed n)`; it applies to nodes whose `play` the engine receives after it; one already scheduled for a later time keeps the seed it was given. The client reads it back with `(server-seed)`, which the pattern player uses as its default session seed. Seeds are unsigned 64-bit integers.
 
 **Native ugens** are written in Odin behind a declared interface (`def-native-ugen`: inputs, outputs, state size, latency). They may submit background jobs:
 
@@ -1306,7 +1311,7 @@ An offline framework, outside the engine, for unit tests, measurements and test 
 
 **Kinds of test.** Assertions with tolerances; golden files compared within a tolerance or bit for bit; comparisons with a reference (a plain scalar version, a stored scipy result or a Faust implementation); property tests that draw random parameter values from their declared ranges; benchmarks tracked over time to catch performance regressions.
 
-**Contract tests for every ugen.** Generated from each ugen's metadata, with no test code written: measured latency equals declared latency; no NaN or unbounded output anywhere in the parameter ranges; identical output at block size 64 and at the smallest block size the ugen allows (forms that depend on block size by design, such as :block feedback, excepted); sensible scaling with sample rate (a 1 kHz cutoff stays at 1 kHz at 44.1, 48 and 96 kHz); SIMD output matches scalar output bit for bit (the compiler never reorders arithmetic for SIMD); repeated offline runs are bit-identical. An optimisation that reorders arithmetic would be an explicit opt-in, with its own tolerance tests; the default stays bit for bit. User tests then cover only what is specific to the ugen.
+**Contract tests for every ugen.** Generated from each ugen's metadata, with no test code written: measured latency equals declared latency; no NaN or unbounded output anywhere in the parameter ranges; identical output at block size 64 and at the smallest block size the ugen allows (forms that depend on block size by design, such as :block feedback, excepted); sensible scaling with sample rate (a 1 kHz cutoff stays at 1 kHz at 44.1, 48 and 96 kHz); SIMD output matches scalar output bit for bit (the compiler never reorders arithmetic for SIMD); repeated offline runs are bit-identical. An optimisation that reorders arithmetic would be an explicit opt-in, with its own tolerance tests; the default stays bit for bit. User tests then cover only what is specific to the ugen. When a ugen declares a :reference, its compiled output equals the reference bit for bit on white noise at default parameters, with every parameter moved mid-run. When it declares an :output-range, every output sample over the drawn parameters lies within it.
 
 ```lisp
 (deftest-ugen lpf-basics

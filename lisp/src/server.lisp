@@ -345,6 +345,9 @@ Examples (engine):
   output-latency
   (device-latency 0)                    ; D, frames (HELLO_OK)
   (callback-period 0)                   ; frames (HELLO_OK)
+  ;; The global random seed, as this client last set it (BOOT's :SEED,
+  ;; SET-RANDOM-SEED); the engine's too, unless a SET-RANDOM-SEED timed out.
+  (global-seed 0 :type (unsigned-byte 64))
   ;; :LATE notifications the receiver has received (it alone increments it).
   (late-notifications-received 0 :type sb-ext:word)
   client-id
@@ -715,7 +718,7 @@ ENGINE-GONE instead of waiting forever."
 (declaim (ftype function read-build-environment-if-possible)) ; compiler/build.lisp
 
 (defun boot (&key (driver :miniaudio) (sample-rate 48000) (block-size 64) (outputs 2) device
-                  (profile :live) (overrides '()) report-latency report-period array-pool)
+                  (profile :live) (overrides '()) report-latency report-period array-pool (seed 0))
   "Starts an engine process, connects to it and says HELLO. Returns the
 server and sets *SERVER*. DRIVER is :MINIAUDIO or :NULL. DEVICE (a string,
 :MINIAUDIO only) picks the playback device by a case-insensitive match on its
@@ -743,6 +746,10 @@ period: the engine reports the block size as the period and warns at boot
 that the required lead may be understated. Given with :MINIAUDIO, either is
 an error.
 
+SEED, an (unsigned-byte 64) (default 0), is the global random seed, from
+which every node's random ugens are seeded (see SET-RANDOM-SEED); anything
+else is a TYPE-ERROR, before the engine starts.
+
 For example, (boot) starts a real-time engine on the default device and
 (boot :device \"BlackHole\") one on the device whose name contains
 \"BlackHole\". The :NULL driver renders offline, with no audio device.
@@ -754,8 +761,13 @@ Examples (engine):
 (boot :driver :null :report-latency 512 :report-period 256)
 (server-required-lead)
 => 768
+(quit)
+(boot :driver :null :seed 42)
+(server-seed)
+=> 42
 (quit)"
   (check-type driver (member :miniaudio :null))
+  (check-type seed (unsigned-byte 64))
   (check-profile-overrides profile overrides)
   (check-type device (or null (and string (satisfies plusp-length))))
   (check-type report-latency (or null (unsigned-byte 32)))
@@ -828,11 +840,60 @@ Examples (engine):
                        (server-output-latency server) (getf hello :output-latency)
                        (server-device-latency server) (getf hello :device-latency)
                        (server-callback-period server) (getf hello :callback-period)))
+               ;; The engine starts with the global seed 0.
+               (unless (zerop seed)
+                 (await (send-command server :set-seed seed) :timeout 5)
+                 (setf (server-global-seed server) seed))
                (setf ok t)))
         (unless ok
           (shutdown server)))
       (bt2:with-lock-held (*servers-lock*) (push server *servers*))
       (setf *server* server))))
+
+;;; Random seeds (docs/spec.md, "Random numbers")
+
+(defun set-random-seed (n &key (server *server*))
+  "Sets SERVER's global random seed to N, an (unsigned-byte 64), and
+returns N. It applies to nodes whose PLAY the engine receives after it:
+each seeds its random ugens from N and its node ID (or from the :SEED given
+to PLAY), so a score renders the same numbers on every run until the seed
+changes. Nodes already running, and one already scheduled for a later time,
+keep the seed they were given. Waits up to 5 s for the engine's reply.
+Signals a TYPE-ERROR naming N for anything but an (unsigned-byte 64), such
+as -1, 2^64 or 1.5, before anything is sent: the seed stays as it was.
+Signals an error when no server is running. If the reply doesn't come in time the wait's error is
+signalled and the engine may or may not have taken N, while SERVER-SEED
+still returns the old seed: call SET-RANDOM-SEED again.
+
+Examples (engine):
+(boot :driver :null)
+(set-random-seed 1234)
+=> 1234
+(server-seed)
+=> 1234
+(quit)"
+  (check-type n (unsigned-byte 64))
+  (unless server
+    (error "No server is running (*SERVER* is NIL); start one with BOOT."))
+  (check-type server server)
+  (await (send-command server :set-seed n) :timeout 5)
+  (setf (server-global-seed server) n))
+
+(defun server-seed (&key (server *server*))
+  "SERVER's global random seed, an (unsigned-byte 64), as the client last
+set it: 0 after a plain BOOT, BOOT's :SEED, or the last SET-RANDOM-SEED.
+The pattern player takes it as its session seed, so patterns and synths
+share one seed. Signals an error when no server is running.
+
+Examples (engine):
+(boot :driver :null)
+(server-seed)
+=> 0
+(quit)"
+  (unless server
+    (error "No server is running (*SERVER* is NIL); start one with BOOT."))
+  (check-type server server)
+  (server-global-seed server))
 
 ;;; Status
 

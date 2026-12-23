@@ -47,9 +47,14 @@
 ;;;; template), it is inlined once per channel instead. Inputs declared
 ;;;; :expand nil take no part: the template sees their whole value, and is
 ;;;; compiled (and cached) for each combination of their widths, at the call.
-;;;; A ugen with such an input is checked at definition with each of them one
-;;;; channel wide. A CHAN past the last channel of a value that depends on
-;;;; one of them (as (chan xs 2) is) may compile at another width: there the
+;;;; (length x) of such an input is therefore a constant of the template. An
+;;;; input that declares :width n gets exactly n channels: a call giving it
+;;;; another number is a compile error naming the input (CHECK-INPUT-WIDTH).
+;;;; A ugen with inputs declared :expand nil is checked at definition with
+;;;; each of them as wide as its :width, or one channel wide when it has none.
+;;;; A CHAN past the last channel of a value that depends on one with no
+;;;; :width (as (chan xs 2) may), or such a value given to an input with
+;;;; another :width, may compile at another width: there the
 ;;;; check goes on with a placeholder, and the error is left to the calls
 ;;;; (a SYNTH-WIDTH-ERROR, naming the call's form). Every other error is an
 ;;;; error at definition, as for any ugen. A runtime loop's count is one
@@ -72,7 +77,10 @@
 ;;;; recorded in each such synthdef with their own fingerprints. Redefining a ugen with a
 ;;;; new fingerprint recompiles its dependents (propagate.lisp).
 ;;;;
-;;;; Identical calls (the same ugen on the same values) are inlined once.
+;;;; Identical calls (the same ugen on the same values) are inlined once,
+;;;; unless the ugen draws random numbers (its body, or a ugen it calls, has a
+;;;; (%random-bits) form, graph.lisp): then every call is inlined, and a
+;;;; multichannel call once per channel, each with streams of its own.
 
 (declaim (ftype function propagate-change))  ; propagate.lisp
 
@@ -117,6 +125,19 @@ template of UGEN-METADATA and of a ugen's fingerprint."
   (list :nodes (template-nodes template) :output (template-output template)
         :expands (template-expands template)))
 
+(defun template-random-p (template)
+  "True when TEMPLATE draws random numbers: it has an :rng-seed node."
+  (and (find :rng-seed (template-nodes template) :key #'second) t))
+
+(defun ugen-random-p (ugen)
+  "True when UGEN draws random numbers, itself or through a ugen it calls
+(whatever the widths of its inputs)."
+  (let ((template (or (ugen-base-template ugen)
+                      (bt2:with-lock-held (*ugens-lock*)
+                        (loop for template being the hash-values of (ugen-templates ugen)
+                              return template)))))
+    (and template (template-random-p template))))
+
 (defun template-dependence (nodes expands)
   "By id, whether each of NODES depends on an input that expands (EXPANDS,
 per input): through its operands, and, for a state or fb variable, through
@@ -132,7 +153,7 @@ the value stored into it."
                  (destructuring-bind (id op &rest operands) node
                    (when (case op
                            (:arg (nth (first operands) expands))
-                           ((:const :sample-rate :fb-var :lfb-var) nil)
+                           ((:const :sample-rate :fb-var :lfb-var :rng-seed) nil)
                            (:chan (aref dependent (first operands)))
                            (t (some (lambda (o) (aref dependent o)) (node-operand-ids op operands))))
                      (mark id))
@@ -155,7 +176,8 @@ once."
                                ((:const :sample-rate) t)
                                ((:arg :param :param-elt :param-len :input :fb-var :z1 :fb
                                  :loop :loop-reduce :loop-collect :loop-do :loop-elt :loop-len
-                                 :loop-carry :loop-next :loop-final :param-at :delay :lfb-var :lfb)
+                                 :loop-carry :loop-next :loop-final :param-at :delay :lfb-var :lfb
+                                 :rng-seed)
                                 nil)
                                (:chan (walk (third node)))
                                (t (every #'walk (node-operand-ids (second node) (cddr node)))))))))))
@@ -163,9 +185,6 @@ once."
 
 (defun state-form-p (form)
   (and (consp form) (symbolp (car form)) (string= (symbol-name (car form)) "STATE")))
-
-(defun valid-variable-p (x)
-  (and (symbolp x) x (not (eq x t)) (not (keywordp x))))
 
 (defun compile-state-form (graph form ugen)
   "Adds the state variables of FORM, (state (var init [:type type]) ...), to
@@ -350,7 +369,7 @@ signal, and WIDTH-LIMITED is then true (the template is not usable)."
                             (graph-params graph))
                       (incf arrays))
                      (t
-                      (unless (input-expands-p input)
+                      (unless (or (input-expands-p input) (input-width input))
                         (push arg *narrow-args*))
                       (push (cons (input-name input) arg) (graph-params graph))))))
     (let ((state (when (state-form-p (first body))
@@ -395,19 +414,21 @@ defined.)"
 
 (defun ugen-base-widths (ugen)
   "The input widths of UGEN's template at its definition: an array input's
-:max, 1 for every other input."
-  (mapcar (lambda (input) (or (input-array-max input) 1)) (ugen-inputs ugen)))
+:max, the :width an input declares, 1 for every other input."
+  (mapcar (lambda (input) (or (input-array-max input) (input-width input) 1)) (ugen-inputs ugen)))
 
 (defun ugen-narrow-inputs-p (ugen)
-  "True when UGEN has an input declared :EXPAND NIL (not an array input),
-whose width comes from each call."
-  (some (lambda (input) (not (or (input-expands-p input) (input-array-max input))))
+  "True when UGEN has an input declared :EXPAND NIL with no :WIDTH (not an
+array input), whose width comes from each call."
+  (some (lambda (input)
+          (not (or (input-expands-p input) (input-array-max input) (input-width input))))
         (ugen-inputs ugen)))
 
 (defun ugen-base-template (ugen)
   "UGEN's template with every input one channel wide (an array input its
-:max), or NIL when UGEN has an input declared :EXPAND NIL and its body needs
-that input wider."
+:max, an input that declares a :WIDTH that wide), or NIL when UGEN has an
+input declared :EXPAND NIL with no :WIDTH and its body needs that input
+wider."
   (handler-case (ugen-template ugen (ugen-base-widths ugen))
     (synth-width-error () nil)))
 
@@ -423,7 +444,8 @@ delay ugen's :MAX, is the maximum of a :delay node that has none
 are UGEN's, and the declared output ranges of UGEN and of the ugens TEMPLATE
 calls."
   (let ((map (make-array (length (template-nodes template))))
-        (dependent (template-dependent template)))
+        (dependent (template-dependent template))
+        (calls '()))                    ; (template's random call . GRAPH's) pairs
     (flet ((m (id) (aref map id)))
       (dolist (node (template-nodes template))
         (destructuring-bind (id op &rest operands) node
@@ -431,6 +453,14 @@ calls."
                 (case op
                   (:arg (nth (first operands) args))
                   ((:const :sample-rate) (add-node graph op operands))
+                  ;; Each random call of TEMPLATE is a new one of GRAPH.
+                  (:rng-seed
+                   (destructuring-bind (call word) operands
+                     (add-node graph op (list (or (cdr (assoc call calls))
+                                                  (let ((new (next-random-call graph)))
+                                                    (push (cons call new) calls)
+                                                    new))
+                                              word))))
                   (:fb-var (let ((var (add-node graph :fb-var
                                                 (list* (if (and width (aref dependent id))
                                                            width
@@ -507,10 +537,49 @@ runtime LOOP's count is one channel (spec, \"Arrays and loops\")."
                                     (symbol-name (input-name input)) (symbol-name (ugen-name ugen))
                                     (graph-width graph arg) (symbol-name (ugen-name ugen)))))))))
 
+(defun note-ugen-used (name)
+  "Adds the ugen NAME (a string), and those it uses, to *UGENS-USED*, for a
+call that is not inlined. Each one's own uses are followed, not only
+NAME's, which a propagation may not have brought up to date yet
+(PROPAGATE-CHANGE compiles the dependents again in no particular order)."
+  (unless (member name *ugens-used* :test #'string=)
+    (push name *ugens-used*)
+    (let ((ugen (gethash name *ugens*)))
+      (when ugen
+        (mapc #'note-ugen-used (ugen-uses ugen))))))
+
+(defun call-width-error (graph ugen value form message)
+  "COMPILE-WIDTH-ERROR for FORM, a call of UGEN that the width of VALUE makes
+wrong, with the error MESSAGE. While checking a body, the 0 that stands for
+the call's value is a node of its own whose width may change
+(*NARROW-ARGS*), as the call at another width may have several channels; and
+the call is recorded as a use of UGEN, so that redefining UGEN compiles the
+body again (propagate.lisp)."
+  (compile-width-error graph value form "~A" message)
+  (note-ugen-used (symbol-name (ugen-name ugen)))
+  (let ((placeholder (add-node graph :const (list 0d0) :intern nil)))
+    (push placeholder *narrow-args*)
+    placeholder))
+
+(defun check-input-width (graph form ugen input value)
+  "NIL when VALUE, the flat value FORM, a call of UGEN, gives INPUT, has the
+:width INPUT declares (or it declares none); else signals a compile error,
+or, while checking a body, returns a value that stands for the call's (see
+CALL-WIDTH-ERROR)."
+  (let ((declared (input-width input))
+        (width (graph-width graph value)))
+    (when (and declared (/= width declared))
+      (call-width-error graph ugen value form
+                        (format nil "Input ~A of ~A is declared :width ~D: every call must give it ~
+                                     exactly ~:*~D channel~:P, and this one gives it ~D."
+                                (symbol-name (input-name input)) (symbol-name (ugen-name ugen))
+                                declared width)))))
+
 (defun inline-ugen (graph ugen form flat &optional delay-max)
   "The value of a flat call of UGEN (FORM) on the flat values FLAT, one per
 input: the template inlined (see the file comment); DELAY-MAX as for
-REPLAY-TEMPLATE."
+REPLAY-TEMPLATE. Second value: true when UGEN draws random numbers, so
+another call on the same values must not share this one."
   (let* ((input-expands (mapcar #'input-expands-p (ugen-inputs ugen)))
          ;; FLAT has the inputs' values, then the array inputs' lengths,
          ;; which do not expand.
@@ -526,9 +595,9 @@ REPLAY-TEMPLATE."
                ;; an :expand nil input of the ugen being compiled, it is a
                ;; width error of that ugen too.
                (return-from inline-ugen
-                 (compile-width-error graph (loop for a in flat for e in expands
-                                                  unless e collect a)
-                                      form "~A" (princ-to-string e))))
+                 (call-width-error graph ugen (loop for a in flat for e in expands
+                                                    unless e collect a)
+                                   form (princ-to-string e))))
              (synth-compile-error (e)
                (if (string= (synth-compile-error-kind e) "ugen")
                    (compile-error form "~A" (princ-to-string e))
@@ -537,29 +606,33 @@ REPLAY-TEMPLATE."
       (pushnew name *ugens-used* :test #'string=))
     (when (> width 1)
       (check-loop-counts-one-channel graph ugen form template flat input-expands))
-    (cond ((= width 1)
-           (replay-template template graph flat nil ugen delay-max))
-          ((template-widenable template)
-           (let ((value (replay-template template graph
-                                         (loop for a in flat for e in expands
-                                               collect (if e (repack graph a width) a))
-                                         width ugen delay-max)))
-             ;; An output that depends on no expanding input is the same
-             ;; on every channel.
-             (if (= (graph-width graph value) 1)
-                 (add-node graph :pack (make-list width :initial-element value))
-                 value)))
-          (t
-           ;; One instance per channel.
-           (list-value graph
-                       (loop for k below width
-                             collect (replay-template
-                                      template graph
-                                      (loop for a in flat for e in expands
-                                            collect (if e
-                                                        (value-channel graph a (mod k (graph-width graph a)))
-                                                        a))
-                                      nil ugen delay-max)))))))
+    (values
+     (cond ((= width 1)
+            (replay-template template graph flat nil ugen delay-max))
+           ;; (A random ugen has one call, so one stream, per channel.)
+           ((and (template-widenable template) (not (template-random-p template)))
+            (let ((value (replay-template template graph
+                                          (loop for a in flat for e in expands
+                                                collect (if e (repack graph a width) a))
+                                          width ugen delay-max)))
+              ;; An output that depends on no expanding input is the same
+              ;; on every channel.
+              (if (= (graph-width graph value) 1)
+                  (add-node graph :pack (make-list width :initial-element value))
+                  value)))
+           (t
+            ;; One instance per channel.
+            (list-value graph
+                        (loop for k below width
+                              collect (replay-template
+                                       template graph
+                                       (loop for a in flat for e in expands
+                                             collect (if e
+                                                         (value-channel graph a (mod k (graph-width graph a)))
+                                                         a))
+                                       nil ugen delay-max))
+                        :form form)))
+     (template-random-p template))))
 
 (defun ugen-call-arguments (graph form ugen)
   "The values of FORM's arguments, a call of UGEN, one per input in
@@ -627,7 +700,8 @@ f64, padded with zeros to the input's :max."
 
 (defun compile-ugen-call (graph form ugen &key delay-max)
   "The value of FORM, a call of UGEN (see the file comment). Inputs
-declared :EXPAND NIL get their whole value, which must be flat. DELAY-MAX:
+declared :EXPAND NIL get their whole value, which must be flat and as wide
+as the :WIDTH the input declares, if any. DELAY-MAX:
 the :MAX of a delay ugen's call (COMPILE-DELAY-CALL)."
   (let ((name (symbol-name (ugen-name ugen))))
     (when (member name *inlining* :test #'string=)
@@ -650,33 +724,48 @@ the :MAX of a delay ugen's call (COMPILE-DELAY-CALL)."
             unless (or (input-expands-p input) (integerp v))
               do (compile-error form "Input ~A of ~A does not expand, so its value cannot be nested."
                                 (symbol-name (input-name input)) name))
+      (loop for v in values
+            for input in (ugen-inputs ugen)
+            for placeholder = (and (input-width input) (check-input-width graph form ugen input v))
+            when placeholder
+              do (return-from compile-ugen-call placeholder))
       (setf values (append values (reverse lengths))
             expands (append expands (make-list (length lengths))))
       (expand-call graph values expands
                    (lambda (flat)
-                     ;; Identical calls are inlined once.
+                     ;; Identical calls are inlined once, but each call of a
+                     ;; ugen that draws random numbers has its own.
                      (let ((key (if delay-max
                                     (list* :call name :max delay-max flat)
                                     (list* :call name flat))))
                        (or (gethash key (graph-table graph))
-                           (setf (gethash key (graph-table graph))
-                                 (inline-ugen graph ugen form flat delay-max)))))))))
+                           (multiple-value-bind (value random)
+                               (inline-ugen graph ugen form flat delay-max)
+                             (unless random
+                               (setf (gethash key (graph-table graph)) value))
+                             value))))
+                   :form form))))
 
 ;;; Definition
 
 (defun normalize-ugen-input (ugen-name spec)
-  "SPEC, NAME or (name &key range default units (expand t) type), checked,
-with every key present but :type, which is kept only when given (an array
-input: (array :max n); it does not expand)."
+  "SPEC, NAME or (name &key range default units (expand t) type width),
+checked, with every key present but :type and :width, which are kept only
+when given (:type for an array input, (array :max n), which does not expand;
+:width, a positive integer, for an input declared :expand nil), so that
+neither changes the fingerprint of a ugen without it."
   (let ((spec (if (symbolp spec) (list spec) spec)))
     (unless (and (proper-list-p spec) spec (evenp (length (rest spec))))
-      (error "defugen ~S: input spec ~S must be NAME or (NAME &key range default units expand type)."
+      (error "defugen ~S: input spec ~S must be NAME or (NAME &key range default units expand type ~
+              width)."
              ugen-name spec))
     (loop for (key) on (rest spec) by #'cddr
-          unless (member key '(:range :default :units :expand :type))
+          unless (member key '(:range :default :units :expand :type :width))
             do (error "defugen ~S: input ~S has the unknown key ~S; the keys are :RANGE :DEFAULT ~
-                       :UNITS :EXPAND :TYPE." ugen-name (first spec) key))
-    (destructuring-bind (name &key range default units (expand t) (type nil type-p)) spec
+                       :UNITS :EXPAND :TYPE :WIDTH." ugen-name (first spec) key))
+    (destructuring-bind (name &key range default units (expand t) (type nil type-p)
+                         (width nil width-p))
+        spec
       (when type-p
         (unless (array-type-spec-p type)
           (error "defugen ~S: input ~S has :type ~S; an input's type is (array :max n)."
@@ -684,9 +773,9 @@ input: (array :max n); it does not expand)."
         (parse-array-type type (lambda (control &rest args)
                                  (error "defugen ~S: input ~S: ~?" ugen-name name control args))
                           :elements nil)
-        (when (or range default (member :expand (rest spec)))
-          (error "defugen ~S: array input ~S takes no :range, :default or :expand (an array ~
-                  never expands)." ugen-name name))
+        (when (or range default (member :expand (rest spec)) width-p)
+          (error "defugen ~S: array input ~S takes no :range, :default, :expand or :width (an ~
+                  array never expands)." ugen-name name))
         (return-from normalize-ugen-input
           (list name :range nil :default nil :units units :expand nil
                      :type (list :array :max (getf (rest type) :max)))))
@@ -701,11 +790,19 @@ input: (array :max n); it does not expand)."
         (error "defugen ~S: input ~S has default ~S; expected a number." ugen-name name default))
       (unless (member expand '(t nil))
         (error "defugen ~S: input ~S has :expand ~S; expected T or NIL." ugen-name name expand))
-      (list name
-            :range (and range (mapcar #'real-to-double range))
-            :default (and default (real-to-double default))
-            :units units
-            :expand expand))))
+      (when width-p
+        (when expand
+          (error "defugen ~S: input ~S has :width ~S but expands: :width is only for an input ~
+                  declared :expand nil." ugen-name name width))
+        (unless (typep width '(integer 1))
+          (error "defugen ~S: input ~S has :width ~S; expected a positive integer."
+                 ugen-name name width)))
+      (list* name
+             :range (and range (mapcar #'real-to-double range))
+             :default (and default (real-to-double default))
+             :units units
+             :expand expand
+             (and width-p (list :width width))))))
 
 (defun register-ugen (name inputs body &key reference (latency 0) (min-block-size 1)
                                             characteristic (max-output 1d6) description
@@ -760,23 +857,25 @@ the function behind DEFUGEN. Returns NAME."
       (bt2:with-recursive-lock-held (*definition-lock*)
         ;; Compiled now, so a broken body is an error here and not at a call
         ;; (but see the file comment for inputs declared :expand nil).
-        ;; Single-float literals warn once, now.
-        (let ((single-floats (compile-ugen-checked ugen)))
-          (when single-floats
-            (warn 'single-float-literal :name name :values single-floats)))
-        (let ((old (gethash (symbol-name name) *ugens*)))
+        (let ((single-floats (compile-ugen-checked ugen))
+              (old (gethash (symbol-name name) *ugens*)))
           (if (and old
                    (not (equal (ugen-fingerprint old) (ugen-fingerprint ugen)))
                    (eq (profile-setting :propagate) :auto))
-              ;; Installs UGEN only if every dependent compiles and builds.
+              ;; Installs UGEN only if every dependent compiles and builds;
+              ;; else signals, and nothing below runs.
               (propagate-change ugen)
-              (install-ugens (list ugen)))))
+              (install-ugens (list ugen)))
+          ;; Installed: single-float literals warn once, now.
+          (when single-floats
+            (warn 'single-float-literal :name name :kind "Ugen" :values single-floats))))
       name)))
 
 (defun compile-ugen-checked (ugen)
-  "Compiles UGEN's body with every input one channel wide, as at its
-definition (see the file comment), with the ugens of *UGENS*; caches the
-template unless it is width-limited and records the ugens it calls (UGEN-USES).
+  "Compiles UGEN's body with every input one channel wide (or as wide as the
+:WIDTH it declares), as at its definition (see the file comment), with the
+ugens of *UGENS*; caches the template unless it is width-limited and records
+the ugens it calls (UGEN-USES).
 Signals SYNTH-COMPILE-ERROR; returns the single-float literals."
   (let ((widths (ugen-base-widths ugen)))
     (multiple-value-bind (template single-floats width-limited)
@@ -807,11 +906,21 @@ required. Returns NAME.
     [:max-output x] [:min-block-size n] [:reference fn] [:output-range (lo hi)]
     form ...)
 
-An INPUT-SPEC is NAME or (NAME &key range default units (expand t) type):
+An INPUT-SPEC is NAME or (NAME &key range default units (expand t) type width):
 RANGE is (lo hi), DEFAULT a number. An input declared :EXPAND NIL takes no
 part in multichannel expansion: the body gets its whole value, and is
 compiled for its width at each call (a body that needs it wider than one
-channel is checked there, not at definition). An input declared :TYPE
+channel is checked there, not at definition). In the body, (length x) of
+such an input X is its number of channels, an i64 constant (F64 converts
+it, as integer division truncates); of an input that expands it is 1, as
+each channel is an instance of its own. A LOOP over (length x) needs no
+:MAX, but is a runtime loop, not one of constant count, with a runtime
+loop's limits: no random ugen, delay line or other runtime loop in its body,
+for example. CHAN takes a literal index, so not (length x). An :EXPAND NIL input may declare
+:WIDTH n, a positive integer: every call must give it exactly n channels,
+else a compile error names the input and both widths, and the body is
+compiled at that width at definition. With N above 1 every call must give
+the input, as its DEFAULT, one number, is one channel. An input declared :TYPE
 (array :max n) takes an array whole (see DEFSYNTH, Arrays): in the body it
 is an array of N f64 elements and its current length, padded with zeros
 past the array given; it has no range, default or expansion, and any
@@ -857,6 +966,9 @@ the new synthdefs on every live server where any of them is loaded, whatever
 that server's profile. Definitions are serialised: concurrent DEFUGEN and
 DEFSYNTH forms run one at a time.
 
+DESCRIPTION is the ugen's documentation, (DOCUMENTATION name 'UGEN) (see
+UGEN): a redefinition without it clears it.
+
 Metadata, for the test framework (nami-engine/measure): DESCRIPTION; VERSION,
 part of the hash of every synthdef using the ugen; LATENCY in samples;
 CHARACTERISTIC, NIL or (:fundamental input), (:cutoff input) or (:center
@@ -864,7 +976,12 @@ input); MAX-OUTPUT, the bound on |output| (default 1e6); MIN-BLOCK-SIZE,
 the smallest block size it allows (default 1); REFERENCE, NIL or (lambda
 (sample-rate) -> (lambda (inputs) -> y)): a fresh closure per run taking
 the list of every input's value at one sample, in declaration order, and
-computing the same equations in the same order as the body.
+computing the same equations in the same order as the body. An :EXPAND NIL
+input of W channels, W above 1, is a list of W values there, and an array
+input the vector the body sees, padded with zeros to its :max elements. The
+closure returns a number, or a list of K numbers for K output channels. The
+contract tests compare it with the compiled output bit for bit, but for the
+sign of a zero: the output is read from a bus, which turns -0.0 into 0.0.
 
 OUTPUT-RANGE, (lo hi), declares that every output sample lies in [lo, hi]
 when every input is finite. Range analysis (SYNTHDEF-VALUE-RANGE,
@@ -900,6 +1017,18 @@ Examples:
 => DOC-LFSR
 (defugen doc-sum ((xs :type (array :max 8))) (mix (channels xs)))
 => DOC-SUM
+(defugen doc-remove-mean ((x :expand nil))
+  :description \"The channels of X, less their mean.\"
+  (- x (/ (mix x) (f64 (length x)))))
+(defsynth doc-centred () (out 0 (doc-remove-mean (list 1 2 6))))
+(synthdef-num-outputs 'doc-centred)
+=> 3
+(defugen doc-mid-side ((x :expand nil :width 2))
+  :description \"Mid and side of a stereo pair.\"
+  (list (+ (chan x 0) (chan x 1)) (- (chan x 0) (chan x 1))))
+(handler-case (defsynth doc-ms () (out 0 (doc-mid-side (list 1 2 3))))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> \"Input X of DOC-MID-SIDE is declared :width 2: every call must give it exactly 2 channels, and this one gives it 3.\"
 (defugen doc-delay4 (x)
   :description \"X four samples late: a state array as a ring buffer.\"
   (state (buf #(0 0 0 0)) (pos 0 :type i64))

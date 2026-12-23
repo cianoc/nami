@@ -73,6 +73,13 @@ import "engine:abi"
 // D and the callback period from Control_Config) or ERROR protocol_version when
 // the client's version differs.
 //
+// SET_SEED: sets the global seed (0 at first) and replies OK. A NEW_NODE's
+// node starts with the seed it carries (has_seed), else with node_seed(global
+// seed, node ID); its start gets it in Start_Args.seed (docs/spec.md,
+// "Random numbers"). A change of the global seed applies to nodes whose
+// NEW_NODE is received after it; one already scheduled for a later time keeps
+// the seed it was given.
+//
 // STATUS: replies STATUS_OK from the Device_Counters the Control was given (a
 // zeroed set of its own when none was: the null driver) and the late-event
 // counters: late_events (Engine, every late event the RT side detected) and
@@ -146,6 +153,7 @@ Control :: struct {
 	callback_period:      int, // reported at HELLO
 	device_counters:      ^Device_Counters, // read by STATUS; &own_device_counters unless given
 	own_device_counters:  Device_Counters, // never written: zero
+	global_seed:          u64, // SET_SEED's; nodes' seeds derive from it (node_seed)
 
 	// Control side
 	by_hash:              map[string]^Loaded_Def, // hash -> loaded def (keys are def_hash, in library memory)
@@ -508,6 +516,16 @@ param_count_problem :: proc(d: ^abi.Synth_Desc, index: u16, count: u16) -> strin
 	return ""
 }
 
+// The random seed of node `id` when the global seed is `global`: splitmix64
+// applied once to global XOR (id * 0x9E3779B97F4A7C15), wrapping (Sebastiano
+// Vigna's public-domain splitmix64; docs/spec.md, "Random numbers").
+node_seed :: proc "contextless" (global, id: u64) -> u64 {
+	z := (global ~ (id * 0x9E3779B97F4A7C15)) + 0x9E3779B97F4A7C15
+	z = (z ~ (z >> 30)) * 0xBF58476D1CE4E5B9
+	z = (z ~ (z >> 27)) * 0x94D049BB133111EB
+	return z ~ (z >> 31)
+}
+
 control_handle_command :: proc(c: ^Control, request_id: u64, cmd: Command) {
 	rid := request_id
 	switch v in cmd {
@@ -576,7 +594,8 @@ control_handle_command :: proc(c: ^Control, request_id: u64, cmd: Command) {
 				used += int(e.count)
 			}
 		}
-		n, fail := engine_make_node(&c.engine, def, v.node_id, params, speaker_to_render(c, v.time), v.frac)
+		seed := v.seed if v.has_seed else node_seed(c.global_seed, v.node_id)
+		n, fail := engine_make_node(&c.engine, def, v.node_id, params, speaker_to_render(c, v.time), v.frac, seed)
 		if fail.buffer != .None {
 			// No budget yet (plan 3c brings :out-of-memory); refuse the synth, leaving nothing behind.
 			control_reply_out_of_memory(c, rid, v.node_id, v.def_name, hash, fail.bytes, fail.buffer)
@@ -648,6 +667,10 @@ control_handle_command :: proc(c: ^Control, request_id: u64, cmd: Command) {
 
 	case Cmd_Quit:
 		c.quit = true
+		reply_ok(c, rid)
+
+	case Cmd_Set_Seed:
+		c.global_seed = v.seed
 		reply_ok(c, rid)
 
 	case Cmd_Hello:

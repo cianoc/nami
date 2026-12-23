@@ -6,16 +6,23 @@
 ;;;; The wrapper of ugen U has a parameter for each input of U that has a
 ;;;; range (in declaration order), with the input's default and its range as
 ;;;; the parameter's min and max. Its other inputs read audio input channels
-;;;; 0, 1, ... in declaration order, and U's output goes to channel 0 of bus 0.
+;;;; 0, 1, ... in declaration order, and U's K output channels go to channels
+;;;; 0 to K - 1 of bus 0.
+;;;;
+;;;; An input declared :expand nil gets the channels it declares by :width,
+;;;; else those :INPUT-WIDTHS gives it, else one (UGEN-INPUT-CHANNELS). With N
+;;;; channels, N above 1, it reads N consecutive audio channels, or is the N
+;;;; parameters NAME/0 to NAME/N-1, each with the input's default and range.
 ;;;;
 ;;;; A wrapper of width W >= 2 (for the SIMD-vs-scalar contract) calls U on
 ;;;; W channels, each lane with its own parameters and inputs: the parameter
 ;;;; of input NAME for lane l is NAME/l (lanes in order, inputs in
 ;;;; declaration order), and the audio inputs read consecutive channels,
 ;;;; input by input and lane by lane (input j of lane l reads channel
-;;;; j*W + l). An input declared :expand nil is not expanded: it stays one
-;;;; parameter NAME, or one audio channel, for every lane. U's W output channels go to
-;;;; channels 0 to W - 1 of bus 0.
+;;;; j*W + l when every input is one channel wide). An input declared :expand
+;;;; nil is not expanded: its parameters or audio channels are those of the
+;;;; width-1 wrapper, shared by every lane. The outputs go to W*K channels of
+;;;; bus 0, lane by lane: channel c of lane l is channel l*K + c.
 
 (defun ugen-input-default (input)
   "INPUT's default, else 0 clamped into its range."
@@ -31,15 +38,67 @@
               (format nil "UGEN-TEST/~A/~D" (symbol-name (ugen-name ugen)) width))
           '#:nami))
 
-(defun ugen-test-param-name (input lane width)
+(defun ugen-test-param-name (input lane width &optional (channel 0) (channels 1))
   "The name (a symbol) of the parameter of the ranged INPUT for LANE in a
-test wrapper of WIDTH lanes: the input's name at width 1 and for an input
-declared :expand nil, else NAME/LANE."
-  (if (or (= width 1) (not (input-expands-p input)))
-      (input-name input)
-      (intern (format nil "~A/~D" (symbol-name (input-name input)) lane) '#:nami)))
+test wrapper of WIDTH lanes: the input's name at width 1, else NAME/LANE. An
+input declared :expand nil has the same names in every lane: its name when it
+is one channel wide, else NAME/CHANNEL for CHANNEL of its CHANNELS."
+  (let ((index (if (input-expands-p input)
+                   (and (> width 1) lane)
+                   (and (> channels 1) channel))))
+    (if index
+        (intern (format nil "~A/~D" (symbol-name (input-name input)) index) '#:nami)
+        (input-name input))))
 
-(defun ugen-test-synthdef (ugen-name &key (block-size 64) (width 1) (simd *simd*))
+(defun ugen-input-channels (ugen &optional input-widths)
+  "The channels each input of the UGEN object has in one lane of its test
+wrapper, in declaration order: 1 for an input that expands, NIL for an array
+input (it takes an array, not channels), and for one declared :expand nil its
+:width, else its width in the plist INPUT-WIDTHS (input name, matched by name,
+to width), else 1. Signals an error
+when INPUT-WIDTHS is malformed, names something other than an :expand nil
+input of UGEN, or differs from a declared :width."
+  (let ((name (symbol-name (ugen-name ugen)))
+        (seen '()))
+    (unless (and (proper-list-p input-widths) (evenp (length input-widths)))
+      (error "The :input-widths ~S of ~A must be a plist from input name to width." input-widths name))
+    (loop for (key width) on input-widths by #'cddr
+          for input = (and (symbolp key) (find (symbol-name key) (ugen-inputs ugen)
+                                               :key (lambda (i) (symbol-name (input-name i)))
+                                               :test #'string=))
+          do (cond ((null input)
+                    (error ":input-widths: ~A has no input ~S; its inputs are ~{~(~A~)~^ ~}."
+                           name key (mapcar #'input-name (ugen-inputs ugen))))
+                   ((member input seen)
+                    (error ":input-widths gives input ~A of ~A twice." (symbol-name key) name))
+                   ((or (input-expands-p input) (input-array-max input))
+                    (error ":input-widths: input ~A of ~A is not declared :expand nil, so it takes no width."
+                           (symbol-name key) name))
+                   ((not (typep width '(integer 1)))
+                    (error ":input-widths gives input ~A of ~A the width ~S; expected a positive integer."
+                           (symbol-name key) name width))
+                   ((and (input-width input) (/= width (input-width input)))
+                    (error ":input-widths gives input ~A of ~A the width ~D, but it is declared :width ~D."
+                           (symbol-name key) name width (input-width input))))
+             (push input seen))
+    (loop for input in (ugen-inputs ugen)
+          collect (unless (input-array-max input)
+                    (or (input-width input)
+                        (loop for (key width) on input-widths by #'cddr
+                              when (string= (symbol-name key) (symbol-name (input-name input)))
+                                return width)
+                        1)))))
+
+(defun ugen-output-channels (ugen &optional input-widths)
+  "The number of output channels of the UGEN object in one lane of its test
+wrapper, its inputs as wide as UGEN-INPUT-CHANNELS gives for INPUT-WIDTHS."
+  (let ((template (ugen-template ugen (loop for input in (ugen-inputs ugen)
+                                            for channels in (ugen-input-channels ugen input-widths)
+                                            collect (or channels (input-array-max input))))))
+    (aref (template-widths template) (template-output template))))
+
+(defun ugen-test-synthdef (ugen-name &key (block-size 64) (width 1) (simd *simd*)
+                                     input-widths)
   "Defines and builds (for BLOCK-SIZE, with BUILD-SYNTHDEF's SIMD) the test
 wrapper of ugen UGEN-NAME (a symbol, matched by name), of WIDTH lanes (see
 the file comment). Returns (values synthdef-name library-path). The build
@@ -47,45 +106,71 @@ is cached by content hash like any synthdef's. The wrapper is made afresh
 on each call; redefining a ugen it uses drops it from the registry (it is
 not a dependent; see propagate.lisp). The wrapper has a parameter for each
 ranged input, named like it, and reads each unranged input from the
-harness's input channels.
+harness's input channels. It writes all the ugen's output channels, lane by
+lane.
+
+An input declared :expand nil gets the channels its :width declares, else its
+width in INPUT-WIDTHS, a plist from input name to width, else 1. A ranged one
+N channels wide, N above 1, is the parameters NAME/0 to NAME/N-1. It is an
+error for INPUT-WIDTHS to name any other input, or to give a width that
+differs from the declared one.
 
 Examples:
 (multiple-value-bind (name library) (ugen-test-synthdef 'lpf)
   (list name (pathnamep library)))
 => (NAMI::UGEN-TEST/LPF T)
 (synthdef-params 'nami::ugen-test/lpf)
-=> ((\"freq\" 1000.0d0) (\"q\" 0.707d0))"
+=> ((\"freq\" 1000.0d0) (\"q\" 0.707d0))
+(defugen doc-spread ((x :expand nil)) (- x (mix x)))
+(synthdef-num-outputs (ugen-test-synthdef 'doc-spread :input-widths '(:x 5)))
+=> 5"
   (check-type width (integer 1))
-  (let ((ugen (or (find-ugen ugen-name)
-                  (error "No ugen named ~S is defined." ugen-name)))
-        (params '())
-        (ranges '())
-        (args '())
-        (channel 0))
-    (dolist (input (ugen-inputs ugen))
-      (let ((lanes (if (input-expands-p input) width 1)))
-        (cond
-          ((input-array-max input)
-           ;; An array input: an array parameter of its :max, named like it.
-           (push (list (input-name input) :type (list 'array :max (input-array-max input))) params)
-           (push (input-name input) args))
-          ((input-range input)
-            (let ((names (loop for lane below lanes
-                               collect (ugen-test-param-name input lane width))))
-              (dolist (name names)
-                (push (list name (ugen-input-default input)) params)
-                (push (cons name (input-range input)) ranges))
-              (push (if (rest names) `(list ,@names) (first names)) args)))
-          (t
-            (let ((channels (loop for lane below lanes collect `(%input ,(+ channel lane)))))
-              (push (if (rest channels) `(list ,@channels) (first channels)) args)
-              (incf channel lanes))))))
+  (let* ((ugen (or (find-ugen ugen-name)
+                   (error "No ugen named ~S is defined." ugen-name)))
+         (input-channels (ugen-input-channels ugen input-widths))
+         (params '())
+         (ranges '())
+         (args '())
+         (channel 0))
+    (loop for input in (ugen-inputs ugen)
+          for channels in input-channels
+          for count = (if (input-expands-p input) width channels) ; as many values in all
+          do (cond
+               ((input-array-max input)
+                ;; An array input: an array parameter of its :max, named like it.
+                (push (list (input-name input) :type (list 'array :max (input-array-max input))) params)
+                (push (input-name input) args))
+               ((input-range input)
+                ;; Lane I of an expanding input, or channel I of an :expand nil one.
+                (let ((names (loop for i below count
+                                   collect (ugen-test-param-name input i width i channels))))
+                  (dolist (name names)
+                    (push (list name (ugen-input-default input)) params)
+                    (push (cons name (input-range input)) ranges))
+                  (push (if (rest names) `(list ,@names) (first names)) args)))
+               (t
+                (let ((reads (loop for i below count collect `(%input ,(+ channel i)))))
+                  (push (if (rest reads) `(list ,@reads) (first reads)) args)
+                  (incf channel count)))))
     (let* ((name (ugen-test-synthdef-name ugen width))
+           (call `(,(ugen-name ugen) ,@(nreverse args)))
+           ;; With no input that expands there is one lane at any WIDTH.
+           (outputs (if (and (> width 1) (some #'input-expands-p (ugen-inputs ugen)))
+                        (ugen-output-channels ugen input-widths)
+                        1))
+           ;; A call on W lanes with K > 1 output channels is a nested value,
+           ;; which OUT does not take: its channels are listed, lane by lane.
+           (value (if (= outputs 1)
+                      call
+                      `(let ((y ,call))
+                         (list ,@(loop for lane below width
+                                       append (loop for c below outputs
+                                                    collect `(chan (chan y ,lane) ,c)))))))
            ;; Built from the object compiled here: a redefinition of the
            ;; ugen on another thread may drop or replace the registered one.
            (synthdef (bt2:with-recursive-lock-held (*definition-lock*)
                        (define-synthdef name (nreverse params)
-                                        `((out 0 (,(ugen-name ugen) ,@(nreverse args))))
+                                        `((out 0 ,value))
                                         :param-ranges ranges :internal t :test-wrapper t)
                        (find-synthdef name))))
       (values name (build-synthdef synthdef :block-size block-size :simd simd)))))

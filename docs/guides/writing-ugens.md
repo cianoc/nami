@@ -4,8 +4,9 @@ You will write a lowpass filter as a ugen, give it a Lisp reference that
 the compiled code must match bit for bit, run the contract tests every ugen
 should pass, and measure its frequency response, distortion, aliasing and
 cost. You will then turn it into a cascade of a variable number of stages
-with a state array and a `loop`, write a comb filter on a delay line, and
-see where to keep such ugens in a system of your own. Last, you play two
+with a state array and a `loop`, write a comb filter on a delay line,
+excite it with noise that repeats from a seed, and see where to keep such
+ugens in a system of your own. Last, you play two
 of them through the engine and listen.
 
 The guide assumes you have read [the getting-started
@@ -133,37 +134,14 @@ body is `(* (* -2d0 pi) freq)` here.
 => MY-LOWPASS
 ```
 
-Defining a ugen again replaces it. The reference exists so that you can
-check the compiled code against something you can read. This function runs
-both on the same white noise, at a cutoff off the usual round numbers, and
-returns the first sample where they differ:
+Defining a ugen again replaces it. The reference exists so that the
+compiled code can be checked against something you can read, and the
+contract tests, next, do that: they run both on the same white noise and
+compare every bit of every sample.
 
-```lisp
-(defun reference-mismatch (ugen params &key (frames 4096))
-  "The first sample where UGEN's compiled output and its reference differ,
-or NIL. UGEN's first input is its audio input, fed white noise; PARAMS
-lists the values of its other inputs, in order."
-  (let* ((noise (measure:white-noise frames :seed 1))
-         (keys (mapcar (lambda (input) (intern (symbol-name (first input)) :keyword))
-                       (rest (getf (ugen-metadata ugen) :inputs))))
-         (got (measure:ugen-output (cons ugen (mapcan #'list keys params)) frames
-                                   :inputs (list noise)))
-         (ref (funcall (getf (ugen-metadata ugen) :reference) 48000))
-         (want (map '(vector double-float) (lambda (x) (funcall ref (cons x params))) noise)))
-    (mismatch got want)))
-=> REFERENCE-MISMATCH
-```
-
-```lisp
-(reference-mismatch 'my-lowpass '(1234.5d0))
-=> NIL
-```
-
-`measure:ugen-output` builds the ugen's test wrapper (a synthdef with a
-parameter per ranged input and an audio input per unranged one), runs it
-in the harness at 48 kHz and returns the output. `mismatch` compares with
-`eql`, which for doubles compares every bit, so `NIL` means the compiled
-ugen and the reference agree bit for bit on all 4096 samples.
+An input declared `:expand nil` that is several channels wide is a list of
+its channels' values in the closure's list, and an array input is a vector.
+A ugen with several output channels returns a list of their values.
 
 ## Contract tests
 
@@ -181,8 +159,9 @@ should do, from its metadata alone:
 => :PASSED
 ```
 
-The test builds the ugen's wrapper several ways and runs six checks, each
-at 48 kHz and block size 64 unless it says otherwise:
+The test builds the ugen's wrapper (a synthdef with a parameter per ranged
+input and an audio input per unranged one) several ways and runs eight
+checks, each at 48 kHz and block size 64 unless it says otherwise:
 
 1. Latency: an impulse at sample 0 on the audio input gives output from
    the sample the ugen declares with `:latency` (default 0). Skipped for a
@@ -200,29 +179,81 @@ at 48 kHz and block size 64 unless it says otherwise:
    `(local-feedback (y :block) ...)`, whose output depends on the block
    size by design.
 4. Sample rate: the frequency named by `:characteristic`, set to 1000 Hz,
-   measures within 0.5% of 1000 Hz at 44.1, 48 and 96 kHz. Skipped without
-   a `:characteristic`.
+   measures within 0.5% of 1000 Hz at 44.1, 48 and 96 kHz, on every path
+   from an audio input to an output, with the other parameters at their
+   defaults. A ugen with a path that does not have the characteristic, such
+   as a dry signal beside the filtered one, must omit `:characteristic`.
+   Skipped without one.
 5. SIMD vs scalar: the wrapper widened to 2, 3 and 4 channels, each with
    its own parameters and noise, gives bit-identical output built with and
    without SIMD, and each channel is bit-identical to a one-channel run with
    its parameters.
 6. Determinism: two runs are bit-identical.
+7. Reference: over 8192 samples of white noise, with every parameter at
+   its default and then moved at sample 1000, no two to the same value,
+   the compiled output and the `:reference` are bit-identical. There is no
+   tolerance. Only the sign of a zero is not compared, since a bus turns
+   −0.0 into 0.0. A note says so when an output channel is silent, or
+   constant from sample 1000 on, as the comparison then shows little.
+   Skipped without a `:reference`.
+8. Output range: with check 2's noise and 32 sets of parameters, each run
+   moving to the next set at sample 48040, every sample is within the
+   `:output-range`. Skipped without an `:output-range`.
+
+Every audio input has noise of its own, and every check covers every
+output channel. An input declared `:expand nil` gets the channels its
+`:width` declares, or those you give it with
+`:input-widths ((my-ugen :x 8))`. With neither it runs at one channel, and
+the test prints a note that says so.
+
+An array input gets one full array, of all its `:max` elements, in every
+check, and the test prints a note that says so. How your ugen treats a
+shorter array is for a test of your own.
 
 So `my-lowpass` passes with its NaN notes: NaN in gives NaN out, which the
-engine handles by muting the node. Two things the contract tests do not
-do: they never call the `:reference`, and they do not check an
-`:output-range`. Compare with the reference in a test of your own, written
-with `measure:deftest-ugen`:
+engine handles by muting the node. It skips check 8, since it declares no
+`:output-range`.
 
-```lisp
-(measure:deftest-ugen my-lowpass-matches-reference
-  (parachute:false (reference-mismatch 'my-lowpass '(1234.5d0)))
-  (parachute:false (reference-mismatch 'my-lowpass '(20000d0))))
-=> MY-LOWPASS-MATCHES-REFERENCE
+When check 7 fails, its message gives the first sample where the two
+differ, with both values and their bits. This reference multiplies in
+another order than the body, which changes the last bit of some samples:
+
+```lisp no-run
+(defugen my-scale (in (g :range (0 1) :default 1/3))
+  :description "IN times G times 0.7."
+  :reference (lambda (sample-rate)
+               (declare (ignore sample-rate))
+               (lambda (inputs)
+                 (* (first inputs) (* (second inputs) 0.7d0))))
+  (* (* in g) 7/10))
 ```
 
+Its contract test fails, on Apple silicon with this message (one line):
+
+```text
+contract 7 (reference) my-scale: white-noise (seed 1), default params,
+moved at sample 1000 to (:g 0.25): compiled and reference first differ at
+sample 9: compiled 0.02413126959160645d0 (#x3F98B5DE16D3DFF3),
+reference 0.024131269591606448d0 (#x3F98B5DE16D3DFF2)
+```
+
+When this happens, either the reference or the body is wrong, or they
+compute the same thing in different orders; write the reference in the
+body's order. One other difference is possible: compiled code flushes
+subnormal numbers (below about 2.2e-308) to zero, as the engine does, and
+Lisp does not. A state that decays that far can differ from its reference.
+The check still fails then, but its message says that the compiled code
+matches the reference when it runs without flushing.
+
+What only your ugen should do goes in a test of your own, written with
+`measure:deftest-ugen`. `measure:ugen-output` runs the wrapper in the
+harness at 48 kHz and returns its output:
+
 ```lisp
-(parachute:status (parachute:test 'my-lowpass-matches-reference :report 'parachute:quiet))
+(measure:deftest-ugen my-lowpass-keeps-silence
+  (parachute:true (every #'zerop (measure:ugen-output '(my-lowpass :freq 1234.5) 4096))))
+=> MY-LOWPASS-KEEPS-SILENCE
+(parachute:status (parachute:test 'my-lowpass-keeps-silence :report 'parachute:quiet))
 => :PASSED
 ```
 
@@ -299,8 +330,8 @@ other ugens, and each call gets its own state:
 ```
 
 `measure:alias-energy` fits the harmonics of the given fundamental to the
-signal and returns the energy left over, in dB relative to the whole. The
-clipper's harmonics above Nyquist fold back between the harmonics below it.
+signal and returns the energy left over, in dB relative to the whole signal
+less its DC offset. The clipper's harmonics above Nyquist fold back between the harmonics below it.
 Again only the second half counts, since the filter's start-up transient
 is not harmonic either:
 
@@ -319,6 +350,28 @@ The clean filter's residual is at the numerical floor (about −240 dB),
 while the driven one leaves about −14 dB of aliasing at this frequency; a
 fundamental of 1234.5 Hz gives about −48 dB, since fewer harmonics fold.
 Oversampling the clipper (plan 4) is the usual cure.
+
+One fundamental can flatter a ugen or be unkind to it.
+`measure:sweep-alias-energy` sweeps it instead, from 100 Hz to 10 kHz over
+two seconds unless told otherwise. It makes the sweep itself: `:input` names
+the audio input that gets it, as a sine, and `:level` sets the sine's
+amplitude. (For an oscillator, `:param` names the parameter to sweep, `:freq`
+if you give neither.)
+
+```lisp
+(> (measure:sweep-alias-energy '(my-drive :freq 1000 :drive 8) :input :in)
+   (measure:sweep-alias-energy '(my-lowpass :freq 1000) :input :in))
+=> T
+```
+
+On an Apple M-series Mac the driven filter reads about −31 dB, and the plain
+one, which cannot alias, about −76 dB. That second figure is the floor of the
+measurement for this filter: its gain changes as the sweep passes, so the
+sine it lets through is not quite a steady harmonic. (Its start-up from silence
+does not count: `:settle` ignores the start of the output, about 0.17 seconds
+by default.) A reading at the floor says nothing about how much lower the
+aliasing is, so measure a clean ugen of the same kind before you trust a low
+number.
 
 Last, cost: `measure:cost-ns-per-sample` times the wrapper over a million
 samples of white noise and returns the best of five runs, in nanoseconds
@@ -430,7 +483,8 @@ any timing. Do the same in your own tests.
 
 There is no `:characteristic` here: with more than one stage, the −3 dB
 point lies below `freq`, so the sample-rate check would fail. Without it,
-that check is skipped and the others run:
+that check is skipped and the others run. A note says that `stages` ran
+one channel wide, which is what it is meant to be:
 
 ```lisp
 (measure:define-contract-tests :ugens (my-cascade))
@@ -544,6 +598,95 @@ tests:
 => (:PASSED :PASSED)
 ```
 
+## Noise and seeds
+
+A comb rings when something excites it. Noise contains every frequency, so
+a noise-excited comb is heard at its peaks. A ugen can call the random
+ugens (`white-noise`, `rand-uniform`, `rand-bipolar`, `irand`, `dust`,
+`lf-noise0` and `lf-noise1`) like any other:
+
+```lisp
+(defugen my-noise-comb ((time :range (1/1000 1/20) :default 47/48000 :units "s")
+                        (g :range (0 99/100) :default 9/10))
+  :description "White noise through MY-COMB, scaled by 1 - G."
+  (* (- 1 g) (my-comb (white-noise) time g)))
+=> MY-NOISE-COMB
+```
+
+The comb's peaks are 1/(1 − g) high, so the factor 1 − g keeps the output
+between −1 and 1.
+
+The noise isn't different on each run. Every node has a seed, an unsigned
+64-bit integer, and its random ugens produce the same numbers whenever the
+seed is the same. In the harness the seed is `:seed`, 0 unless you give
+one:
+
+```lisp
+(defun noise-comb-run (seed)
+  (measure:ugen-output '(my-noise-comb) 4800 :seed seed))
+=> NOISE-COMB-RUN
+(equalp (noise-comb-run 1) (noise-comb-run 1))
+=> T
+(equalp (noise-comb-run 1) (noise-comb-run 2))
+=> NIL
+```
+
+Each random call in a synth has a stream of its own: the first draws from
+the node's seed, the second from the seed plus 1, and so on. Two calls of
+`(white-noise)` are therefore two different noises, though two calls of
+`(saw 110)` would be one saw. To use one noise twice, bind it with `let`:
+
+```lisp
+(defsynth two-noises () (out 0 (list (white-noise) (white-noise))))
+=> TWO-NOISES
+(defsynth one-noise () (out 0 (let ((n (white-noise))) (list n n))))
+=> ONE-NOISE
+(apply #'equalp (measure:run-synthdef 'two-noises :frames 64))
+=> NIL
+(apply #'equalp (measure:run-synthdef 'one-noise :frames 64))
+=> T
+```
+
+A multichannel call counts as one call per channel, so `(my-noise-comb
+(list 1/100 1/50))` has a different noise on each side. A `loop` with a
+constant count makes one call per iteration. In a loop whose count is only
+known at run time a random ugen is a compile error, because the iterations
+would share one stream: draw the number outside the loop.
+
+`measure:white-noise` is the same generator in Lisp. Call k of a synth is
+`(measure:white-noise n :seed (+ seed k))` bit for bit, which gives a test
+something exact to compare with:
+
+```lisp
+(equalp (second (measure:run-synthdef 'two-noises :frames 64 :seed 5))
+        (measure:white-noise 64 :seed 6))
+=> T
+```
+
+The contract tests run a random ugen with a fixed seed, so its results
+repeat. They skip one comparison, a channel of a wide call against a
+one-channel run, because those are different streams:
+
+```lisp
+(measure:define-contract-tests :ugens (my-noise-comb))
+=> 1
+(parachute:status (parachute:test 'contract/my-noise-comb :report 'parachute:quiet))
+=> :PASSED
+```
+
+In the engine, a node's seed comes from the global seed and the node's ID,
+so a score renders to the same samples every time. The global seed is 0
+until you set it with `(boot :seed 42)` or `set-random-seed`, which
+applies to nodes whose `play` the engine receives after it; one already
+scheduled for a later time keeps the seed it was given. `play` takes a
+`:seed` for one node, whatever the global seed is:
+
+```lisp no-run
+(set-random-seed 43)
+(server-seed)
+(play 'two-noises :seed 7)
+```
+
 ## Keep your ugens in a system of your own
 
 Put your ugens in an ASDF system that depends on `nami-engine`, and their
@@ -563,13 +706,11 @@ tests in a second system that depends on `nami-engine/measure`:
 `tests.lisp` defines the package `my-ugens/tests`, whose tests the
 `test-op` runs. It holds `(define-contract-tests :ugens (my-lowpass
 my-cascade ...))`, listing your own ugens (`:all` would include every
-built-in one), and your `deftest-ugen` tests, such as the reference
-comparison. It must load after `ugens.lisp`, since `define-contract-tests`
-looks the ugens up when it is compiled; the dependency on `my-ugens` sees
-to that. ASDF has to
-find `nami-engine`, for example by adding the repository's `lisp/`
-directory to its source registry, and the tests need the harness that
-`make` builds.
+built-in one), and your `deftest-ugen` tests. It must load after
+`ugens.lisp`, since `define-contract-tests` looks the ugens up when it is
+compiled; the dependency on `my-ugens` sees to that. ASDF has to find
+`nami-engine`, for example by adding the repository's `lisp/` directory to
+its source registry, and the tests need the harness that `make` builds.
 
 How third-party ugen sets are packaged and versioned, especially ones with
 native code, is still an open question in the spec ("Ugen library
@@ -594,7 +735,7 @@ each scheduled at its own time:
 (defparameter *lowpass* (play 'lowpass-voice :args '(:cutoff 200)))
 (let ((start (+ (now) 1/2)))
   (loop for i from 0 to 40
-        do (set-param *lowpass* :cutoff (* 200 (expt 2 (/ i 8))) :at (+ start (/ i 10)))))
+        do (set-param *lowpass* :cutoff (* 200 (expt 2d0 (/ i 8))) :at (+ start (/ i 10)))))
 ```
 
 The saw brightens as the cutoff rises, but even at 200 Hz it never sounds
@@ -612,7 +753,7 @@ Then play `comb-voice` and sweep `time` from 1 ms to 20 ms, inside its
 (defparameter *comb-node* (play 'comb-voice :args '(:time 1/1000 :g 7/10)))
 (let ((start (+ (now) 1/2)))
   (loop for i from 0 to 40
-        do (set-param *comb-node* :time (* 1/1000 (expt 20 (/ i 40))) :at (+ start (/ i 10)))))
+        do (set-param *comb-node* :time (* 1/1000 (expt 20d0 (/ i 40))) :at (+ start (/ i 10)))))
 ```
 
 The comb adds a pitch of its own, at the rate its loop repeats, 1/(time +

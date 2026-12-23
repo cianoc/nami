@@ -8,14 +8,14 @@
    ;; Helper ugens (helpers.lisp).
    #:clamp #:freq-clamp #:tau->coeff #:hz->pole #:t60->coeff
    ;; Helper functions (helpers.lisp).
-   #:measure-null-test #:reference-mismatch
+   #:measure-null-test
    ;; The example ugen (example.lisp).
    #:workshop-lowpass
    ;; Authoring macros (family.lisp).
    #:define-ugen-family
    ;; Building-block ugens (building-blocks.lisp).
    #:polyblep #:polyblamp #:hermite4 #:lagrange-interp #:tanh-fast
-   #:hadamard-4 #:hadamard-8 #:householder-4 #:householder-8
+   #:hadamard-4 #:hadamard-8 #:householder-4 #:householder-8 #:householder-mix
    #:phase-advance #:tpt-1pole #:allpass-1 #:thiran-1
    #:env-follow-ar-peak #:env-follow-ar-rms #:adaa-1
    ;; Measurement helpers (measurements.lisp).

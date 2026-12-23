@@ -54,26 +54,32 @@ VEC_FREE_NODE := [?]u8{
 	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 }
 
-// NEW_NODE (v6), request 9: node 0x0001000000000001, "test-tone", time 100,
-// frac 0.5, one parameter entry: index 0, count 1, value 220.
+// NEW_NODE (v7), request 9: node 0x0001000000000001, "test-tone", time 100,
+// frac 0.5, no seed (has_seed 0, seed 0), one parameter entry: index 0,
+// count 1, value 220.
 @(private = "file")
 VEC_NEW_NODE := [?]u8{
-	0x41, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x4a, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 	0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x09, 0x00, 0x74, 0x65, 0x73, 0x74, 0x2d, 0x74,
 	0x6f, 0x6e, 0x65, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-	0x00, 0xe0, 0x3f, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x6b,
+	0x00, 0xe0, 0x3f,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x6b,
 	0x40,
 }
 
-// NEW_NODE (v6), request 3: node 2, "ap", time -1, frac 0, two entries:
-// index 1 with count 3 (10, 20, 30), then index 0 with count 0 (an empty array).
+// NEW_NODE (v7), request 3: node 2, "ap", time -1, frac 0, seed
+// 0x0807060504030201 (has_seed 1), two entries: index 1 with count 3 (10,
+// 20, 30), then index 0 with count 0 (an empty array).
 @(private = "file")
 VEC_NEW_NODE_ARRAY := [?]u8{
-	0x4e, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x57, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 	0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 	0x02, 0x00, 0x61, 0x70,
 	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x01,
+	0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
 	0x02, 0x00,
 	0x01, 0x00, 0x03, 0x00,
 	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0x40,
@@ -127,6 +133,8 @@ test_decode_new_node :: proc(t: ^testing.T) {
 	testing.expect_value(t, n.def_name, "test-tone")
 	testing.expect_value(t, n.time, 100)
 	testing.expect_value(t, n.frac, 0.5)
+	testing.expect_value(t, n.has_seed, false)
+	testing.expect_value(t, n.seed, 0)
 	testing.expect_value(t, n.count, 1)
 	pos := 0
 	e, eok := next_param_entry(n.params_raw, &pos)
@@ -260,6 +268,9 @@ test_roundtrip_all :: proc(t: ^testing.T) {
 		Cmd_Load_Synthdef{count = 1, entries_raw = []u8{0, 0, 0, 0, 0, 0}},
 		Cmd_New_Node{node_id = 0x0002000000000005, def_name = "x", time = -1, frac = 0.25, count = 2, params_raw = params[:]},
 		Cmd_New_Node{node_id = 1, def_name = "", time = 0, frac = 0, count = 0, params_raw = nil},
+		Cmd_New_Node{node_id = 1, def_name = "s", has_seed = true, seed = max(u64), count = 0, params_raw = nil},
+		Cmd_Set_Seed{seed = 0},
+		Cmd_Set_Seed{seed = max(u64)},
 		set_cmd(9, 3, 1e9, time = 123456789),
 		set_cmd_values(9, 3, {1, 2, 3, 4}),
 		set_cmd_values(9, 3, {}),
@@ -482,20 +493,24 @@ test_hello_old_versions_refused :: proc(t: ^testing.T) {
 	expect_error(t, &h, 4, .protocol_version, 0)
 	control_handle_command(&h.c, 5, Cmd_Hello{protocol_version = 5})
 	if msg, eok := expect_error(t, &h, 5, .protocol_version, 0); eok {
-		testing.expectf(t, strings.contains(msg, "client speaks 5, engine speaks 6"), "message %q", msg)
+		testing.expectf(t, strings.contains(msg, "client speaks 5, engine speaks 7"), "message %q", msg)
 	}
 	control_handle_command(&h.c, 6, Cmd_Hello{protocol_version = 6})
-	r, ok := last_reply(t, &h, 6)
+	if msg, eok := expect_error(t, &h, 6, .protocol_version, 0); eok {
+		testing.expectf(t, strings.contains(msg, "client speaks 6, engine speaks 7"), "message %q", msg)
+	}
+	control_handle_command(&h.c, 7, Cmd_Hello{protocol_version = 7})
+	r, ok := last_reply(t, &h, 7)
 	if ok {
 		hello, is_hello := r.(Reply_Hello_Ok)
 		testing.expect(t, is_hello)
-		testing.expect_value(t, hello.protocol_version, 6)
+		testing.expect_value(t, hello.protocol_version, 7)
 	}
 }
 
 @(test)
 test_protocol_v6 :: proc(t: ^testing.T) {
-	testing.expect_value(t, PROTOCOL_VERSION, 6)
+	testing.expect_value(t, PROTOCOL_VERSION, 7)
 	testing.expect_value(t, MSG_STATUS, 8)
 	testing.expect_value(t, MSG_STATUS_OK, 104)
 	buf: [128]u8
@@ -557,6 +572,8 @@ test_protocol_v6_array_entries :: proc(t: ^testing.T) {
 	testing.expect_value(t, rid, 3)
 	n, is_new := c.(Cmd_New_Node)
 	if !testing.expect(t, is_new) {return}
+	testing.expect_value(t, n.has_seed, true)
+	testing.expect_value(t, n.seed, 0x0807060504030201)
 	testing.expect_value(t, n.count, 2)
 	pos := 0
 	e0, ok0 := next_param_entry(n.params_raw, &pos)
@@ -579,7 +596,9 @@ test_protocol_v6_array_entries :: proc(t: ^testing.T) {
 	end := put_param_entry(raw[:], put_param_entry(raw[:], 0, 1, vs[:]), 0, {})
 	testing.expect_value(t, end, len(raw))
 	buf: [128]u8
-	m := encode_command(buf[:], 3, Cmd_New_Node{node_id = 2, def_name = "ap", time = -1, count = 2, params_raw = raw[:]})
+	m := encode_command(buf[:], 3, Cmd_New_Node{
+		node_id = 2, def_name = "ap", time = -1, has_seed = true, seed = 0x0807060504030201, count = 2, params_raw = raw[:],
+	})
 	testing.expect(t, string(buf[:m]) == string(VEC_NEW_NODE_ARRAY[:]))
 	// put_param_entry refuses an entry that does not fit.
 	testing.expect_value(t, put_param_entry(raw[:5], 0, 1, vs[:]), -1)
@@ -603,4 +622,34 @@ test_protocol_v6_array_entries :: proc(t: ^testing.T) {
 	buf[32 + 6] = 0xd0
 	buf[32 + 7] = 0x3f
 	testing.expect(t, string(buf[:m]) == string(VEC_SET_PARAM_ARRAY[:]))
+}
+
+// Protocol v7: SET_SEED (type 9) carries the global seed, a u64; NEW_NODE's
+// has_seed is a u8 that must be 0 or 1, and its seed is sent either way.
+@(private = "file")
+VEC_SET_SEED := [?]u8{
+	0x18, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+}
+
+@(test)
+test_protocol_v7_seeds :: proc(t: ^testing.T) {
+	testing.expect_value(t, MSG_SET_SEED, 9)
+	rid, c, ok := decode_command(VEC_SET_SEED[:])
+	testing.expect(t, ok)
+	testing.expect_value(t, rid, 11)
+	ss, is_set_seed := c.(Cmd_Set_Seed)
+	testing.expect(t, is_set_seed)
+	testing.expect_value(t, ss.seed, max(u64))
+	buf: [128]u8
+	n := encode_command(buf[:], 11, Cmd_Set_Seed{seed = max(u64)})
+	testing.expect(t, string(buf[:n]) == string(VEC_SET_SEED[:]))
+	// A truncated or overlong SET_SEED is malformed.
+	_, _, ok = decode_command(VEC_SET_SEED[:23])
+	testing.expect(t, !ok)
+	// has_seed 2 is malformed.
+	bad := VEC_NEW_NODE_ARRAY
+	bad[44] = 2
+	_, _, ok = decode_command(bad[:])
+	testing.expect(t, !ok)
 }

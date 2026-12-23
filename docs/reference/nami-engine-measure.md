@@ -10,21 +10,24 @@ Measurement tools for Nami: the offline synthdef harness
 `(signal sr f0)`
 
 The energy of SIGNAL that is neither DC nor harmonic of F0, in dB relative
-to SIGNAL's total energy.
+to SIGNAL's total energy without its DC offset (the energy of SIGNAL less its
+mean), so an offset does not change the reading.
 
 Method: FIT-HARMONIC-MODEL with every harmonic k f0 below Nyquist, a
 least-squares harmonic fit in the style of IEEE 1057's four-parameter sine
 fit over the whole signal (harmonics within one bin, sr/N, of Nyquist are
 left out, so energy there counts as alias energy), with f0 refined (from the parabolic-interpolated
 FFT peak, then by a linearised frequency term until it converges). The fitted
-DC and harmonics are subtracted; the residual's energy over the total is the
+DC and harmonics are subtracted; the residual's energy over that total is the
 result. So an oscillator slightly off F0 is not counted as aliasing; anything
 between harmonics is. Fewer than 4 periods of F0, a fit that does not
-converge, or a fitted f0 more than 3 bins from F0 signals MEASUREMENT-ERROR.
+converge, or a fitted f0 more than 3 bins from F0 signals MEASUREMENT-ERROR; so
+does a SIGNAL that is silent or nothing but an offset. With an offset about 1e6
+times the rest of SIGNAL the fit does not converge.
 
 Returns (values dB info), info a plist :F0 (the fitted frequency in Hz)
-:HARMONICS :ITERATIONS :SAMPLES. (The spec's sweep form arrives with
-rate-varying wrappers.)
+:HARMONICS :ITERATIONS :SAMPLES. For a fundamental that sweeps, see
+SWEEP-ALIAS-ENERGY.
 
 Examples:
 
@@ -794,7 +797,7 @@ Examples:
 
 ### run-synthdef
 
-`(lib &rest keys &key (def 0) frames inputs args events (start-offset 0) (block-size nil block-size-p) (ftz t) (simd t simd-p) (sample-rate *sample-rate* sample-rate-p))`
+`(lib &rest keys &key (def 0) frames inputs args events (start-offset 0) (block-size nil block-size-p) (ftz t) (seed 0) (simd t simd-p) (sample-rate *sample-rate* sample-rate-p))`
 
 Runs synthdef DEF (an index) of LIB for FRAMES frames and returns its
 outputs: a list of (simple-array double-float (FRAMES)), one per output
@@ -821,6 +824,10 @@ its fractional part becomes the start frac) is when the instance starts: its
 output is zero before. BLOCK-SIZE must be the one the library was built for;
 any other signals HARNESS-ERROR before any foreign call.
 
+SEED, an (unsigned-byte 64) (default 0; anything else is a TYPE-ERROR), is
+the node's random seed, as PLAY's :SEED: random call K of the synthdef
+draws the numbers of (WHITE-NOISE n :SEED (+ SEED K)).
+
 FTZ (default T) runs the synthdef with flush-to-zero, as the engine does
 (arm64 FPCR.FZ; x86-64 FTZ and DAZ): subnormal results and inputs are zero. The
 harness sets the mode for the duration of ah_start and ah_run and restores the
@@ -838,6 +845,9 @@ Examples:
 => (#(0.0d0 1.0d0 1.2246467991473532d-16 -1.0d0))
 (run-synthdef 'doc-tone :frames 4 :args '(:freq 12000) :start-offset 2)
 => (#(0.0d0 0.0d0 0.0d0 0.25d0))
+(nami:defsynth doc-noise () (out 0 (white-noise)))
+(equalp (run-synthdef 'doc-noise :frames 100 :seed 7) (list (white-noise 100 :seed 7)))
+=> T
 ```
 
 ### silence
@@ -924,10 +934,10 @@ Examples:
 
 ### start-synthdef-instance
 
-`(inst &key args (start-offset 0))`
+`(inst &key args (start-offset 0) (seed 0))`
 
-Runs `start` on INST with ARGS and START-OFFSET, as RUN-SYNTHDEF's, and
-returns INST.
+Runs `start` on INST with ARGS, START-OFFSET and SEED, as RUN-SYNTHDEF's,
+and returns INST.
 
 Examples:
 
@@ -947,6 +957,11 @@ Examples:
 
 Test-only: true when INST's state bytes equal its synthdef's initial
 state image (compiler-built synthdefs keep it at the start of Shared).
+Signals HARNESS-ERROR, naming the synthdef, when it has delay lines (a delay,
+or local feedback through a line, read from the IR of the registered
+synthdef whose hash the library names): their samples follow the state,
+outside the image, so the comparison would be wrong. Plan 3b3 Task 12
+covers them.
 
 Examples:
 
@@ -973,6 +988,79 @@ Examples:
 ```lisp
 (step-signal 4 :at 2)
 => #(0.0d0 0.0d0 1.0d0 1.0d0)
+```
+
+### sweep-alias-energy
+
+`(ugen-spec &key param input level (from 100) (to 10000) (seconds 2) (order 2) (frame 8192) (hop 2048) settle (sample-rate *sample-rate*))`
+
+The energy of a ugen's output that is neither DC nor a harmonic of its
+fundamental, while that sweeps exponentially from FROM to TO Hz over SECONDS,
+in dB relative to the output's total energy without its DC offset (the energy
+of the output less its mean): its aliasing, if it is otherwise clean. An offset
+does not change the reading, except that a very large one raises a clean ugen's
+floor by rounding (a sine reads about -108 dB on an offset of 1e9). UGEN-SPEC is (ugen-name . param-plist), as for UGEN-OUTPUT; channel 0 of
+the output is measured. The sweep drives one of:
+- PARAM (default :FREQ), the parameter that sets an oscillator's fundamental.
+  The oscillator must add freq / sample-rate to its phase each sample; the
+  phase may start anywhere;
+- INPUT, an audio input of a processor such as a waveshaper, which gets a sine
+  of amplitude LEVEL (default 1; only with INPUT). Its other audio inputs are
+  silent.
+
+The function makes the sweep itself, so the harmonics' phases are known, and
+takes no signal. In each FRAME of samples, one every HOP and one at the end,
+it fits DC and every harmonic by least squares and subtracts them. Harmonic k
+stops at the sample where k times the fundamental reaches Nyquist; what an
+oscillator folds back from there is left, and counts. ORDER is the order of the
+polynomial in time that each harmonic's amplitude may follow within a frame, so
+that a filter's changing gain is not read as aliasing. Every sample after SETTLE
+counts once, however many frames cover it. A FRAME near the shortest allowed
+reads low, by up to about 3 dB on a naive saw: with so few samples per unknown
+the fit takes up some of the aliasing.
+
+The first SETTLE seconds of the output (default: one FRAME, FRAME /
+SAMPLE-RATE) count in nothing, so that a filter's start-up from silence is not
+read as aliasing. The ugen runs from the start of the sweep all the same, so
+what is measured starts above FROM: at 148 Hz for the default sweep. With
+SETTLE 0 every sample counts.
+
+The floor. A ugen whose gain or delay changes with frequency does not read as
+clean even with no aliasing at all. At the defaults a sine reads about -79 dB
+through a mean of two samples, -76 dB through ONEPOLE, -58 dB through LPF and
+HPF and -54 dB through BPF (each at 1 kHz and its default q), and a band-limited
+saw -61 dB through the mean and -69 dB through a one-pole at 1 kHz. A resonant
+filter's floor is much higher: about -8.5 dB for LPF at q 10, -4.2 dB for BPF at
+q 20. A reading at or below the floor of a comparable filter means nothing: the
+aliasing may be far lower.
+For the sines each step of ORDER lowers the floor by 18 dB or more, and for the
+three SVF filters half the FRAME does by about 18 dB. The saw's hardly moves
+above ORDER 2: the filter rings on after each harmonic stops at Nyquist, and
+that is no harmonic.
+A delay reads as aliasing unless the ugen declares it as its :latency, which is
+allowed for: a sine one sample late reads about -73 dB, 16 samples late about
+-15 dB. Aliasing that falls on a harmonic, or that the fit can imitate, is
+missed: a naive saw reads 0.02 dB low at ORDER 0 and 0.05 dB low at ORDER 3, and
+a steady tone 0.1 dB low at the defaults.
+
+The fit has 2 (ORDER + 1) unknowns per harmonic below Nyquist, and FRAME must
+be at least twice their number. The default sweep takes a few seconds, most of
+it at the low end: a higher FROM is much faster.
+
+Signals MEASUREMENT-ERROR when both PARAM and INPUT are given, when UGEN-SPEC
+gives PARAM a value, for a name the ugen does not have, for a sweep that does
+not rise, reaches Nyquist, leaves PARAM's range or has less than one FRAME left
+after SETTLE, for a FRAME too short for the harmonics, and for an output that is
+silent, nothing but an offset, or not finite.
+
+Examples:
+
+```lisp
+(> (sweep-alias-energy '(saw) :from 1000) (sweep-alias-energy '(sin-osc) :from 1000))
+=> T
+(handler-case (sweep-alias-energy '(onepole :freq 1000) :input :in :to 24000)
+  (measurement-error (c) (princ-to-string c)))
+=> "sweep-alias-energy: :to 24000 Hz is not below Nyquist, 24000.0 Hz."
 ```
 
 ### synthdef-info-latency
@@ -1107,11 +1195,12 @@ Examples:
 
 ### ugen-output
 
-`(ugen-spec frames &key (sample-rate *sample-rate*) inputs)`
+`(ugen-spec frames &key (sample-rate *sample-rate*) inputs (seed 0))`
 
 Channel 0 of UGEN-SPEC's test wrapper run for FRAMES frames at
 SAMPLE-RATE. INPUTS gives the audio inputs in order (missing ones are
 silence). UGEN-SPEC is (ugen-name . param-plist), e.g. (saw :freq 440).
+SEED, an (unsigned-byte 64), is the node's random seed, as RUN-SYNTHDEF's.
 Returns a (simple-array double-float (FRAMES)).
 
 Examples:
@@ -1119,6 +1208,8 @@ Examples:
 ```lisp
 (ugen-output '(sin-osc :freq 12000) 4)
 => #(0.0d0 1.0d0 1.2246467991473532d-16 -1.0d0)
+(ugen-output '(white-noise) 3 :seed 1)
+=> #(0.40584366631770097d0 0.04087323987771385d0 0.148211400039445d0)
 ```
 
 ### ugen-spec
@@ -1223,24 +1314,62 @@ Examples:
 
 ### define-contract-tests
 
-`(&key (ugens :all) (seed 1))`
+`(&key (ugens :all) (seed 1) input-widths)`
 
-Defines a Parachute test contract/<ugen> in the current package for each
-of UGENS (a list of names, or :ALL for every ugen registered when the form is
-expanded), running its contract checks in order: (1) latency, (2) bounded
-and finite output, (3) block-size independence, (4) sample-rate
-independence of the characteristic frequency, (5) SIMD vs scalar (the
-wrapper at widths 2, 3 (one pad lane) and 4, each lane with its own parameters and noise,
-built with :simd t and :simd nil: bit-equal, and each lane bit-equal to a
-width-1 run with its parameters), (6) determinism. Parameters are drawn with SEED. Each
-failure's message names the check, the ugen, the input signal, the
-parameters and the seed. UGENS is not evaluated. Returns the number of tests
-defined.
+Defines a Parachute test contract/<ugen> in the current package for each of
+UGENS (a list of names, or :ALL for every ugen registered when the form is
+expanded), running its contract checks in order: (1) latency, (2) bounded and
+finite output, (3) block-size independence, (4) sample-rate independence of
+the characteristic frequency, (5) SIMD vs scalar (the wrapper at widths 2, 3
+(one pad lane) and 4, each lane with its own parameters and noise, built with
+:simd t and :simd nil: bit-equal, and each lane bit-equal to a width-1 run
+with its parameters, unless the ugen draws random numbers: each channel then
+has a stream of its own), (6) determinism, (7) the :reference (see DEFUGEN):
+over 8192 samples of white noise, with default parameters, all moved at sample
+1000, no two to the same value, the compiled output has the bits of the
+reference's; no tolerance, and a NaN or infinity on either side fails (only
+the sign of a zero is not compared: a bus turns -0.0 into 0.0); a note says so
+when an output channel is silent, or constant from sample 1000 on, (8) the
+:output-range: with each of check 2's parameter draws, moved late in the run
+to the next draw, every sample is within it, and a NaN is not. A check is
+skipped, with a reason, for a ugen that declares nothing for it to check.
+Parameters are drawn with SEED. Each failure's message names the check, the
+ugen, the input signal, the parameters and the seed. UGENS is not evaluated.
+Returns the number of tests defined.
+
+An input declared :expand nil gets the channels its :width declares.
+INPUT-WIDTHS, not evaluated, gives a width to those that declare none: a list
+of (ugen-name :input width ...). An input with neither runs at one channel,
+and the test prints a note that says so.
+
+Every audio channel has noise of its own, seeded SEED, SEED + 1 and so on (in
+(5) the lanes too, by other seeds, which the message gives).
+
+Every check covers every output channel, and names the channel when the ugen
+has several. For a ugen with several output channels or an input several
+channels wide:
+- latency is measured with an impulse into each input channel in turn. The
+  earliest onset of each output channel, and the earliest each input channel
+  causes, must be the declared latency; a later one on a single path is a
+  note, and so is an input channel that reaches no output;
+- a :cutoff or :center frequency is measured from every input channel to
+  every output channel it reaches, with the other parameters at their
+  defaults, so every path must have the :characteristic; a ugen with one that
+  does not must omit it. A response 240 dB below the strongest is a note;
+- with no input that expands, or random numbers, (5) also compares SIMD and
+  scalar at width 1.
+
+An array input gets the same full array, of all its :max elements, in every
+check, and the test prints a note that says so. No shorter array is checked: a
+reference is given the elements, not their number.
 
 Examples:
 
 ```lisp
 (define-contract-tests :ugens (onepole) :seed 7)
+=> 1
+(nami:defugen doc-spread ((x :expand nil)) (- x (mix x)))
+(define-contract-tests :ugens (doc-spread) :input-widths ((doc-spread :x 5)))
 => 1
 ```
 

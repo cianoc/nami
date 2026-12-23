@@ -9,10 +9,12 @@
 ;;;; Integer semantics, in scalar and SIMD code alike:
 ;;;;
 ;;;;   + - * neg abs     wrap on overflow (two's complement for signed types)
-;;;;   /                 truncates toward zero; a divisor of 0 gives 0, and
-;;;;                     for a signed type MIN / -1 wraps to MIN
+;;;;   /                 truncates toward zero; a divisor that is 0 at run time
+;;;;                     gives 0 (a literal 0 is a compile error, as for f64),
+;;;;                     and for a signed type MIN / -1 wraps to MIN
 ;;;;   mod, rem          mod has the sign of the divisor (as CL's MOD), rem
-;;;;                     that of the dividend; by 0, and MIN by -1, they give 0
+;;;;                     that of the dividend; by 0 at run time (a literal 0 is
+;;;;                     a compile error), and MIN by -1, they give 0
 ;;;;   ash x n           left for n > 0, right for n < 0 (arithmetic for a
 ;;;;                     signed type, logical for an unsigned one); a shift of
 ;;;;                     the type's width or more gives 0, or -1 for a negative
@@ -21,15 +23,17 @@
 ;;;;                     for a signed type; x itself when N >= the width
 ;;;;   (i32 x) ...       from f64: truncation toward zero, saturated at the
 ;;;;                     type's limits, NaN 0; from another integer type: its
-;;;;                     low bits (wrapping); to f64: the nearest f64
+;;;;                     low bits (wrapping); to f64: the nearest f64, ties
+;;;;                     to even
 ;;;;
 ;;;; The emitted code never divides by 0 or, for a signed type, by -1 (where
 ;;;; x86 traps on MIN / -1), never shifts by the width or more, and never
 ;;;; converts an out-of-range float or a NaN to an integer (undefined in
 ;;;; LLVM): the helpers EMIT-INTEGER-HELPERS writes test those cases first.
 ;;;;
-;;;; Combining (D2): an integer literal takes the type of the integer operand
-;;;; it meets, and is a compile error if it does not fit; an integer and a
+;;;; Combining (D2, spec "Numeric types"): an integer literal, or a variable
+;;;; bound to one by LET or LET*, takes the type of the integer operand it
+;;;; meets, and is a compile error if it does not fit; an integer and a
 ;;;; float combine as floats (the integer converted to f64); two different
 ;;;; integer types combine only through an explicit conversion. Comparisons
 ;;;; give f64 1 or 0, comparing integers of one type as integers and an
@@ -97,6 +101,8 @@ operands: all of them, but the element of :convert and the bit count of
     (:delay (list (second operands) (third operands)))
     ;; local-feedback's variable (delays.lisp): its width and delay are literals.
     (:lfb-var '())
+    ;; A random call's state word (graph.lisp): its numbers are literals.
+    (:rng-seed '())
     (t operands)))
 
 (defun node-element (op operands element-of)
@@ -108,6 +114,7 @@ INIT's type; an fb form's variable, without init, is :f64."
       (:const (or (second operands) :f64))
       ((:param :param-elt :input :sample-rate) :f64)
       (:param-len :i64)
+      (:rng-seed :u64)
       ;; An array input's length placeholder is (:arg i 1 :i64).
       (:arg (or (third operands) :f64))
       (:out nil)
@@ -199,10 +206,24 @@ becomes a constant of the integer type it meets."
                              collect (if l (integer-literal-node graph form l e) v))
                        e))))))
 
-(defun require-integer (graph form op id)
+(defun require-integer (graph form op id &optional literal)
+  "A compile error unless the flat value ID, an operand of OP, is an
+integer. LITERAL is the integer ID was written as, or NIL (see
+LITERALS-ONLY-ERROR)."
   (unless (integer-element-p (graph-element graph id))
+    (when literal
+      (literals-only-error form op literal))
     (compile-error form "~A takes an integer, not an f64; convert it, as in (i32 x)."
                    (string-upcase (op-name op)))))
+
+(defun literals-only-error (form op literal)
+  "The compile error of the integer operation OP when every operand is an
+integer literal, LITERAL the first: a literal is f64 unless it meets an
+integer value (D2), so OP needs one operand given an integer type."
+  (compile-error form "~A needs an integer type, but its operands are all integer literals, ~
+                       which are f64 unless they meet an integer value; give one a type, as ~
+                       in (i32 ~D)."
+                 (string-upcase (op-name op)) literal))
 
 (defun zero-divisor-check (graph form op divisor)
   "A compile error when a channel of DIVISOR, the divisor of OP (:/, :mod or
@@ -230,13 +251,15 @@ types."
       ((:floor :sqrt :sin :cos :tan :exp :log)
        (call (mapcar (lambda (v) (convert-node graph v :f64)) flat)))
       (:lognot
-       (require-integer graph form op (first flat))
+       (require-integer graph form op (first flat) (first literals))
        (call flat))
       (:if
        (call (cons (first flat) (unify-operands graph form op (rest flat) (rest literals)))))
       (:ash
        (destructuring-bind (x n) flat
          (destructuring-bind (lx ln) literals
+           (when (and lx ln)
+             (literals-only-error form op lx))
            (let* ((n (cond (ln (integer-literal-node graph form ln :i64))
                            ((integer-element-p (graph-element graph n)) n)
                            (t (compile-error form "The shift count of ASH must be an integer, not ~
@@ -250,6 +273,8 @@ types."
        (multiple-value-bind (operands element) (unify-operands graph form op flat literals)
          (when (eq element :f64)
            (when (member op '(:mod :rem :logand :logior :logxor))
+             (when (every #'identity literals)
+               (literals-only-error form op (first literals)))
              (compile-error form "~A takes integers, not f64 values; convert them, as in (i32 x)."
                             (string-upcase (op-name op))))
            (when (eq op :/)
@@ -281,7 +306,8 @@ arguments, folded left), LOGNOT or WRAP-BITS."
                ;; An integer literal is a constant of the type, if it fits.
                (integer-literal-node graph form (literal-integer graph arg) element)
                (expand-call graph (list (compile-expression graph arg)) '(t)
-                            (lambda (flat) (convert-node graph (first flat) element))))))
+                            (lambda (flat) (convert-node graph (first flat) element))
+                            :form form))))
         ((member name '("MOD" "REM" "ASH") :test #'string=)
          (arity 2)
          (apply-op graph (intern name :keyword) (compile-args)
@@ -292,7 +318,7 @@ arguments, folded left), LOGNOT or WRAP-BITS."
          (fold-op graph form (intern name :keyword) (compile-args) (literal-integers graph args)))
         ((string= name "LOGNOT")
          (arity 1)
-         (apply-op graph :lognot (compile-args) :form form))
+         (apply-op graph :lognot (compile-args) :form form :literals (literal-integers graph args)))
         (t                              ; WRAP-BITS
          (arity 2)
          (let ((n (or (literal-integer graph (second args)) (second args))))
@@ -301,8 +327,10 @@ arguments, folded left), LOGNOT or WRAP-BITS."
                                   not ~S." n))
            (expand-call graph (list (compile-expression graph (first args))) '(t)
                         (lambda (flat)
-                          (require-integer graph form :wrap-bits (first flat))
-                          (add-node graph :wrap-bits (list (first flat) n))))))))))
+                          (require-integer graph form :wrap-bits (first flat)
+                                           (literal-integer graph (first args)))
+                          (add-node graph :wrap-bits (list (first flat) n)))
+                        :form form)))))))
 
 ;;; Odin
 

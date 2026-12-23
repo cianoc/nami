@@ -154,7 +154,8 @@ Examples:
       (format nil \"~,3F\" (tanh 0.5d0)))
 => (\"0.466\" \"0.462\")")
 
-;;; Lossless mixing matrices, on an :EXPAND NIL input of a fixed width.
+;;; Lossless mixing matrices, on an :EXPAND NIL input of a fixed width, or, for
+;;; HOUSEHOLDER-MIX, of any.
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun hadamard-stages (values plus minus)
@@ -178,7 +179,7 @@ of two), in natural (Sylvester) order, with (FUNCALL PLUS a b) and
               (hadamard-stages (first inputs) #'+ #'-)))))
 
 (defmacro define-hadamard (name width scale reference-scale)
-  `(defugen ,name ((x :expand nil))
+  `(defugen ,name ((x :expand nil :width ,width))
      :description ,(format nil "Normalised ~D-channel Hadamard matrix." width)
      :reference (hadamard-reference ,reference-scale)
      (let ((k ,scale))
@@ -191,7 +192,8 @@ of two), in natural (Sylvester) order, with (FUNCALL PLUS a b) and
 (define-hadamard hadamard-8 8 (/ 1 (sqrt 8)) (/ 1d0 (sqrt 8d0)))
 
 (setf (documentation 'hadamard-4 'function)
-      "Ugen: X, 4 channels (an :EXPAND NIL input), times the Hadamard matrix
+      "Ugen: X, 4 channels (an :EXPAND NIL input; any other number is a
+compile error), times the Hadamard matrix
 of order 4 scaled by 1/2, which makes it orthogonal (energy preserving)
 and its own inverse. Computed as a fast Walsh-Hadamard transform, in
 natural (Sylvester) order: output i is (1/2) Σ (−1)^popcount(i AND j) x_j.
@@ -204,7 +206,8 @@ Examples:
 => (5.0d0 -1.0d0 -2.0d0 0.0d0)")
 
 (setf (documentation 'hadamard-8 'function)
-      "Ugen: X, 8 channels (an :EXPAND NIL input), times the Hadamard matrix
+      "Ugen: X, 8 channels (an :EXPAND NIL input; any other number is a
+compile error), times the Hadamard matrix
 of order 8 scaled by 1/√8, which makes it orthogonal and its own inverse.
 Computed as a fast Walsh-Hadamard transform, then scaled; natural
 (Sylvester) order, as HADAMARD-4. Returns 8 channels.
@@ -224,7 +227,7 @@ Examples:
 
 (defmacro define-householder (name width)
   (let ((k (/ 2 width)))
-    `(defugen ,name ((x :expand nil))
+    `(defugen ,name ((x :expand nil :width ,width))
        :description ,(format nil "~D-channel Householder reflection, x − (2/~D) Σx." width width)
        :reference (householder-reference ,(float k 1d0))
        (let ((s (+ ,@(loop for i below width collect `(chan x ,i)))))
@@ -234,7 +237,8 @@ Examples:
 (define-householder householder-8 8)
 
 (setf (documentation 'householder-4 'function)
-      "Ugen: X, 4 channels (an :EXPAND NIL input), reflected: x_i − (1/2) Σ
+      "Ugen: X, 4 channels (an :EXPAND NIL input; any other number is a
+compile error), reflected: x_i − (1/2) Σ
 x_j, the Householder matrix I − (2/4) 1 1ᵀ, orthogonal and its own
 inverse, at one multiply per channel. Returns 4 channels.
 
@@ -245,7 +249,8 @@ Examples:
 => (-4.0d0 -3.0d0 -2.0d0 -1.0d0)")
 
 (setf (documentation 'householder-8 'function)
-      "Ugen: X, 8 channels (an :EXPAND NIL input), reflected: x_i − (1/4) Σ
+      "Ugen: X, 8 channels (an :EXPAND NIL input; any other number is a
+compile error), reflected: x_i − (1/4) Σ
 x_j, the Householder matrix I − (2/8) 1 1ᵀ. Returns 8 channels.
 
 Examples:
@@ -253,6 +258,35 @@ Examples:
 => HOUSEHOLDER-8-EXAMPLE
 (mapcar (lambda (channel) (aref channel 0)) (measure:run-synthdef 'householder-8-example :frames 1))
 => (0.75d0 -0.25d0 -0.25d0 -0.25d0 -0.25d0 -0.25d0 -0.25d0 -0.25d0)")
+
+(defugen householder-mix ((x :expand nil))
+  :description "Householder reflection of any number N of channels, x − (2/N) Σx."
+  :reference (lambda (sample-rate)
+               (declare (ignore sample-rate))
+               (lambda (inputs)
+                 ;; One channel comes as a number, several as a list.
+                 (let* ((xs (if (listp (first inputs)) (first inputs) inputs))
+                        (k (/ 2d0 (length xs)))
+                        (s (reduce #'+ xs)))
+                   (mapcar (lambda (x) (- x (* k s))) xs))))
+  (- x (* (/ 2 (f64 (length x))) (mix x))))
+
+(setf (documentation 'householder-mix 'function)
+      "Ugen: X, N channels for any N (an :EXPAND NIL input), reflected: x_i −
+(2/N) Σ x_j, the Householder matrix I − (2/N) 1 1ᵀ, orthogonal and its own
+inverse, at one multiply for all N channels. Returns N channels. At N = 4 and 8
+its output is HOUSEHOLDER-4's and HOUSEHOLDER-8's, bit for bit. Every channel
+reaches every other with a gain of −2/N, so a large N mixes little: at N = 4 all
+16 gains are ±1/2.
+
+Contract tests need its width: (measure:define-contract-tests :ugens
+(householder-mix) :input-widths ((householder-mix :x 8))).
+
+Examples:
+(defsynth householder-mix-example ((a 1) (b 2) (c 3)) (out 0 (householder-mix (list a b c))))
+=> HOUSEHOLDER-MIX-EXAMPLE
+(mapcar (lambda (channel) (aref channel 0)) (measure:run-synthdef 'householder-mix-example :frames 1))
+=> (-3.0d0 -2.0d0 -1.0d0)")
 
 ;;; A phase ramp
 

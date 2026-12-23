@@ -281,3 +281,47 @@ with an integer does not trap."
     ;; The trees exercise both outcomes and the integer operations.
     (true (< 0 bounded 30))
     (true (<= 5 integer-trees))))
+
+(define-test ranges-compiles-quietly
+  ;; A fresh child SBCL compiles nami-engine's files in system order into a
+  ;; scratch directory, loading each, up to ranges.lisp, in one compilation
+  ;; unit as ASDF does: compiling
+  ;; ranges.lisp signals no STYLE-WARNING. (An earlier file calling
+  ;; RANGE-HI before ranges.lisp proclaimed it inline made SBCL warn that
+  ;; the call was compiled before the INLINE proclamation.) A child, because
+  ;; in this image RANGE-HI is already inline.
+  (let* ((asd (merge-pathnames "lisp/nami-engine.asd" (nami:repository-root)))
+         (dir (uiop:ensure-directory-pathname
+               (merge-pathnames (format nil "build/test-ranges-quiet-~D/"
+                                        (cffi:foreign-funcall "getpid" :int))
+                                (nami:repository-root))))
+         (program
+           (format nil "(let ((dir ~S) (warnings '()))
+  (ensure-directories-exist dir)
+  (asdf:load-systems :cffi :bordeaux-threads)
+  (with-compilation-unit ()
+   (loop for c in (asdf:component-children (asdf:find-system :nami-engine))
+        for source = (asdf:component-pathname c)
+        for fasl = (merge-pathnames (format nil \"~~A.fasl\" (substitute #\\- #\\/ (asdf:component-name c))) dir)
+        for ranges = (string= (asdf:component-name c) \"compiler/ranges\")
+        do (handler-bind ((style-warning (lambda (w) (when ranges (push (remove #\\Newline (princ-to-string w)) warnings)) (muffle-warning w)))
+                          (warning #'muffle-warning))
+             (load (compile-file source :output-file fasl)))
+        until ranges))
+  (format t \"~~&RANGES-STYLE-WARNINGS ~~S~~%\" warnings))"
+                   (uiop:native-namestring dir))))
+    (unwind-protect
+         (multiple-value-bind (out code)
+             (run-sbcl (list "--noinform" "--non-interactive" "--disable-debugger"
+                             "--eval" (format nil "(asdf:load-asd ~S)" (uiop:native-namestring asd))
+                             "--eval" program))
+           (is = 0 code "the child failed: ~A" (subseq out (max 0 (- (length out) 2000))))
+           (let ((at (search "RANGES-STYLE-WARNINGS " out)))
+             (true at "the child printed no result: ~A"
+                   (subseq out (max 0 (- (length out) 2000))))
+             (when at
+               (is string= "NIL" (string-trim '(#\Space #\Newline #\Return)
+                                              (subseq out (+ at (length "RANGES-STYLE-WARNINGS "))
+                                                      (or (position #\Newline out :start at) (length out))))
+                   "compiling ranges.lisp warned: ~A" (subseq out at)))))
+      (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))

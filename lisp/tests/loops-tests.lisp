@@ -195,6 +195,26 @@ NaN 0, then clamped to [0, MAX]."
       (dolist (u '("BUG-COUNT" "SHARED-COUNT" "OUTER-COUNT"))
         (remhash u nami::*ugens*)))))
 
+;;; The accepted case (3b2 Task 3, [90]): a runtime count from an expanding
+;;; input given one channel, while another input of the same call is wide.
+;;; Each channel runs the one count.
+
+(define-test loop-count-one-channel-other-wide
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (progn
+           (nami::register-ugen 'wide-other-count '(x n) '((* x (loop for i below n :max 8 sum 1))))
+           (nami::define-synthdef 'loop-wide-other '((n 5)) '((out 0 (wide-other-count (list 1 2 3) n))))
+           (dolist (simd '(t nil))
+             (is equal '(5d0 10d0 15d0)
+                 (mapcar (lambda (v) (aref v 0)) (am:run-synthdef 'loop-wide-other :frames 1 :simd simd))
+                 "default count, ~:[scalar~;SIMD~]" simd)
+             (is equal '(3d0 6d0 9d0)
+                 (mapcar (lambda (v) (aref v 0))
+                         (am:run-synthdef 'loop-wide-other :frames 1 :args '(:n 3) :simd simd))
+                 "count 3, ~:[scalar~;SIMD~]" simd)))
+      (remhash "WIDE-OTHER-COUNT" nami::*ugens*))))
+
 ;;; CPU scales with the current count. The ratio is reported, not asserted
 ;;; (a measured assertion is proposed to the user first).
 

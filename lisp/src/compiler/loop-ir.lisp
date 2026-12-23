@@ -61,12 +61,13 @@ array parameter's :param-elt (an element) and :param-len (its length)."
   (member op '(:pack :chan)))
 
 (defun node-inputs (node)
-  "The node ids NODE (id op . operands) reads: its operands but literals. A
+  "The node ids NODE (id op . operands) reads: its operands but literals (a
+ugen template's :arg, compiled through IR-LOOP-MEMBERS too, has only those). A
 runtime loop (LOOP-RUN-OP-P) reads what its body reads from outside the
 loop (LOOP-OUTER-READS); a :loop-final node reads its loop."
   (destructuring-bind (op &rest operands) (rest node)
     (case op
-      ((:const :param :param-elt :param-len :input :sample-rate :fb-var :lfb-var) '())
+      ((:arg :const :param :param-elt :param-len :input :sample-rate :fb-var :lfb-var :rng-seed) '())
       (:chan (list (first operands)))
       (:out (rest operands))
       ((:loop-reduce :loop-collect :loop-do) (loop-outer-reads node))
@@ -206,6 +207,8 @@ body (computed by the node that runs the loop)."
                       ((eq op :const) :constant)
                       ((eq op :sample-rate) :init)
                       ((member op '(:param :param-elt :param-len)) :block)
+                      ;; Set in START, from the node's seed.
+                      ((eq op :rng-seed) :block)
                       ((eq op :input) :sample)
                       ((eq op :out) nil)
                       ((alias-op-p op)
@@ -259,6 +262,8 @@ body (computed by the node that runs the loop)."
                                         ; of node ID (a :constant or :init node) in LOAD: the
                                         ; initial values of ugen state variables (every
                                         ; element, for an array field of LENGTH); the rest are 0
+  (seeded-fields '())                   ; ((field call word) ...): state fields START sets from the
+                                        ; node's seed, the random generators' (:rng-seed nodes)
   (field-elements (make-hash-table :test 'equal)) ; field name -> element type
   ;; Runtime loops (loops.lisp):
   (members #())                         ; IR-LOOP-MEMBERS
@@ -431,7 +436,8 @@ a list that is never read), the others in IR order."
             (:init (push (list :value id) load))
             ;; A COLLECT's elements that nothing reads are left out (there
             ;; is one per element of its maximum).
-            (:block (unless (or (param-op-p op)
+            ;; (START computes an :rng-seed: LOOP-IR-SEEDED-FIELDS.)
+            (:block (unless (or (param-op-p op) (eq op :rng-seed)
                                 (and (member op '(:loop-elt :loop-len)) (not (aref live id))))
                       (push (list :value id) block-steps)))
             (:sample (when (aref live id) (push id segment)))))))
@@ -474,10 +480,20 @@ a list that is never read), the others in IR order."
                 (loop-ir-state-initial-values lir)
                 (loop for id in (loop-ir-segment lir)
                       for node = (loop-ir-node lir id)
-                      when (and (eq (second node) :fb-var) (fourth node))
+                      when (and (eq (second node) :fb-var) (fourth node)
+                                (not (rng-seed-node lir (fourth node))))
                         append (multiple-value-bind (init k) (resolve-channel lir (fourth node) 0)
                                  (mapcar (lambda (field) (list field init k))
                                          (channel-fields lir id '("prev")))))
+                ;; A random generator's state word: its image field stays 0.
+                (loop-ir-seeded-fields lir)
+                (loop for id in (loop-ir-segment lir)
+                      for node = (loop-ir-node lir id)
+                      for seed = (and (eq (second node) :fb-var) (fourth node)
+                                      (rng-seed-node lir (fourth node)))
+                      when seed
+                        append (mapcar (lambda (field) (list* field (cddr seed)))
+                                       (channel-fields lir id '("prev"))))
                 ;; Runtime loops: the state of their bodies, per iteration,
                 ;; and COLLECT's elements and length.
                 (loop-ir-loop-fields lir) (loop-fields lir))
@@ -499,6 +515,11 @@ a list that is never read), the others in IR order."
             (dolist (id (loop-ir-shared-values lir))
               (note id (node-channel-bases lir id))))
           lir)))))
+
+(defun rng-seed-node (lir id)
+  "Node ID when it is an :rng-seed node, else NIL."
+  (let ((node (loop-ir-node lir id)))
+    (and (eq (second node) :rng-seed) node)))
 
 (defun result-less-p (lir id)
   "True when node ID is a COLLECT or DO loop: it has no value of its own to

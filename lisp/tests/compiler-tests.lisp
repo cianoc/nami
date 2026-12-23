@@ -550,7 +550,8 @@ string) of UGEN's metadata."
     (true c "no synth-compile-error")
     (when c
       (is equal '(/ 1 0) (nami:synth-compile-error-form c))
-      (true (search "by zero" (nami:synth-compile-error-message c)) "~S does not say division by zero"
+      (true (eql 0 (search "Division by zero in " (nami:synth-compile-error-message c)))
+            "~S does not say division by zero"
             (nami:synth-compile-error-message c))
       (true (search "(/ 1 0)" (princ-to-string c)) "~S does not name the form"
             (princ-to-string c))))
@@ -1882,6 +1883,263 @@ non-expanding input, left to right."
     (fail (nami::define-synthdef 'pick3-of-two '() '((out 0 (pick3-of (list 1d0 2d0)))) :internal t)
         'nami:synth-compile-error)))
 
+;;; The width of a multichannel value, (length x), and :width on an
+;;; :expand nil input (plan 3b2 Task 6, S3).
+
+(defun define-internal (name &rest body)
+  "Defines the internal synthdef NAME, with no parameters, of the forms BODY."
+  (nami::define-synthdef name '() body :internal t))
+
+(defun output-constant (ir)
+  "The operands of the :const node that is channel 0 of IR's one :out, looking
+through conversions to f64; NIL when it is not a constant."
+  (let ((node (nth (fourth (first (ir-ops ir :out))) ir)))
+    (loop while (eq (second node) :convert) do (setf node (nth (fourth node) ir)))
+    (and (eq (second node) :const) (cddr node))))
+
+(define-test length-of-channels
+  (with-scratch-ugens (doc-n plain-n array-n wrapped-n)
+    (with-scratch-synthdef-cache (cache)
+      (eval '(nami:defugen doc-n ((x :expand nil)) (f64 (length x))))
+      ;; Each width is a template of its own, and the length a constant in it.
+      (loop for (name width) in '((len-1 1) (len-3 3) (len-8 8))
+            do (define-internal name `(out 0 (doc-n (list ,@(loop for k below width collect `(%input ,k))))))
+               (is equal (list width :i64) (output-constant (nami:synthdef-ir name)))
+               (is equal (list (float width 1d0))
+                   (remove-duplicates (render-mono name 128))))
+      (is = 3 (hash-table-count (nami::ugen-templates (nami::find-ugen 'doc-n))))
+      ;; A single number is one channel; so is an input that expands, in each
+      ;; of the call's instances.
+      (define-internal 'len-number '(out 0 (doc-n 440)))
+      (is equal '(1 :i64) (output-constant (nami:synthdef-ir 'len-number)))
+      (eval '(nami:defugen plain-n (x) (+ x (length x))))
+      (define-internal 'len-plain '(out 0 (chan (plain-n (list 10 20 30)) 2)))
+      (is equal '(31d0) (remove-duplicates (render-mono 'len-plain 128)))
+      ;; (channels a) has the array's maximum of channels, whatever its
+      ;; current length, which (length a) still is.
+      (eval '(nami:defugen array-n ((a :type (array :max 8)))
+              (+ (* 100 (length (channels a))) (length a))))
+      (define-internal 'len-array '(out 0 (array-n #(1 2 3))))
+      (is equal '(803d0) (remove-duplicates (render-mono 'len-array 128)))
+      ;; In a synthdef body: a list, a variable naming one, an expanded call,
+      ;; integer channels.
+      (loop for (body width) in '(((length (list 1 2 3)) 3)
+                                  ((let ((x (list 1 2 3 4))) (length x)) 4)
+                                  ((length (saw (list 100 200))) 2)
+                                  ((length (list (i32 (%input 0)) (i32 (%input 1)))) 2))
+            do (define-internal 'len-body `(out 0 ,body))
+               (is equal (list width :i64) (output-constant (nami:synthdef-ir 'len-body)) "~S" body))
+      ;; Through another ugen's :expand nil input.
+      (eval '(nami:defugen wrapped-n ((y :expand nil)) (doc-n y)))
+      (define-internal 'len-wrapped '(out 0 (wrapped-n (list 1 2 3 4 5))))
+      (is equal '(5 :i64) (output-constant (nami:synthdef-ir 'len-wrapped))))))
+
+(define-test length-in-constant-places
+  ;; The length is a compile-time constant: it can start a state variable,
+  ;; and it bounds a LOOP with no :MAX. It is not a literal, so the loop is a
+  ;; runtime loop and CHAN does not take it as an index.
+  (with-scratch-ugens (len-state len-loop len-chan)
+    (with-scratch-synthdef-cache (cache)
+      (eval '(nami:defugen len-state ((x :expand nil))
+              (state (z (/ 1 (f64 (length x)))))
+              (setf z (+ z 1))
+              (+ z (* 0 (mix x)))))
+      (define-internal 'len-state-4 '(out 0 (len-state (list 1 2 3 4))))
+      (is equal '(1.25d0 2.25d0) (subseq (render-mono 'len-state-4 128) 0 2))
+      (eval '(nami:defugen len-loop ((x :expand nil))
+              (+ (* 0 (mix x)) (loop for i below (length x) sum (+ i 1)))))
+      (define-internal 'len-loop-4 '(out 0 (len-loop (list 1 2 3 4))))
+      (is equal '(10d0) (remove-duplicates (render-mono 'len-loop-4 128)))
+      (true (ir-ops (nami:synthdef-ir 'len-loop-4) :loop))
+      (let ((c (compile-error-of
+                (lambda () (eval '(nami:defugen len-chan ((x :expand nil)) (chan x (length x))))))))
+        (true (and c (search "literal" (princ-to-string c))) "~A" c)))))
+
+(define-test loop-below-length
+  ;; A LOOP over (length x) at several widths, its body reading X or not,
+  ;; against sums worked out by hand (X's channels are 10, 20, ..., so n
+  ;; channels sum to 5 n (n + 1), and the i below n to n (n - 1) / 2).
+  (with-scratch-ugens (ll-index ll-chan ll-mix ll-beside ll-do ll-from ll-four ll-fixed ll-count)
+    (with-scratch-synthdef-cache (cache)
+      (eval '(nami:defugen ll-index ((x :expand nil)) (loop for i below (length x) sum i)))
+      (eval '(nami:defugen ll-chan ((x :expand nil))
+              (loop for i below (length x) sum (* (+ i 1) (chan x 0)))))
+      (eval '(nami:defugen ll-mix ((x :expand nil) (g :default 2))
+              (* g (loop for i below (length x) sum (* i (mix x))))))
+      (eval '(nami:defugen ll-beside ((x :expand nil))
+              (+ (mix x) (loop for i below (length x) sum i))))
+      (eval '(nami:defugen ll-do ((x :expand nil))
+              (state (z 0))
+              (setf z 0)
+              (loop for i below (length x) do (setf z (+ z (* i (mix x)))))
+              z))
+      (eval '(nami:defugen ll-from ((x :expand nil))
+              (loop for i from 1 to (length x) maximize (* i (chan x 0)))))
+      ;; A count that is not a length: the widths alone made these fail.
+      (eval '(nami:defugen ll-count ((x :expand nil) n)
+              (+ (mix x) (loop for i below n :max 8 sum i))))
+      (flet ((value (ugen width &rest more)
+               (define-internal 'll-synth
+                   `(out 0 (,ugen (list ,@(loop for k from 1 to width collect (* 10 k))) ,@more)))
+               (remove-duplicates (render-mono 'll-synth 128))))
+        (loop for (n indices sum) in '((1 0 10) (2 1 30) (3 3 60) (4 6 100) (8 28 360))
+              do (loop for (ugen want . more) in `((ll-index ,indices)
+                                                   (ll-chan ,(* 10 (+ indices n)))
+                                                   (ll-mix ,(* 2 indices sum))
+                                                   (ll-beside ,(+ sum indices))
+                                                   (ll-do ,(* indices sum))
+                                                   (ll-from ,(* 10 n))
+                                                   (ll-count ,(+ sum 6) 4))
+                       do (is equal (list (float want 1d0))
+                              (handler-case (apply #'value ugen n more)
+                                (error (e) (princ-to-string e)))
+                              "~A at width ~D" ugen n)))
+        ;; Declared :width: compiled at 4 when defined.
+        (is eq 'll-four
+            (handler-case (eval '(nami:defugen ll-four ((x :expand nil :width 4))
+                                  (loop for i below (length x) sum (* i (chan x 3)))))
+              (error (e) (princ-to-string e))))
+        (is equal '(240d0) (handler-case (value 'll-four 4) (error (e) (princ-to-string e))))
+        (is eq 'll-fixed
+            (handler-case (eval '(nami:defugen ll-fixed ((x :expand nil :width 4))
+                                  (loop for i below (length x) sum i)))
+              (error (e) (princ-to-string e))))
+        (is equal '(6d0) (handler-case (value 'll-fixed 4) (error (e) (princ-to-string e))))))))
+
+(define-test length-errors
+  (flet ((message (body)
+           (let ((c (compile-error-of (lambda () (define-internal 'len-bad `(out 0 ,body))))))
+             (and c (nami:synth-compile-error-message c)))))
+    (let ((m (message '(length (list 1 (list 2 3))))))
+      (true (and m (search "LENGTH" m) (search "nested" m)) "~S" m))
+    (let ((m (message '(length 3))))
+      (true (and m (search "LENGTH" m) (search "multichannel" m)) "~S" m))
+    (true (search "1 argument" (message '(length (list 1 2) 3))))))
+
+(define-test length-keeps-random-numbering
+  ;; Asking for a width adds no random call: the streams of a random ugen's
+  ;; calls are those of the same body with the number written out.
+  (with-scratch-ugens (noisy-len noisy-lit)
+    (eval '(nami:defugen noisy-len ((x :expand nil))
+            (+ (* (white-noise) (length x)) (mix x) (white-noise))))
+    (eval '(nami:defugen noisy-lit ((x :expand nil))
+            (+ (* (white-noise) 3) (mix x) (white-noise))))
+    (flet ((seeds (ugen)
+             (define-internal 'noisy-synth `(out 0 (+ (white-noise) (,ugen (list 1 2 3)) (,ugen (list 1 2 3)))))
+             (mapcar #'cddr (ir-ops (nami:synthdef-ir 'noisy-synth) :rng-seed))))
+      (is equal (seeds 'noisy-lit) (seeds 'noisy-len))
+      (is equal '(0 1 2 3 4) (remove-duplicates (mapcar #'first (seeds 'noisy-len)))))))
+
+(define-test householder-any-width
+  ;; x - (2 / n) * sum(x), n the width of the call, against the same
+  ;; arithmetic in Lisp, bit for bit.
+  (with-scratch-ugens (hh)
+    (with-scratch-synthdef-cache (cache)
+      (eval '(nami:defugen hh ((x :expand nil))
+              (- x (* (/ 2 (f64 (length x))) (mix x)))))
+      (dotimes (k 3)
+        (define-internal 'hh-3 `(out 0 (let ((r (fb (y) (+ y 0.013d0))))
+                                         (chan (hh (list r 0.3d0 (* r 0.7d0))) ,k))))
+        (let ((r 0d0))
+          (is equal (loop repeat 128
+                          collect (progn (setf r (+ r 0.013d0))
+                                         (let* ((x (list r 0.3d0 (* r 0.7d0)))
+                                                (s (+ (+ (first x) (second x)) (third x))))
+                                           (- (nth k x) (* (/ 2d0 3d0) s)))))
+              (render-mono 'hh-3 128)
+              "channel ~D" k))))))
+
+(define-test width-checked
+  (with-scratch-ugens (four four-of four-pair four-exact bad-four)
+    (eval '(nami:defugen four ((x :expand nil :width 4) (g :default 1)) (* g (list (chan x 3) (length x)))))
+    (is equal '("X" 4) (let ((input (first (getf (nami:ugen-metadata 'four) :inputs))))
+                         (list (symbol-name (first input)) (getf (rest input) :width))))
+    ;; Compiled at its width when defined, so it has a template.
+    (true (getf (nami:ugen-metadata 'four) :template))
+    (define-internal 'four-ok '(out 0 (four (list 1 2 3 4))))
+    (is = 2 (nami:synthdef-num-outputs 'four-ok))
+    (flet ((rejects (width body &optional (ugen "FOUR"))
+             (let* ((c (compile-error-of (lambda () (define-internal 'four-bad `(out 0 ,body)))))
+                    (m (and c (princ-to-string c))))
+               (true c "~S compiled" body)
+               (when c
+                 (dolist (part (list (format nil "Input X of ~A" ugen) ":width 4"
+                                     (format nil "gives it ~D" width)))
+                   (true (search part m) "~S not in ~A" part m))))))
+      (rejects 3 '(four (list 1 2 3)))
+      (rejects 5 '(four (list 1 2 3 4 5)))
+      (rejects 1 '(four 440))
+      ;; Not hidden by the expansion of another input.
+      (rejects 3 '(four (list 1 2 3) (list 1 2)))
+      ;; A ugen that passes its own :expand nil input on is defined, whatever
+      ;; it does with the result, and checked at its calls.
+      (eval '(nami:defugen four-of ((y :expand nil)) (chan (four y) 1)))
+      (define-internal 'four-of-ok '(out 0 (four-of (list 1 2 3 4))))
+      (is = 1 (nami:synthdef-num-outputs 'four-of-ok))
+      (rejects 3 '(four-of (list 1 2 3)))
+      ;; The widths that no call can put right are errors at definition.
+      (true (compile-error-of (lambda () (eval '(nami:defugen bad-four (y) (four y))))))
+      (true (compile-error-of
+             (lambda () (eval '(nami:defugen bad-four ((y :expand nil :width 3)) (four y))))))
+      (true (compile-error-of
+             (lambda () (eval '(nami:defugen bad-four ((y :expand nil :width 4)) (chan y 4))))))
+      (false (nami::find-ugen 'bad-four))
+      (eval '(nami:defugen four-exact ((y :expand nil :width 4)) (four y))))))
+
+(define-test width-in-fingerprint
+  ;; :width is part of the ugen's inputs, so of its fingerprint, and only
+  ;; when given: other ugens keep theirs.
+  (with-scratch-ugens (wide-in)
+    (flet ((inputs () (getf (third (nami::ugen-fingerprint (nami::find-ugen 'wide-in))) :inputs)))
+      (eval '(nami:defugen wide-in ((x :expand nil)) (mix x)))
+      (is equal '(("X" :range nil :default nil :units nil :expand nil)) (inputs))
+      (eval '(nami:defugen wide-in ((x :expand nil :width 2)) (mix x)))
+      (is equal '(("X" :range nil :default nil :units nil :expand nil :width 2)) (inputs)))))
+
+(define-test width-redefinition
+  ;; Templates that hold a ugen inlined are dropped when it is redefined.
+  (with-scratch-ugens (len-inner len-outer)
+    (eval '(nami:defugen len-inner ((x :expand nil)) (length x)))
+    (eval '(nami:defugen len-outer ((x :expand nil)) (len-inner x)))
+    (define-internal 'len-before '(out 0 (len-outer (list 1 2 3))))
+    (is equal '(3 :i64) (output-constant (nami:synthdef-ir 'len-before)))
+    (remhash 'len-before nami::*synthdefs*)
+    (eval '(nami:defugen len-inner ((x :expand nil :width 3)) (length (list (chan x 0) (chan x 1)))))
+    (define-internal 'len-after '(out 0 (len-outer (list 1 2 3))))
+    (is equal '(2 :i64) (output-constant (nami:synthdef-ir 'len-after)))
+    (true (compile-error-of (lambda () (define-internal 'len-after '(out 0 (len-outer (list 1 2)))))))
+    ;; Now LEN-INNER declares a :width before the change (see also
+    ;; WIDTH-CHECKED-CALL-IS-A-DEPENDENCY): LEN-OUTER, defined while it did,
+    ;; is compiled again for a new body and for a new width.
+    (remhash 'len-after nami::*synthdefs*)
+    (eval '(nami:defugen len-outer ((y :expand nil)) (len-inner y)))
+    (define-internal 'len-again '(out 0 (len-outer (list 1 2 3))))
+    (remhash 'len-again nami::*synthdefs*)
+    (eval '(nami:defugen len-inner ((x :expand nil :width 3)) (length x)))
+    (define-internal 'len-again '(out 0 (len-outer (list 1 2 3))))
+    (is equal '(3 :i64) (output-constant (nami:synthdef-ir 'len-again)))
+    (remhash 'len-again nami::*synthdefs*)
+    (eval '(nami:defugen len-inner ((x :expand nil :width 4)) (length x)))
+    (define-internal 'len-again '(out 0 (len-outer (list 1 2 3 4))))
+    (is equal '(4 :i64) (output-constant (nami:synthdef-ir 'len-again)))
+    (true (compile-error-of (lambda () (define-internal 'len-again '(out 0 (len-outer (list 1 2 3)))))))))
+
+(define-test width-needs-expand-nil
+  (with-scratch-ugens (bad-width)
+    (loop for (spec . parts) in '(((x :width 4) ":EXPAND NIL")
+                                  ((x :expand t :width 4) ":EXPAND NIL")
+                                  ((x :type (array :max 4) :width 4) ":WIDTH")
+                                  ((x :expand nil :width 0) ":width 0")
+                                  ((x :expand nil :width -1) ":width -1")
+                                  ((x :expand nil :width 2.0) ":width 2.0")
+                                  ((x :expand nil :width nil) ":width NIL"))
+          do (let ((m (handler-case (progn (nami::register-ugen 'bad-width (list spec) '(1)) nil)
+                        (error (e) (princ-to-string e)))))
+               (true m "~S was accepted" spec)
+               (dolist (part (cons "BAD-WIDTH" parts))
+                 (true (search part m :test #'char-equal) "~S not in ~A" part m))
+               (false (nami::find-ugen 'bad-width))))))
+
 (define-test unread-sample-nodes-left-out
   ;; Channel 1 of a list of two audio inputs: input 0 is never read, so it is
   ;; not in SEGMENT (Odin rejects a local that is never used), nor is a
@@ -1996,6 +2254,54 @@ non-expanding input, left to right."
   "INNER, 0.5 x, and OUTER, which calls it: INNER(x) + 1."
   (eval '(nami:defugen inner ((x)) (* 0.5d0 x)))
   (eval '(nami:defugen outer ((x)) (+ (inner x) 1d0))))
+
+(define-test width-checked-call-is-a-dependency
+  ;; A call that waits for its ugen's calls to give it enough channels is
+  ;; still a use of the ugen it calls: redefining that one reaches the
+  ;; caller, the caller's callers and their synthdefs.
+  (with-propagation-scratch (:ugens (wd-leaf wd-in wd-mid wd-atop wd-pick wd-picks)
+                             :synthdefs (wd-synth wd-pick-synth))
+    (with-scratch-synthdef-cache (cache)
+      (flet ((uses (name) (nami::ugen-uses (nami::find-ugen name)))
+             (value (name) (remove-duplicates (render-mono name 128))))
+        (eval '(nami:defugen wd-in ((x :expand nil :width 4)) (* 10 (length x))))
+        (eval '(nami:defugen wd-mid ((y :expand nil)) (wd-in y)))
+        (eval '(nami:defugen wd-atop ((y :expand nil)) (+ 1 (wd-mid y))))
+        (is equal '("WD-IN") (uses 'wd-mid))
+        (is equal '("WD-IN" "WD-MID") (uses 'wd-atop))
+        (define-internal 'wd-synth '(out 0 (wd-atop (list 1 2 3 4))))
+        (is equal '(41d0) (value 'wd-synth))
+        ;; A width the synthdef's call does not give: refused, nothing changed.
+        (let ((e (handler-case
+                     (progn (eval '(nami:defugen wd-in ((x :expand nil :width 3)) (* 5 (length x)))) nil)
+                   (nami:ugen-propagation-error (e) e))))
+          (true e "wd-in at :width 3 was accepted")
+          (when e
+            (is equal '((:synthdef wd-synth))
+                (mapcar (lambda (f) (list (getf f :kind) (getf f :name)))
+                        (nami:ugen-propagation-error-failures e)))
+            (true (search ":width 3" (princ-to-string e)) "~A" e)))
+        (is equal '(41d0) (value 'wd-synth))
+        ;; A new body.
+        (eval '(nami:defugen wd-in ((x :expand nil :width 4)) (* 77 (length x))))
+        (is equal '(309d0) (value 'wd-synth))
+        ;; The changed ugen calls one it did not before: its callers use that
+        ;; one too, in whatever order they were compiled again.
+        (eval '(nami:defugen wd-leaf (x) (* 2 x)))
+        (eval '(nami:defugen wd-in ((x :expand nil :width 4)) (wd-leaf (length x))))
+        (is equal '(9d0) (value 'wd-synth))
+        (is equal '("WD-IN" "WD-LEAF" "WD-MID") (uses 'wd-atop))
+        (eval '(nami:defugen wd-leaf (x) (* 3 x)))
+        (is equal '(13d0) (value 'wd-synth))
+        ;; The same for an input that declares no :width, too narrow for its
+        ;; ugen's body.
+        (eval '(nami:defugen wd-pick ((x :expand nil)) (chan x 2)))
+        (eval '(nami:defugen wd-picks ((y :expand nil)) (wd-pick y)))
+        (is equal '("WD-PICK") (uses 'wd-picks))
+        (define-internal 'wd-pick-synth '(out 0 (wd-picks (list 1 2 3))))
+        (is equal '(3d0) (value 'wd-pick-synth))
+        (eval '(nami:defugen wd-pick ((x :expand nil)) (* 100 (chan x 1))))
+        (is equal '(200d0) (value 'wd-pick-synth))))))
 
 (defun built-names (thunk)
   "Calls THUNK; returns the synthdef names built meanwhile (each library
@@ -2184,6 +2490,29 @@ the number of `odin build` runs."
         (is string= b (nami:synthdef-hash 'prop4-b 64))
         (is equal '((* 0.5d0 x)) (nami::ugen-body (nami::find-ugen 'inner)))))))
 
+(define-test propagate-rejected-no-single-float-warning
+  ;; 3b2 Task 4 fix round (as B3 for DEFPARAM-TYPE): a ugen redefinition
+  ;; that propagation rejects gives no single-float warning; the same
+  ;; literal in an accepted redefinition warns once.
+  (with-propagation-scratch (:ugens (inner) :synthdefs (prop5-a))
+    (with-scratch-synthdef-cache (cache)
+      (let ((nami:*profile-overrides* '(:propagate :auto)))
+        (eval '(nami:defugen inner ((x)) (* 0.5d0 x)))
+        (nami::define-synthdef 'prop5-a '() '((out 0 (inner (%input 0)))) :internal t)
+        (flet ((warnings (form)
+                 (let ((ws '()))
+                   (handler-bind ((nami:single-float-literal
+                                    (lambda (w) (push w ws) (muffle-warning w))))
+                     (handler-case (eval form)
+                       (nami:ugen-propagation-error () :rejected)))
+                   ws)))
+          ;; A required second input breaks PROP5-A's call.
+          (is equal '() (warnings '(nami:defugen inner ((x) (y)) (* 0.25f0 x y)))
+              "a rejected redefinition warned")
+          (is = 1 (length (getf (nami:ugen-metadata 'inner) :inputs)))
+          (is = 1 (length (warnings '(nami:defugen inner ((x)) (* 0.25f0 x)))))
+          (is equal '((* 0.25f0 x)) (nami::ugen-body (nami::find-ugen 'inner))))))))
+
 (define-test propagate-drops-test-wrappers
   ;; The generated test wrappers of a ugen (UGEN-TEST/<U>, and one per SIMD
   ;; width), made as measurement makes them, are not dependents: a
@@ -2211,6 +2540,224 @@ the number of `odin build` runs."
                (is = 4 (length (ir-ops (nami:synthdef-ir (nami:ugen-test-synthdef 'inner :width 2))
                                        :input))))
           (dolist (w wrappers) (remhash w nami::*synthdefs*)))))))
+
+;;; Redefining a parameter type (3b2 Task 3, [21]) propagates as a ugen's
+;;; redefinition does: under :propagate :auto every synthdef that uses the
+;;; type is compiled again from its source and built, all or nothing.
+
+(defmacro with-param-type-scratch ((&rest names) &body body)
+  `(unwind-protect (progn ,@body)
+     (dolist (name ',names) (remhash (symbol-name name) nami::*param-types*))))
+
+(define-test param-type-redefinition
+  (with-propagation-scratch (:synthdefs (ptr-a ptr-b ptr-c ptr-d))
+    (with-param-type-scratch (ptr-level)
+      (with-scratch-synthdef-cache (cache)
+        (let ((nami:*profile-overrides* '(:propagate :auto)))
+          (eval '(nami:defparam-type ptr-level :range (0 1) :default 1/2 :units "x"))
+          (nami::define-synthdef 'ptr-a '((level :type ptr-level)) '((out 0 level)))
+          (nami::define-synthdef 'ptr-b '((level :type ptr-level :range (0 4))) '((out 0 level)))
+          (nami::define-synthdef 'ptr-c '((level 1/2)) '((out 0 level)))
+          (nami:build-synthdef 'ptr-a :block-size 64)
+          (nami:build-synthdef 'ptr-b :block-size 64)
+          (let ((a (nami:synthdef-hash 'ptr-a 64))
+                (b (nami:synthdef-hash 'ptr-b 64))
+                (c (nami:synthdef-hash 'ptr-c 64)))
+            ;; The same definition again: nothing is compiled or built.
+            (let ((before (nami::find-synthdef 'ptr-a)))
+              (multiple-value-bind (names runs)
+                  (built-names (lambda ()
+                                 (eval '(nami:defparam-type ptr-level :range (0 1) :default 1/2
+                                                                       :units "x"))))
+                (is equal '() names)
+                (is = 0 runs))
+              (is eq before (nami::find-synthdef 'ptr-a)))
+            ;; A new range and units: A takes both and is rebuilt; B keeps its
+            ;; own range, takes the units and is compiled again, but its
+            ;; code (and hash) is the same, so its cached library is used;
+            ;; C does not use the type.
+            (multiple-value-bind (names runs)
+                (built-names (lambda ()
+                               (eval '(nami:defparam-type ptr-level :range (0 2) :default 1/2
+                                                                     :units "y"))))
+              (is equal '("PTR-A") (mapcar #'symbol-name names) "built ~S" names)
+              (is = 1 runs))
+            (is equal '(0d0 2d0) (getf (first (nami:synthdef-param-info 'ptr-a)) :range))
+            (is equal "y" (getf (first (nami:synthdef-param-info 'ptr-a)) :units))
+            (is equal '(0d0 4d0) (getf (first (nami:synthdef-param-info 'ptr-b)) :range))
+            (is equal "y" (getf (first (nami:synthdef-param-info 'ptr-b)) :units))
+            (isnt string= a (nami:synthdef-hash 'ptr-a 64))
+            (true (nami::cached-library (nami:synthdef-hash 'ptr-a 64)))
+            (is string= b (nami:synthdef-hash 'ptr-b 64))
+            (is string= c (nami:synthdef-hash 'ptr-c 64))
+            ;; A change that breaks a dependent (a :bool takes no range, and
+            ;; B declares one): an error naming it, and nothing changes.
+            (let ((a (nami:synthdef-hash 'ptr-a 64))
+                  (builds (nami::odin-build-count))
+                  (m (handler-case (progn (eval '(nami:defparam-type ptr-level :base :bool)) nil)
+                       (error (e) (princ-to-string e)))))
+              (true (and m (search "PTR-LEVEL" m) (search "PTR-B" m) (search "range" m)) "~S" m)
+              (false (and m (search "PTR-A" m)) "~S names PTR-A, which compiles" m)
+              (is = builds (nami::odin-build-count))
+              (is equal '(0d0 2d0) (getf (nami:find-param-type 'ptr-level) :range))
+              (is eq :f64 (getf (nami:find-param-type 'ptr-level) :base))
+              (is string= a (nami:synthdef-hash 'ptr-a 64))
+              (is equal '(0d0 2d0) (getf (first (nami:synthdef-param-info 'ptr-a)) :range))))
+          ;; Under :propagate :explicit the type changes for synthdefs
+          ;; defined after it; existing ones keep the old one.
+          (let ((nami:*profile-overrides* '(:propagate :explicit)))
+            (multiple-value-bind (names runs)
+                (built-names (lambda ()
+                               (eval '(nami:defparam-type ptr-level :range (0 3) :default 1/2))))
+              (is equal '() names)
+              (is = 0 runs))
+            (is equal '(0d0 3d0) (getf (nami:find-param-type 'ptr-level) :range))
+            (is equal '(0d0 2d0) (getf (first (nami:synthdef-param-info 'ptr-a)) :range))
+            (nami::define-synthdef 'ptr-d '((level :type ptr-level)) '((out 0 level)))
+            (is equal '(0d0 3d0) (getf (first (nami:synthdef-param-info 'ptr-d)) :range))))))))
+
+;;; 3b2 Task 4 (A, B1, B3, B5): a parameter type's failed propagation is a
+;;; PARAM-TYPE-PROPAGATION-ERROR, a PROPAGATION-ERROR like
+;;; UGEN-PROPAGATION-ERROR, with a failure per synthdef.
+
+(defun param-type-propagation-error-of (thunk)
+  (handler-case (progn (funcall thunk) nil)
+    (nami::param-type-propagation-error (e) e)))
+
+(define-test param-type-propagation-error-typed
+  (dolist (name '("PROPAGATION-ERROR" "PROPAGATION-ERROR-FAILURES"
+                  "PARAM-TYPE-PROPAGATION-ERROR" "PARAM-TYPE-PROPAGATION-ERROR-TYPE"
+                  "PROPAGATION-LOAD-FAILED-KIND"))
+    (is eq :external (nth-value 1 (find-symbol name :nami)) "~A is not exported" name))
+  (true (subtypep 'nami:ugen-propagation-error 'nami::propagation-error))
+  (true (subtypep 'nami::param-type-propagation-error 'nami::propagation-error))
+  (with-propagation-scratch (:synthdefs (ptt-a ptt-b))
+    (with-param-type-scratch (ptt-level)
+      (with-scratch-synthdef-cache (cache)
+        (let ((nami:*profile-overrides* '(:propagate :auto)))
+          (eval '(nami:defparam-type ptt-level :range (0 1) :default 1/2))
+          (nami::define-synthdef 'ptt-a '((level :type ptt-level)) '((out 0 level)))
+          (nami::define-synthdef 'ptt-b '((level :type ptt-level :range (0 4))) '((out 0 level)))
+          ;; A :bool takes no range, and PTT-B declares one: a compile failure.
+          (let ((c (param-type-propagation-error-of
+                    (lambda () (eval '(nami:defparam-type ptt-level :base :bool))))))
+            (true c "no param-type-propagation-error")
+            (when c
+              (is eq 'ptt-level (nami::param-type-propagation-error-type c))
+              (let ((failures (nami::propagation-error-failures c)))
+                (is equal '(ptt-b) (mapcar (lambda (f) (getf f :name)) failures))
+                (let ((f (first failures)))
+                  (is eq :synthdef (getf f :kind))
+                  (is equal '((level :type ptt-level :range (0 4))) (getf f :forms))
+                  (true (typep (getf f :error) 'nami:synth-compile-error))))
+              ;; B1: the report formats the forms on one line, whatever the
+              ;; printer settings when it is printed.
+              (let ((m (let ((*print-pretty* t) (*print-right-margin* 20) (*print-miser-width* nil))
+                         (princ-to-string c))))
+                (true (search "synthdef PTT-B, at (LEVEL :TYPE PTT-LEVEL :RANGE (0 4)):" m) "~A" m))))
+          (is eq :f64 (getf (nami:find-param-type 'ptt-level) :base)))))))
+
+(define-test param-type-propagation-build-failure
+  ;; B5: a dependent whose Odin build fails. The error names it with its
+  ;; build error and its parameter specs, and nothing changes. B3: the
+  ;; rejected definition gives no single-float warning.
+  (with-propagation-scratch (:synthdefs (ptb-a ptb-b))
+    (with-param-type-scratch (ptb-level)
+      (with-scratch-synthdef-cache (cache)
+        (let ((nami:*profile-overrides* '(:propagate :auto)))
+          (eval '(nami:defparam-type ptb-level :range (0 1) :default 1/2))
+          (nami::define-synthdef 'ptb-a '((level :type ptb-level)) '((out 0 level)))
+          (nami::define-synthdef 'ptb-b '((level 1/2)) '((out 0 level)))
+          (let* ((a (nami:synthdef-hash 'ptb-a 64))
+                 (warnings '())
+                 (c (let ((nami::*synthdef-source-hook*
+                            (lambda (name)
+                              (and (eq name 'ptb-a)
+                                   (format nil "ptb_probe := ptb_no_such_identifier~%")))))
+                      (handler-bind ((nami:single-float-literal
+                                       (lambda (w) (push w warnings) (muffle-warning w))))
+                        (param-type-propagation-error-of
+                         (lambda () (eval '(nami:defparam-type ptb-level :range (0 2.5f0)
+                                                                         :default 1/2))))))))
+            (true c "no param-type-propagation-error")
+            (when c
+              (let ((failures (nami::propagation-error-failures c)))
+                (is equal '(ptb-a) (mapcar (lambda (f) (getf f :name)) failures))
+                (let ((f (first failures)))
+                  (is eq :synthdef (getf f :kind))
+                  (is equal '((level :type ptb-level)) (getf f :forms))
+                  (true (typep (getf f :error) 'nami:synth-build-error))
+                  (when (typep (getf f :error) 'nami:synth-build-error)
+                    (true (search "ptb_no_such_identifier"
+                                  (nami:synth-build-error-output (getf f :error))))))))
+            (is equal '() warnings "a rejected definition warned: ~A" warnings)
+            (is equal '(0d0 1d0) (getf (nami:find-param-type 'ptb-level) :range))
+            (is equal '(0d0 1d0) (getf (first (nami:synthdef-param-info 'ptb-a)) :range))
+            (is string= a (nami:synthdef-hash 'ptb-a 64)))
+          ;; The same definition accepted: the warning comes, once.
+          (let ((warnings '()))
+            (handler-bind ((nami:single-float-literal
+                             (lambda (w) (push w warnings) (muffle-warning w))))
+              (eval '(nami:defparam-type ptb-level :range (0 2.5f0) :default 1/2)))
+            (is = 1 (length warnings))
+            (is equal '(0d0 2.5d0) (getf (first (nami:synthdef-param-info 'ptb-a)) :range))))))))
+
+;;; A ugen redefined with a different number of inputs after a parameter
+;;; type uses it as its :convert (3b2 Task 3, [24]): the error names the
+;;; parameter type and the ugen.
+
+(define-test param-type-convert-arity-change
+  (with-propagation-scratch (:synthdefs (pta-a pta-b))
+    (with-param-type-scratch (pta-gain)
+      (with-scratch-ugens (pta-conv)
+        (with-scratch-synthdef-cache (cache)
+          (let ((nami:*profile-overrides* '(:propagate :auto)))
+            (eval '(nami:defugen pta-conv ((x)) (* 2d0 x)))
+            (eval '(nami:defparam-type pta-gain :convert pta-conv))
+            (nami::define-synthdef 'pta-a '((g :type pta-gain)) '((out 0 g)))
+            ;; Under :auto, the propagation fails at PTA-A and names both.
+            (let ((c (handler-case (progn (eval '(nami:defugen pta-conv ((x) (y)) (* x y))) nil)
+                       (nami:ugen-propagation-error (e) e))))
+              (true c "no ugen-propagation-error")
+              (when c
+                (let ((f (first (nami:ugen-propagation-error-failures c))))
+                  (is eq 'pta-a (getf f :name))
+                  (true (typep (getf f :error) 'nami:synth-compile-error))
+                  (when (typep (getf f :error) 'nami:synth-compile-error)
+                    (let ((m (nami:synth-compile-error-message (getf f :error))))
+                      (true (and (search "PTA-GAIN" m) (search "PTA-CONV" m) (search "2 inputs" m))
+                            "~S" m))))))
+            (is = 1 (length (getf (nami:ugen-metadata 'pta-conv) :inputs))))
+          ;; Under :explicit the new ugen is installed; a synthdef using the
+          ;; type then is a compile error naming both.
+          (let ((nami:*profile-overrides* '(:propagate :explicit)))
+            (eval '(nami:defugen pta-conv ((x) (y)) (* x y)))
+            (let ((m (handler-case (progn (nami::define-synthdef 'pta-b '((g :type pta-gain)) '((out 0 g)))
+                                          nil)
+                       (nami:synth-compile-error (e) (nami:synth-compile-error-message e)))))
+              (true (and m (search "PTA-GAIN" m) (search "PTA-CONV" m) (search "2 inputs" m))
+                    "~S" m))))))))
+
+;;; A parameter type's :convert is a call of its ugen, so an input declared
+;;; :width refuses the parameter's one channel, as in a call written out.
+
+(define-test param-type-convert-width
+  (with-propagation-scratch (:synthdefs (ptw-a ptw-b))
+    (with-param-type-scratch (ptw-two ptw-one)
+      (with-scratch-ugens (ptw-wide ptw-narrow)
+        (with-scratch-synthdef-cache (cache)
+          (eval '(nami:defugen ptw-wide ((x :expand nil :width 2)) (length x)))
+          (eval '(nami:defugen ptw-narrow ((x :expand nil :width 1)) (* 3 (chan x 0))))
+          (eval '(nami:defparam-type ptw-two :range (0 1) :default 1 :convert ptw-wide))
+          (eval '(nami:defparam-type ptw-one :range (0 1) :default 1 :convert ptw-narrow))
+          (let ((m (handler-case (progn (nami::define-synthdef 'ptw-a '((g :type ptw-two)) '((out 0 g))) nil)
+                     (nami:synth-compile-error (e) (nami:synth-compile-error-message e)))))
+            (true (and m (search "Input X of PTW-WIDE" m) (search ":width 2" m) (search "gives it 1" m))
+                  "~S" m))
+          ;; One channel is what a :width 1 input wants: as the call written out.
+          (nami::define-synthdef 'ptw-a '((g :type ptw-one)) '((out 0 g)))
+          (nami::define-synthdef 'ptw-b '((g :range (0 1) :default 1)) '((out 0 (ptw-narrow g))))
+          (is equal (nami:synthdef-ir 'ptw-b) (nami:synthdef-ir 'ptw-a)))))))
 
 ;;; Graphviz export (compiler/graphviz.lisp).
 
@@ -2337,3 +2884,38 @@ node lines from there up to the cluster's closing `  }` line, in order."
             (true (search "<svg" out))))
         (skip "dot is not installed (looked for /opt/homebrew/bin/dot and /usr/bin/dot)"
           (true nil)))))
+
+(define-test ugen-documentation
+  ;; :description is the ugen's documentation, of the documentation type
+  ;; NAMI:UGEN (spec note S7); NIL without one, and a redefinition without
+  ;; one clears it. SETF sets it.
+  (is eq :external (nth-value 1 (find-symbol "UGEN" :nami)))
+  (with-scratch-ugens (doc-x doc-y)
+    (eval '(nami:defugen doc-x (x) :description "Doubles." (* 2 x)))
+    (is equal "Doubles." (documentation 'doc-x 'nami::ugen))
+    (is equal "Doubles." (getf (nami:ugen-metadata 'doc-x) :description))
+    (eval '(nami:defugen doc-y (x) (* 3 x)))
+    (is eq nil (documentation 'doc-y 'nami::ugen))
+    (eval '(nami:defugen doc-x (x) (* 2 x)))
+    (is eq nil (documentation 'doc-x 'nami::ugen))
+    (is equal "Doubles again." (setf (documentation 'doc-x 'nami::ugen) "Doubles again."))
+    (is equal "Doubles again." (documentation 'doc-x 'nami::ugen))
+    (is equal "Doubles again." (getf (nami:ugen-metadata 'doc-x) :description))
+    (is eq nil (setf (documentation 'doc-x 'nami::ugen) nil))
+    (is eq nil (documentation 'doc-x 'nami::ugen))
+    ;; Not a ugen: NIL, and setting it is an error; a non-string is an error.
+    (is eq nil (documentation 'no-such-ugen-here 'nami::ugen))
+    (fail (setf (documentation 'no-such-ugen-here 'nami::ugen) "x"))
+    (fail (setf (documentation 'doc-x 'nami::ugen) 42))
+    ;; The ugen's documentation is its own: a function of the same name
+    ;; keeps its docstring, and setting either leaves the other.
+    (unwind-protect
+         (progn
+           (eval '(defun doc-x (x) "A function doubling X." (* 2 x)))
+           (is equal "A function doubling X." (documentation 'doc-x 'function))
+           (is equal "Doubles." (setf (documentation 'doc-x 'nami::ugen) "Doubles."))
+           (is equal "A function doubling X." (documentation 'doc-x 'function))
+           (setf (documentation 'doc-x 'function) "Still a function.")
+           (is equal "Doubles." (documentation 'doc-x 'nami::ugen))
+           (is equal "Still a function." (documentation 'doc-x 'function)))
+      (fmakunbound 'doc-x))))

@@ -58,6 +58,11 @@
 ;;;;   (id :lfb var expr)               the value of EXPR, also stored into VAR (an :lfb-var
 ;;;;                                    node) for D samples later; as :fb, every node reading
 ;;;;                                    VAR comes between VAR and this node
+;;;;   (id :rng-seed k j)               word J (0 to 3) of the initial state of random call K's
+;;;;                                    generator, a u64: the splitmix64 output J + 1 of the
+;;;;                                    node's seed + K (K and J are literals). Only the INIT
+;;;;                                    of a u64 :fb-var, set in START (emit.lisp); see
+;;;;                                    COMPILE-RANDOM-BITS
 ;;;;
 ;;;; A ugen call (defugen.lisp) is not a node: the ugen's IR template is
 ;;;; inlined, each state variable a fresh :fb-var. Templates have one more op,
@@ -145,12 +150,18 @@ Another width of that input may compile."))
 
 (define-condition single-float-literal (style-warning)
   ((name :initarg :name :reader single-float-literal-name)
-   (values :initarg :values :reader single-float-literal-values))
+   (values :initarg :values :reader single-float-literal-values)
+   ;; What NAME names, for the report: "Synthdef", "Ugen" or "Parameter type".
+   (kind :initarg :kind :initform "Synthdef" :reader single-float-literal-kind))
   (:documentation "A style warning signalled by DEFSYNTH and DEFUGEN for a body
 holding single-float literals, such as 0.5 read with the default
-*READ-DEFAULT-FLOAT-FORMAT*. Each is converted to a double-float through its
+*READ-DEFAULT-FLOAT-FORMAT*, and by DEFSYNTH and DEFPARAM-TYPE for a
+parameter's default or range holding them (DEFPARAM-TYPE warns only once the
+definition is valid). Each is converted to a double-float through its
 printed form, so 0.707 becomes 0.707d0. Write 0.5d0 or 1/2, or bind
-*READ-DEFAULT-FLOAT-FORMAT* to DOUBLE-FLOAT, to avoid it.
+*READ-DEFAULT-FLOAT-FORMAT* to DOUBLE-FLOAT, to avoid it. The report begins
+with what is being defined: \"Synthdef NAME:\", \"Ugen NAME:\" or
+\"Parameter type NAME:\".
 
 Examples:
 (handler-bind ((single-float-literal #'muffle-warning))
@@ -159,10 +170,11 @@ Examples:
 => ((0 :CONST 0.5d0) (1 :OUT 0 0))")
   (:report (lambda (c s)
              (let ((values (single-float-literal-values c)))
-               (format s "Synthdef ~S: single-float literal~P ~{~S~^, ~} converted to ~
+               (format s "~A ~S: single-float literal~P ~{~S~^, ~} converted to ~
                           double-float through ~:[its~;their~] printed form. To read ~
                           literals as doubles, (setf ~S '~S)."
-                       (single-float-literal-name c) (length values) values (rest values)
+                       (single-float-literal-kind c) (single-float-literal-name c)
+                       (length values) values (rest values)
                        '*read-default-float-format* 'double-float)))))
 
 (defvar *graph-name*)                   ; the synthdef (or ugen) being compiled, for errors
@@ -172,7 +184,7 @@ Examples:
 (defvar *inlining* '())                 ; names of the ugens whose bodies are being compiled
 (defvar *single-floats*)                ; single-float literals seen, for the warning
 (defvar *internal-ops* nil)             ; true while compiling an internal synthdef (wrap.lisp)
-(defvar *narrow-args* '())              ; ids of the :arg nodes of :expand nil inputs (defugen.lisp)
+(defvar *narrow-args* '())              ; ids of the nodes whose width a call may change (NARROW-VALUE-P)
 (defvar *width-check* nil)              ; a cons whose car is set on a width error, while checking
 (defvar *let-literals* '())             ; (binding . integer): GRAPH-PARAMS entries of LET-bound integer literals
 (defvar *array-allowed* nil)            ; true while compiling a form whose value may be an array (COMPILE-VALUE)
@@ -189,8 +201,9 @@ Examples:
 
 (defun narrow-value-p (graph value)
   "True when VALUE (a node id or a nested list of them) depends on an
-:expand nil input of the ugen being compiled (*NARROW-ARGS*): its width may
-change with that input's."
+:expand nil input of the ugen being compiled that declares no :width, or on
+the placeholder of a ugen call that needs one wider (*NARROW-ARGS*): its
+width may change with that input's."
   (and *narrow-args*
        (let ((seen (make-hash-table)))
          (labels ((walk (id)
@@ -200,8 +213,8 @@ change with that input's."
                           (setf (gethash id seen)
                                 (destructuring-bind (op &rest operands) (rest (graph-node graph id))
                                   (case op
-                                    (:arg (member id *narrow-args*))
-                                    ((:const :sample-rate :param :param-elt :param-len :input :fb-var :lfb-var) nil)
+                                    ((:arg :const) (member id *narrow-args*))
+                                    ((:sample-rate :param :param-elt :param-len :input :fb-var :lfb-var :rng-seed) nil)
                                     (:chan (walk (first operands)))
                                     (t (some #'walk (node-operand-ids op operands)))))))))
                   (value (v) (if (consp v) (some #'value v) (walk v))))
@@ -263,7 +276,7 @@ recorded for the style warning."
   "The width of the node (id OP . OPERANDS), WIDTH-OF giving the width of an
 operand id; NIL for :out."
   (case op
-    ((:const :param :param-elt :param-len :input :sample-rate :chan) 1)
+    ((:const :param :param-elt :param-len :input :sample-rate :rng-seed :chan) 1)
     (:pack (length operands))
     ((:fb-var :lfb-var) (first operands))
     (:arg (second operands))
@@ -298,7 +311,8 @@ width and element type."
   (forms (make-hash-table))             ; id -> the form that first created the node
   (declared (make-hash-table))          ; id -> (lo hi arg-ids): the output of a call of a
                                         ; ugen with an :output-range, on those arguments
-  (owners (make-hash-table)))           ; :fb-var id -> the symbol of the ugen whose state it is
+  (owners (make-hash-table))            ; :fb-var id -> the symbol of the ugen whose state it is
+  (random-calls 0))                     ; random calls numbered so far (COMPILE-RANDOM-BITS)
 
 (defun graph-range-notes (graph)
   "What range analysis needs to know about GRAPH beyond its IR: a plist
@@ -370,15 +384,15 @@ width 1 or WIDTH, else a :pack of WIDTH of its channels, wrapping."
         (add-node graph :pack (loop for k below width
                                     collect (value-channel graph id (mod k w)))))))
 
-(defun expand-call (graph args expands build)
+(defun expand-call (graph args expands build &key form)
   "SuperCollider's multichannel expansion of a call on the values ARGS:
 BUILD (a function of a list of values, flat where the argument expands)
 called once when no expanding argument is nested; else once per element,
 recursively, every expanding argument that is nested or flat and wider than
 1 being taken as the list of its elements (a flat value's channels), the
 shorter wrapping, and width-1 arguments used by every call. Returns the
-value (LIST-VALUE of the results when it expanded). EXPANDS gives, per
-argument, whether it expands."
+value (LIST-VALUE of the results when it expanded, its errors naming FORM).
+EXPANDS gives, per argument, whether it expands."
   (if (loop for a in args for e in expands thereis (and e (consp a)))
       (flet ((elements (a e)
                ;; The elements of argument A, or NIL when every call uses it whole.
@@ -392,7 +406,8 @@ argument, whether it expands."
                                                  (loop for a in args
                                                        for l in lists
                                                        collect (if l (nth (mod i (length l)) l) a))
-                                                 expands build)))))
+                                                 expands build :form form))
+                      :form form)))
       (funcall build args)))
 
 (defun flat-call (graph op args expands)
@@ -415,7 +430,8 @@ NIL; compile errors name FORM. An f64 divisor channel that is the constant
   (let ((expands (make-list (length args) :initial-element t))
         (literals (or literals (make-list (length args)))))
     (expand-call graph args expands
-                 (lambda (flat) (typed-flat-call graph form op flat literals)))))
+                 (lambda (flat) (typed-flat-call graph form op flat literals))
+                 :form form)))
 
 (defun fold-op (graph form op values literals)
   "VALUES combined left to right by the binary op OP: (op (op v0 v1) v2)
@@ -452,11 +468,16 @@ elements of a nested value summed left to right, expanding."
               (graph-params new) (graph-params graph)
               (graph-forms new) (copy-table (graph-forms graph) (make-hash-table))
               (graph-declared new) (copy-table (graph-declared graph) (make-hash-table))
-              (graph-owners new) (copy-table (graph-owners graph) (make-hash-table)))
+              (graph-owners new) (copy-table (graph-owners graph) (make-hash-table))
+              (graph-random-calls new) (graph-random-calls graph))
         new))))
 
 (defun proper-list-p (x)
   (handler-case (list-length x) (error () nil)))
+
+(defun valid-variable-p (x)
+  "True when X can name a variable: a symbol other than NIL, T or a keyword."
+  (and (symbolp x) x (not (eq x t)) (not (keywordp x))))
 
 ;;; Arrays (spec, "Arrays"). An array is one value of up to MAX elements
 ;;; and a current length: a vector literal #(400 800 1200) (MAX its length,
@@ -472,7 +493,8 @@ elements of a nested value summed left to right, expanding."
 ;;;                 otherwise the index (as i64) is clamped and selects with
 ;;;                 a chain of (if (= k j) ...), so nothing is read out of
 ;;;                 bounds.
-;;;   (length a)    the current length, an i64
+;;;   (length a)    the current length, an i64; LENGTH also takes a flat
+;;;                 signal, giving its width (COMPILE-LENGTH)
 ;;;   (channels a)  a flat value of MAX channels, the elements
 
 (defstruct (array-value (:constructor make-array-value (elements length max element literal-length)))
@@ -546,6 +568,24 @@ literal: here f64), its length a constant i64."
                                                  '(nil nil nil))))
            value))))))
 
+(defun compile-length (graph form)
+  "(length x): the current length of the array X, or the number of channels
+of the flat value X, a constant; an i64 either way. In a template (defugen.lisp)
+an :expand nil input has the width of the call, so its length is a constant
+there too. A nested value is an error: it has elements, not channels."
+  (unless (= (length form) 2)
+    (compile-error form "LENGTH takes 1 argument, got ~D." (1- (length form))))
+  (let* ((x (second form))
+         (value (compile-value graph x)))
+    (cond ((array-value-p value) (array-value-length value))
+          ((realp x)
+           (compile-error form "LENGTH takes an array (as in #(1 2 3)) or a multichannel value (as ~
+                                in (list a b)), not the number ~S." x))
+          ((consp value)
+           (compile-error form "LENGTH takes a flat value, not a nested one: ~S has ~D elements, not ~
+                                all one channel wide; pick one with CHAN." x (length value)))
+          (t (add-node graph :const (list (graph-width graph value) :i64))))))
+
 (defun compile-aref-index (graph form)
   "The index of (aref a i), not a literal: one channel of an integer type,
 as an i64. A u64 index is first clamped, in u64, to the i64 maximum, so a
@@ -586,7 +626,7 @@ of a LET body there)."
      (add-node graph :const (list (literal-double form form))))
     ((and (vectorp form) (not (stringp form)))
      (literal-array graph form))
-    ((and (symbolp form) form (not (eq form t)) (not (keywordp form)))
+    ((valid-variable-p form)
      (let ((p (assoc form (graph-params graph))))
        (cond ((and p (state-array-p (cdr p))) (state-array-value graph (cdr p)))
              (p (binding-value (cdr p)))
@@ -633,9 +673,7 @@ of a LET body there)."
          ((string= name "AREF")
           (compile-aref graph form))
          ((string= name "LENGTH")
-          (unless (= (length args) 1)
-            (compile-error form "LENGTH takes 1 argument, got ~D." (length args)))
-          (array-value-length (compile-array graph (first args) "LENGTH")))
+          (compile-length graph form))
          ((string= name "CHANNELS")
           (unless (= (length args) 1)
             (compile-error form "CHANNELS takes 1 argument, got ~D." (length args)))
@@ -664,6 +702,8 @@ of a LET body there)."
           (compile-ugen-call graph form (find-ugen op)))
          ((string= name "%DELAY-LINE")
           (compile-delay-line graph form))
+         ((string= name "%RANDOM-BITS")
+          (compile-random-bits graph form))
          ((and *internal-ops* (string= name "%INPUT"))
           (unless (and (= (length args) 1) (typep (first args) '(integer 0 1023)))
             (compile-error form "%INPUT takes one literal channel number, 0 to 1023."))
@@ -695,6 +735,40 @@ of a LET body there)."
           (compile-error form "Unknown operator ~S.~:[~; A ugen can call only the ugens ~
                                defined before it.~]"
                          op (string= *graph-kind* "ugen"))))))))
+
+;;; Random numbers (spec, "Random numbers"; ugen-library-random.lisp).
+
+(defun next-random-call (graph)
+  "The number of the next random call of GRAPH, from 0."
+  (prog1 (graph-random-calls graph)
+    (incf (graph-random-calls graph))))
+
+(defun compile-random-bits (graph form)
+  "(%random-bits), in ugen bodies only: a new random call, one u64 a sample
+from a xoshiro256** generator of its own (Blackman and Vigna, public
+domain), in the operations of nami-engine/measure's WHITE-NOISE. Call K's
+four state words start at the first four splitmix64 outputs of the node's
+seed + K (the :rng-seed nodes)."
+  (unless (and (equal *graph-kind* "ugen") (null (rest form)))
+    (compile-error form "Unknown operator ~S." (first form)))
+  (let ((call (next-random-call graph)))
+    (labels ((node (op &rest operands) (add-node graph op operands))
+             (word (n) (node :const n :u64))
+             (shift (x n) (node :ash x (node :const n :i64)))
+             (rotate-left (x n) (node :logior (shift x n) (shift x (- n 64)))))
+      (destructuring-bind (s0 s1 s2 s3)
+          (loop for j below 4
+                collect (add-node graph :fb-var (list 1 (node :rng-seed call j)) :intern nil))
+        (let* ((result (node :* (rotate-left (node :* s1 (word 5)) 7) (word 9)))
+               (n2 (node :logxor s2 s0))
+               (n3 (node :logxor s3 s1))
+               (n1 (node :logxor s1 n2))
+               (n0 (node :logxor s0 n3)))
+          (node :fb s0 n0)
+          (node :fb s1 n1)
+          (node :fb s2 (node :logxor n2 (shift s1 17)))
+          (node :fb s3 (rotate-left n3 45))
+          result)))))
 
 (defun compile-chan (graph form)
   "(chan value i), I a literal: element I of a nested value, channel I of a flat one."
@@ -777,7 +851,7 @@ with Y as wide as that gives (see COMPILE-FEEDBACK)."
                (proper-list-p (second form)) (= (length (second form)) 1))
     (compile-error form "FB takes a list of one variable and a body: (FB (y) expr)."))
   (let ((variable (first (second form))))
-    (unless (and (symbolp variable) variable (not (eq variable t)) (not (keywordp variable)))
+    (unless (valid-variable-p variable)
       (compile-error form "The variable of FB must be a symbol, not ~S." variable))
     (compile-feedback graph form "FB" variable (cddr form) :fb
                       (lambda (graph width) (add-node graph :fb-var (list width) :intern nil)))))
@@ -854,8 +928,7 @@ be an array; the last body form's may be one when ARRAY-ALLOWED."
           (bound '()))
       (dolist (binding (second form))
         (unless (and (consp binding) (proper-list-p binding) (= (length binding) 2)
-                     (symbolp (first binding)) (first binding)
-                     (not (eq (first binding) t)) (not (keywordp (first binding))))
+                     (valid-variable-p (first binding)))
           (compile-error form "A ~A binding must be (name value), not ~S." operator binding))
         (when (and (not sequential) (member (first binding) bound))
           (compile-error form "~S is bound twice in one ~A." (first binding) operator))

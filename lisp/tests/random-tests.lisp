@@ -133,12 +133,17 @@ GLOBAL, the node given :SEED SEED when SEED."
             (true (search "The value of N " (let ((*package* (find-package :nami))) (princ-to-string c)))
                   "~A" c)))
         (is = 5 (nami:server-seed :server s))))
-    (fail (nami:boot :driver :null :seed -1) 'type-error)
+    (dolist (bad (list -1 (expt 2 64) 1.5))
+      (fail (nami:boot :driver :null :seed bad) 'type-error))
     (is eq nil nami:*server*)
     (at::with-scratch-synthdef-cache (cache)
       (nami:defsynth random-test-noise () (out 0 (white-noise)))
       (at::with-null-server (s)
-        (fail (nami:play 'random-test-noise :seed 1.5) 'type-error))
+        (dolist (bad (list -1 (expt 2 64) 1.5))
+          (fail (nami:play 'random-test-noise :seed bad) 'type-error)))
+      (dolist (bad (list -1 (expt 2 64) 1.5))
+        (fail (am:run-synthdef 'random-test-noise :frames 64 :seed bad) 'type-error)
+        (fail (am:ugen-output '(white-noise) 64 :seed bad) 'type-error))
       ;; 2^64 - 1 reaches the engine: xoshiro-ref node 0xFFFFFFFFFFFFFFFF
       ;; 281474976710657 = 16451716595997072789.
       (let ((top (first (render-random 'random-test-noise :global (1- (expt 2 64))))))
@@ -204,13 +209,22 @@ GLOBAL, the node given :SEED SEED when SEED."
         (true (same-bits-p a (sum (list (noise 0) (noise 1) (noise 2)))))
         (true (same-bits-p b (sum (list (noise 3) (noise 4) (noise 5)))))))
     ;; A runtime loop's iterations would share one stream: a compile error.
-    (let ((c (handler-case
-                 (progn (eval '(nami:defsynth random-test-runtime-loop ((n :type :int :range (0 4) :default 2))
-                                (out 0 (loop for i below n sum (white-noise)))))
-                        nil)
-               (nami:synth-compile-error (c) c))))
-      (true c "no compile error")
-      (when c (true (search "A random ugen inside a runtime LOOP" (princ-to-string c)) "~A" c)))
+    ;; The message says so. A ugen that calls a random ugen counts too.
+    (dolist (form '((loop for i below n sum (white-noise))
+                    (loop for i below n when (> (white-noise) 0) sum i)
+                    (loop for i below n sum (random-test-gated 1))
+                    (loop for i below n sum (loop for j below 2 sum (white-noise)))))
+      (let ((c (handler-case
+                   (progn (eval `(nami:defsynth random-test-runtime-loop
+                                     ((n :type :int :range (0 4) :default 2))
+                                   (out 0 ,form)))
+                          nil)
+                 (nami:synth-compile-error (c) c))))
+        (true c "no compile error for ~S" form)
+        (when c
+          (let ((text (substitute #\Space #\Newline (princ-to-string c))))
+            (true (search "A random ugen inside a runtime LOOP" text) "~A" text)
+            (true (search "would share one random stream" text) "~A" text)))))
     ;; Drawn outside the loop, it is fine.
     (finish (eval '(nami:defsynth random-test-runtime-loop ((n :type :int :range (0 4) :default 2))
                     (out 0 (let ((x (white-noise))) (loop for i below n sum (* i x)))))))

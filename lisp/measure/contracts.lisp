@@ -388,8 +388,8 @@ L is random call K + L, a stream of its own (spec, \"Random numbers\")."
             (random (nami::ugen-random-p (nami::find-ugen ugen))))
         (when random
           (record-skip 5 ugen (format nil "the lane-vs-width-1 comparison: the ugen draws random ~
-                                           numbers, and lane l is random call k + l, a stream of ~
-                                           its own, so only SIMD vs scalar is compared")))
+                                           numbers, and each lane has random streams of its own, ~
+                                           so only SIMD vs scalar is compared")))
         (dolist (width +simd-widths+)
           (let* ((draws (draw-params ugen width seed))
                  (lanes (loop for lane below width collect (simd-lane-run ugen width lane draws seed frames)))

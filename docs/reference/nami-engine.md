@@ -1097,7 +1097,9 @@ numbers on every run until the seed changes; nodes already running keep
 theirs. Waits up to 5 s for the engine's reply. Signals a TYPE-ERROR naming
 N for anything but an (unsigned-byte 64), such as -1, 2^64 or 1.5, before
 anything is sent: the seed stays as it was. Signals an error when no
-server is running.
+server is running. If the reply doesn't come in time the wait's error is
+signalled and the engine may or may not have taken N, while SERVER-SEED
+still returns the old seed: call SET-RANDOM-SEED again.
 
 Examples (engine):
 

@@ -738,6 +738,8 @@ A delay time is unbounded when the compiler cannot know its range: read from a b
 
 **Spec note:** A `local-feedback` inside a runtime loop body is a compile error, lifted when first needed.
 
+**Spec note:** A random ugen inside a runtime loop body is a compile error, because the loop's iterations would share one random stream; lifted when first needed. In a loop with a constant count each iteration makes a random call of its own.
+
 **Voice pools.** `(voices :max 64 :trigger trig ...)` runs a fixed-size pool of lightweight voices inside one synth: grains and internal polyphony without spawning synths. Voices can write to and read from a pool-wide shared signal (the sum of all voices' contributions from the previous sample), which gives sympathetic resonance, coupled oscillators and shared soundboards without a block of latency.
 
 Voice pools use the same voice-management policies as nodes (see Nodes): stealing order, same-note retrigger, mono modes and choke groups, with the same short fade on a stolen or choked voice. A choke group is chosen per voice from its trigger, e.g. `(voices (:max 16 :trigger (midi-note) :choke (case (voice-note) ((42 44) :hats) (46 :hats) (t nil)))) ...)`, so a closed hi-hat cuts an open one inside a single drum-kit synth.

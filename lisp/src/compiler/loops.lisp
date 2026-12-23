@@ -554,8 +554,9 @@ a compile error: its iterations would all share one stream."
   (let ((random-calls (graph-random-calls graph)))
     (prog1 (%compile-runtime-loop graph form spec clauses count max statement)
       (unless (= random-calls (graph-random-calls graph))
-        (compile-error form "A random ugen inside a runtime LOOP's body is not supported: draw the ~
-                             number outside the loop, or give the loop a constant count.")))))
+        (compile-error form "A random ugen inside a runtime LOOP's body is not supported: the loop's ~
+                             iterations would share one random stream. Draw the number outside the ~
+                             loop, or give the loop a constant count.")))))
 
 (defun %compile-runtime-loop (graph form spec clauses count max statement)
   (let* ((kind (loop-spec-kind spec))

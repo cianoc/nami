@@ -595,7 +595,10 @@ the node's seed, the second from the seed plus 1, and so on. Two calls of
 ```
 
 A multichannel call counts as one call per channel, so `(my-noise-comb
-(list 1/100 1/50))` has a different noise on each side.
+(list 1/100 1/50))` has a different noise on each side. A `loop` with a
+constant count makes one call per iteration. In a loop whose count is only
+known at run time a random ugen is a compile error, because the iterations
+would share one stream: draw the number outside the loop.
 
 `measure:white-noise` is the same generator in Lisp. Call k of a synth is
 `(measure:white-noise n :seed (+ seed k))` bit for bit, which gives a test

@@ -346,7 +346,7 @@ Examples (engine):
   (device-latency 0)                    ; D, frames (HELLO_OK)
   (callback-period 0)                   ; frames (HELLO_OK)
   ;; The global random seed, as this client last set it (BOOT's :SEED,
-  ;; SET-RANDOM-SEED); the engine's is the same.
+  ;; SET-RANDOM-SEED); the engine's too, unless a SET-RANDOM-SEED timed out.
   (global-seed 0 :type (unsigned-byte 64))
   ;; :LATE notifications the receiver has received (it alone increments it).
   (late-notifications-received 0 :type sb-ext:word)
@@ -860,7 +860,9 @@ numbers on every run until the seed changes; nodes already running keep
 theirs. Waits up to 5 s for the engine's reply. Signals a TYPE-ERROR naming
 N for anything but an (unsigned-byte 64), such as -1, 2^64 or 1.5, before
 anything is sent: the seed stays as it was. Signals an error when no
-server is running.
+server is running. If the reply doesn't come in time the wait's error is
+signalled and the engine may or may not have taken N, while SERVER-SEED
+still returns the old seed: call SET-RANDOM-SEED again.
 
 Examples (engine):
 (boot :driver :null)

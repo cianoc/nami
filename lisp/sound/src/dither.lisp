@@ -104,4 +104,5 @@ Examples:
           (declare (ignore start end))
           in)
         :metadata meta
-        :exact-pcm-bits bits)))))
+        :exact-pcm-bits (sound-exact-pcm-bits sound)
+        :dither-none-bits bits)))))

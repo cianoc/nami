@@ -21,15 +21,17 @@ Examples:
   (* 0.5d0 (- 1.0d0 (cos (* pi u)))))
 
 (defun %subsound-slice (sound start end)
-  "Internal zero-copy remapped slice [START, END) of SOUND."
-  (make-remap-sound
-   sound (list :slice start end)
-   (if (< start end)
-       (list (make-pos-segment :out-start 0 :out-end (- end start)
-                               :source sound :in-start start :in-end end
-                               :reversed-p nil))
-       '())
-   (- end start)))
+  "Internal zero-copy remapped slice [START, END) of SOUND. Preserves partial
+loop pieces without warning so APPLY-TO-REGION can reassemble loops across
+prefix, processed middle, and tail."
+  (let ((segs (if (< start end)
+                  (list (make-pos-segment :out-start 0 :out-end (- end start)
+                                          :source sound :in-start start :in-end end
+                                          :reversed-p nil))
+                  '())))
+    (make-remap-sound
+     sound (list :slice start end) segs (- end start)
+     :metadata (propagate-metadata sound segs :keep-partial-loops t :warn-dropped-loops nil))))
 
 (defun apply-to-region (sound region-spec fn &key (crossfade *default-crossfade*))
   "Applies FN (a function taking a SOUND and returning a SOUND) to the region

@@ -79,8 +79,10 @@ Every edit returns a new version. `snapshot` names a point in the chain,
 
 ## Reading, writing and `defsound`
 
-`write-sound` supports WAV, BWF, RF64, AIFF, and FLAC, automatically applying
-TPDF dither on any PCM bit-depth reduction and warning on clipping.
+`write-sound` supports WAV, BWF, RF64, AIFF, and FLAC. Writing at a lower bit
+depth applies TPDF dither unless the version is already exact at that depth
+(which includes a version produced by `dither`); to truncate deliberately, use
+`(dither s :method :none :bits n)`. Clipping is reported on write.
 `read-sound` opens WAV, BWF, RF64, AIFF, FLAC, Ogg, and MP3 lazily via
 `libsndfile` seeking without loading large files whole.
 

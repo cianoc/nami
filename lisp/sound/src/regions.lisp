@@ -11,6 +11,16 @@
   (bt2:with-lock-held (*annotation-id-lock*)
     (incf *next-annotation-id*)))
 
+(defvar *loop-id-lock* (bt2:make-lock :name "nami-sound loop-id"))
+(defvar *loop-id-table* (make-hash-table :test #'eq :weakness :key))
+
+(defun %loop-id (lp)
+  "Returns the stable annotation ID for loop plist LP."
+  (or (getf lp :%id)
+      (bt2:with-lock-held (*loop-id-lock*)
+        (or (gethash lp *loop-id-table*)
+            (setf (gethash lp *loop-id-table*) (%next-annotation-id))))))
+
 ;;; Immutable annotation structs
 
 (defstruct (selection (:constructor %make-selection)
@@ -76,7 +86,10 @@ Examples:
   (start 0 :type (integer 0) :read-only t)
   (end 0 :type (integer 0) :read-only t)
   (channels nil :read-only t)
-  (text nil :read-only t))
+  (text nil :read-only t)
+  (src-start 0 :type (integer 0) :read-only t)
+  (src-end 0 :type (integer 0) :read-only t)
+  (reversed-p nil :read-only t))
 
 (setf (documentation 'region-p 'function)
       "Returns T if OBJECT is a REGION, else NIL.
@@ -126,7 +139,8 @@ Examples:
            :region-spec (list name start end)
            :message (format nil "Region ~S [~S, ~S) must satisfy 0 <= start <= end." name start end)))
   (%make-region :id (%next-annotation-id)
-                :name name :start start :end end :channels (copy-list channels) :text text))
+                :name name :start start :end end :channels (copy-list channels) :text text
+                :src-start 0 :src-end (- end start) :reversed-p nil))
 
 (defstruct (mark (:constructor %make-mark)
                  (:predicate mark-p))
@@ -192,7 +206,10 @@ Examples:
   (name nil :read-only t)
   (start 0 :type (integer 0) :read-only t)
   (end 0 :type (integer 0) :read-only t)
-  (text "" :read-only t))
+  (text "" :read-only t)
+  (src-start 0 :type (integer 0) :read-only t)
+  (src-end 0 :type (integer 0) :read-only t)
+  (reversed-p nil :read-only t))
 
 (setf (documentation 'label-p 'function)
       "Returns T if OBJECT is a LABEL, else NIL.
@@ -235,7 +252,8 @@ Examples:
     (error 'invalid-region
            :region-spec (list name start end)
            :message (format nil "Label ~S [~S, ~S) must satisfy 0 <= start <= end." name start end)))
-  (%make-label :id (%next-annotation-id) :name name :start start :end end :text (or text "")))
+  (%make-label :id (%next-annotation-id) :name name :start start :end end :text (or text "")
+               :src-start 0 :src-end (- end start) :reversed-p nil))
 
 ;;; Resolving region specs against a sound
 
@@ -253,7 +271,10 @@ REGION-SPEC may be:
 - NIL (the whole sound);
 - a SELECTION or REGION struct;
 - a 2-element list (START END) where each element is seconds or (NAMI:SAMPLES n);
-- a symbol or string naming a region in (SOUND-REGIONS SOUND).
+- a symbol or string naming a region in (SOUND-REGIONS SOUND). When multiple
+  regions share the same name (e.g. after joining or repeating a sound), the
+  first matching region in start-frame order is returned; pass a REGION struct
+  directly to target a specific occurrence.
 Signals INVALID-REGION with a USE-VALUE restart if invalid or not found.
 
 Examples:
@@ -332,7 +353,10 @@ Examples:
     s))
 
 (defun find-region (sound name)
-  "Returns the first REGION named NAME in SOUND, or NIL if not found.
+  "Returns the first REGION named NAME in SOUND (in start-frame order), or NIL
+if not found. When duplicate names exist (e.g. after JOIN-SOUNDS or REPEAT),
+returns the earliest occurrence; inspect (SOUND-REGIONS SOUND) to access all
+occurrences.
 
 Examples:
 (let* ((s (make-sound-from-arrays (make-array 100 :initial-element 0.0)))
@@ -464,9 +488,41 @@ Examples:
 
 ;;; Regions from file markers, silence, and Audacity label files
 
+(defun %encode-annotation-name (name)
+  "Encodes annotation NAME (keyword or string) losslessly as a UTF-8 string for
+WAV labl chunks:
+- Keywords encode as \":NAME\".
+- Empty string encodes as \"\\e\".
+- Strings starting with \":\" or \"\\\" escape with a leading \"\\\".
+- All other strings encode verbatim."
+  (cond
+    ((keywordp name) (concatenate 'string ":" (symbol-name name)))
+    ((stringp name)
+     (cond
+       ((zerop (length name)) "\\e")
+       ((or (char= (char name 0) #\:)
+            (char= (char name 0) #\\))
+        (concatenate 'string "\\" name))
+       (t name)))
+    ((symbolp name) (symbol-name name))
+    (t (princ-to-string name))))
+
+(defun %decode-annotation-name (str)
+  "Decodes an annotation name encoded by %ENCODE-ANNOTATION-NAME back to a
+keyword or string (inverse of %ENCODE-ANNOTATION-NAME)."
+  (cond
+    ((or (null str) (zerop (length str))) nil)
+    ((string= str "\\e") "")
+    ((and (> (length str) 1) (char= (char str 0) #\:))
+     (intern (subseq str 1) :keyword))
+    ((and (>= (length str) 2) (char= (char str 0) #\\))
+     (subseq str 1))
+    (t str)))
+
 (defun regions-from-markers (sound)
-  "Converts file cue/BWF markers in (SOUND-METADATA SOUND) into marks and
-labels on a new SOUND version.
+  "Converts file cue/BWF markers in (SOUND-METADATA SOUND) into regions, marks,
+and labels on a new SOUND version. Idempotent: annotations already present on
+SOUND (e.g. imported by READ-SOUND) are not duplicated.
 
 Examples:
 (let* ((s (make-sound-from-arrays (make-array 100 :initial-element 0.0)
@@ -477,20 +533,46 @@ Examples:
   (check-type sound sound)
   (let* ((raw (getf (sound-metadata sound) :markers))
          (n (sound-frames sound))
+         (new-regs (copy-list (sound-regions sound)))
          (new-marks (copy-list (sound-marks sound)))
          (new-labels (copy-list (sound-labels sound))))
     (loop for idx from 0
           for entry in raw
           for pos = (getf entry :position)
           for raw-name = (getf entry :name)
-          for label-name = (if (and raw-name (plusp (length raw-name)))
-                               raw-name
-                               (format nil "marker-~D" idx))
+          for note = (getf entry :text)
+          for purpose = (getf entry :purpose)
+          for slen = (getf entry :length)
           when (and (integerp pos) (<= 0 pos n))
-            do (setf new-marks (append new-marks (list (make-mark label-name pos :text label-name)))
-                     new-labels (append new-labels (list (make-label label-name pos :end pos :text label-name)))))
+            do (let ((name (or (%decode-annotation-name raw-name)
+                               (format nil "marker-~D" idx))))
+                 (cond
+                   ((and (stringp purpose) (string= purpose "rgn ")
+                         (integerp slen) (<= (+ pos slen) n))
+                    (let ((end (+ pos slen)))
+                      (unless (find-if (lambda (r)
+                                         (and (equal (region-name r) name)
+                                              (= (region-start r) pos)
+                                              (= (region-end r) end)))
+                                       new-regs)
+                        (setf new-regs (append new-regs (list (make-region name pos end :text note)))))))
+                   ((and (stringp purpose) (string= purpose "lbl ")
+                         (integerp slen) (<= (+ pos slen) n))
+                    (let ((end (+ pos slen)))
+                      (unless (find-if (lambda (l)
+                                         (and (equal (label-name l) name)
+                                              (= (label-start l) pos)
+                                              (= (label-end l) end)))
+                                       new-labels)
+                        (setf new-labels (append new-labels (list (make-label name pos :end end :text (or note ""))))))))
+                   (t
+                    (unless (find-if (lambda (m)
+                                       (and (equal (mark-name m) name)
+                                            (= (mark-position m) pos)))
+                                     new-marks)
+                      (setf new-marks (append new-marks (list (make-mark name pos :text note)))))))))
     (%with-annotations sound '(:regions-from-markers)
-                       :marks new-marks :labels new-labels)))
+                       :regions new-regs :marks new-marks :labels new-labels)))
 
 (defun regions-from-silence (sound &key (threshold-db -50.0d0) (min-silence 0.1d0)
                                      (min-region 0.05d0) (prefix "region-"))
@@ -719,93 +801,104 @@ Returns a sorted list of output frame positions."
                    pts))))))
     (sort (remove-duplicates pts) #'<)))
 
-(defun %join-adjacent-regions (tagged-regs)
-  "Joins adjacent region pieces that share the same annotation identity across
-different source segments (e.g., splice edges of APPLY-TO-REGION), without
-merging separate loop iterations from the same source."
-  (let ((sorted (stable-sort (copy-list tagged-regs) #'< :key (lambda (x) (region-start (cdr x)))))
-        (merged '()))
-    (dolist (item sorted (mapcar #'cdr (nreverse merged)))
-      (let* ((src (car item))
-             (r (cdr item))
-             (prev (first merged)))
-        (if (and prev
-                 (not (eq (car prev) src))
-                 (plusp (region-id r))
-                 (= (region-id (cdr prev)) (region-id r))
-                 (= (region-end (cdr prev)) (region-start r))
-                 (equal (region-name (cdr prev)) (region-name r))
-                 (equal (region-channels (cdr prev)) (region-channels r))
-                 (equal (region-text (cdr prev)) (region-text r)))
-            (setf (first merged)
-                  (cons src
-                        (%make-region :id (region-id r)
-                                      :name (region-name r)
-                                      :start (region-start (cdr prev))
-                                      :end (region-end r)
-                                      :channels (region-channels r)
-                                      :text (region-text r))))
-            (push item merged))))))
+(defun %map-piece-through-segments (source r-start r-end src-start src-end r-rev segments)
+  "Maps a span piece covering [R-START, R-END) on SOURCE (whose birth-coordinate
+interval is [SRC-START, SRC-END) with direction R-REV) through SEGMENTS.
+Returns a list of (OUT-START OUT-END NEW-SRC-START NEW-SRC-END NEW-REV)."
+  (let ((pieces '()))
+    (dolist (seg segments (nreverse pieces))
+      (when (eq (pos-segment-source seg) source)
+        (let* ((in-a (pos-segment-in-start seg))
+               (in-b (pos-segment-in-end seg))
+               (ov-a (max r-start in-a))
+               (ov-b (min r-end in-b)))
+          (when (< ov-a ov-b)
+            (let* ((seg-rev (not (null (pos-segment-reversed-p seg))))
+                   (out-a (if seg-rev
+                              (+ (pos-segment-out-start seg) (- in-b ov-b))
+                              (+ (pos-segment-out-start seg) (- ov-a in-a))))
+                   (out-b (if seg-rev
+                              (+ (pos-segment-out-start seg) (- in-b ov-a))
+                              (+ (pos-segment-out-start seg) (- ov-b in-a))))
+                   (off-a (- ov-a r-start))
+                   (off-b (- ov-b r-start))
+                   (new-sa (if r-rev (- src-end off-b) (+ src-start off-a)))
+                   (new-sb (if r-rev (- src-end off-a) (+ src-start off-b)))
+                   (new-rev (not (eq (not (null r-rev)) seg-rev))))
+              (push (list out-a out-b new-sa new-sb new-rev) pieces))))))))
 
-(defun %dedup-boundary-marks (tagged-marks)
-  "Sorts marks by position and drops exact boundary duplicates that share the
-same annotation identity across different source segments."
-  (let ((sorted (stable-sort (copy-list tagged-marks) #'< :key (lambda (x) (mark-position (cdr x)))))
+(defun %join-birth-continuous-pieces (raw-pieces)
+  "Groups RAW-PIECES — each a list (ID META OUT-START OUT-END SRC-START SRC-END REV) —
+by annotation ID, sorts each ID bucket by OUT-START, and merges adjacent pieces
+if and only if their output spans touch, their metadata matches, and their birth
+coordinates are strictly contiguous in the same direction (matching the sample-level
+reference model). Returns merged pieces sorted by OUT-START."
+  (let ((buckets (make-hash-table :test #'eql))
+        (bucket-order '()))
+    (dolist (p raw-pieces)
+      (let ((id (first p)))
+        (unless (gethash id buckets)
+          (push id bucket-order))
+        (push p (gethash id buckets))))
+    (let ((all-merged '()))
+      (dolist (id (nreverse bucket-order))
+        (let ((sorted (stable-sort (nreverse (gethash id buckets)) #'< :key #'third))
+              (merged '()))
+          (dolist (p sorted)
+            (let ((prev (first merged)))
+              (if (and prev
+                       (plusp id)
+                       (= (fourth prev) (third p))          ; output spans touch
+                       (equal (second prev) (second p))     ; same metadata
+                       (let* ((len1 (- (fourth prev) (third prev)))
+                              (len2 (- (fourth p) (third p)))
+                              (sa1 (fifth prev)) (sb1 (sixth prev)) (r1 (seventh prev))
+                              (sa2 (fifth p))    (sb2 (sixth p))    (r2 (seventh p)))
+                         (cond
+                           ;; Both >= 2 samples: must agree on direction and continue
+                           ((and (>= len1 2) (>= len2 2))
+                            (and (eq r1 r2)
+                                 (if r1 (= sa1 sb2) (= sb1 sa2))))
+                           ;; Length-1 piece has no inherent direction yet: infer from step
+                           ((= len1 1)
+                            (if (= len2 1)
+                                (or (= sb1 sa2) (= sa1 sb2))
+                                (if r2 (= sa1 sb2) (= sb1 sa2))))
+                           (t ; len2 == 1, len1 >= 2
+                            (if r1 (= sa1 sb2) (= sb1 sa2))))))
+                  ;; Merge p into prev
+                  (let* ((sa1 (fifth prev)) (sb1 (sixth prev))
+                         (sa2 (fifth p))    (sb2 (sixth p))
+                         (new-rev (= sa1 sb2)))
+                    (setf (fourth prev) (fourth p)
+                          (fifth prev) (min sa1 sa2)
+                          (sixth prev) (max sb1 sb2)
+                          (seventh prev) new-rev))
+                  (push (copy-list p) merged))))
+          (dolist (m (nreverse merged))
+            (push m all-merged))))
+      (stable-sort (nreverse all-merged) #'< :key #'third))))
+
+(defun %dedup-boundary-points (items id-fn pos-fn)
+  "Sorts point annotations by position and removes duplicate (ID, POSITION)
+entries at splice boundaries."
+  (let ((sorted (stable-sort (copy-list items) #'< :key pos-fn))
+        (seen (make-hash-table :test #'equal))
         (out '()))
-    (dolist (item sorted (mapcar #'cdr (nreverse out)))
-      (let* ((src (car item))
-             (m (cdr item))
-             (prev (first out)))
-        (unless (and prev
-                     (not (eq (car prev) src))
-                     (plusp (mark-id m))
-                     (= (mark-id (cdr prev)) (mark-id m))
-                     (= (mark-position (cdr prev)) (mark-position m)))
-          (push item out))))))
-
-(defun %join-adjacent-labels (tagged-labels)
-  "Joins adjacent label span pieces (and deduplicates point labels) sharing the
-same annotation identity across different source segments."
-  (let ((sorted (stable-sort (copy-list tagged-labels) #'< :key (lambda (x) (label-start (cdr x)))))
-        (merged '()))
-    (dolist (item sorted (mapcar #'cdr (nreverse merged)))
-      (let* ((src (car item))
-             (l (cdr item))
-             (prev (first merged)))
-        (cond
-          ((and prev
-                (not (eq (car prev) src))
-                (plusp (label-id l))
-                (= (label-id (cdr prev)) (label-id l))
-                (= (label-start (cdr prev)) (label-end (cdr prev)))
-                (= (label-start l) (label-end l))
-                (= (label-start (cdr prev)) (label-start l)))
-           ;; Duplicate point label at splice edge
-           nil)
-          ((and prev
-                (not (eq (car prev) src))
-                (plusp (label-id l))
-                (= (label-id (cdr prev)) (label-id l))
-                (< (label-start (cdr prev)) (label-end (cdr prev)))
-                (< (label-start l) (label-end l))
-                (= (label-end (cdr prev)) (label-start l))
-                (equal (label-name (cdr prev)) (label-name l))
-                (equal (label-text (cdr prev)) (label-text l)))
-           (setf (first merged)
-                 (cons src
-                       (%make-label :id (label-id l)
-                                    :name (label-name l)
-                                    :start (label-start (cdr prev))
-                                    :end (label-end l)
-                                    :text (label-text l)))))
-          (t
-           (push item merged)))))))
+    (dolist (it sorted (nreverse out))
+      (let* ((id (funcall id-fn it))
+             (pos (funcall pos-fn it))
+             (key (cons id pos)))
+        (unless (and (plusp id) (gethash key seen))
+          (when (plusp id)
+            (setf (gethash key seen) t))
+          (push it out))))))
 
 (defun propagate-annotations (parent position-map)
   "Propagates regions, marks, and labels from every distinct source SOUND
 referenced in POSITION-MAP through POSITION-MAP, preserving annotation
-identities and joining adjacent pieces of the same annotation across splice
-edges. Returns (VALUES NEW-REGIONS NEW-MARKS NEW-LABELS)."
+identities and birth-coordinate spans and joining only maximal continuous runs.
+Returns (VALUES NEW-REGIONS NEW-MARKS NEW-LABELS)."
   (declare (ignore parent))
   (let ((sources '()))
     (dolist (seg position-map)
@@ -813,79 +906,131 @@ edges. Returns (VALUES NEW-REGIONS NEW-MARKS NEW-LABELS)."
         (when (and s (not (member s sources :test #'eq)))
           (push s sources))))
     (setf sources (nreverse sources))
-    (let ((out-regs '())
+    (let ((reg-pieces '())
+          (pt-regs '())
           (out-marks '())
-          (out-labels '()))
+          (lbl-pieces '())
+          (pt-labels '()))
       (dolist (src sources)
         ;; Regions
         (dolist (r (sound-regions src))
           (if (= (region-start r) (region-end r))
               (dolist (p (%map-point-through-segments src (region-start r) position-map))
-                (push (cons src (%make-region :id (region-id r)
-                                              :name (region-name r)
-                                              :start p :end p
-                                              :channels (region-channels r)
-                                              :text (region-text r)))
-                      out-regs))
-              (dolist (span (%map-span-through-segments src (region-start r) (region-end r) position-map))
-                (push (cons src (%make-region :id (region-id r)
-                                              :name (region-name r)
-                                              :start (car span) :end (cdr span)
-                                              :channels (region-channels r)
-                                              :text (region-text r)))
-                      out-regs))))
+                (push (%make-region :id (region-id r) :name (region-name r)
+                                    :start p :end p
+                                    :channels (region-channels r) :text (region-text r)
+                                    :src-start 0 :src-end 0 :reversed-p nil)
+                      pt-regs))
+              (let ((meta (list (region-name r) (region-channels r) (region-text r))))
+                (dolist (pc (%map-piece-through-segments
+                             src (region-start r) (region-end r)
+                             (region-src-start r) (region-src-end r) (region-reversed-p r)
+                             position-map))
+                  (push (list* (region-id r) meta pc) reg-pieces)))))
         ;; Marks
         (dolist (m (sound-marks src))
           (dolist (p (%map-point-through-segments src (mark-position m) position-map))
-            (push (cons src (%make-mark :id (mark-id m)
-                                        :name (mark-name m)
-                                        :position p
-                                        :text (mark-text m)))
+            (push (%make-mark :id (mark-id m) :name (mark-name m)
+                              :position p :text (mark-text m))
                   out-marks)))
         ;; Labels
         (dolist (l (sound-labels src))
           (if (= (label-start l) (label-end l))
               (dolist (p (%map-point-through-segments src (label-start l) position-map))
-                (push (cons src (%make-label :id (label-id l)
-                                             :name (label-name l)
-                                             :start p :end p
-                                             :text (label-text l)))
-                      out-labels))
-              (dolist (span (%map-span-through-segments src (label-start l) (label-end l) position-map))
-                (push (cons src (%make-label :id (label-id l)
-                                             :name (label-name l)
-                                             :start (car span) :end (cdr span)
-                                             :text (label-text l)))
-                      out-labels)))))
-      (values (%join-adjacent-regions (nreverse out-regs))
-              (%dedup-boundary-marks (nreverse out-marks))
-              (%join-adjacent-labels (nreverse out-labels))))))
+                (push (%make-label :id (label-id l) :name (label-name l)
+                                   :start p :end p :text (label-text l)
+                                   :src-start 0 :src-end 0 :reversed-p nil)
+                      pt-labels))
+              (let ((meta (list (label-name l) (label-text l))))
+                (dolist (pc (%map-piece-through-segments
+                             src (label-start l) (label-end l)
+                             (label-src-start l) (label-src-end l) (label-reversed-p l)
+                             position-map))
+                  (push (list* (label-id l) meta pc) lbl-pieces))))))
+      (let* ((merged-regs
+               (mapcar (lambda (pc)
+                         (destructuring-bind (id (name ch text) oa ob sa sb rev) pc
+                           (%make-region :id id :name name :start oa :end ob
+                                         :channels ch :text text
+                                         :src-start sa :src-end sb :reversed-p rev)))
+                       (%join-birth-continuous-pieces (nreverse reg-pieces))))
+             (all-regs (stable-sort
+                        (append merged-regs
+                                (%dedup-boundary-points (nreverse pt-regs) #'region-id #'region-start))
+                        #'< :key #'region-start))
+             (all-marks (%dedup-boundary-points (nreverse out-marks) #'mark-id #'mark-position))
+             (merged-lbls
+               (mapcar (lambda (pc)
+                         (destructuring-bind (id (name text) oa ob sa sb rev) pc
+                           (%make-label :id id :name name :start oa :end ob :text text
+                                        :src-start sa :src-end sb :reversed-p rev)))
+                       (%join-birth-continuous-pieces (nreverse lbl-pieces))))
+             (all-lbls (stable-sort
+                        (append merged-lbls
+                                (%dedup-boundary-points (nreverse pt-labels) #'label-id #'label-start))
+                        #'< :key #'label-start)))
+        (values all-regs all-marks all-lbls)))))
 
-(defun propagate-metadata (parent position-map)
+(defun propagate-metadata (parent position-map &key (keep-partial-loops nil) (warn-dropped-loops t))
   "Propagates position-sensitive file metadata (:LOOPS and :BWF :TIME-REFERENCE)
-from PARENT through POSITION-MAP. Loops are mapped through POSITION-MAP like
-spans; any loop that does not survive the edit is dropped with a warning.
-BWF :TIME-REFERENCE is shifted by the new start frame relative to PARENT."
-  (let ((meta (copy-plist (sound-metadata parent))))
-    ;; 1. Map smpl :LOOPS through position-map
-    (let ((loops (getf meta :loops)))
-      (when loops
-        (let ((new-loops '()))
-          (dolist (lp loops)
-            (let* ((st (or (getf lp :start) 0))
-                   (en (or (getf lp :end) st))
-                   (spans (if (< st en)
-                              (%map-span-through-segments parent st en position-map)
-                              (mapcar (lambda (p) (cons p p))
-                                      (%map-point-through-segments parent st position-map)))))
-              (if spans
-                  (dolist (sp spans)
-                    (push (list :mode (or (getf lp :mode) :forward)
-                                :start (car sp)
-                                :end (cdr sp)
-                                :count (or (getf lp :count) 0))
-                          new-loops))
-                  (warn "Loop [~D, ~D) did not survive edit and was dropped." st en))))
+through POSITION-MAP. Loops are mapped from every source in POSITION-MAP using
+birth-coordinate continuity; a loop survives only if its whole span comes
+through as one continuous run (unless KEEP-PARTIAL-LOOPS is true for internal
+region slicing). Dropped loops warn once when WARN-DROPPED-LOOPS is true.
+BWF :TIME-REFERENCE is shifted by the new start offset into PARENT."
+  (let ((meta (copy-plist (sound-metadata parent)))
+        (sources '()))
+    (dolist (seg position-map)
+      (let ((s (pos-segment-source seg)))
+        (when (and s (not (member s sources :test #'eq)))
+          (push s sources))))
+    (setf sources (nreverse sources))
+    ;; 1. Map smpl :LOOPS from all sources through position-map
+    (let ((loop-pieces '())
+          (orig-loops (make-hash-table :test #'eql)) ; id -> (orig-len st en)
+          (orig-order '()))
+      (flet ((record-source-loops (src)
+               (dolist (lp (getf (sound-metadata src) :loops))
+                 (let* ((id (%loop-id lp))
+                        (st (or (getf lp :start) 0))
+                        (en (or (getf lp :end) st))
+                        (orig-len (or (getf lp :%orig-len) (- en st)))
+                        (sa (or (getf lp :%src-start) 0))
+                        (sb (or (getf lp :%src-end) (- en st)))
+                        (rev (getf lp :%reversed-p))
+                        (lmeta (list (or (getf lp :mode) :forward)
+                                     (or (getf lp :count) 0)
+                                     orig-len)))
+                   (unless (gethash id orig-loops)
+                     (push id orig-order)
+                     (setf (gethash id orig-loops) (list orig-len st en)))
+                   (when (< st en)
+                     (dolist (pc (%map-piece-through-segments src st en sa sb rev position-map))
+                       (push (list* id lmeta pc) loop-pieces)))))))
+        ;; Always record parent's loops so dropped loops are detected even if
+        ;; position-map has no segments from parent (e.g. empty trim)
+        (record-source-loops parent)
+        (dolist (src sources)
+          (unless (eq src parent)
+            (record-source-loops src))))
+      (when (plusp (hash-table-count orig-loops))
+        (let ((merged (%join-birth-continuous-pieces (nreverse loop-pieces)))
+              (surviving-ids (make-hash-table :test #'eql))
+              (new-loops '()))
+          (dolist (pc merged)
+            (destructuring-bind (id (mode count orig-len) oa ob sa sb rev) pc
+              (when (or keep-partial-loops (= (- sb sa) orig-len))
+                (setf (gethash id surviving-ids) t)
+                (push (list :mode mode :start oa :end ob :count count
+                            :%id id :%orig-len orig-len
+                            :%src-start sa :%src-end sb :%reversed-p rev)
+                      new-loops))))
+          (when warn-dropped-loops
+            (dolist (id (nreverse orig-order))
+              (unless (gethash id surviving-ids)
+                (destructuring-bind (orig-len st en) (gethash id orig-loops)
+                  (declare (ignore orig-len))
+                  (warn "Loop [~D, ~D) did not survive edit and was dropped." st en)))))
           (setf new-loops (nreverse new-loops))
           (if new-loops
               (setf (getf meta :loops) new-loops)
@@ -910,115 +1055,3 @@ BWF :TIME-REFERENCE is shifted by the new start frame relative to PARENT."
 ;;; Install the position-map propagation hooks in eval.lisp (single source of truth!)
 (setf *%propagate-regions-fn* #'propagate-annotations
       *%propagate-metadata-fn* #'propagate-metadata)
-
-;;; Position-map composition (single source of truth for region-scoped splicing)
-
-(defun compose-segment-over-map (outer-seg inner-segs)
-  "Composes a single outer POS-SEGMENT over INNER-SEGS (the position map of
-OUTER-SEG's source), returning a list of composed POS-SEGMENTs sorted by out-start."
-  (let ((o-out-start (pos-segment-out-start outer-seg))
-        (o-in-start (pos-segment-in-start outer-seg))
-        (o-in-end (pos-segment-in-end outer-seg))
-        (o-rev (pos-segment-reversed-p outer-seg))
-        (out '()))
-    (dolist (in-seg inner-segs)
-      (let* ((i-out-start (pos-segment-out-start in-seg))
-             (i-out-end (pos-segment-out-end in-seg))
-             (ov-a (max o-in-start i-out-start))
-             (ov-b (min o-in-end i-out-end)))
-        (when (< ov-a ov-b)
-          (let* ((new-out-a (if o-rev
-                                (+ o-out-start (- o-in-end ov-b))
-                                (+ o-out-start (- ov-a o-in-start))))
-                 (new-out-b (if o-rev
-                                (+ o-out-start (- o-in-end ov-a))
-                                (+ o-out-start (- ov-b o-in-start))))
-                 (i-src (pos-segment-source in-seg))
-                 (i-rev (pos-segment-reversed-p in-seg))
-                 (new-in-a (cond
-                             ((null i-src) 0)
-                             (i-rev (- (pos-segment-in-end in-seg) (- ov-b i-out-start)))
-                             (t (+ (pos-segment-in-start in-seg) (- ov-a i-out-start)))))
-                 (new-in-b (cond
-                             ((null i-src) 0)
-                             (i-rev (- (pos-segment-in-end in-seg) (- ov-a i-out-start)))
-                             (t (+ (pos-segment-in-start in-seg) (- ov-b i-out-start)))))
-                 (new-rev (and i-src (not (eq (not (null o-rev)) (not (null i-rev)))))))
-            (push (make-pos-segment :out-start new-out-a :out-end new-out-b
-                                    :source i-src :in-start new-in-a :in-end new-in-b
-                                    :reversed-p new-rev)
-                  out)))))
-    (stable-sort (nreverse out) #'< :key #'pos-segment-out-start)))
-
-(defun shift-position-map (segs offset)
-  "Returns a copy of SEGS with every segment's OUT-START and OUT-END shifted by OFFSET."
-  (mapcar (lambda (seg)
-            (make-pos-segment :out-start (+ offset (pos-segment-out-start seg))
-                              :out-end (+ offset (pos-segment-out-end seg))
-                              :source (pos-segment-source seg)
-                              :in-start (pos-segment-in-start seg)
-                              :in-end (pos-segment-in-end seg)
-                              :reversed-p (pos-segment-reversed-p seg)))
-          segs))
-
-(defun %sound-depends-on-p (sound target &optional (visited (make-hash-table :test #'eq)))
-  "Returns T if SOUND is TARGET or transitively references TARGET via parent or
-position-map. Memoises visited nodes so shared DAGs run in O(V+E) time."
-  (cond
-    ((null sound) nil)
-    ((eq sound target) t)
-    ((gethash sound visited) nil)
-    (t
-     (setf (gethash sound visited) t)
-     (cond
-       ((sound-position-map sound)
-        (some (lambda (seg) (%sound-depends-on-p (pos-segment-source seg) target visited))
-              (sound-position-map sound)))
-       ((sound-parent sound)
-        (%sound-depends-on-p (sound-parent sound) target visited))
-       (t nil)))))
-
-(defun sound->position-map (sound &key stop-at)
-  "Derives the effective position map of SOUND back to STOP-AT (or root sounds).
-Length-preserving :LOCAL / :ANALYSE-LOCAL / :WHOLE-BUFFER operations act as the
-identity map onto their parent; :REMAP (and spliced sounds storing a position
-map) compose recursively. Any sound that does not depend on STOP-AT is kept as
-its own source segment so its annotations are preserved."
-  (let ((n (sound-frames sound)))
-    (cond
-      ((zerop n) '())
-      ((or (eq sound stop-at)
-           (and stop-at (not (%sound-depends-on-p sound stop-at))))
-       (list (make-pos-segment :out-start 0 :out-end n :source sound :in-start 0 :in-end n)))
-      ((sound-position-map sound)
-       (let ((composed '()))
-         (dolist (seg (sound-position-map sound))
-           (let ((src (pos-segment-source seg)))
-             (cond
-               ((or (null src) (eq src stop-at)
-                    (and stop-at (not (%sound-depends-on-p src stop-at))))
-                (push seg composed))
-               (t
-                (dolist (c (compose-segment-over-map seg (sound->position-map src :stop-at stop-at)))
-                  (push c composed))))))
-         (stable-sort (nreverse composed) #'< :key #'pos-segment-out-start)))
-      ((and (sound-parent sound)
-            (member (sound-op-kind sound) '(:local :analyse-local :whole-buffer)))
-       (let* ((parent (sound-parent sound))
-              (pn (sound-frames parent))
-              (common (min n pn))
-              (segs '()))
-         (when (> common 0)
-           (let ((id-seg (make-pos-segment :out-start 0 :out-end common
-                                           :source parent :in-start 0 :in-end common)))
-             (if (eq parent stop-at)
-                 (push id-seg segs)
-                 (dolist (c (compose-segment-over-map id-seg (sound->position-map parent :stop-at stop-at)))
-                   (push c segs)))))
-         (when (> n common)
-           (push (make-pos-segment :out-start common :out-end n
-                                   :source nil :in-start 0 :in-end 0)
-                 segs))
-         (stable-sort (nreverse segs) #'< :key #'pos-segment-out-start)))
-      (t
-       (list (make-pos-segment :out-start 0 :out-end n :source sound :in-start 0 :in-end n))))))

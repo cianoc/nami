@@ -132,11 +132,28 @@
   (cffi:foreign-funcall-pointer (sf-sym "sf_writef_double") ()
                                 :pointer handle :pointer buf :int64 frames :int64))
 
+(defun %read-c-bytes-utf8-or-latin1 (ptr &optional max-len)
+  "Reads a NUL-terminated (or MAX-LEN bounded) byte string from foreign PTR,
+decoding as UTF-8 and falling back to Latin-1 if the bytes are not valid UTF-8."
+  (let ((len 0))
+    (loop while (and (or (null max-len) (< len max-len))
+                     (not (zerop (cffi:mem-aref ptr :uint8 len))))
+          do (incf len))
+    (if (zerop len)
+        ""
+        (let ((octets (make-array len :element-type '(unsigned-byte 8))))
+          (dotimes (i len)
+            (setf (aref octets i) (cffi:mem-aref ptr :uint8 i)))
+          (handler-case
+              (sb-ext:octets-to-string octets :external-format :utf-8)
+            (error ()
+              (sb-ext:octets-to-string octets :external-format :latin-1)))))))
+
 (defun %sf-get-string (handle str-type)
   (let ((p (cffi:foreign-funcall-pointer (sf-sym "sf_get_string") ()
                                          :pointer handle :int str-type :pointer)))
     (unless (cffi:null-pointer-p p)
-      (cffi:foreign-string-to-lisp p))))
+      (%read-c-bytes-utf8-or-latin1 p))))
 
 (defun %sf-set-string (handle str-type str)
   (cffi:foreign-funcall-pointer (sf-sym "sf_set_string") ()
@@ -230,7 +247,9 @@
                           (t :f32))))
          (sub
            (case eff-depth
-             ((8 :pcm8)   (if (eq container :wav) +sf-format-pcm-u8+ +sf-format-pcm-s8+))
+             ((8 :pcm8)   (if (member container '(:wav :bwf :rf64))
+                              +sf-format-pcm-u8+
+                              +sf-format-pcm-s8+))
              ((16 :pcm16) +sf-format-pcm-16+)
              ((24 :pcm24) +sf-format-pcm-24+)
              ((32 :pcm32) +sf-format-pcm-32+)
@@ -271,19 +290,24 @@
     (setf (cffi:mem-aref ptr :uint8 i) 0)))
 
 (defun %write-fixed-c-string (ptr max-len str)
+  "Writes STR as UTF-8 into foreign PTR, truncating cleanly at a UTF-8
+character boundary so MAX-LEN bytes are never exceeded and no partial multi-byte
+character is ever written."
   (when (and str (stringp str))
     (let* ((octets (sb-ext:string-to-octets str :external-format :utf-8))
-           (n (min max-len (length octets))))
+           (total (length octets))
+           (n (min max-len total)))
+      ;; If we truncated inside a multi-byte UTF-8 sequence, back up to the
+      ;; start of that character (continuation bytes match 10xxxxxx = #x80..#xBF).
+      (when (< n total)
+        (loop while (and (> n 0) (= (logand (aref octets n) #xC0) #x80))
+              do (decf n)))
       (dotimes (i n)
-        (setf (cffi:mem-aref ptr :uint8 i) (aref octets i))))))
+        (setf (cffi:mem-aref ptr :uint8 i) (aref octets i)))
+      n)))
 
 (defun %read-fixed-c-string (ptr max-len)
-  (let ((len 0))
-    (loop while (and (< len max-len) (not (zerop (cffi:mem-aref ptr :uint8 len))))
-          do (incf len))
-    (if (zerop len)
-        ""
-        (cffi:foreign-string-to-lisp ptr :count len :encoding :utf-8))))
+  (%read-c-bytes-utf8-or-latin1 ptr max-len))
 
 (defun %loop-mode->keyword (code)
   (cond
@@ -298,35 +322,6 @@
     (:backward +sf-loop-backward+)
     (:alternating +sf-loop-alternating+)
     (t +sf-loop-none+)))
-
-(defun %encode-annotation-name (name)
-  "Encodes annotation NAME (keyword or string) as a UTF-8 string so its type
-round-trips losslessly through WAV labl chunks: keywords encode as \":NAME\";
-strings starting with \":\" or \"\\:\" escape with a leading backslash; all other
-strings encode verbatim."
-  (cond
-    ((keywordp name) (concatenate 'string ":" (symbol-name name)))
-    ((stringp name)
-     (if (and (plusp (length name))
-              (or (char= (char name 0) #\:)
-                  (and (>= (length name) 2)
-                       (char= (char name 0) #\\)
-                       (char= (char name 1) #\:))))
-         (concatenate 'string "\\" name)
-         name))
-    ((symbolp name) (symbol-name name))
-    (t (princ-to-string name))))
-
-(defun %decode-annotation-name (str)
-  "Decodes an annotation name encoded by %ENCODE-ANNOTATION-NAME back to a
-keyword or string."
-  (cond
-    ((or (null str) (zerop (length str))) nil)
-    ((and (> (length str) 1) (char= (char str 0) #\:))
-     (intern (subseq str 1) :keyword))
-    ((and (>= (length str) 2) (char= (char str 0) #\\) (char= (char str 1) #\:))
-     (subseq str 1))
-    (t str)))
 
 (defun %read-u32-le (ptr offset)
   (logior (cffi:mem-aref ptr :uint8 offset)
@@ -424,6 +419,10 @@ labl/note/ltxt), and smpl loops from HANDLE."
       (setf (cffi:mem-ref count-ptr :uint32) 0)
       (when (and (not (zerop (%sf-command handle +sfc-get-cue-count+ count-ptr 4)))
                  (plusp (cffi:mem-ref count-ptr :uint32)))
+        (let ((total-cues (cffi:mem-ref count-ptr :uint32)))
+          (when (> total-cues 100)
+            (warn "File contains ~D cue points; libsndfile SF_CUES reads at most 100, truncating."
+                  total-cues)))
         (multiple-value-bind (labls notes ltxts) (%read-adtl-chunks handle)
           (cffi:with-foreign-object (cues '(:struct sf-cues-small))
             (let ((sz (cffi:foreign-type-size '(:struct sf-cues-small))))
@@ -497,10 +496,11 @@ labl/note/ltxt), and smpl loops from HANDLE."
         (setf (cffi:foreign-slot-value bext '(:struct sf-broadcast-info) 'version)
               (or (getf bwf-plist :version) 1))
         (let ((hist (or (getf bwf-plist :coding-history) "")))
-          (%write-fixed-c-string (cffi:foreign-slot-pointer bext '(:struct sf-broadcast-info) 'coding-history)
-                                 255 hist)
-          (setf (cffi:foreign-slot-value bext '(:struct sf-broadcast-info) 'coding-history-size)
-                (min 255 (length (sb-ext:string-to-octets hist :external-format :utf-8)))))
+          (let ((written-len (%write-fixed-c-string
+                              (cffi:foreign-slot-pointer bext '(:struct sf-broadcast-info) 'coding-history)
+                              255 hist)))
+            (setf (cffi:foreign-slot-value bext '(:struct sf-broadcast-info) 'coding-history-size)
+                  (or written-len 0))))
         (%sf-command handle +sfc-set-broadcast-info+ bext sz)))))
 
 (defun %build-adtl-bytes (entries)
@@ -620,8 +620,15 @@ than 100 cue entries. Returns a foreign pointer to free after sf_close, or NIL."
               (%sf-set-chunk handle ci))
             data-ptr))))))
 
-(defun %write-instrument-loops (handle loops)
+(defun %write-instrument-loops (handle loops container)
   (when loops
+    (unless (member container '(:wav :bwf))
+      (warn "~A format does not persist smpl loops via libsndfile; ~D loop(s) dropped."
+            container (length loops))
+      (return-from %write-instrument-loops 0))
+    (when (> (length loops) 16)
+      (warn "Sound has ~D smpl loops; libsndfile SF_INSTRUMENT holds at most 16, truncating to the first 16."
+            (length loops)))
     (let ((n (min 16 (length loops))))
       (cffi:with-foreign-object (inst '(:struct sf-instrument))
         (let ((sz (cffi:foreign-type-size '(:struct sf-instrument)))
@@ -850,23 +857,37 @@ Examples:
 
 ;;; Writing audio files with exact PCM code values, BWF/cue/smpl, and dither rules
 
+(defvar *atomic-write-lock* (bt2:make-lock :name "nami-sound atomic-write"))
+(defvar *atomic-write-counter* 0)
+
+(defun %make-atomic-temp-path (target-native)
+  "Returns a unique temporary native path in the same directory as TARGET-NATIVE."
+  (let* ((pn (pathname target-native))
+         (dir (uiop:pathname-directory-pathname pn))
+         (seq (bt2:with-lock-held (*atomic-write-lock*) (incf *atomic-write-counter*)))
+         (tmp-name (format nil ".nami-write-~D-~D.tmp" (sb-posix:getpid) seq)))
+    (uiop:native-namestring (merge-pathnames tmp-name dir))))
+
 (defun write-sound (sound path &key format bit-depth (seed 20261220)
                                  metadata (report-clipping t))
   "Writes SOUND to PATH (WAV, BWF, RF64, AIFF, or FLAC) via libsndfile and
 returns PATH. FORMAT defaults from PATH's extension; BIT-DEPTH defaults to
 :F32 for WAV/RF64 and :PCM24 for FLAC/BWF/AIFF.
 
+Writes to a temporary file in the same directory and atomically renames it over
+PATH on success, so overwriting a sound's own source file is safe.
+
 Writing at an integer PCM depth (:PCM8, :PCM16, :PCM24, :PCM32) applies TPDF
 dither unless SOUND is already exact at or below that depth (which includes a
-version produced by DITHER or DITHER-TPDF, or a PCM file only trimmed/remapped).
-To truncate deliberately, pass (DITHER s :METHOD :NONE :BITS n); that choice is
-recorded in the version history. Integer PCM outputs disable libsndfile's double
-normalisation (SFC_SET_NORM_DOUBLE) and write exact signed integer code values.
+version produced by DITHER-TPDF, or a PCM file only trimmed/remapped), or was
+explicitly opted out at that target depth via (DITHER s :METHOD :NONE :BITS n).
+Integer PCM outputs disable libsndfile's double normalisation
+(SFC_SET_NORM_DOUBLE) and write exact signed integer code values.
 On WAV/BWF, writes BWF bext chunks, cue markers (marks, WAV regions via
 cue+ltxt, labels, names/text via LIST/adtl labl/note), and smpl loops; warns if
-a non-WAV format drops annotations or if >100 cue entries are truncated.
-Signals CLIPPING-WARNING if any sample exceeds [-1.0, 1.0] when
-REPORT-CLIPPING is true.
+a non-WAV format drops annotations or loops, or if >100 cue entries or >16
+loops are truncated. Signals CLIPPING-WARNING if any sample exceeds [-1.0, 1.0]
+when REPORT-CLIPPING is true.
 
 Examples:
 (let* ((tmp (merge-pathnames \"nami-sound-doc-write.wav\" (uiop:temporary-directory)))
@@ -889,91 +910,103 @@ Examples:
              (pcm-scale (%unnormalised-pcm-scale pcm-bits))
              (exact-bits (sound-exact-pcm-bits sound))
              (exact-ok (and pcm-bits exact-bits (<= exact-bits pcm-bits)))
-             (apply-dither (and pcm-bits (not exact-ok)))
+             (opt-out-ok (and pcm-bits (eql (sound-dither-none-bits sound) pcm-bits)))
+             (apply-dither (and pcm-bits (not exact-ok) (not opt-out-ok)))
              (merged-meta (append metadata (sound-metadata sound)))
              (clip-count 0)
              (clip-peak 0.0d0)
              (seed64 (logand (if (integerp seed) seed 20261220) #xFFFFFFFFFFFFFFFF)))
         (ensure-directories-exist (pathname native))
-        (cffi:with-foreign-object (info '(:struct sf-info))
-          (setf (cffi:foreign-slot-value info '(:struct sf-info) 'frames) 0
-                (cffi:foreign-slot-value info '(:struct sf-info) 'samplerate) sr
-                (cffi:foreign-slot-value info '(:struct sf-info) 'channels) nch
-                (cffi:foreign-slot-value info '(:struct sf-info) 'format) sf-fmt
-                (cffi:foreign-slot-value info '(:struct sf-info) 'sections) 0
-                (cffi:foreign-slot-value info '(:struct sf-info) 'seekable) 0)
-          (let ((handle (%sf-open native +sfm-write+ info))
-                (cue-chunk-ptr nil))
-            (when (cffi:null-pointer-p handle)
-              (error 'sound-io-error :path native :message (%sf-strerror handle)))
-            (unwind-protect
-                 (progn
-                   ;; Disable libsndfile double normalisation for 16/24/32-bit PCM
-                   (when pcm-scale
-                     (%sf-command handle +sfc-set-norm-double+ (cffi:null-pointer) +sf-false+))
-                   ;; Write string metadata before audio frames
-                   (dolist (pair +sf-string-tags+)
-                     (let ((val (getf merged-meta (car pair))))
-                       (when (and val (stringp val) (plusp (length val)))
-                         (%sf-set-string handle (cdr pair) val))))
-                   ;; Write BWF bext chunk for :bwf or when :bwf metadata is present
-                   (when (or (eq container :bwf) (getf merged-meta :bwf))
-                     (%write-bext-info handle (getf merged-meta :bwf)))
-                   ;; Write cue markers (marks and regions)
-                   (setf cue-chunk-ptr (%write-cues handle sound container))
-                   ;; Write smpl instrument loops when present
-                   (when (getf merged-meta :loops)
-                     (%write-instrument-loops handle (getf merged-meta :loops)))
-                   ;; Stream chunk by chunk
-                   (let ((csize (max 1 *chunk-frames*))
-                         (min-code (when pcm-bits (float (- (ash 1 (1- pcm-bits))) 1.0d0)))
-                         (max-code (when pcm-bits (float (1- (ash 1 (1- pcm-bits))) 1.0d0))))
-                     (loop for start from 0 below total by csize
-                           do (let* ((end (min total (+ start csize)))
-                                     (n (- end start))
-                                     (ch-vec (pull-frames sound start end)))
-                                ;; Check clipping
-                                (dotimes (c nch)
-                                  (let ((v (aref ch-vec c)))
-                                    (declare (type (simple-array double-float (*)) v))
-                                    (dotimes (i n)
-                                      (let ((a (abs (aref v i))))
-                                        (when (> a 1.0d0)
-                                          (incf clip-count)
-                                          (when (> a clip-peak) (setf clip-peak a)))))))
-                                ;; Interleave and write
-                                (cffi:with-foreign-object (buf :double (* n nch))
-                                  (cond
-                                    ;; Exact integer code write for 8/16/24/32-bit PCM (SFC_SET_NORM_DOUBLE = SF_FALSE)
-                                    (pcm-scale
-                                     (dotimes (i n)
-                                       (let ((base (* i nch))
-                                             (fidx (+ start i)))
+        (let ((tmp-native (%make-atomic-temp-path native))
+              (renamed-p nil))
+          (unwind-protect
+               (progn
+                 (cffi:with-foreign-object (info '(:struct sf-info))
+                   (setf (cffi:foreign-slot-value info '(:struct sf-info) 'frames) 0
+                         (cffi:foreign-slot-value info '(:struct sf-info) 'samplerate) sr
+                         (cffi:foreign-slot-value info '(:struct sf-info) 'channels) nch
+                         (cffi:foreign-slot-value info '(:struct sf-info) 'format) sf-fmt
+                         (cffi:foreign-slot-value info '(:struct sf-info) 'sections) 0
+                         (cffi:foreign-slot-value info '(:struct sf-info) 'seekable) 0)
+                   (let ((handle (%sf-open tmp-native +sfm-write+ info))
+                         (cue-chunk-ptr nil))
+                     (when (cffi:null-pointer-p handle)
+                       (error 'sound-io-error :path native :message (%sf-strerror handle)))
+                     (unwind-protect
+                          (progn
+                            ;; Disable libsndfile double normalisation for 8/16/24/32-bit PCM
+                            (when pcm-scale
+                              (%sf-command handle +sfc-set-norm-double+ (cffi:null-pointer) +sf-false+))
+                            ;; Write string metadata before audio frames
+                            (dolist (pair +sf-string-tags+)
+                              (let ((val (getf merged-meta (car pair))))
+                                (when (and val (stringp val) (plusp (length val)))
+                                  (%sf-set-string handle (cdr pair) val))))
+                            ;; Write BWF bext chunk for :bwf or when :bwf metadata is present
+                            (when (or (eq container :bwf) (getf merged-meta :bwf))
+                              (%write-bext-info handle (getf merged-meta :bwf)))
+                            ;; Write cue markers (marks, regions, and labels)
+                            (setf cue-chunk-ptr (%write-cues handle sound container))
+                            ;; Write smpl instrument loops when present
+                            (when (getf merged-meta :loops)
+                              (%write-instrument-loops handle (getf merged-meta :loops) container))
+                            ;; Stream chunk by chunk
+                            (let ((csize (max 1 *chunk-frames*))
+                                  (min-code (when pcm-bits (float (- (ash 1 (1- pcm-bits))) 1.0d0)))
+                                  (max-code (when pcm-bits (float (1- (ash 1 (1- pcm-bits))) 1.0d0))))
+                              (loop for start from 0 below total by csize
+                                    do (let* ((end (min total (+ start csize)))
+                                              (n (- end start))
+                                              (ch-vec (pull-frames sound start end)))
+                                         ;; Check clipping
                                          (dotimes (c nch)
-                                           (let* ((x (aref (aref ch-vec c) i))
-                                                  (scaled (* x pcm-scale))
-                                                  (dithered (if apply-dither
-                                                                (+ scaled (%tpdf-sample seed64 c fidx))
-                                                                scaled))
-                                                  (code (max min-code (min max-code (float (round dithered) 1.0d0)))))
-                                             (setf (cffi:mem-aref buf :double (+ base c)) code))))))
-                                    ;; Float/double formats (:f32, :f64)
-                                    (t
-                                     (dotimes (i n)
-                                       (let ((base (* i nch)))
-                                         (dotimes (c nch)
-                                           (setf (cffi:mem-aref buf :double (+ base c))
-                                                 (aref (aref ch-vec c) i)))))))
-                                  (let ((written (%sf-writef-double handle buf n)))
-                                    (unless (= written n)
-                                      (error 'sound-io-error
-                                             :path native
-                                             :message (format nil "Short write (~D/~D frames): ~A"
-                                                              written n (%sf-strerror handle))))))))))
-              (progn
-                (%sf-close handle)
-                (when cue-chunk-ptr
-                  (cffi:foreign-free cue-chunk-ptr))))))
+                                           (let ((v (aref ch-vec c)))
+                                             (declare (type (simple-array double-float (*)) v))
+                                             (dotimes (i n)
+                                               (let ((a (abs (aref v i))))
+                                                 (when (> a 1.0d0)
+                                                   (incf clip-count)
+                                                   (when (> a clip-peak) (setf clip-peak a)))))))
+                                         ;; Interleave and write
+                                         (cffi:with-foreign-object (buf :double (* n nch))
+                                           (cond
+                                             ;; Exact integer code write for 8/16/24/32-bit PCM (SFC_SET_NORM_DOUBLE = SF_FALSE)
+                                             (pcm-scale
+                                              (dotimes (i n)
+                                                (let ((base (* i nch))
+                                                      (fidx (+ start i)))
+                                                  (dotimes (c nch)
+                                                    (let* ((x (aref (aref ch-vec c) i))
+                                                           (scaled (* x pcm-scale))
+                                                           (dithered (if apply-dither
+                                                                         (+ scaled (%tpdf-sample seed64 c fidx))
+                                                                         scaled))
+                                                           (code (max min-code (min max-code (float (round dithered) 1.0d0)))))
+                                                      (setf (cffi:mem-aref buf :double (+ base c)) code))))))
+                                             ;; Float/double formats (:f32, :f64)
+                                             (t
+                                              (dotimes (i n)
+                                                (let ((base (* i nch)))
+                                                  (dotimes (c nch)
+                                                    (setf (cffi:mem-aref buf :double (+ base c))
+                                                          (aref (aref ch-vec c) i)))))))
+                                           (let ((written (%sf-writef-double handle buf n)))
+                                             (unless (= written n)
+                                               (error 'sound-io-error
+                                                      :path native
+                                                      :message (format nil "Short write (~D/~D frames): ~A"
+                                                                       written n (%sf-strerror handle))))))))))
+                       (progn
+                         (%sf-close handle)
+                         (when cue-chunk-ptr
+                           (cffi:foreign-free cue-chunk-ptr))))))
+                 ;; Atomically move temp file over target path
+                 (sb-posix:rename tmp-native native)
+                 (setf renamed-p t))
+            (unless renamed-p
+              (ignore-errors
+                (when (probe-file tmp-native)
+                  (delete-file tmp-native))))))
         (when (and report-clipping (plusp clip-count))
           (warn 'clipping-warning :count clip-count :peak clip-peak))
         path))))

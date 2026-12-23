@@ -80,7 +80,7 @@
       (is = 10 (region-start r))
       (is = 40 (region-end r))
       (is = 20 (mark-position m)))
-    ;; 2. Cut [30, 40) through middle of region [20, 50) -> coalesces to shortened [20, 40)
+    ;; 2. Cut [30, 40) through middle of region [20, 50) -> splits into two maximal runs [20, 30) and [30, 40)
     (let* ((cut-s (nami-sound::make-remap-sound
                    s '(:cut)
                    (list (nami-sound::make-pos-segment :out-start 0 :out-end 30
@@ -88,10 +88,10 @@
                          (nami-sound::make-pos-segment :out-start 30 :out-end 90
                                                        :source s :in-start 40 :in-end 100))
                    90))
-           (r (first (sound-regions cut-s))))
-      (is = 1 (length (sound-regions cut-s)))
-      (is = 20 (region-start r))
-      (is = 40 (region-end r))
+           (rs (sound-regions cut-s)))
+      (is = 2 (length rs))
+      (is equal '((20 30) (30 40))
+          (mapcar (lambda (r) (list (region-start r) (region-end r))) rs))
       ;; Mark at 30 was inside the cut [30, 40), so it disappears
       (is = 0 (length (sound-marks cut-s))))
     ;; 3. Reverse [0, 100) -> region [20, 50) mirrors to [50, 80), mark 30 mirrors to 69
@@ -176,15 +176,19 @@
                     (nami-sound::make-pos-segment :out-start 40 :out-end 80 :source s :in-start 0 :in-end 40 :reversed-p t))
               80)))
     (is = 2 (length (sound-regions pp))))
-  ;; 3. regions-from-markers
+  ;; 3. regions-from-markers (NB6: imports marks/regions/labels consistently with read-sound, idempotent)
   (let* ((s (make-sound-from-arrays (make-array 100 :initial-element 0.0d0)
                                     :metadata '(:markers ((:position 10 :name "start")
-                                                          (:position 90 :name "end")))))
-         (s2 (regions-from-markers s)))
+                                                          (:position 90 :name "end")
+                                                          (:position 20 :name ":lbl" :purpose "lbl " :length 30 :text "hi")))))
+         (s2 (regions-from-markers s))
+         (s3 (regions-from-markers s2)))
     (is = 2 (length (sound-marks s2)))
-    (is = 2 (length (sound-labels s2)))
+    (is = 1 (length (sound-labels s2)))
     (is = 10 (mark-position (first (sound-marks s2))))
-    (is = 90 (mark-position (second (sound-marks s2)))))
+    (is = 90 (mark-position (second (sound-marks s2))))
+    (is = 2 (length (sound-marks s3)))
+    (is = 1 (length (sound-labels s3))))
   ;; 4. apply-to-region with delta > 0 and delta < 0, plus small *chunk-frames*
   (let* ((s (make-sound-from-arrays (make-array 100 :element-type 'double-float :initial-element 1.0d0)
                                     :sample-rate 1000 :format :f64))

@@ -539,7 +539,10 @@ Examples:
 
 `(sound name)`
 
-Returns the first REGION named NAME in SOUND, or NIL if not found.
+Returns the first REGION named NAME in SOUND (in start-frame order), or NIL
+if not found. When duplicate names exist (e.g. after JOIN-SOUNDS or REPEAT),
+returns the earliest occurrence; inspect (SOUND-REGIONS SOUND) to access all
+occurrences.
 
 Examples:
 
@@ -1255,8 +1258,9 @@ Examples:
 
 `(sound)`
 
-Converts file cue/BWF markers in (SOUND-METADATA SOUND) into marks and
-labels on a new SOUND version.
+Converts file cue/BWF markers in (SOUND-METADATA SOUND) into regions, marks,
+and labels on a new SOUND version. Idempotent: annotations already present on
+SOUND (e.g. imported by READ-SOUND) are not duplicated.
 
 Examples:
 
@@ -1462,7 +1466,10 @@ REGION-SPEC may be:
 - NIL (the whole sound);
 - a SELECTION or REGION struct;
 - a 2-element list (START END) where each element is seconds or (NAMI:SAMPLES n);
-- a symbol or string naming a region in (SOUND-REGIONS SOUND).
+- a symbol or string naming a region in (SOUND-REGIONS SOUND). When multiple
+  regions share the same name (e.g. after joining or repeating a sound), the
+  first matching region in start-frame order is returned; pass a REGION struct
+  directly to target a specific occurrence.
 Signals INVALID-REGION with a USE-VALUE restart if invalid or not found.
 
 Examples:
@@ -2036,17 +2043,20 @@ Writes SOUND to PATH (WAV, BWF, RF64, AIFF, or FLAC) via libsndfile and
 returns PATH. FORMAT defaults from PATH's extension; BIT-DEPTH defaults to
 :F32 for WAV/RF64 and :PCM24 for FLAC/BWF/AIFF.
 
+Writes to a temporary file in the same directory and atomically renames it over
+PATH on success, so overwriting a sound's own source file is safe.
+
 Writing at an integer PCM depth (:PCM8, :PCM16, :PCM24, :PCM32) applies TPDF
 dither unless SOUND is already exact at or below that depth (which includes a
-version produced by DITHER or DITHER-TPDF, or a PCM file only trimmed/remapped).
-To truncate deliberately, pass (DITHER s :METHOD :NONE :BITS n); that choice is
-recorded in the version history. Integer PCM outputs disable libsndfile's double
-normalisation (SFC_SET_NORM_DOUBLE) and write exact signed integer code values.
+version produced by DITHER-TPDF, or a PCM file only trimmed/remapped), or was
+explicitly opted out at that target depth via (DITHER s :METHOD :NONE :BITS n).
+Integer PCM outputs disable libsndfile's double normalisation
+(SFC_SET_NORM_DOUBLE) and write exact signed integer code values.
 On WAV/BWF, writes BWF bext chunks, cue markers (marks, WAV regions via
 cue+ltxt, labels, names/text via LIST/adtl labl/note), and smpl loops; warns if
-a non-WAV format drops annotations or if >100 cue entries are truncated.
-Signals CLIPPING-WARNING if any sample exceeds [-1.0, 1.0] when
-REPORT-CLIPPING is true.
+a non-WAV format drops annotations or loops, or if >100 cue entries or >16
+loops are truncated. Signals CLIPPING-WARNING if any sample exceeds [-1.0, 1.0]
+when REPORT-CLIPPING is true.
 
 Examples:
 

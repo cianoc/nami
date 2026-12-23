@@ -9,9 +9,11 @@
 ;;;; - Lazy seeking counting actual decoded frames (*file-frames-read*)
 ;;;; - Nanosecond mtime & size change detection (including same-size rewrite)
 
+(defvar *temp-path-counter* 0)
+
 (defun make-temp-audio-path (name ext)
   (merge-pathnames (format nil "nami-sound-test-~A-~D-~D.~A"
-                           name (get-universal-time) (random 100000) ext)
+                           name (sb-posix:getpid) (incf *temp-path-counter*) ext)
                    (uiop:temporary-directory)))
 
 (defun %write-encoded-fixture (path major-code sub-code frames sr)
@@ -80,14 +82,16 @@ libsndfile directly so read-sound can be tested on Ogg and MP3 without external 
 
 (define-test io-exact-pcm-code-roundtrip-tests
   :parent nami-sound/tests
-  ;; B2 + R2: With SFC_SET_NORM_DOUBLE disabled, exact integer codes k / 2^(bits-1)
-  ;; round-trip bit-for-bit across :pcm8, :pcm16, :pcm24, and :pcm32.
-  (dolist (spec '((:pcm8  8  128.0d0        (-128 -100 -1 0 1 100 127))
-                  (:pcm16 16 32768.0d0      (-32768 -20000 -1 0 1 20000 32767))
-                  (:pcm24 24 8388608.0d0    (-8388608 -1234567 -1 0 1 1234567 8388607))
-                  (:pcm32 32 2147483648.0d0 (-2147483648 -123456789 -1 0 1 123456789 2147483647))))
-    (destructuring-bind (depth bits scale codes) spec
-      (let* ((p (make-temp-audio-path (format nil "exact-~A" depth) "wav"))
+  ;; B2 + R2 + NB7: With SFC_SET_NORM_DOUBLE disabled, exact integer codes k / 2^(bits-1)
+  ;; round-trip bit-for-bit across :pcm8 (WAV, BWF, RF64), :pcm16, :pcm24, and :pcm32.
+  (dolist (spec '((:wav  "wav"  :pcm8  8  128.0d0        (-128 -100 -1 0 1 100 127))
+                  (:bwf  "bwf"  :pcm8  8  128.0d0        (-128 -100 -1 0 1 100 127))
+                  (:rf64 "rf64" :pcm8  8  128.0d0        (-128 -100 -1 0 1 100 127))
+                  (:wav  "wav"  :pcm16 16 32768.0d0      (-32768 -20000 -1 0 1 20000 32767))
+                  (:wav  "wav"  :pcm24 24 8388608.0d0    (-8388608 -1234567 -1 0 1 1234567 8388607))
+                  (:wav  "wav"  :pcm32 32 2147483648.0d0 (-2147483648 -123456789 -1 0 1 123456789 2147483647))))
+    (destructuring-bind (fmt ext depth bits scale codes) spec
+      (let* ((p (make-temp-audio-path (format nil "exact-~A-~A" fmt depth) ext))
              (arr (map '(simple-array double-float (*))
                        (lambda (k) (/ (float k 1.0d0) scale))
                        codes))
@@ -95,7 +99,7 @@ libsndfile directly so read-sound can be tested on Ogg and MP3 without external 
                         :method :none :bits bits)))
         (unwind-protect
              (progn
-               (write-sound s p :format :wav :bit-depth depth)
+               (write-sound s p :format fmt :bit-depth depth)
                (let* ((reloaded (read-sound p :format :f64))
                       (got (aref (sound-samples reloaded) 0))
                       (got-codes (loop for i below (length got)
@@ -200,7 +204,45 @@ libsndfile directly so read-sound can be tested on Ogg and MP3 without external 
              (is = 1 (length loops-out))
              (is eq :forward (getf (first loops-out) :mode))
              (is = 100 (getf (first loops-out) :start))
-             (is = 800 (getf (first loops-out) :end)))
+             (is = 800 (getf (first loops-out) :end))
+             ;; NB6: regions-from-markers on a loaded sound is idempotent (no duplicate ":HIT"/":VERSE")
+             (let ((re-imported (regions-from-markers loaded)))
+               (is = (length (sound-marks loaded)) (length (sound-marks re-imported)))
+               (is = (length (sound-regions loaded)) (length (sound-regions re-imported)))
+               (is = (length (sound-labels loaded)) (length (sound-labels re-imported)))))
+           ;; NB8 + mutation survivor: lossless escaping for ":literal", "\:hit", and ""
+           (let ((p-esc (make-temp-audio-path "escaped-names" "wav")))
+             (unwind-protect
+                  (let* ((es (add-mark
+                              (add-mark
+                               (add-mark (make-silence 0.01d0 :sample-rate 48000 :channels 1)
+                                         ":literal" (engine:samples 10))
+                               "\\:hit" (engine:samples 20))
+                              "" (engine:samples 30))))
+                    (write-sound es p-esc :format :wav :bit-depth :pcm16)
+                    (let ((ms (sound-marks (read-sound p-esc :format :f64))))
+                      (is equal '(":literal" "\\:hit" "") (mapcar #'mark-name ms))))
+               (when (probe-file p-esc) (delete-file p-esc))))
+           ;; NB3: writing loops to FLAC warns; writing >16 loops warns and truncates to 16
+           (let ((p-lflac (make-temp-audio-path "loops-flac" "flac"))
+                 (p-l18 (make-temp-audio-path "loops-18" "wav")))
+             (unwind-protect
+                  (let ((loop-warn-flac nil)
+                        (loop-warn-18 nil)
+                        (s-18 (make-sound-from-arrays
+                               (make-array 1000 :element-type 'double-float :initial-element 0.0d0)
+                               :sample-rate 48000 :format :f64
+                               :metadata (list :loops (loop for i below 18
+                                                            collect (list :mode :forward :start (* i 10) :end (+ (* i 10) 5) :count 0))))))
+                    (handler-bind ((warning (lambda (w) (setf loop-warn-flac t) (muffle-warning w))))
+                      (write-sound base p-lflac :format :flac :bit-depth :pcm24))
+                    (true loop-warn-flac "Expected warning when writing smpl loops to FLAC")
+                    (handler-bind ((warning (lambda (w) (setf loop-warn-18 t) (muffle-warning w))))
+                      (write-sound s-18 p-l18 :format :wav :bit-depth :pcm16))
+                    (true loop-warn-18 "Expected warning when writing >16 smpl loops")
+                    (is = 16 (length (getf (sound-metadata (read-sound p-l18 :format :f64)) :loops))))
+               (when (probe-file p-lflac) (delete-file p-lflac))
+               (when (probe-file p-l18) (delete-file p-l18))))
            ;; N4: default bext origination-date matches current decoded year-month-day
            (multiple-value-bind (sec min hr day mon yr) (get-decoded-time)
              (declare (ignore sec min hr))
@@ -320,7 +362,54 @@ libsndfile directly so read-sound can be tested on Ogg and MP3 without external 
            (let ((r24 (read-sound p24 :format :f64)))
              (write-sound r24 p24-to-16 :bit-depth :pcm16)
              (true (> (getf (compare-sounds r24 (read-sound p24-to-16 :format :f64)) :max-abs-diff) 0.0d0)
-                   "Expected 24-bit-exact version written at 16 bits to be dithered"))
+                   "Expected 24-bit-exact version written at 16 bits to be dithered")
+             ;; Mixed exact depths (mutation survivor): 24-bit pasted into 16-bit -> max=24 -> dithered at 16 bits!
+             (let* ((r16 (read-sound p1 :format :f64))
+                    (mixed (paste r16 (trim r24 (engine:samples 0) (engine:samples 200)) (engine:samples 100)))
+                    (p-mix (make-temp-audio-path "mix-16-24" "wav")))
+               (unwind-protect
+                    (progn
+                      (write-sound mixed p-mix :bit-depth :pcm16)
+                      (true (> (getf (compare-sounds mixed (read-sound p-mix :format :f64)) :max-abs-diff) 0.0d0)
+                            "Expected 24-bit pasted into 16-bit to be dithered on 16-bit write"))
+                 (when (probe-file p-mix) (delete-file p-mix)))))
+           ;; Mutation survivors: exactness preserved by SNAPSHOT and SPLIT-CHANNELS
+           (let* ((r16 (read-sound p1 :format :f64))
+                  (snapped (snapshot r16 :exact-snap))
+                  (st16 (merge-channels (list r16 r16)))
+                  (ch0 (first (split-channels st16)))
+                  (p-snap (make-temp-audio-path "exact-snap" "wav"))
+                  (p-split (make-temp-audio-path "exact-split" "wav")))
+             (unwind-protect
+                  (progn
+                    (write-sound snapped p-snap :bit-depth :pcm16)
+                    (is = 0.0d0 (getf (compare-sounds snapped (read-sound p-snap :format :f64)) :max-abs-diff))
+                    (write-sound ch0 p-split :bit-depth :pcm16)
+                    (is = 0.0d0 (getf (compare-sounds ch0 (read-sound p-split :format :f64)) :max-abs-diff)))
+               (when (probe-file p-snap) (delete-file p-snap))
+               (when (probe-file p-split) (delete-file p-split))))
+           ;; NB1 + NB2: :none for 16 bits still dithers at 24 bits; DSP ops clear stale :dither :none metadata
+           (let* ((frac (make-sound-from-arrays (make-array 256 :element-type 'double-float :initial-element 0.1d0)
+                                                :sample-rate 48000 :format :f64))
+                  (opt16 (dither frac :method :none :bits 16))
+                  (opt24 (dither frac :method :none :bits 24))
+                  (gained-opt (gain opt16 0.0d0))
+                  (tpdf-opt (dither-tpdf opt16 :bits 16))
+                  (p-nb1a (make-temp-audio-path "nb1-opt16-at-24" "wav"))
+                  (p-nb1b (make-temp-audio-path "nb1-opt24-at-24" "wav")))
+             (unwind-protect
+                  (progn
+                    (write-sound opt16 p-nb1a :bit-depth :pcm24)
+                    (write-sound opt24 p-nb1b :bit-depth :pcm24)
+                    (true (> (getf (compare-sounds (read-sound p-nb1a :format :f64)
+                                                   (read-sound p-nb1b :format :f64))
+                                   :max-abs-diff)
+                             0.0d0)
+                          "Expected (dither :method :none :bits 16) to still dither when written at :pcm24")
+                    (is eq nil (getf (sound-metadata gained-opt) :dither))
+                    (is eq nil (getf (sound-metadata tpdf-opt) :dither)))
+               (when (probe-file p-nb1a) (delete-file p-nb1a))
+               (when (probe-file p-nb1b) (delete-file p-nb1b))))
            ;; R7 (M15): (write-sound (dither-tpdf s :bits 16) ...) equals write-sound's own TPDF output
            (let ((sig (make-sound-from-arrays
                        (let ((a (make-array 512 :element-type 'double-float)))
@@ -507,3 +596,68 @@ signal D compared against reference sine SIG."
                      "Written 16-bit TPDF max harmonic excess ~,3F dB exceeded 2.5 dB"
                      max-excess))))
       (when (probe-file p) (delete-file p)))))
+
+(define-test io-latin1-utf8-and-atomic-overwrite-tests
+  :parent nami-sound/tests
+  ;; S4: Latin-1 é (0xE9) in INFO title, cue labl name, and bext description decodes
+  ;; without error; long accented bext description truncates on UTF-8 char boundary.
+  (let ((p-lat (make-temp-audio-path "latin1" "bwf"))
+        (p-long (make-temp-audio-path "utf8-trunc" "bwf"))
+        (p-self (make-temp-audio-path "overwrite-self" "wav")))
+    (unwind-protect
+         (progn
+           ;; 1. Write a valid BWF with ASCII placeholders "cafX" then patch 'X' -> 0xE9 (Latin-1 é)
+           (let* ((s (add-mark (make-sound-from-arrays #(0.0d0 0.25d0 -0.25d0 0.0d0)
+                                                       :sample-rate 48000 :format :f64
+                                                       :metadata '(:title "cafX"
+                                                                   :bwf (:description "cafX")))
+                               "cafX" (engine:samples 1))))
+             (write-sound s p-lat :format :bwf :bit-depth :pcm16)
+             (let* ((raw (with-open-file (in p-lat :element-type '(unsigned-byte 8))
+                           (let ((buf (make-array (file-length in) :element-type '(unsigned-byte 8))))
+                             (read-sequence buf in)
+                             buf)))
+                    (pat (map 'vector #'char-code "cafX"))
+                    (patched 0))
+               (loop for i from 0 to (- (length raw) 4)
+                     when (and (= (aref raw i) (aref pat 0))
+                               (= (aref raw (+ i 1)) (aref pat 1))
+                               (= (aref raw (+ i 2)) (aref pat 2))
+                               (= (aref raw (+ i 3)) (aref pat 3)))
+                       do (setf (aref raw (+ i 3)) #xE9)
+                          (incf patched))
+               (true (>= patched 3) "Expected at least 3 cafX occurrences (title, bext, labl)")
+               (with-open-file (out p-lat :direction :output :if-exists :supersede
+                                          :element-type '(unsigned-byte 8))
+                 (write-sequence raw out)))
+             (let* ((loaded (read-sound p-lat :format :f64))
+                    (meta (sound-metadata loaded))
+                    (expected (concatenate 'string "caf" (string (code-char #xE9)))))
+               (is = 4 (sound-frames loaded))
+               (is string= expected (getf meta :title))
+               (is string= expected (getf (getf meta :bwf) :description))
+               (is string= expected (mark-name (first (sound-marks loaded))))))
+           ;; 2. Long accented bext description (255 'a's + 2-byte UTF-8 'é') truncates cleanly
+           (let* ((long-desc (concatenate 'string (make-string 255 :initial-element #\a)
+                                          (string (code-char #xE9))))
+                  (s (make-sound-from-arrays #(0.0d0 0.5d0)
+                                             :sample-rate 48000 :format :f64
+                                             :metadata (list :bwf (list :description long-desc)))))
+             (write-sound s p-long :format :bwf :bit-depth :pcm16)
+             (let* ((loaded (read-sound p-long :format :f64))
+                    (desc (getf (getf (sound-metadata loaded) :bwf) :description)))
+               (is = 255 (length desc))
+               (is string= (make-string 255 :initial-element #\a) desc)))
+           ;; 3. S5: Writing a sound over its own source file with a cold cache succeeds atomically!
+           (let* ((arr (make-array 512 :element-type 'double-float :initial-element 0.5d0))
+                  (orig (make-sound-from-arrays arr :sample-rate 48000 :format :f64)))
+             (write-sound orig p-self :format :wav :bit-depth :f64)
+             (clear-cache)
+             (write-sound (gain (read-sound p-self :format :f64) -6.0d0) p-self :format :wav :bit-depth :f64)
+             (let* ((after (read-sound p-self :format :f64))
+                    (got (aref (aref (sound-samples after) 0) 0))
+                    (expected (* 0.5d0 (expt 10.0d0 (/ -6.0d0 20.0d0)))))
+               (is = 512 (sound-frames after))
+               (true (< (abs (- got expected)) 1d-12)))))
+      (dolist (f (list p-lat p-long p-self))
+        (when (probe-file f) (delete-file f))))))

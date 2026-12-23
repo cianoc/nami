@@ -76,29 +76,39 @@
 
 ;;; Sound derivation constructors (used by editing, levels, envelopes, etc.)
 
+(defun %strip-dither-meta (plist)
+  "Returns a fresh copy of PLIST with any stale :DITHER entry removed."
+  (let ((copy (copy-plist plist)))
+    (remf copy :dither)
+    copy))
+
 (defun make-local-sound (parent operation op-fn
                          &key (frames (sound-frames parent))
                               (rate (sound-rate parent))
                               (channels (sound-channels parent))
                               (format (sound-format parent))
-                              (metadata (sound-metadata parent))
+                              (metadata nil metadata-supplied-p)
                               (regions (sound-regions parent))
                               (marks (sound-marks parent))
                               (labels (sound-labels parent))
                               (pull-parent-p t)
                               (position-map nil)
-                              (exact-pcm-bits nil))
+                              (exact-pcm-bits nil)
+                              (dither-none-bits nil))
   "Creates a lazy :LOCAL sound derived from PARENT. When PULL-PARENT-P is true
 (default), OP-FN is called as (FUNCALL OP-FN IN-CHANNELS START END) with the
 matching slice of PARENT; when NIL, IN-CHANNELS is NIL and OP-FN pulls its own
 inputs."
   (let ((s (%make-sound :frames frames :rate rate :channels channels :format format
                         :parent parent :operation operation
-                        :metadata (copy-plist metadata)
+                        :metadata (if metadata-supplied-p
+                                      (copy-plist metadata)
+                                      (%strip-dither-meta (sound-metadata parent)))
                         :regions (copy-list regions)
                         :marks (copy-list marks)
                         :labels (copy-list labels)
                         :exact-pcm-bits exact-pcm-bits
+                        :dither-none-bits dither-none-bits
                         :op-kind :local :pull-parent-p pull-parent-p
                         :position-map position-map :op-fn op-fn)))
     (notify-change :created s :detail operation)
@@ -106,7 +116,7 @@ inputs."
 
 (defun make-analyse-local-sound (parent operation analysis-fn op-fn
                                  &key (format (sound-format parent))
-                                      (metadata (sound-metadata parent))
+                                      (metadata nil metadata-supplied-p)
                                       (regions (sound-regions parent))
                                       (marks (sound-marks parent))
                                       (labels (sound-labels parent)))
@@ -118,7 +128,9 @@ is then called piecewise as (FUNCALL OP-FN IN-CHANNELS START END ANALYSIS)."
                         :channels (sound-channels parent)
                         :format format
                         :parent parent :operation operation
-                        :metadata (copy-plist metadata)
+                        :metadata (if metadata-supplied-p
+                                      (copy-plist metadata)
+                                      (%strip-dither-meta (sound-metadata parent)))
                         :regions (copy-list regions)
                         :marks (copy-list marks)
                         :labels (copy-list labels)

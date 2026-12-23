@@ -20,7 +20,7 @@
 
 (defstruct ann (id (incf *ann-count*)) kind name length text)
 
-(defstruct cell ann copy pos dir
+(defstruct cell ann copy pos step cov-lo cov-hi
   inst   ; during an edit, the whole loops of its sources that this came from
   name)  ; for loops: the same in every version, but not in two loops of one
 
@@ -58,7 +58,9 @@
         (let ((loop-name (gensym "LOOP")))
           (ref-map-cells m (lambda (c i cells)
                              (if (and (<= a i) (< i b) (or (null channels) (member c channels)))
-                                 (append cells (list (make-cell :ann ann :copy '() :pos (- i a) :dir 1
+                                 (append cells (list (make-cell :ann ann :copy '()
+                                                                :pos (+ (- i a) 1/2) :step 1
+                                                                :cov-lo (- i a) :cov-hi (1+ (- i a))
                                                                 :name loop-name)))
                                  cells)))))))
 
@@ -72,10 +74,13 @@
 
 ;;; Reading runs off the samples
 
+(defun ref-cell-dir (cell)
+  (signum (cell-step cell)))
+
 (defun ref-continues-p (prev next)
   (and next
-       (= (cell-dir prev) (cell-dir next))
-       (plusp (* (cell-dir prev) (- (cell-pos next) (cell-pos prev))))))
+       (= (ref-cell-dir prev) (ref-cell-dir next))
+       (plusp (* (ref-cell-dir prev) (- (cell-pos next) (cell-pos prev))))))
 
 (defun ref-channel-runs (m channel kind)
   "Runs of KIND on CHANNEL, each (ANN COPY START END POSITIONS CELLS)."
@@ -100,7 +105,7 @@
                         do (push next cells))
                   (setf cells (nreverse cells))
                   (push (list (cell-ann cell) (cell-copy cell) i (+ i (length cells))
-                              (mapcar (lambda (x) (* (cell-dir x) (1+ (cell-pos x)))) cells)
+                              (mapcar (lambda (x) (list (cell-pos x) (cell-step x))) cells)
                               cells)
                         runs))))))))))
 
@@ -123,8 +128,24 @@ Each is (ANN START END CHANNELS CELLS), with CHANNELS NIL for every channel."
                         cells))))
 
 (defun ref-whole-loop-p (run)
-  ;; A run never goes back, so one of full length has every sample in order.
-  (= (- (third run) (second run)) (ann-length (first run))))
+  ;; A run holds the whole loop iff its cells (from one channel; REF-RUNS
+  ;; appends all channels' cells with identical positions) cover [0, orig-length)
+  ;; continuously without gaps in source coverage.
+  (let* ((ann (first run))
+         (run-len (- (third run) (second run)))
+         (cells (subseq (fifth run) 0 (min run-len (length (fifth run)))))
+         (len (ann-length ann)))
+    (when (and (plusp run-len) (= (length cells) run-len))
+      (let ((dir (ref-cell-dir (first cells))))
+        (if (plusp dir)
+            (and (= 0 (cell-cov-lo (first cells)))
+                 (= len (cell-cov-hi (car (last cells))))
+                 (loop for (c1 c2) on cells while c2
+                       always (= (cell-cov-hi c1) (cell-cov-lo c2))))
+            (and (= len (cell-cov-hi (first cells)))
+                 (= 0 (cell-cov-lo (car (last cells))))
+                 (loop for (c1 c2) on cells while c2
+                       always (= (cell-cov-lo c1) (cell-cov-hi c2)))))))))
 
 ;;; Arranging cells
 
@@ -150,45 +171,134 @@ can be recognised after an edit. Returns (VALUES MODEL OCCURRENCES)."
                                        cells)))
             (nreverse occurrences))))
 
+(defun %ref-find-matching-cell (cells-vec frame ann copy step)
+  (find-if (lambda (c)
+             (and (eq (cell-ann c) ann)
+                  (equal (cell-copy c) copy)
+                  (= (cell-step c) step)))
+           (aref cells-vec frame)))
+
+(defun %ref-same-step-span (lane a b src cell)
+  "Finds the maximal contiguous same-step span of CELL in LANE within [A, B)
+containing SRC. Returns (VALUES S-A S-B COV-LO COV-HI)."
+  (let* ((ann (cell-ann cell))
+         (copy (cell-copy cell))
+         (step (cell-step cell))
+         (dir (signum step))
+         (s-a src)
+         (s-b (1+ src))
+         (lo (cell-cov-lo cell))
+         (hi (cell-cov-hi cell)))
+    (loop while (> s-a a)
+          for prev = (%ref-find-matching-cell lane (1- s-a) ann copy step)
+          for cur = (%ref-find-matching-cell lane s-a ann copy step)
+          while (and prev
+                     (if (plusp dir)
+                         (= (cell-cov-hi prev) (cell-cov-lo cur))
+                         (= (cell-cov-lo prev) (cell-cov-hi cur))))
+          do (decf s-a)
+             (setf lo (min lo (cell-cov-lo prev))
+                   hi (max hi (cell-cov-hi prev))))
+    (loop while (< s-b b)
+          for next = (%ref-find-matching-cell lane s-b ann copy step)
+          for cur = (%ref-find-matching-cell lane (1- s-b) ann copy step)
+          while (and next
+                     (if (plusp dir)
+                         (= (cell-cov-hi cur) (cell-cov-lo next))
+                         (= (cell-cov-lo cur) (cell-cov-hi next))))
+          do (incf s-b)
+             (setf lo (min lo (cell-cov-lo next))
+                   hi (max hi (cell-cov-hi next))))
+    (values s-a s-b lo hi)))
+
 (defun ref-arrange (frames channels parts)
   "Builds a model from PARTS, each a plist: :MODEL, :A and :B (the source span),
-:AT (output frame), :REV, :LAYER (default 0), :ROUTE (function from output
-channel to a list of source channels, or :NONE), :KINDS (kinds that follow)."
+:OUT-FRAMES (output span length, default (- B A)), :AT (output frame), :REV,
+:LAYER (default 0), :ROUTE (function from output channel to a list of source
+channels, or :NONE), :KINDS (kinds that follow)."
   (let ((out (ref-new frames channels))
         (tag (gensym "MIX")))
     (dolist (part parts out)
-      (destructuring-bind (&key model (a 0) (b (ref-frames model)) (at 0) rev (layer 0)
+      (destructuring-bind (&key model (a 0) (b (ref-frames model)) out-frames (at 0) rev (layer 0)
                              (route #'list) (kinds '(:region :label :loop :mark)))
           part
-        (let ((flip (and rev (> (- b a) 1))))
-          (dotimes (c channels)
-            (let ((sources (funcall route c)))
-              (unless (eq sources :none)
-                (loop for src from a below b
-                      for i = (+ at (if rev (- b 1 src) (- src a)))
-                      do (dolist (sc sources)
-                           (dolist (cell (aref (aref (ref-cells model) sc) src))
-                             (when (member (ann-kind (cell-ann cell)) kinds)
-                               (let ((new (copy-cell cell)))
-                                 (when flip (setf (cell-dir new) (- (cell-dir cell))))
-                                 (when (plusp layer)
-                                   (setf (cell-copy new) (list tag layer (cell-copy cell))))
-                                 (pushnew new (aref (aref (ref-cells out) c) i) :test #'equalp)))))))))
-          (loop for (ann pos from) in (ref-points model)
-                for to = (cond ((and (<= a pos) (< pos b))
-                                (+ at (if rev (- b 1 pos) (- pos a))))
-                               ((and (= pos b (ref-frames model)) (< a b))
-                                (if rev at (+ at (- b a)))))
-                for reached = (loop for c below channels
-                                    for sources = (funcall route c)
-                                    when (and (listp sources) (intersection sources from))
-                                      collect c)
-                when (and to reached (member (ann-kind ann) kinds))
-                  do (let ((there (find-if (lambda (p) (and (eq ann (first p)) (= to (second p))))
-                                           (ref-points out))))
-                       (if there
-                           (setf (third there) (sort (union reached (third there)) #'<))
-                           (push (list ann to reached) (ref-points out))))))))))
+        (let* ((in-len (- b a))
+               (olen (or out-frames in-len))
+               (flip (and rev (> olen 1))))
+          (when (and (plusp in-len) (plusp olen))
+            (let ((inv-ratio (/ in-len olen))
+                  (ratio (/ olen in-len)))
+              (flet ((sample-at (u)
+                       (if rev
+                           (values (- b (* (+ u 1/2) inv-ratio))
+                                   (- b 1 (floor (* (+ u 1/2) inv-ratio))))
+                           (let ((x (+ a (* (+ u 1/2) inv-ratio))))
+                             (values x (floor x))))))
+                (dotimes (c channels)
+                  (let ((sources (funcall route c)))
+                    (unless (eq sources :none)
+                      (dotimes (u olen)
+                        (multiple-value-bind (x src) (sample-at u)
+                          (let ((i (+ at u)))
+                            (dolist (sc sources)
+                              (let ((lane (aref (ref-cells model) sc)))
+                                (dolist (cell (aref lane src))
+                                  (when (member (ann-kind (cell-ann cell)) kinds)
+                                    (let ((new (copy-cell cell)))
+                                      (setf (cell-pos new)
+                                            (+ (cell-pos cell) (* (- x (+ src 1/2)) (cell-step cell)))
+                                            (cell-step new)
+                                            (* (cell-step cell) inv-ratio (if flip -1 1)))
+                                      (when (/= olen in-len)
+                                        (multiple-value-bind (s-a s-b span-lo span-hi)
+                                            (%ref-same-step-span lane a b src cell)
+                                          (let* ((span-dir (signum (cell-step cell)))
+                                                 (span-w (- span-hi span-lo))
+                                                 (span-len (- s-b s-a))
+                                                 (first-in-span
+                                                   (or (= u 0)
+                                                       (multiple-value-bind (px psrc) (sample-at (1- u))
+                                                         (declare (ignore px))
+                                                         (not (and (<= s-a psrc) (< psrc s-b))))))
+                                                 (last-in-span
+                                                   (or (= u (1- olen))
+                                                       (multiple-value-bind (nx nsrc) (sample-at (1+ u))
+                                                         (declare (ignore nx))
+                                                         (not (and (<= s-a nsrc) (< nsrc s-b))))))
+                                                 (t-start (cond (first-in-span (if rev s-b s-a))
+                                                                (rev (- b (* u inv-ratio)))
+                                                                (t (+ a (* u inv-ratio)))))
+                                                 (t-end (cond (last-in-span (if rev s-a s-b))
+                                                              (rev (- b (* (1+ u) inv-ratio)))
+                                                              (t (+ a (* (1+ u) inv-ratio)))))
+                                                 (c1 (if (plusp span-dir)
+                                                         (+ span-lo (* (/ (- t-start s-a) span-len) span-w))
+                                                         (- span-hi (* (/ (- t-start s-a) span-len) span-w))))
+                                                 (c2 (if (plusp span-dir)
+                                                         (+ span-lo (* (/ (- t-end s-a) span-len) span-w))
+                                                         (- span-hi (* (/ (- t-end s-a) span-len) span-w)))))
+                                            (setf (cell-cov-lo new) (min c1 c2)
+                                                  (cell-cov-hi new) (max c1 c2)))))
+                                      (when (plusp layer)
+                                        (setf (cell-copy new) (list tag layer (cell-copy cell))))
+                                      (pushnew new (aref (aref (ref-cells out) c) i) :test #'equalp))))))))))))
+                (loop for (ann pos from) in (ref-points model)
+                      for to = (cond ((and (<= a pos) (< pos b))
+                                      (if rev
+                                          (+ at (floor (* (- b pos 1/2) ratio)))
+                                          (+ at (ceiling (- (* (- pos a) ratio) 1/2)))))
+                                     ((and (= pos b (ref-frames model)) (< a b))
+                                      (if rev at (+ at olen))))
+                      for reached = (loop for c below channels
+                                          for sources = (funcall route c)
+                                          when (and (listp sources) (intersection sources from))
+                                            collect c)
+                      when (and to reached (member (ann-kind ann) kinds))
+                        do (let ((there (find-if (lambda (p) (and (eq ann (first p)) (= to (second p))))
+                                                 (ref-points out))))
+                             (if there
+                                 (setf (third there) (sort (union reached (third there)) #'<))
+                                 (push (list ann to reached) (ref-points out)))))))))))))
 
 (defun ref-separate-channels (m kinds &key spread)
   "Gives runs of KINDS that aren't on the lowest channel their annotation reaches
@@ -280,6 +390,9 @@ does, is one edit in which loops count BY-NAME."
 
 (defun ref-reverse (m)
   (ref-arrange (ref-frames m) (ref-channels m) (list (list :model m :rev t))))
+
+(defun ref-scale (m out-frames &key rev)
+  (ref-arrange out-frames (ref-channels m) (list (list :model m :out-frames out-frames :rev rev))))
 
 (defun ref-concat (&rest models)
   (let ((at 0) (parts '()))
@@ -444,7 +557,26 @@ or NIL when the chosen edit doesn't fit."
                           (declare (ignorable sub))
                           (ref-replace m a b ,middle))
                         t)))
-      (case (random 43 rng)
+      (case (random 47 rng)
+        ;; Time-scaled spans (S1b)
+        ((43 44)
+         (let* ((factors '(1/2 2/3 3/4 5/4 3/2 2))
+                (f (nth (random (length factors) rng) factors))
+                (out-n (max 1 (round (* n f))))
+                (rev (zerop (random 4 rng))))
+           (when (or small (<= out-n n))
+             (edit (if rev :scale-reversed :scale) nil (m)
+                   (test-scale-sound s out-n :reversed-p rev)
+                   (ref-scale m out-n :rev rev)))))
+        ((45 46)
+         (let* ((sub-n (- b a))
+                (factors '(1/2 2/3 3/2 2))
+                (f (nth (random (length factors) rng) factors))
+                (out-sub (max 1 (round (* sub-n f)))))
+           (when (or small (<= out-sub sub-n))
+             (region-edit :scale-region nil
+                          (lambda (x) (test-scale-sound x out-sub))
+                          (ref-scale sub out-sub)))))
         ;; A part cut off by one step and put back by a later one
         ((38 39) (let ((pm (ref-edit (list m) (lambda (x) (ref-slice x a b))))
                        (cm (ref-edit (list m) (lambda (x) (ref-concat (ref-slice x 0 a) (ref-slice x b n)))))
@@ -684,4 +816,7 @@ or NIL when the chosen edit doesn't fit."
     (true (> (gethash :older-in-region stats 0) 20))
     (true (> (gethash :blend-in-region stats 0) 10))
     (true (> (gethash :zigzag-crossfade stats 0) 5))
-    (true (> (gethash :reverse-one-channel stats 0) 10))))
+    (true (> (gethash :reverse-one-channel stats 0) 10))
+    (true (> (gethash :scale stats 0) 20))
+    (true (> (gethash :scale-reversed stats 0) 5))
+    (true (> (gethash :scale-region stats 0) 20))))

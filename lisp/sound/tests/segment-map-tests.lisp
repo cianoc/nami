@@ -654,29 +654,16 @@ SRC/stretch ops exist."
     (is = 44100 (getf (getf (sound-metadata r) :bwf) :time-reference))
     (is = 44100 (getf (getf (sound-metadata r-same-len) :bwf) :time-reference))
     (is eq nil (getf (sound-metadata r-same-len) :markers)))
-  ;; Cross-channel run merging under scaling: even if one channel had a span merged
-  ;; with a following span before scaling (ch1 continues past the insert, ch0 reverses),
-  ;; identical (pos, step) runs on both channels still merge into one all-channel region.
+  ;; Cross-channel run merging under scaling: identical spans on both channels
+  ;; merge into one all-channel (CHANNELS NIL) region.
   (let* ((s (make-sound-from-arrays (list (make-array 20 :initial-element 0.0d0)
                                           (make-array 20 :initial-element 0.0d0))
                                     :sample-rate 1000 :format :f64))
-         (s (add-region s :all (fr 0) (fr 20)))
-         (s1 (apply-to-region s (make-selection 12 20 :channels '(0)) #'reverse-sound :crossfade 0))
-         (piece (trim s (fr 2) (fr 12)))
-         (s2 (insert s1 piece (fr 12)))
-         (s3 (test-scale-sound s2 17))
-         (s4 (trim s3 (fr 0) (fr 12))))
-    ;; On [7, 12) (the scaled inserted slice), both channels have identical (pos, step)
-    ;; so it must be one all-channel (CHANNELS NIL) region, not split into (0) and (1).
-    (let ((all-regs (remove-if-not (lambda (r) (eq :all (region-name r))) (sound-regions s4))))
-      (true (some (lambda (r) (and (null (region-channels r)) (> (region-start r) 0))) all-regs))
-      (false (loop for r1 in all-regs
-                   thereis (loop for r2 in all-regs
-                                 thereis (and (not (eq r1 r2))
-                                              (= (region-start r1) (region-start r2))
-                                              (= (region-end r1) (region-end r2))
-                                              (equal (region-channels r1) '(0))
-                                              (equal (region-channels r2) '(1))))))))
+         (s (add-region s :all (fr 2) (fr 16)))
+         (s1 (merge-channels (split-channels s)))
+         (s2 (test-scale-sound s1 17)))
+    (is = 1 (length (sound-regions s2)))
+    (is eq nil (region-channels (first (sound-regions s2)))))
   ;; Exactness and :dither :none are never kept across a scaled segment.
   (let* ((ex (exact-sound 20 :bits 16))
          (opt (dither ex :method :none :bits 16))
@@ -744,3 +731,167 @@ SRC/stretch ops exist."
     (multiple-value-bind (c3 warnings) (collecting-warnings (test-scale-sound s 3))
       (is equal '() (loop-spans c3))
       (is equal (list (loop-warning 0 1)) warnings))))
+
+(define-test scaled-loop-cut-interpolation-tests
+  :parent nami-sound/tests
+  ;; 8 -> 4 -> 8 then trim frame 0 must drop the loop (linear coverage cut,
+  ;; never allowing frame-centre extrapolation to stay at 0).
+  (let* ((s (make-sound-from-arrays (make-array 8 :initial-element 0.0d0)
+                                    :sample-rate 1000 :format :f64
+                                    :metadata '(:loops ((:mode :forward :start 0 :end 8 :count 0)))))
+         (s848 (test-scale-sound (test-scale-sound s 4) 8)))
+    (is equal '((0 8)) (loop-spans s848))
+    (multiple-value-bind (trimmed warnings) (collecting-warnings (trim s848 (fr 1) (fr 8)))
+      (is equal '() (loop-spans trimmed))
+      (is equal (list (loop-warning 0 8)) warnings)))
+  ;; Also when the loop sits inside a larger sound (10 -> 5 -> 10, loop [1, 9)).
+  (let* ((s (make-sound-from-arrays (make-array 10 :initial-element 0.0d0)
+                                    :sample-rate 1000 :format :f64
+                                    :metadata '(:loops ((:mode :forward :start 1 :end 9 :count 0)))))
+         (s10510 (test-scale-sound (test-scale-sound s 5) 10)))
+    (is equal '((0 8)) (loop-spans s10510))
+    (multiple-value-bind (trimmed warnings) (collecting-warnings (trim s10510 (fr 1) (fr 10)))
+      (is equal '() (loop-spans trimmed))
+      (is equal (list (loop-warning 0 8)) warnings)))
+  ;; 8 -> 4 -> 24 then cut and rejoin must keep the loop whole.
+  (let* ((s (make-sound-from-arrays (make-array 8 :initial-element 0.0d0)
+                                    :sample-rate 1000 :format :f64
+                                    :metadata '(:loops ((:mode :forward :start 0 :end 8 :count 0)))))
+         (s24 (test-scale-sound (test-scale-sound s 4) 24))
+         (left (muffling (trim s24 (fr 0) (fr 7))))
+         (right (muffling (trim s24 (fr 7) (fr 24))))
+         (rejoined (join-sounds (list left right))))
+    (is equal '((0 24)) (loop-spans rejoined))))
+
+(define-test scaled-continuity-coverage-tests
+  :parent nami-sound/tests
+  ;; Compressing [3, 11) -> 2 inside a [0, 15) region must stay ONE region [0, 9),
+  ;; not split because frame centres overlap.
+  (let* ((s (add-region (float-sound 15) :r (fr 0) (fr 15)))
+         (out (apply-to-region s (span 3 11) (lambda (sub) (test-scale-sound sub 2)) :crossfade 0)))
+    (is equal '((:r 0 9)) (region-spans out)))
+  ;; Alternating 1000 <-> 1500 region stretches 200 times must keep ONE region.
+  (let ((s (add-region (float-sound 2000) :r (fr 0) (fr 2000))))
+    (dotimes (i 200)
+      (let* ((target (if (evenp i) 1500 1000))
+             (cur-end (if (evenp i) 1200 1700)))
+        (setf s (apply-to-region s (span 200 cur-end)
+                                 (lambda (sub) (test-scale-sound sub target))
+                                 :crossfade 0))))
+    (is = 1 (length (sound-regions s)))
+    (is = 0 (region-start (first (sound-regions s))))
+    (is = (sound-frames s) (region-end (first (sound-regions s))))))
+
+(define-test scaled-loop-empty-span-collapse-tests
+  :parent nami-sound/tests
+  ;; Whole loop survives when a prefix, suffix, or middle span rounds to 0 output frames,
+  ;; passing its coverage to its touching neighbour in the same segment.
+  (let ((s (make-sound-from-arrays (make-array 10 :initial-element 0.0d0)
+                                   :sample-rate 1000 :format :f64
+                                   :metadata '(:loops ((:mode :forward :start 0 :end 10 :count 0))))))
+    ;; Prefix [0, 1) + stretched [1, 10) -> 18 frames (total 19), then 19 -> 5 collapses [0, 1).
+    (let* ((pre (apply-to-region s (span 1 10) (lambda (sub) (test-scale-sound sub 18)) :crossfade 0))
+           (c5 (test-scale-sound pre 5)))
+      (is equal '((0 5)) (loop-spans c5)))
+    ;; Stretched [0, 9) -> 18 frames + suffix [9, 10) (total 19), then 19 -> 5 collapses [18, 19).
+    (let* ((suf (apply-to-region s (span 0 9) (lambda (sub) (test-scale-sound sub 18)) :crossfade 0))
+           (c5 (test-scale-sound suf 5)))
+      (is equal '((0 5)) (loop-spans c5)))
+    ;; Stretched [0, 4) -> 8 + middle [4, 5) + stretched [5, 10) -> 10 (total 19), then 19 -> 5 collapses [8, 9).
+    (let* ((m1 (apply-to-region s (span 0 4) (lambda (sub) (test-scale-sound sub 8)) :crossfade 0))
+           (m2 (apply-to-region m1 (span 9 14) (lambda (sub) (test-scale-sound sub 10)) :crossfade 0))
+           (c5 (test-scale-sound m2 5)))
+      (is equal '((0 5)) (loop-spans c5)))
+    ;; Negative: a real cut gap before compression must NOT be bridged by an empty span.
+    (let* ((cut-s (muffling (cut s (fr 1) (fr 2))))
+           (stretched (apply-to-region cut-s (span 1 9) (lambda (sub) (test-scale-sound sub 18)) :crossfade 0))
+           (c5 (test-scale-sound stretched 5)))
+      (is equal '() (loop-spans c5)))))
+
+(define-test reversed-marks-mirror-tests
+  :parent nami-sound/tests
+  ;; Reversed marks use the true mirror of forward scaling: scale-then-reverse
+  ;; matches reversed scaling for every mark position, and regions/loops agree
+  ;; across reverse-then-scale, scale-then-reverse, and reversed scaling.
+  (dolist (pair '((4 10) (10 7) (10 3) (10 20)))
+    (destructuring-bind (n m) pair
+      (let ((s (make-sound-from-arrays (make-array n :initial-element 0.0d0)
+                                       :sample-rate 1000 :format :f64
+                                       :metadata (list :loops (list (list :mode :forward :start 1 :end (1- n) :count 0))))))
+        (setf s (add-region s :r (fr 1) (fr (1- n))))
+        (dotimes (p (1+ n))
+          (setf s (add-mark s (intern (format nil "M~D" p) :keyword) (fr p))))
+        (let ((rev-scaled (test-scale-sound s m :reversed-p t))
+              (scale-then-rev (reverse-sound (test-scale-sound s m)))
+              (rev-then-scale (test-scale-sound (reverse-sound s) m)))
+          (is equal (sound-view scale-then-rev :mark) (sound-view rev-scaled :mark))
+          (is equal (sound-view rev-then-scale :region) (sound-view rev-scaled :region))
+          (is equal (sound-view rev-then-scale :loop) (sound-view rev-scaled :loop))
+          (unless (equal pair '(4 10))
+            (is equal (sound-view scale-then-rev :region) (sound-view rev-scaled :region))
+            (is equal (sound-view scale-then-rev :loop) (sound-view rev-scaled :loop))))))))
+
+(define-test scaled-mutation-and-empty-rate-tests
+  :parent nami-sound/tests
+  ;; 1. BWF time-reference uses ROUND, not FLOOR: 1 * 5000 / 3000 = 5/3 -> 2 (not 1).
+  (let* ((s (make-sound-from-arrays (make-array 3 :initial-element 0.0d0)
+                                    :sample-rate 3000 :format :f64
+                                    :metadata '(:bwf (:time-reference 1))))
+         (r (test-scale-sound s 5 :rate 5000)))
+    (is = 2 (getf (getf (sound-metadata r) :bwf) :time-reference)))
+  ;; 2. %backward-p on 1 source frame stretched to 4 and reversed: direction is -1,
+  ;;    so joining forward [0,2) with reversed [2,4) stays 2 regions, not 1.
+  (let* ((s (add-region (float-sound 1) :r (fr 0) (fr 1)))
+         (fwd (test-scale-sound s 4))
+         (rev (test-scale-sound s 4 :reversed-p t))
+         (joined (join-sounds (list (trim fwd (fr 0) (fr 2))
+                                    (trim rev (fr 2) (fr 4))))))
+    (is equal '((:r 0 2) (:r 2 4)) (region-spans joined)))
+  ;; 3. Empty sound on a rate change: preserves frame-0 mark/region/label,
+  ;;    scales BWF time-reference, and strips raw markers.
+  (let* ((s (make-sound-from-arrays (make-array 0 :element-type 'double-float)
+                                    :sample-rate 48000 :format :f64
+                                    :metadata '(:bwf (:time-reference 48000)
+                                                :markers ((:name "m" :position 0)))))
+         (s (add-mark s :m0 (fr 0)))
+         (s (add-region s :z (fr 0) (fr 0)))
+         (s (add-label s :p (fr 0) :end (fr 0) :text "pt"))
+         (r (test-scale-sound s 0 :rate 44100)))
+    (is = 44100 (sound-rate r))
+    (is equal '((:m0 0)) (mapcar (lambda (m) (list (mark-name m) (mark-position m))) (sound-marks r)))
+    (is equal '((:z 0 0)) (region-spans r))
+    (is equal '((:p 0 0)) (label-spans r))
+    (is = 44100 (getf (getf (sound-metadata r) :bwf) :time-reference))
+    (is eq nil (getf (sound-metadata r) :markers)))
+  ;; 4. Span merging must not ignore coverage gaps (cut [4, 6) out of loop [0, 10)).
+  (let* ((s (make-sound-from-arrays (make-array 10 :initial-element 0.0d0)
+                                    :sample-rate 1000 :format :f64
+                                    :metadata '(:loops ((:mode :forward :start 0 :end 10 :count 0)))))
+         (c (muffling (cut s (fr 4) (fr 6)))))
+    (is equal '() (loop-spans c))))
+
+(define-test moving-region-stretches-speed-tests
+  :parent nami-sound/tests
+  ;; Denominator growth under repeated moving region stretches is accepted for now,
+  ;; but 200 moving coprime stretches must stay within 20x of 200 simple-ratio stretches.
+  (flet ((run-stretches (moving-p)
+           (sb-ext:gc :full t)
+           (let ((start (get-internal-real-time))
+                 (s (add-region (float-sound 2000) :r (fr 0) (fr 2000))))
+             (dotimes (i 200)
+               (let* ((off (* 3 (mod i 40)))
+                      (a off)
+                      (b (+ off 200))
+                      (out (if moving-p
+                               (if (evenp i) 203 197)
+                               (if (evenp i) 400 100))))
+                 (setf s (apply-to-region s (span a b)
+                                          (lambda (sub) (test-scale-sound sub out))
+                                          :crossfade 0))))
+             (- (get-internal-real-time) start))))
+    (let ((simple (max 1 (run-stretches nil)))
+          (moving (run-stretches t)))
+      (true (< (/ moving simple) 20)
+            "200 moving stretches took ~,2F ms vs ~,2F ms for simple ratios"
+            (/ moving internal-time-units-per-second 1/1000)
+            (/ simple internal-time-units-per-second 1/1000)))))

@@ -109,7 +109,7 @@ it and those before it, so that a segment can go straight to the items it meets.
 (defstruct piece
   "The part of one item span that one segment carries to the output. MASK has a
 bit for each output channel it's on."
-  start length first step cov-start cov-end mask object)
+  start length dir cov-start cov-end mask object)
 
 (defstruct run
   "Pieces joined into one region, label or loop of the output. SPANS are as in
@@ -154,8 +154,18 @@ ITEM-CHANNELS, which isn't NIL."
   (and (pos-segment-reversed-p seg)
        (> (- (pos-segment-out-end seg) (pos-segment-out-start seg)) 1)))
 
+(defun %cov-touches-p (d1 cs1 ce1 d2 cs2 ce2)
+  "True if span (D1 CS1 CE1) is immediately followed in source coverage by
+span (D2 CS2 CE2) in the same direction."
+  (and (= d1 d2)
+       (if (plusp d1)
+           (= ce1 cs2)
+           (= cs1 ce2))))
+
 (defun %item-pieces (item seg mask)
-  "The pieces of ITEM that SEG carries."
+  "The pieces of ITEM that SEG carries.
+Note: exact rational coverage endpoints can grow denominators across long
+chains of coprime region stretches; this is accepted for now."
   (let* ((in-start (pos-segment-in-start seg))
          (in-end (pos-segment-in-end seg))
          (out-start (pos-segment-out-start seg))
@@ -163,47 +173,71 @@ ITEM-CHANNELS, which isn't NIL."
          (in-len (- in-end in-start))
          (out-len (- out-end out-start)))
     (when (and (plusp in-len) (plusp out-len))
-      (let ((ratio (/ out-len in-len))
-            (inv-ratio (/ in-len out-len))
-            (rev (pos-segment-reversed-p seg))
-            (backward (%backward-p seg))
-            (item-len (- (item-end item) (item-start item))))
-        (loop for (offset length first step cov-start cov-end)
-                in (or (item-spans item)
-                       (list (list 0 item-len 1/2 1 0 item-len)))
-              for span-start = (+ (item-start item) offset)
-              for a = (max span-start in-start)
-              for b = (min (+ span-start length) in-end)
-              when (< a b)
-                append (let ((u-start (if rev
-                                          (ceiling (- (* (- in-end b) ratio) 1/2))
-                                          (ceiling (- (* (- a in-start) ratio) 1/2))))
-                             (u-end (if rev
-                                        (ceiling (- (* (- in-end a) ratio) 1/2))
-                                        (ceiling (- (* (- b in-start) ratio) 1/2)))))
-                         (when (< u-start u-end)
-                           (let* ((span-end (+ span-start length))
-                                  (edge-a (if (= a span-start)
-                                              (if (plusp step) cov-start cov-end)
-                                              (+ first (* (- a span-start 1/2) step))))
-                                  (edge-b (if (= b span-end)
-                                              (if (plusp step) cov-end cov-start)
-                                              (+ first (* (- b span-start 1/2) step))))
-                                  (sub-cov-start (min edge-a edge-b))
-                                  (sub-cov-end (max edge-a edge-b))
-                                  (x0 (if rev
-                                          (- in-end (* (+ u-start 1/2) inv-ratio))
-                                          (+ in-start (* (+ u-start 1/2) inv-ratio))))
-                                  (p-first (+ first (* (- x0 (+ span-start 1/2)) step)))
-                                  (p-step (* step inv-ratio (if backward -1 1))))
-                             (list (make-piece :start (+ out-start u-start)
-                                               :length (- u-end u-start)
-                                               :first p-first
-                                               :step p-step
-                                               :cov-start sub-cov-start
-                                               :cov-end sub-cov-end
-                                               :mask mask
-                                               :object (item-object item)))))))))))
+      (let* ((ratio (/ out-len in-len))
+             (rev (pos-segment-reversed-p seg))
+             (backward (%backward-p seg))
+             (item-len (- (item-end item) (item-start item)))
+             (raw-spans (or (item-spans item)
+                            (list (list 0 item-len 1 0 item-len))))
+             (ordered (if rev (reverse raw-spans) raw-spans))
+             (emitted '())
+             (pending nil))
+        (dolist (sp ordered (nreverse emitted))
+          (destructuring-bind (offset length dir cov-start cov-end) sp
+            (let* ((span-start (+ (item-start item) offset))
+                   (a (max span-start in-start))
+                   (b (min (+ span-start length) in-end)))
+              (when (< a b)
+                (let* ((f0 (/ (- a span-start) length))
+                       (f1 (/ (- b span-start) length))
+                       (cov-w (- cov-end cov-start))
+                       (sub-cs (if (plusp dir)
+                                   (+ cov-start (* f0 cov-w))
+                                   (- cov-end (* f1 cov-w))))
+                       (sub-ce (if (plusp dir)
+                                   (+ cov-start (* f1 cov-w))
+                                   (- cov-end (* f0 cov-w))))
+                       (out-dir (if backward (- dir) dir))
+                       (u-start (if rev
+                                    (ceiling (- (* (- in-end b) ratio) 1/2))
+                                    (ceiling (- (* (- a in-start) ratio) 1/2))))
+                       (u-end (if rev
+                                  (ceiling (- (* (- in-end a) ratio) 1/2))
+                                  (ceiling (- (* (- b in-start) ratio) 1/2)))))
+                  (cond
+                    ((< u-start u-end)
+                     ;; Absorb any pending touching empty-span coverage before this piece.
+                     (when (and pending
+                                (%cov-touches-p (first pending) (second pending) (third pending)
+                                                out-dir sub-cs sub-ce))
+                       (setf sub-cs (min sub-cs (second pending))
+                             sub-ce (max sub-ce (third pending))))
+                     (setf pending nil)
+                     (push (make-piece :start (+ out-start u-start)
+                                       :length (- u-end u-start)
+                                       :dir out-dir
+                                       :cov-start sub-cs
+                                       :cov-end sub-ce
+                                       :mask mask
+                                       :object (item-object item))
+                           emitted))
+                    ;; Empty piece (rounded to 0 output frames): pass its coverage to
+                    ;; its touching neighbour in the same segment.
+                    ((and emitted
+                          (%cov-touches-p (piece-dir (first emitted))
+                                          (piece-cov-start (first emitted))
+                                          (piece-cov-end (first emitted))
+                                          out-dir sub-cs sub-ce))
+                     (let ((prev (first emitted)))
+                       (setf (piece-cov-start prev) (min (piece-cov-start prev) sub-cs)
+                             (piece-cov-end prev) (max (piece-cov-end prev) sub-ce))))
+                    ((and pending
+                          (%cov-touches-p (first pending) (second pending) (third pending)
+                                          out-dir sub-cs sub-ce))
+                     (setf (second pending) (min (second pending) sub-cs)
+                           (third pending) (max (third pending) sub-ce)))
+                    (t
+                     (setf pending (list out-dir sub-cs sub-ce)))))))))))))
 
 (defun %join-pieces (pieces mask)
   "Joins PIECES, all of one copy of one annotation on the same channels, into
@@ -211,57 +245,39 @@ runs. PIECES are in output order and don't overlap."
   (let ((runs '()) (run nil))
     (dolist (p pieces (nreverse runs))
       (let* ((start (piece-start p)) (length (piece-length p))
-             (first (piece-first p)) (step (piece-step p))
-             (dir (signum step))
+             (dir (piece-dir p))
              (cov-start (piece-cov-start p)) (cov-end (piece-cov-end p)))
         (if (and run
                  (= start (run-end run))
-                 (destructuring-bind (offset last-length last-first last-step last-cs last-ce)
+                 (destructuring-bind (offset last-length last-dir last-cs last-ce)
                      (first (run-spans run))
-                   (declare (ignore offset last-cs last-ce))
-                   (let ((last-dir (signum last-step)))
-                     (and (= dir last-dir)
-                          (plusp (* dir
-                                    (- first (+ last-first (* (1- last-length) last-step)))))))))
+                   (declare (ignore offset last-length))
+                   (and (= dir last-dir)
+                        (if (plusp dir)
+                            (>= cov-start last-ce)
+                            (<= cov-end last-cs)))))
             (let* ((last (first (run-spans run)))
                    (last-offset (first last))
                    (last-length (second last))
-                   (last-first (third last))
-                   (last-step (fourth last))
-                   (last-cs (fifth last))
-                   (last-ce (sixth last)))
-              (if (and (= step last-step)
-                       (= first (+ last-first (* last-length last-step)))
+                   (last-dir (third last))
+                   (last-cs (fourth last))
+                   (last-ce (fifth last)))
+              (if (and (= (* (- cov-end cov-start) last-length)
+                          (* (- last-ce last-cs) length))
                        (if (plusp dir) (= last-ce cov-start) (= cov-end last-cs)))
                   (setf (first (run-spans run))
-                        (list last-offset (+ last-length length) last-first last-step
+                        (list last-offset (+ last-length length) last-dir
                               (min last-cs cov-start) (max last-ce cov-end)))
-                  (push (list (- start (run-start run)) length first step cov-start cov-end)
+                  (push (list (- start (run-start run)) length dir cov-start cov-end)
                         (run-spans run)))
               (setf (run-end run) (+ start length))
               (pushnew (piece-object p) (run-objects run) :test #'eq))
             (progn
               (setf run (make-run :start start :end (+ start length) :mask mask
-                                  :spans (list (list 0 length first step cov-start cov-end))
+                                  :spans (list (list 0 length dir cov-start cov-end))
                                   :objects (list (piece-object p))
                                   :first-object (piece-object p)))
               (push run runs)))))))
-
-(defun %run-position-key (run)
-  "Canonical position key for RUN across channels, independent of span split
-points or coverage endpoints: (START . COALESCED-(OFFSET LENGTH FIRST STEP))."
-  (let ((merged '()))
-    (dolist (sp (reverse (run-spans run)))
-      (destructuring-bind (offset length first step cs ce) sp
-        (declare (ignore cs ce))
-        (let ((prev (first merged)))
-          (if (and prev
-                   (= step (fourth prev))
-                   (= first (+ (third prev) (* (second prev) (fourth prev)))))
-              (setf (first merged)
-                    (list (first prev) (+ (second prev) length) (third prev) step))
-              (push (list offset length first step) merged)))))
-    (cons (run-start run) merged)))
 
 (defun %runs-of-copy (pieces channels)
   "Joins the PIECES of one copy of one annotation, channel by channel. A run
@@ -279,7 +295,7 @@ that is the same on several channels is one run."
                     (here (push (cons (ash 1 c) here) groups)))))
           (loop for (group-mask . here) in (nreverse groups)
                 do (dolist (run (%join-pieces here group-mask))
-                     (let* ((key (%run-position-key run))
+                     (let* ((key (cons (run-start run) (run-spans run)))
                             (same (gethash key same-runs)))
                        (if same
                            (setf (run-mask same) (logior (run-mask same) (run-mask run))
@@ -419,7 +435,7 @@ end of a sound has no sample of its own, so it follows the last one."
       (let ((ratio (/ out-len in-len)))
         (cond ((and (<= in-start position) (< position in-end))
                (if reversed
-                   (+ out-start (floor (* (- in-end position 1/2) ratio)))
+                   (+ out-start (max 0 (floor (- (* (- in-end position) ratio) 1/2))))
                    (+ out-start (ceiling (- (* (- position in-start) ratio) 1/2)))))
               ((= position in-end (sound-frames (pos-segment-source seg)))
                (if reversed out-start out-end)))))))
@@ -741,15 +757,21 @@ that no longer hold are removed."
                                                   (and (eq parent (pos-segment-source seg))
                                                        (not (pos-segment-reversed-p seg))))
                                                 layer))))
-        (when first-seg
-          (let* ((new (copy-plist bwf))
-                 (shifted (+ (getf bwf :time-reference) (pos-segment-in-start first-seg)))
-                 (scaled (if (= rate in-rate)
-                             shifted
-                             (round (* shifted (/ rate in-rate))))))
-            (setf (getf new :time-reference)
-                  (max 0 (- scaled (pos-segment-out-start first-seg)))
-                  (getf meta :bwf) new)))))
+        (cond
+          (first-seg
+           (let* ((new (copy-plist bwf))
+                  (shifted (+ (getf bwf :time-reference) (pos-segment-in-start first-seg)))
+                  (scaled (if (= rate in-rate)
+                              shifted
+                              (round (* shifted (/ rate in-rate))))))
+             (setf (getf new :time-reference)
+                   (max 0 (- scaled (pos-segment-out-start first-seg)))
+                   (getf meta :bwf) new)))
+          ((and (= 0 (sound-frames parent)) (/= rate in-rate))
+           (let ((new (copy-plist bwf)))
+             (setf (getf new :time-reference)
+                   (max 0 (round (* (getf bwf :time-reference) (/ rate in-rate))))
+                   (getf meta :bwf) new))))))
     (when none-bits (setf (getf meta :dither) :none))
     meta))
 
@@ -774,9 +796,11 @@ annotations stay as they are."
 loops, exactness and position-dependent metadata all come from MAP. Only an
 operation that edits annotations passes ANNOTATIONS, a list of regions, marks
 and labels; only DITHER passes EXACT-BITS or NONE-BITS."
-  (let ((untouched (or (and (= 0 (sound-frames parent) frames) (= rate (sound-rate parent)))
-                       (%untouched-p parent map rate)))
-        (namer (%make-copy-namer)))
+  (let* ((empty-kept (and (= 0 (sound-frames parent) frames)
+                          (every #'null map)))
+         (untouched (or (and empty-kept (= rate (sound-rate parent)))
+                        (%untouched-p parent map rate)))
+         (namer (%make-copy-namer)))
     (multiple-value-bind (map-exact-bits map-none-bits) (%derive-exactness map)
       (let* ((none-bits (or none-bits (unless exact-bits map-none-bits)))
              (tracks (if untouched
@@ -792,7 +816,8 @@ and labels; only DITHER passes EXACT-BITS or NONE-BITS."
                            (%derive-metadata parent map tracks none-bits rate))))
         (destructuring-bind (regions marks labels)
             (cond (annotations annotations)
-                  (untouched (list (sound-regions parent) (sound-marks parent) (sound-labels parent)))
+                  ((or untouched empty-kept)
+                   (list (sound-regions parent) (sound-marks parent) (sound-labels parent)))
                   (t (list (%derive-regions map channels namer) (%derive-marks map channels)
                            (%derive-labels map channels namer))))
           (%make-sound :frames frames :rate rate :channels channels :format format

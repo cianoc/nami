@@ -1363,9 +1363,11 @@ Examples:
 `(name)`
 
 A plist describing ugen NAME (a symbol, matched by name), or NIL: :NAME
-:INPUTS (each (name :range :default :units :expand)) :STATE (the state
+:INPUTS (each (name :range :default :units :expand), then :TYPE or :WIDTH
+when declared) :STATE (the state
 variables' names) :TEMPLATE (the IR template with every input one channel
-wide, see TEMPLATE-FORM; NIL for a ugen whose :EXPAND NIL input must be wider)
+wide, or as wide as the :WIDTH it declares, see TEMPLATE-FORM; NIL for a ugen
+whose :EXPAND NIL input declares no :WIDTH and must be wider)
 :REFERENCE :LATENCY :MIN-BLOCK-SIZE :CHARACTERISTIC :MAX-OUTPUT
 :DESCRIPTION :VERSION :LIBM (the libm functions the template calls, in
 order of first use) :OUTPUT-RANGE (NIL, or the declared (lo hi) in
@@ -1553,7 +1555,8 @@ wider signal is nested. A call with a multichannel argument is computed on
 every channel (one-channel arguments are used by every channel, and shorter
 lists wrap), and a nested argument expands the call into one per element,
 recursively. (chan signal i), I a literal, is element I of a nested signal
-or channel I of a flat one; (mix signal) sums the channels left to right;
+or channel I of a flat one; (length signal) is a flat signal's number of
+channels, an i64 constant; (mix signal) sums the channels left to right;
 (splay signal &key (spread 1) (level 1) (center 0) (level-comp t)) spreads
 the channels across two, as SuperCollider's Splay.ar. OUT takes a flat
 signal only.
@@ -1636,11 +1639,17 @@ required. Returns NAME.
     [:max-output x] [:min-block-size n] [:reference fn] [:output-range (lo hi)]
     form ...)
 
-An INPUT-SPEC is NAME or (NAME &key range default units (expand t) type):
+An INPUT-SPEC is NAME or (NAME &key range default units (expand t) type width):
 RANGE is (lo hi), DEFAULT a number. An input declared :EXPAND NIL takes no
 part in multichannel expansion: the body gets its whole value, and is
 compiled for its width at each call (a body that needs it wider than one
-channel is checked there, not at definition). An input declared :TYPE
+channel is checked there, not at definition). In the body, (length x) of
+such an input X is its number of channels, an i64 constant (F64 converts
+it, as integer division truncates); of an input that expands it is 1, as
+each channel is an instance of its own. An :EXPAND NIL input may declare
+:WIDTH n, a positive integer: every call must give it exactly n channels,
+else a compile error names the input and both widths, and the body is
+compiled at that width at definition. An input declared :TYPE
 (array :max n) takes an array whole (see DEFSYNTH, Arrays): in the body it
 is an array of N f64 elements and its current length, padded with zeros
 past the array given; it has no range, default or expansion, and any
@@ -1734,6 +1743,18 @@ Examples:
 => DOC-LFSR
 (defugen doc-sum ((xs :type (array :max 8))) (mix (channels xs)))
 => DOC-SUM
+(defugen doc-remove-mean ((x :expand nil))
+  :description "The channels of X, less their mean."
+  (- x (/ (mix x) (f64 (length x)))))
+(defsynth doc-centred () (out 0 (doc-remove-mean (list 1 2 6))))
+(synthdef-num-outputs 'doc-centred)
+=> 3
+(defugen doc-mid-side ((x :expand nil :width 2))
+  :description "Mid and side of a stereo pair."
+  (list (+ (chan x 0) (chan x 1)) (- (chan x 0) (chan x 1))))
+(handler-case (defsynth doc-ms () (out 0 (doc-mid-side (list 1 2 3))))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "Input X of DOC-MID-SIDE is declared :width 2: every call must give it exactly 2 channels, and this one gives it 3."
 (defugen doc-delay4 (x)
   :description "X four samples late: a state array as a ring buffer."
   (state (buf #(0 0 0 0)) (pos 0 :type i64))

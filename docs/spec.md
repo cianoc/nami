@@ -842,7 +842,7 @@ The values of a `set-param` wait in the array pool from when the engine receives
 **Arrays.** A vector literal such as `#(400 800 1200)` in a synth body is one constant array, and a list is still a multichannel value. An array never expands: it is one value of up to its maximum elements with a current length, and only these take one: `let` and `let*` bindings, `(aref a i)`, `(length a)`, `(channels a)` and a ugen input declared `:type (array :max n)`. Anywhere else, including a ugen input not declared so, it is a compile error naming the ugen and the input.
 
 - `(aref a i)`: I is an integer literal or an integer value, clamped to \[0, length − 1\]; an empty array gives 0. An f64 index is a compile error. A literal index into a literal array is picked at compile time.
-- `(length a)` is an i64.
+- `(length a)` is an i64. `(length x)` of a multichannel value, such as a list or an input declared `:expand nil`, is its number of channels, an i64 known when the call compiles. An `:expand nil` input may declare `:width n`: every call must give it exactly n channels, else a compile error names the input and both widths.
 - `(channels a)` is a flat value of the maximum's channels, the elements; those at or past the current length are 0.
 - A ugen input `(xs :type (array :max 8))` receives the array whole: in the body, `xs` is an array of 8 f64 elements and its current length. A call passes an array of at most 8 elements (a longer one is a compile error), padded with zeros.
 

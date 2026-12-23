@@ -1883,6 +1883,197 @@ non-expanding input, left to right."
     (fail (nami::define-synthdef 'pick3-of-two '() '((out 0 (pick3-of (list 1d0 2d0)))) :internal t)
         'nami:synth-compile-error)))
 
+;;; The width of a multichannel value, (length x), and :width on an
+;;; :expand nil input (plan 3b2 Task 6, S3).
+
+(defun define-internal (name &rest body)
+  "Defines the internal synthdef NAME, with no parameters, of the forms BODY."
+  (nami::define-synthdef name '() body :internal t))
+
+(defun output-constant (ir)
+  "The operands of the :const node that is channel 0 of IR's one :out, looking
+through conversions to f64; NIL when it is not a constant."
+  (let ((node (nth (fourth (first (ir-ops ir :out))) ir)))
+    (loop while (eq (second node) :convert) do (setf node (nth (fourth node) ir)))
+    (and (eq (second node) :const) (cddr node))))
+
+(define-test length-of-channels
+  (with-scratch-ugens (doc-n plain-n array-n wrapped-n)
+    (with-scratch-synthdef-cache (cache)
+      (eval '(nami:defugen doc-n ((x :expand nil)) (f64 (length x))))
+      ;; Each width is a template of its own, and the length a constant in it.
+      (loop for (name width) in '((len-1 1) (len-3 3) (len-8 8))
+            do (define-internal name `(out 0 (doc-n (list ,@(loop for k below width collect `(%input ,k))))))
+               (is equal (list width :i64) (output-constant (nami:synthdef-ir name)))
+               (is equal (list (float width 1d0))
+                   (remove-duplicates (render-mono name 128))))
+      (is = 3 (hash-table-count (nami::ugen-templates (nami::find-ugen 'doc-n))))
+      ;; A single number is one channel; so is an input that expands, in each
+      ;; of the call's instances.
+      (define-internal 'len-number '(out 0 (doc-n 440)))
+      (is equal '(1 :i64) (output-constant (nami:synthdef-ir 'len-number)))
+      (eval '(nami:defugen plain-n (x) (+ x (length x))))
+      (define-internal 'len-plain '(out 0 (chan (plain-n (list 10 20 30)) 2)))
+      (is equal '(31d0) (remove-duplicates (render-mono 'len-plain 128)))
+      ;; (channels a) has the array's maximum of channels, whatever its
+      ;; current length, which (length a) still is.
+      (eval '(nami:defugen array-n ((a :type (array :max 8)))
+              (+ (* 100 (length (channels a))) (length a))))
+      (define-internal 'len-array '(out 0 (array-n #(1 2 3))))
+      (is equal '(803d0) (remove-duplicates (render-mono 'len-array 128)))
+      ;; In a synthdef body: a list, a variable naming one, an expanded call,
+      ;; integer channels.
+      (loop for (body width) in '(((length (list 1 2 3)) 3)
+                                  ((let ((x (list 1 2 3 4))) (length x)) 4)
+                                  ((length (saw (list 100 200))) 2)
+                                  ((length (list (i32 (%input 0)) (i32 (%input 1)))) 2))
+            do (define-internal 'len-body `(out 0 ,body))
+               (is equal (list width :i64) (output-constant (nami:synthdef-ir 'len-body)) "~S" body))
+      ;; Through another ugen's :expand nil input.
+      (eval '(nami:defugen wrapped-n ((y :expand nil)) (doc-n y)))
+      (define-internal 'len-wrapped '(out 0 (wrapped-n (list 1 2 3 4 5))))
+      (is equal '(5 :i64) (output-constant (nami:synthdef-ir 'len-wrapped))))))
+
+(define-test length-in-constant-places
+  ;; The length is a compile-time constant: it can start a state variable,
+  ;; and it bounds a LOOP with no :MAX. It is not a literal, so the loop is a
+  ;; runtime loop and CHAN does not take it as an index.
+  (with-scratch-ugens (len-state len-loop len-chan)
+    (with-scratch-synthdef-cache (cache)
+      (eval '(nami:defugen len-state ((x :expand nil))
+              (state (z (/ 1 (f64 (length x)))))
+              (setf z (+ z 1))
+              (+ z (* 0 (mix x)))))
+      (define-internal 'len-state-4 '(out 0 (len-state (list 1 2 3 4))))
+      (is equal '(1.25d0 2.25d0) (subseq (render-mono 'len-state-4 128) 0 2))
+      (eval '(nami:defugen len-loop ((x :expand nil))
+              (+ (* 0 (mix x)) (loop for i below (length x) sum (+ i 1)))))
+      (define-internal 'len-loop-4 '(out 0 (len-loop (list 1 2 3 4))))
+      (is equal '(10d0) (remove-duplicates (render-mono 'len-loop-4 128)))
+      (true (ir-ops (nami:synthdef-ir 'len-loop-4) :loop))
+      (let ((c (compile-error-of
+                (lambda () (eval '(nami:defugen len-chan ((x :expand nil)) (chan x (length x))))))))
+        (true (and c (search "literal" (princ-to-string c))) "~A" c)))))
+
+(define-test length-errors
+  (flet ((message (body)
+           (let ((c (compile-error-of (lambda () (define-internal 'len-bad `(out 0 ,body))))))
+             (and c (nami:synth-compile-error-message c)))))
+    (let ((m (message '(length (list 1 (list 2 3))))))
+      (true (and m (search "LENGTH" m) (search "nested" m)) "~S" m))
+    (let ((m (message '(length 3))))
+      (true (and m (search "LENGTH" m) (search "multichannel" m)) "~S" m))
+    (true (search "1 argument" (message '(length (list 1 2) 3))))))
+
+(define-test length-keeps-random-numbering
+  ;; Asking for a width adds no random call: the streams of a random ugen's
+  ;; calls are those of the same body with the number written out.
+  (with-scratch-ugens (noisy-len noisy-lit)
+    (eval '(nami:defugen noisy-len ((x :expand nil))
+            (+ (* (white-noise) (length x)) (mix x) (white-noise))))
+    (eval '(nami:defugen noisy-lit ((x :expand nil))
+            (+ (* (white-noise) 3) (mix x) (white-noise))))
+    (flet ((seeds (ugen)
+             (define-internal 'noisy-synth `(out 0 (+ (white-noise) (,ugen (list 1 2 3)) (,ugen (list 1 2 3)))))
+             (mapcar #'cddr (ir-ops (nami:synthdef-ir 'noisy-synth) :rng-seed))))
+      (is equal (seeds 'noisy-lit) (seeds 'noisy-len))
+      (is equal '(0 1 2 3 4) (remove-duplicates (mapcar #'first (seeds 'noisy-len)))))))
+
+(define-test householder-any-width
+  ;; x - (2 / n) * sum(x), n the width of the call, against the same
+  ;; arithmetic in Lisp, bit for bit.
+  (with-scratch-ugens (hh)
+    (with-scratch-synthdef-cache (cache)
+      (eval '(nami:defugen hh ((x :expand nil))
+              (- x (* (/ 2 (f64 (length x))) (mix x)))))
+      (dotimes (k 3)
+        (define-internal 'hh-3 `(out 0 (let ((r (fb (y) (+ y 0.013d0))))
+                                         (chan (hh (list r 0.3d0 (* r 0.7d0))) ,k))))
+        (let ((r 0d0))
+          (is equal (loop repeat 128
+                          collect (progn (setf r (+ r 0.013d0))
+                                         (let* ((x (list r 0.3d0 (* r 0.7d0)))
+                                                (s (+ (+ (first x) (second x)) (third x))))
+                                           (- (nth k x) (* (/ 2d0 3d0) s)))))
+              (render-mono 'hh-3 128)
+              "channel ~D" k))))))
+
+(define-test width-checked
+  (with-scratch-ugens (four four-of four-pair four-exact bad-four)
+    (eval '(nami:defugen four ((x :expand nil :width 4) (g :default 1)) (* g (list (chan x 3) (length x)))))
+    (is equal '("X" 4) (let ((input (first (getf (nami:ugen-metadata 'four) :inputs))))
+                         (list (symbol-name (first input)) (getf (rest input) :width))))
+    ;; Compiled at its width when defined, so it has a template.
+    (true (getf (nami:ugen-metadata 'four) :template))
+    (define-internal 'four-ok '(out 0 (four (list 1 2 3 4))))
+    (is = 2 (nami:synthdef-num-outputs 'four-ok))
+    (flet ((rejects (width body &optional (ugen "FOUR"))
+             (let* ((c (compile-error-of (lambda () (define-internal 'four-bad `(out 0 ,body)))))
+                    (m (and c (princ-to-string c))))
+               (true c "~S compiled" body)
+               (when c
+                 (dolist (part (list (format nil "Input X of ~A" ugen) ":width 4"
+                                     (format nil "gives it ~D" width)))
+                   (true (search part m) "~S not in ~A" part m))))))
+      (rejects 3 '(four (list 1 2 3)))
+      (rejects 5 '(four (list 1 2 3 4 5)))
+      (rejects 1 '(four 440))
+      ;; Not hidden by the expansion of another input.
+      (rejects 3 '(four (list 1 2 3) (list 1 2)))
+      ;; A ugen that passes its own :expand nil input on is defined, whatever
+      ;; it does with the result, and checked at its calls.
+      (eval '(nami:defugen four-of ((y :expand nil)) (chan (four y) 1)))
+      (define-internal 'four-of-ok '(out 0 (four-of (list 1 2 3 4))))
+      (is = 1 (nami:synthdef-num-outputs 'four-of-ok))
+      (rejects 3 '(four-of (list 1 2 3)))
+      ;; The widths that no call can put right are errors at definition.
+      (true (compile-error-of (lambda () (eval '(nami:defugen bad-four (y) (four y))))))
+      (true (compile-error-of
+             (lambda () (eval '(nami:defugen bad-four ((y :expand nil :width 3)) (four y))))))
+      (true (compile-error-of
+             (lambda () (eval '(nami:defugen bad-four ((y :expand nil :width 4)) (chan y 4))))))
+      (false (nami::find-ugen 'bad-four))
+      (eval '(nami:defugen four-exact ((y :expand nil :width 4)) (four y))))))
+
+(define-test width-in-fingerprint
+  ;; :width is part of the ugen's inputs, so of its fingerprint, and only
+  ;; when given: other ugens keep theirs.
+  (with-scratch-ugens (wide-in)
+    (flet ((inputs () (getf (third (nami::ugen-fingerprint (nami::find-ugen 'wide-in))) :inputs)))
+      (eval '(nami:defugen wide-in ((x :expand nil)) (mix x)))
+      (is equal '(("X" :range nil :default nil :units nil :expand nil)) (inputs))
+      (eval '(nami:defugen wide-in ((x :expand nil :width 2)) (mix x)))
+      (is equal '(("X" :range nil :default nil :units nil :expand nil :width 2)) (inputs)))))
+
+(define-test width-redefinition
+  ;; Templates that hold a ugen inlined are dropped when it is redefined.
+  (with-scratch-ugens (len-inner len-outer)
+    (eval '(nami:defugen len-inner ((x :expand nil)) (length x)))
+    (eval '(nami:defugen len-outer ((x :expand nil)) (len-inner x)))
+    (define-internal 'len-before '(out 0 (len-outer (list 1 2 3))))
+    (is equal '(3 :i64) (output-constant (nami:synthdef-ir 'len-before)))
+    (remhash 'len-before nami::*synthdefs*)
+    (eval '(nami:defugen len-inner ((x :expand nil :width 3)) (length (list (chan x 0) (chan x 1)))))
+    (define-internal 'len-after '(out 0 (len-outer (list 1 2 3))))
+    (is equal '(2 :i64) (output-constant (nami:synthdef-ir 'len-after)))
+    (true (compile-error-of (lambda () (define-internal 'len-after '(out 0 (len-outer (list 1 2)))))))))
+
+(define-test width-needs-expand-nil
+  (with-scratch-ugens (bad-width)
+    (loop for (spec . parts) in '(((x :width 4) ":EXPAND NIL")
+                                  ((x :expand t :width 4) ":EXPAND NIL")
+                                  ((x :type (array :max 4) :width 4) ":WIDTH")
+                                  ((x :expand nil :width 0) ":width 0")
+                                  ((x :expand nil :width -1) ":width -1")
+                                  ((x :expand nil :width 2.0) ":width 2.0")
+                                  ((x :expand nil :width nil) ":width NIL"))
+          do (let ((m (handler-case (progn (nami::register-ugen 'bad-width (list spec) '(1)) nil)
+                        (error (e) (princ-to-string e)))))
+               (true m "~S was accepted" spec)
+               (dolist (part (cons "BAD-WIDTH" parts))
+                 (true (search part m :test #'char-equal) "~S not in ~A" part m))
+               (false (nami::find-ugen 'bad-width))))))
+
 (define-test unread-sample-nodes-left-out
   ;; Channel 1 of a list of two audio inputs: input 0 is never read, so it is
   ;; not in SEGMENT (Odin rejects a local that is never used), nor is a

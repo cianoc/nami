@@ -141,7 +141,8 @@ Examples:
 (documentation 'no-such-ugen 'ugen)
 => NIL"
   (name nil :type symbol :read-only t)
-  (inputs '() :read-only t)                  ; ((name :range r :default d :units u :expand e) ...)
+  (inputs '() :read-only t)                  ; ((name :range r :default d :units u :expand e
+                                             ;;   [:type array-type] [:width n]) ...)
   (state '() :read-only t)                   ; the names of the body's state variables
   (body '() :read-only t)                    ; the body forms, as written
   (reference nil :read-only t)               ; NIL or (lambda (sample-rate) -> (lambda (inputs) -> y))
@@ -212,6 +213,9 @@ synthdefs, or it waits for the LOAD it is holding up.")
 (defun input-range (input) (getf (rest input) :range))
 (defun input-default (input) (getf (rest input) :default))
 (defun input-expands-p (input) (getf (rest input) :expand))
+(defun input-width (input)
+  "The :width INPUT, declared :expand nil, declares, or NIL."
+  (getf (rest input) :width))
 (defun input-array-max (input)
   "The :max of INPUT when it is declared :type (array :max n), else NIL."
   (let ((type (getf (rest input) :type)))
@@ -219,9 +223,11 @@ synthdefs, or it waits for the LOAD it is holding up.")
 
 (defun ugen-metadata (name)
   "A plist describing ugen NAME (a symbol, matched by name), or NIL: :NAME
-:INPUTS (each (name :range :default :units :expand)) :STATE (the state
+:INPUTS (each (name :range :default :units :expand), then :TYPE or :WIDTH
+when declared) :STATE (the state
 variables' names) :TEMPLATE (the IR template with every input one channel
-wide, see TEMPLATE-FORM; NIL for a ugen whose :EXPAND NIL input must be wider)
+wide, or as wide as the :WIDTH it declares, see TEMPLATE-FORM; NIL for a ugen
+whose :EXPAND NIL input declares no :WIDTH and must be wider)
 :REFERENCE :LATENCY :MIN-BLOCK-SIZE :CHARACTERISTIC :MAX-OUTPUT
 :DESCRIPTION :VERSION :LIBM (the libm functions the template calls, in
 order of first use) :OUTPUT-RANGE (NIL, or the declared (lo hi) in

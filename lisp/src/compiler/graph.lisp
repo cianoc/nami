@@ -184,7 +184,7 @@ Examples:
 (defvar *inlining* '())                 ; names of the ugens whose bodies are being compiled
 (defvar *single-floats*)                ; single-float literals seen, for the warning
 (defvar *internal-ops* nil)             ; true while compiling an internal synthdef (wrap.lisp)
-(defvar *narrow-args* '())              ; ids of the :arg nodes of :expand nil inputs (defugen.lisp)
+(defvar *narrow-args* '())              ; ids of the nodes whose width a call may change (NARROW-VALUE-P)
 (defvar *width-check* nil)              ; a cons whose car is set on a width error, while checking
 (defvar *let-literals* '())             ; (binding . integer): GRAPH-PARAMS entries of LET-bound integer literals
 (defvar *array-allowed* nil)            ; true while compiling a form whose value may be an array (COMPILE-VALUE)
@@ -201,8 +201,9 @@ Examples:
 
 (defun narrow-value-p (graph value)
   "True when VALUE (a node id or a nested list of them) depends on an
-:expand nil input of the ugen being compiled (*NARROW-ARGS*): its width may
-change with that input's."
+:expand nil input of the ugen being compiled that declares no :width, or on
+the placeholder of a ugen call that needs one wider (*NARROW-ARGS*): its
+width may change with that input's."
   (and *narrow-args*
        (let ((seen (make-hash-table)))
          (labels ((walk (id)
@@ -212,8 +213,8 @@ change with that input's."
                           (setf (gethash id seen)
                                 (destructuring-bind (op &rest operands) (rest (graph-node graph id))
                                   (case op
-                                    (:arg (member id *narrow-args*))
-                                    ((:const :sample-rate :param :param-elt :param-len :input :fb-var :lfb-var :rng-seed) nil)
+                                    ((:arg :const) (member id *narrow-args*))
+                                    ((:sample-rate :param :param-elt :param-len :input :fb-var :lfb-var :rng-seed) nil)
                                     (:chan (walk (first operands)))
                                     (t (some #'walk (node-operand-ids op operands)))))))))
                   (value (v) (if (consp v) (some #'value v) (walk v))))
@@ -492,7 +493,8 @@ elements of a nested value summed left to right, expanding."
 ;;;                 otherwise the index (as i64) is clamped and selects with
 ;;;                 a chain of (if (= k j) ...), so nothing is read out of
 ;;;                 bounds.
-;;;   (length a)    the current length, an i64
+;;;   (length a)    the current length, an i64; LENGTH also takes a flat
+;;;                 signal, giving its width (COMPILE-LENGTH)
 ;;;   (channels a)  a flat value of MAX channels, the elements
 
 (defstruct (array-value (:constructor make-array-value (elements length max element literal-length)))
@@ -565,6 +567,24 @@ literal: here f64), its length a constant i64."
                                                        e value)
                                                  '(nil nil nil))))
            value))))))
+
+(defun compile-length (graph form)
+  "(length x): the current length of the array X, or the number of channels
+of the flat value X, a constant; an i64 either way. In a template (defugen.lisp)
+an :expand nil input has the width of the call, so its length is a constant
+there too. A nested value is an error: it has elements, not channels."
+  (unless (= (length form) 2)
+    (compile-error form "LENGTH takes 1 argument, got ~D." (1- (length form))))
+  (let* ((x (second form))
+         (value (compile-value graph x)))
+    (cond ((array-value-p value) (array-value-length value))
+          ((realp x)
+           (compile-error form "LENGTH takes an array (as in #(1 2 3)) or a multichannel value (as ~
+                                in (list a b)), not the number ~S." x))
+          ((consp value)
+           (compile-error form "LENGTH takes a flat value, not a nested one: ~S has ~D elements, not ~
+                                all one channel wide; pick one with CHAN." x (length value)))
+          (t (add-node graph :const (list (graph-width graph value) :i64))))))
 
 (defun compile-aref-index (graph form)
   "The index of (aref a i), not a literal: one channel of an integer type,
@@ -653,9 +673,7 @@ of a LET body there)."
          ((string= name "AREF")
           (compile-aref graph form))
          ((string= name "LENGTH")
-          (unless (= (length args) 1)
-            (compile-error form "LENGTH takes 1 argument, got ~D." (length args)))
-          (array-value-length (compile-array graph (first args) "LENGTH")))
+          (compile-length graph form))
          ((string= name "CHANNELS")
           (unless (= (length args) 1)
             (compile-error form "CHANNELS takes 1 argument, got ~D." (length args)))

@@ -150,7 +150,8 @@ wider signal is nested. A call with a multichannel argument is computed on
 every channel (one-channel arguments are used by every channel, and shorter
 lists wrap), and a nested argument expands the call into one per element,
 recursively. (chan signal i), I a literal, is element I of a nested signal
-or channel I of a flat one; (mix signal) sums the channels left to right;
+or channel I of a flat one; (length signal) is a flat signal's number of
+channels, an i64 constant; (mix signal) sums the channels left to right;
 (splay signal &key (spread 1) (level 1) (center 0) (level-comp t)) spreads
 the channels across two, as SuperCollider's Splay.ar. OUT takes a flat
 signal only.

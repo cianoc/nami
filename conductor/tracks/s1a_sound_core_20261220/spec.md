@@ -37,8 +37,9 @@ Approved by Cian on 2026-12-20. **Medium tier** (written plan, direct implementa
 - Four declared operation kinds:
   1. **Local** (gain, fades, pan, channel ops, stream processes): pull only the requested frame range.
   2. **Analyse-then-local** (peak/RMS normalisation, DC removal): one cached analysis pass, then piecewise pull.
-  3. **Remapping** (`reverse-sound`, `trim`, `cut`, `paste`, `insert`, `splice`, `join-sounds`, `repeat`, `loop-sound`, `zigzag`, `iterate`): declare a **position map** mapping output ranges to known input ranges piecewise (and serving as the single source of truth for both audio pulling and region tracking).
+  3. **Remapping** (`reverse-sound`, `trim`, `cut`, `paste`, `insert`, `splice`, `join-sounds`, `repeat`, `loop-sound`, `zigzag`, `iterate`): pulled piecewise straight from their segment map (below).
   4. **Whole-buffer**: compute whole result once on first request and cache it under the budget.
+- Every operation declares a segment map: for each span of its output, the source (or sources, for mixes), the start position, the direction, the channels, and whether sample values are unchanged. Regions, marks, labels, loops and exactness are all derived from it by one function.
 - Internal processing is `double-float` (`f64`); storage is `single-float` (`f32`) by default, `f64` when requested (`:format :f64`).
 - Thread-safe LRU cache with adjustable MB budget (`*cache-budget-mb*`, default `256` MB); analyses (kind 2) are retained per version while cached sample chunks/buffers evict LRU.
 - `sound-future` for long operations: background thread via `bordeaux-threads`, with `await-sound`, `future-progress`, and `cancel-future`. Concurrent evaluation and mid-run cancellation must leave the cache consistent. Do **not** export a second `await` (avoids clashing with `nami:await`).
@@ -50,7 +51,7 @@ Approved by Cian on 2026-12-20. **Medium tier** (written plan, direct implementa
 - Large file roots read on demand through `libsndfile` seeking (never load whole file eagerly).
 - Read/write metadata and markers (BWF, AIFF, `cue`/`smpl` chunks where supported).
 - Format and bit-depth selection on write (`:pcm16`, `:pcm24`, `:f32`, `:f64`, etc.).
-- Writing at a lower bit depth applies TPDF dither unless the version is already exact at that depth, which includes a version produced by `dither`. To truncate deliberately, use `(dither s :method :none)`; the choice is recorded in the version history. Report clipping on write.
+- Writing at a lower bit depth applies TPDF dither unless the version is already exact at that depth, which includes a version produced by `dither`. To truncate deliberately, use `(dither s :method :none)`; the choice is recorded in the version history. Exactness, and the `:none` choice, survive any edit that doesn't change sample values, such as plain channel duplication. Silence is exact at every depth. Report clipping on write.
 - Measured-number check (measure first, propose final bounds to Cian before adding): 16-bit TPDF dither on a -60 dBFS (RMS relative to `1.0`) 997 Hz sine — no harmonic of 997 Hz rises above the noise floor in a long averaged spectrum, and wideband noise RMS is near theoretical `-96.3 dBFS`.
 
 ## 6. Selections, Regions, Marks & Labels
@@ -58,7 +59,9 @@ Approved by Cian on 2026-12-20. **Medium tier** (written plan, direct implementa
 - Selections: `(start end)` span in seconds or `(nami:samples n)` + optional channel list.
 - Regions: named spans stored with the sound (hand-created, silence-based, onset-based, file markers, Audacity label import/export).
 - Marks (single positions) and labels (named marks or regions with text), accessed via `sound-regions`, `sound-marks`, `sound-labels`.
-- Regions follow edits through the **position map** produced by remapping operations (one source of truth): cutting inside a region shortens it; a region appears more than once only where its audio does (a repeat, a loop, a joined copy). Task 5 builds the propagation rule and tests it on simple remaps; Task 6 tests every editing operation plus a property test verifying that regions after a random chain of edits match where the samples went.
+- Regions follow edits through segment maps: cutting inside a region shortens it; a region appears more than once only where its audio does (a repeat, a loop, a joined copy). A region continues while its source position moves on in the same direction, including over a cut; a backward jump starts a new one. Each overlapping copy made by a mix is tracked separately. A region limited to some channels follows those channels. Task 5 builds the propagation rule and tests it on simple remaps; Task 6 tests every editing operation plus a property test verifying that regions after a random chain of edits match where the samples went.
+- A file loop survives an edit only whole; otherwise it is dropped with a warning.
+- Naming a region that occurs more than once signals `invalid-region`, listing the matches, with a `use-first` restart that takes the earliest. Pass a region or a span to choose another.
 - Every operation accepts `:region` (span or region name) and splices the result back with a raised-cosine edge crossfade (`10 ms` default; `:crossfade 0` disables).
 
 ## 7. Editing, Channels, Basic Levels & Envelopes

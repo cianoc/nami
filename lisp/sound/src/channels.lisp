@@ -4,6 +4,7 @@
 
 (defun split-channels (sound)
   "Splits SOUND into a list of mono SOUNDs, one per channel, evaluated lazily.
+Each has the regions that are on its channel.
 
 Examples:
 (let ((st (make-sound-from-arrays (list #(1.0d0 2.0d0) #(3.0d0 4.0d0)) :format :f64)))
@@ -14,19 +15,18 @@ Examples:
         collect (let ((ch-idx c))
                   (make-local-sound
                    sound (list :split-channel ch-idx)
+                   (identity-map sound :kept t :channel-map (vector (list ch-idx)))
                    (lambda (in start end)
                      (declare (ignore start end))
                      (vector (aref in ch-idx)))
-                   :channels 1
-                   :metadata (let ((m (copy-plist (sound-metadata sound))))
-                               (unless (sound-dither-none-bits sound) (remf m :dither))
-                               m)
-                   :exact-pcm-bits (sound-exact-pcm-bits sound)
-                   :dither-none-bits (sound-dither-none-bits sound)))))
+                   :channels 1))))
 
 (defun merge-channels (sounds)
   "Combines a non-empty list of SOUNDS (with equal sample rate and frame count)
-into a single multi-channel SOUND by stacking their channels in order.
+into a single multi-channel SOUND by stacking their channels in order. Regions
+of each sound stay on the channels they came from; a region that is the same on
+several channels, as after SPLIT-CHANNELS, becomes one again. Marks, labels and
+loops of every sound are kept.
 
 Examples:
 (let ((l (make-sound-from-arrays #(1.0d0 2.0d0) :format :f64))
@@ -46,26 +46,29 @@ Examples:
       (unless (= (sound-frames s) n)
         (error 'sound-error :message (format nil "merge-channels: length mismatch (~D vs ~D)." n (sound-frames s))))
       (incf total-ch (sound-channels s)))
-    (multiple-value-bind (exact none-bits) (%combined-exact-and-none sounds)
-      (let ((meta (%strip-dither-meta (sound-metadata first-s))))
-        (when none-bits
-          (setf (getf meta :dither) :none))
-        (make-local-sound
-         first-s (list :merge-channels total-ch)
-         (lambda (in-unused start end)
-           (declare (ignore in-unused))
-           (let ((out (make-array total-ch))
-                 (dst-c 0))
-             (dolist (s sounds out)
-               (let ((ch (pull-frames s start end)))
-                 (dotimes (i (length ch))
-                   (setf (aref out dst-c) (aref ch i))
-                   (incf dst-c))))))
-         :pull-parent-p nil
-         :channels total-ch
-         :metadata meta
-         :exact-pcm-bits exact
-         :dither-none-bits none-bits)))))
+    (make-local-sound
+     first-s (list :merge-channels total-ch)
+     ;; One layer: the sounds are side by side, not added together.
+     (list (loop for s in sounds
+                 for first-ch = 0 then next-ch
+                 for next-ch = (+ first-ch (sound-channels s))
+                 append (%segment s 0 n 0 :kept t
+                                  :channel-map (coerce (loop for c below total-ch
+                                                             collect (if (< -1 (- c first-ch) (sound-channels s))
+                                                                         (list (- c first-ch))
+                                                                         :none))
+                                                       'vector))))
+     (lambda (in-unused start end)
+       (declare (ignore in-unused))
+       (let ((out (make-array total-ch))
+             (dst-c 0))
+         (dolist (s sounds out)
+           (let ((ch (pull-frames s start end)))
+             (dotimes (i (length ch))
+               (setf (aref out dst-c) (aref ch i))
+               (incf dst-c))))))
+     :pull-parent-p nil
+     :channels total-ch)))
 
 (defun remix (sound matrix)
   "Remixes SOUND's channels through MATRIX (a non-empty list of output-channel
@@ -88,6 +91,19 @@ Examples:
                      matrix)))
       (make-local-sound
        sound (list :remix matrix)
+       ;; Values are unchanged if each output is one input at weight 1, or silent.
+       (identity-map sound
+                     :kept (every (lambda (row)
+                                    (let ((used (remove 0.0d0 row :test #'=)))
+                                      (or (= 0 (length used))
+                                          (and (= 1 (length used)) (= 1.0d0 (aref used 0))))))
+                                  mat)
+                     :channel-map (map 'vector
+                                       (lambda (row)
+                                         (loop for w across row
+                                               for c from 0
+                                               unless (zerop w) collect c))
+                                       mat))
        (lambda (in start end)
          (let* ((n (- end start))
                 (out (allocate-f64-channels out-ch n)))

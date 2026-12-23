@@ -1,0 +1,403 @@
+(in-package #:nami-sound/tests)
+
+;;;; Regions, labels, marks, loops and exactness follow segment maps. These are
+;;;; the named cases; reference-model-tests.lisp covers random chains of edits.
+
+(defun silent-sound (n &key (rate 1000) (channels 1) metadata)
+  (make-sound-from-arrays (loop repeat channels
+                                collect (make-array n :element-type 'double-float :initial-element 0.0d0))
+                          :sample-rate rate :format :f64 :metadata metadata))
+
+(defun marked-sound (n name &rest options)
+  "N silent frames, all in a region called NAME."
+  (add-region (apply #'silent-sound n options) name (fr 0) (fr n)))
+
+(defun looped-sound (n &rest loops)
+  "N silent frames with a file loop for each (START END) in LOOPS."
+  (silent-sound n :metadata (list :loops (loop for (start end) in loops
+                                               collect (list :mode :forward :start start :end end :count 0)))))
+
+(defun exact-sound (n &key (bits 16) (channels 1) (seed 1))
+  "N random frames that are exact at BITS bits, and known to be."
+  (let ((rng (sb-ext:seed-random-state seed)))
+    (nami-sound::%derive-sound
+     (make-sound-from-arrays (loop repeat channels collect (code-samples n rng bits))
+                             :sample-rate 1000 :format :f64)
+     '(:test-exact) (list (list)) :op-kind :local :exact-bits bits
+     :op-fn (lambda (in start end) (declare (ignore start end)) in))))
+
+(defun float-sound (n &key (channels 1))
+  "N frames that are exact at no depth."
+  (make-sound-from-arrays (loop repeat channels
+                                collect (make-array n :element-type 'double-float :initial-element 0.1d0))
+                          :sample-rate 1000 :format :f64))
+
+(defun written-error (s bits)
+  "Writes S at BITS and returns the largest difference on reading it back: zero
+if it wasn't dithered."
+  (let ((path (make-temp-audio-path "segment-map" "wav")))
+    (unwind-protect
+         (progn (write-sound s path :bit-depth (ecase bits (8 :pcm8) (16 :pcm16) (24 :pcm24)))
+                (getf (compare-sounds s (read-sound path :format :f64)) :max-abs-diff))
+      (when (probe-file path) (delete-file path)))))
+
+(defun region-rows (s)
+  (mapcar (lambda (r) (list (region-name r) (region-start r) (region-end r) (region-channels r)))
+          (sound-regions s)))
+
+;;; Overlapping copies
+
+(define-test overlapping-copies-stay-apart-tests
+  :parent nami-sound/tests
+  ;; A cut longer than the distance between two copies shortens both.
+  (let* ((v (add-label (marked-sound 1000 :v) :lv (fr 0) :end (fr 1000)))
+         (echo (overlay v v :at (fr 100)))
+         (after (cut echo (fr 500) (fr 700))))
+    (is equal '((:v 0 1000) (:v 100 1100)) (region-spans echo))
+    (is equal '((:v 0 800) (:v 100 900)) (region-spans after))
+    (is equal '((:lv 0 800) (:lv 100 900)) (label-spans after)))
+  (let ((echo (iterate (marked-sound 96000 :verse :rate 48000) 2 :delay (fr 4800) :gain-decay 0.5d0)))
+    (is equal '((:verse 0 84000) (:verse 4800 88800)) (region-spans (cut echo (fr 40000) (fr 52000)))))
+  ;; Copies of copies stay apart too.
+  (let* ((v (marked-sound 1000 :v))
+         (four (overlay (overlay v v :at (fr 100)) (overlay v v :at (fr 100)) :at (fr 50))))
+    (is equal '((:v 0 700) (:v 50 750) (:v 100 800) (:v 150 850))
+        (region-spans (cut four (fr 500) (fr 800)))))
+  ;; A mixed-in copy never joins the original, even where their positions line up.
+  (let* ((v (marked-sound 100 :v))
+         (halves (overlay (trim v (fr 0) (fr 50)) (trim v (fr 50) (fr 100)) :at (fr 50))))
+    (is equal '((:v 0 50) (:v 50 100)) (region-spans halves)))
+  ;; Copies end to end: a cut across the join is a jump in REPEAT, so one region
+  ;; goes on if the source moved forward; in ITERATE they're separate copies.
+  (let ((v (marked-sound 1000 :v)))
+    (is equal '((:v 0 800)) (region-spans (cut (repeat v 2) (fr 400) (fr 1600))))
+    (is equal '((:v 0 400) (:v 400 800))
+        (region-spans (cut (iterate v 2 :gain-decay 0.5d0) (fr 400) (fr 1600))))
+    (is equal '((:v 0 400) (:v 400 800))
+        (region-spans (cut (overlay v v :at (fr 1000)) (fr 400) (fr 1600))))))
+
+;;; Edits after cuts
+
+(define-test edits-after-cuts-tests
+  :parent nami-sound/tests
+  (let* ((s (add-label (add-region (silent-sound 1000) :r (fr 0) (fr 1000)) :l (fr 0) :end (fr 1000)))
+         (c (cut s (fr 400) (fr 600))))
+    ;; Putting the cut piece back restores one region.
+    (let ((back (insert c (trim s (fr 400) (fr 600)) (fr 400))))
+      (is equal '((:r 0 1000)) (region-spans back))
+      (is equal '((:l 0 1000)) (label-spans back))
+      (true (soundp (gain back -1.0d0 :region :r))))
+    ;; 699 to 500 is a jump backward.
+    (let ((joined (join-sounds (list (trim c (fr 0) (fr 500)) (trim s (fr 500) (fr 1000))))))
+      (is equal '((:r 0 500) (:r 500 1000)) (region-spans joined))
+      (is equal '((:l 0 500) (:l 500 1000)) (label-spans joined)))
+    ;; The gap left by a cut is remembered through a reversal, forward and backward.
+    (is equal '((:r 0 1000))
+        (region-spans (insert (reverse-sound c) (reverse-sound (trim s (fr 400) (fr 600))) (fr 400))))
+    (is equal '((:r 0 400) (:r 400 600) (:r 600 1000))
+        (region-spans (insert (reverse-sound c) (trim s (fr 400) (fr 600)) (fr 400)))))
+  ;; One reversed frame is the same frame, so it doesn't break a region.
+  (is equal '((:r 0 100))
+      (region-spans (reverse-sound (marked-sound 100 :r) :region (span 50 51) :crossfade 0)))
+  (is equal '((:r 0 50) (:r 50 52) (:r 52 100))
+      (region-spans (reverse-sound (marked-sound 100 :r) :region (span 50 52) :crossfade 0)))
+  ;; A last piece of one sample counts.
+  (is equal '((:r 0 51))
+      (region-spans (cut (marked-sound 100 :r) (fr 50) (fr 99))))
+  (is equal '((:r 9 10)) (region-spans (trim (add-region (silent-sound 100) :r (fr 19) (fr 40))
+                                             (fr 10) (fr 20)))))
+
+(define-test joining-a-sound-to-its-own-copy-is-ambiguous-tests
+  :parent nami-sound/tests
+  (let ((twice (join-sounds (list (marked-sound 100 :verse) (marked-sound 50 :other)))))
+    (true (soundp (gain twice -1.0d0 :region :verse))))
+  (let* ((s (marked-sound 100 :verse))
+         (twice (join-sounds (list s (gain s -3.0d0))))
+         (message nil))
+    (is equal '((:verse 0 100) (:verse 100 200)) (region-spans twice))
+    (dolist (use (list (lambda () (find-region twice :verse))
+                       (lambda () (resolve-region twice :verse))
+                       (lambda () (copy twice :verse))
+                       (lambda () (gain twice -1.0d0 :region :verse))))
+      (handler-case (progn (funcall use) (setf message nil))
+        (invalid-region (c) (setf message (princ-to-string c))))
+      ;; The error lists both matches.
+      (true (and message (search "(:VERSE 0 100)" message) (search "(:VERSE 100 200)" message))
+          "Expected both matches in ~S" message))
+    (is = 0 (region-start (handler-bind ((invalid-region #'use-first)) (find-region twice :verse))))
+    ;; A region or a span picks another one.
+    (is = 100 (sound-frames (copy twice (second (sound-regions twice)))))))
+
+;;; What annotations keep
+
+(define-test annotations-keep-their-details-tests
+  :parent nami-sound/tests
+  (let* ((s (add-region (silent-sound 100 :channels 2) :r (fr 20) (fr 60) :text "words" :channels '(1)))
+         (s (add-region s :dot (fr 30) (fr 30) :text "dot"))
+         (s (add-label s :here (fr 40) :text "point"))
+         (s (add-label s :l (fr 25) :end (fr 45) :text "span"))
+         (s (add-mark s :m (fr 35) :text "hit"))
+         (s (add-mark s :end (fr 100))))
+    (dolist (edited (list (cut s (fr 0) (fr 10))
+                          (trim s (fr 10) (fr 100))
+                          (reverse-sound (trim (reverse-sound s) (fr 0) (fr 90)))))
+      (is equal '((:r 10 50 (1)) (:dot 20 20 nil)) (region-rows edited))
+      (is equal '("words" "dot") (mapcar #'region-text (sound-regions edited)))
+      (is equal '((:l 15 35) (:here 30 30)) (label-spans edited))
+      (is equal '("span" "point") (mapcar #'label-text (sound-labels edited)))
+      (is equal "hit" (mark-text (find-mark edited :m)))
+      (is = 25 (mark-position (find-mark edited :m))))
+    ;; A mark at the very end follows the last sample.
+    (is = 90 (mark-position (find-mark (cut s (fr 0) (fr 10)) :end)))
+    (is = 0 (mark-position (find-mark (reverse-sound s) :end)))
+    (is equal '() (remove :end (sound-marks (trim s (fr 0) (fr 90))) :key #'mark-name :test-not #'eq)))
+  ;; Two sources that put the same mark or point on one position give one of it.
+  (let* ((s (add-region (add-label (add-mark (silent-sound 50) :m (fr 50)) :l (fr 50)) :p (fr 50) (fr 50)))
+         (mirrored (join-sounds (list s (reverse-sound s)))))
+    (is equal '(50) (mapcar #'mark-position (sound-marks mirrored)))
+    (is equal '((:l 50 50)) (label-spans mirrored))
+    (is equal '((:p 50 50)) (region-spans mirrored)))
+  ;; The dedup compares annotations, not names.
+  (let ((s (add-mark (add-mark (silent-sound 50) :m (fr 10)) :m (fr 10))))
+    (is = 2 (length (sound-marks (cut s (fr 20) (fr 30))))))
+  ;; A region operation joins labels again on both sides.
+  (is equal '((:l 10 90))
+      (label-spans (gain (add-label (silent-sound 100) :l (fr 10) :end (fr 90)) -6.0d0
+                         :region (span 30 50) :crossfade 0))))
+
+;;; Channels
+
+(define-test channel-limited-regions-follow-their-channels-tests
+  :parent nami-sound/tests
+  (let* ((s (make-sound-from-arrays (list (make-array 100 :element-type 'double-float :initial-element 0.25d0)
+                                          (make-array 100 :element-type 'double-float :initial-element 0.5d0))
+                                    :sample-rate 1000 :format :f64))
+         (s (add-region (add-region s :right (fr 10) (fr 50) :channels '(1)) :all (fr 0) (fr 100)))
+         (parts (split-channels s)))
+    ;; Splitting: each part has only its own regions, now on its only channel.
+    (is equal '((:all 0 100 nil)) (region-rows (first parts)))
+    (is equal '((:all 0 100 nil) (:right 10 50 nil)) (region-rows (second parts)))
+    ;; The region of the split part still selects its audio.
+    (let ((quieter (sound-samples (gain (second parts) -6.0d0 :region :right :crossfade 0))))
+      (true (< (aref (aref quieter 0) 20) 0.3d0))
+      (is = 0.5d0 (aref (aref quieter 0) 60)))
+    (fail (gain (first parts) -6.0d0 :region :right :crossfade 0) invalid-region)
+    ;; Gain on a channel-limited region leaves the other channel alone.
+    (let* ((quieter (gain s -6.0d0 :region :right :crossfade 0))
+           (samples (sound-samples quieter)))
+      (is = 0.25d0 (aref (aref samples 0) 20))
+      (true (< (aref (aref samples 1) 20) 0.3d0))
+      (is equal '((:all 0 100 nil) (:right 10 50 (1))) (region-rows quieter)))
+    ;; Swapping, dropping, folding and copying channels.
+    (is equal '((:all 0 100 nil) (:right 10 50 (0))) (region-rows (remix s '((0 1) (1 0)))))
+    (is equal '((:all 0 100 nil)) (region-rows (remix s '((1 0) (1 0)))))
+    (is equal '((:all 0 100 nil) (:right 10 50 nil)) (region-rows (to-mono s)))
+    (is equal '((:all 0 100 nil)) (region-rows (to-mono s :method :left)))
+    (is equal '((:right 0 40 nil) (:all 0 40 nil)) (region-rows (copy s :right)))
+    ;; Reversing one channel turns only that channel's part of a region.
+    (is equal '((:all 0 20 (0)) (:all 0 100 (1)) (:right 10 50 (1)) (:all 20 40 (0)) (:all 40 100 (0)))
+        (region-rows (reverse-sound s :region (make-selection 20 40 :channels '(0)) :crossfade 0)))))
+
+(define-test merge-channels-keeps-every-input-s-annotations-tests
+  :parent nami-sound/tests
+  (let* ((a (add-mark (add-label (add-region (silent-sound 100) :a (fr 10) (fr 50)) :la (fr 0) :end (fr 20))
+                      :ma (fr 5)))
+         (b (add-mark (add-label (add-region (silent-sound 100) :b (fr 20) (fr 60)) :lb (fr 30) :end (fr 40))
+                      :mb (fr 7)))
+         (both (merge-channels (list a b))))
+    (is equal '((:a 10 50 (0)) (:b 20 60 (1))) (region-rows both))
+    (is equal '((:la 0 20) (:lb 30 40)) (label-spans both))
+    (is equal '(5 7) (mapcar #'mark-position (sound-marks both)))
+    (is equal '((:a 10 50 (0 1)) (:b 20 60 (2)))
+        (region-rows (merge-channels (list (add-region (silent-sound 100 :channels 2) :a (fr 10) (fr 50)) b)))))
+  ;; Splitting and merging gives back what there was.
+  (let* ((s (add-mark (add-label (add-region (add-region (silent-sound 100 :channels 2) :verse (fr 0) (fr 100))
+                                             :right (fr 10) (fr 30) :channels '(1))
+                                 :l (fr 5) :end (fr 25))
+                      :m (fr 9)))
+         (again (merge-channels (split-channels s))))
+    (is equal '((:verse 0 100 nil) (:right 10 30 (1))) (region-rows again))
+    (is equal '((:l 5 25)) (label-spans again))
+    (is equal '(9) (mapcar #'mark-position (sound-marks again))))
+  ;; Loops of every input survive, without a warning.
+  (multiple-value-bind (both warnings)
+      (collecting-warnings (merge-channels (list (looped-sound 100 '(10 20)) (looped-sound 100 '(30 60)))))
+    (is equal '((10 20) (30 60)) (loop-spans both))
+    (is equal '() warnings))
+  ;; Channels cut differently and merged give separate copies of one label, which
+  ;; a later cut must not mix up.
+  (let* ((s (add-label (silent-sound 100 :channels 2) :l (fr 0) :end (fr 100)))
+         (parts (split-channels s))
+         (uneven (merge-channels (list (trim (first parts) (fr 0) (fr 80))
+                                       (trim (second parts) (fr 20) (fr 100)))))
+         (later (merge-channels (list (first parts) (reverse-sound (second parts))))))
+    (is equal '((:l 0 80) (:l 0 80)) (label-spans uneven))
+    (is equal '((:l 0 80) (:l 0 80)) (label-spans (cut later (fr 40) (fr 60)))))
+  ;; Regions that differ between channels stay apart when the channels are added.
+  (let ((mono (to-mono (reverse-sound (marked-sound 100 :v :channels 2)
+                                      :region (make-selection 50 100 :channels '(1)) :crossfade 0))))
+    (is equal '((:v 0 100) (:v 0 50) (:v 50 100)) (sort-rows (region-spans mono)))
+    (is equal '((:v 0 40) (:v 0 80) (:v 40 80)) (sort-rows (region-spans (cut mono (fr 40) (fr 60)))))))
+
+;;; Loops
+
+(define-test loops-survive-only-whole-tests
+  :parent nami-sound/tests
+  (flet ((check (edited warnings &key loops warned)
+           (is equal loops (loop-spans edited))
+           (is equal (loop for (a b) in warned collect (loop-warning a b)) warnings)))
+    (macrolet ((edit (form &rest expected)
+                 `(multiple-value-bind (s w) (collecting-warnings ,form) (check s w ,@expected))))
+      (let ((s (looped-sound 1000 '(600 900))))
+        (edit (cut s (fr 0) (fr 100)) :loops '((500 800)))
+        (edit (cut s (fr 700) (fr 750)) :warned '((600 900)))
+        ;; The warning gives the position of the copy that was lost.
+        (edit (trim (muffling (repeat s 2)) (fr 0) (fr 1700)) :loops '((600 900)) :warned '((1600 1900)))
+        (edit (trim (muffling (repeat s 2)) (fr 700) (fr 2000)) :loops '((900 1200)) :warned '((600 900)))
+        ;; Every copy in ITERATE keeps its loop.
+        (edit (iterate s 3 :delay (fr 500) :gain-decay 0.5d0) :loops '((600 900) (1100 1400) (1600 1900)))
+        ;; Zigzag that plays the first of two loops twice and never the second.
+        (edit (zigzag (muffling (repeat s 2)) (list (fr 0) (fr 1000) (fr 0) (fr 1000)))
+              :loops '((600 900) (1100 1400) (2600 2900)) :warned '((1600 1900)))
+        ;; Only one leg plays the loop whole.
+        (edit (zigzag s (list (fr 0) (fr 950) (fr 700)) :crossfade (fr 10)) :loops '((600 900)))
+        ;; A region operation reports each lost loop once, at its own position.
+        (edit (apply-to-region s (span 0 1000) (lambda (x) (trim x (fr 0) (fr 800))) :crossfade 0)
+              :warned '((600 900)))
+        (edit (apply-to-region s (span 500 1000) (lambda (x) (trim x (fr 0) (fr 300))) :crossfade 0)
+              :warned '((600 900)))
+        (edit (apply-to-region s (span 700 800) (lambda (x) (reverse-sound (reverse-sound x))) :crossfade 0)
+              :loops '((600 900)))
+        ;; A loop in another sound, trimmed inside the function, was lost there.
+        (let ((other (looped-sound 400 '(100 300))))
+          (edit (apply-to-region s (span 0 200)
+                                 (lambda (x) (declare (ignore x)) (trim other (fr 0) (fr 200)))
+                                 :crossfade 0)
+                :loops '((600 900)) :warned '((100 300)))
+          (edit (apply-to-region s (span 0 400) (lambda (x) (declare (ignore x)) other) :crossfade 0)
+                :loops '((100 300) (600 900))))
+        ;; Removing nothing from the loop but adding inside it.
+        (edit (insert s (silent-sound 10) (fr 700)) :warned '((600 900)))
+        (edit (insert s (silent-sound 10) (fr 600)) :loops '((610 910)))
+        ;; Metadata and annotation edits leave loops alone.
+        (edit (snapshot (add-mark s :m (fr 700)) :here) :loops '((600 900)))))))
+
+;;; Exactness and the :NONE choice
+
+(defun exact-bits (s) (nami-sound::sound-exact-pcm-bits s))
+
+(define-test exactness-survives-edits-that-keep-sample-values-tests
+  :parent nami-sound/tests
+  (let* ((s (exact-sound 200))
+         (st (exact-sound 200 :channels 2 :seed 2))
+         (kept
+           (list (list :add-mark (add-mark s :m (fr 10)))
+                 (list :add-label (add-label s :l (fr 10)))
+                 (list :add-region (add-region s :r (fr 10) (fr 50)))
+                 (list :snapshot (snapshot s :here))
+                 (list :copy-channels (copy st (make-selection 10 100 :channels '(1))))
+                 (list :reverse-region (reverse-sound s :region (span 20 80) :crossfade 0))
+                 (list :annotate-region (apply-to-region s (span 20 80)
+                                                         (lambda (x) (add-mark x :m (fr 3))) :crossfade 0))
+                 (list :annotate-region-crossfade
+                       (apply-to-region s (span 20 80) (lambda (x) (add-region x :r (fr 3) (fr 9)))))
+                 (list :annotate-one-channel
+                       (apply-to-region st (make-selection 20 80 :channels '(1))
+                                        (lambda (x) (add-region x :r (fr 3) (fr 9)))))
+                 (list :gain-0-db (gain s 0.0d0))
+                 (list :gain-0-db-region (gain s 0.0d0 :region (span 20 80)))
+                 (list :no-fade (fade s :in 0 :out 0))
+                 (list :mono-to-stereo (to-stereo s))
+                 (list :swap (remix st '((0 1) (1 0))))
+                 (list :silent-channel (remix st '((0 1) (0 0))))
+                 (list :split (second (split-channels st)))
+                 (list :merge (merge-channels (list s st)))
+                 (list :mix-apart (overlay s s :at (fr 200)))
+                 (list :mix-apart-gap (overlay s s :at (fr 250)))
+                 (list :mix-one (mix (list s)))
+                 (list :iterate-apart (iterate s 2 :delay (fr 300)))
+                 (list :zigzag (zigzag s (list (fr 0) (fr 90) (fr 30))))
+                 (list :silence (join-sounds (list s (make-silence (fr 50) :sample-rate 1000 :format :f64)))))))
+    (loop for (name edited) in kept
+          do (is eql 16 (exact-bits edited) "~A should stay exact at 16 bits." name)
+             (true (exact-at-p edited 16) "~A should have only 16-bit codes." name)
+             (is = 0.0d0 (written-error edited 16) "~A shouldn't be dithered." name))
+    (loop for (name edited)
+            in (list (list :gain (gain s -1.0d0))
+                     (list :gain-region (gain s -1.0d0 :region (span 20 80) :crossfade 0))
+                     (list :reverse-region-crossfade (reverse-sound s :region (span 20 80)))
+                     (list :overlap (overlay s s :at (fr 199)))
+                     (list :mix (mix (list s s)))
+                     (list :gain-in-mix (overlay s s :at (fr 200) :gain 0.5d0))
+                     (list :splice-crossfade (splice s s))
+                     (list :zigzag-crossfade (zigzag s (list (fr 0) (fr 90) (fr 30)) :crossfade (fr 5)))
+                     (list :to-mono (to-mono st))
+                     (list :fade (fade s :in (fr 10)))
+                     (list :normalize (normalize-peak s :target-db -3.0d0))
+                     (list :float (join-sounds (list s (float-sound 10))))
+                     (list :float-merged (merge-channels (list s (float-sound 200)))))
+          do (is eql nil (exact-bits edited) "~A changes sample values." name)))
+  ;; Mono to stereo is exact when it copies the channel; a pan law changes it.
+  (let ((s (exact-sound 200)))
+    (is equalp (aref (sound-samples s) 0) (aref (sound-samples (to-stereo s)) 1))
+    (is eql 16 (exact-bits (to-stereo s)))
+    (is eql nil (exact-bits (pan s 0)))
+    (is eql nil (exact-bits (pan (to-stereo s) 0.3d0)))
+    (true (plusp (written-error (pan s 0) 16))))
+  ;; Silence is exact at every depth, and doesn't raise the depth of the rest.
+  (let ((silence (make-silence (fr 50) :sample-rate 1000 :format :f64)))
+    (dolist (bits '(8 16 24))
+      (is = 0.0d0 (written-error silence bits))
+      (is eql bits (exact-bits (insert (exact-sound 60 :bits bits) silence (fr 30)))))
+    (is eql 16 (exact-bits (overlay silence (exact-sound 20) :at (fr 60)))))
+  ;; The greatest depth wins, whichever way the sounds are combined.
+  (let ((s16 (exact-sound 100)) (s24 (exact-sound 100 :bits 24 :seed 3)))
+    (dolist (edited (list (join-sounds (list s16 s24)) (join-sounds (list s24 s16))
+                          (merge-channels (list s16 s24)) (merge-channels (list s24 s16))
+                          (overlay s16 s24 :at (fr 100)) (paste s16 (trim s24 (fr 0) (fr 9)) (fr 5))))
+      (is eql 24 (exact-bits edited))
+      (true (plusp (written-error edited 16))))))
+
+(define-test dither-none-survives-edits-that-keep-sample-values-tests
+  :parent nami-sound/tests
+  (flet ((opted-out-p (s) (eq :none (getf (sound-metadata s) :dither))))
+    (let* ((plain (float-sound 200))
+           (opt (dither plain :method :none :bits 16)))
+      ;; The reference: how :NONE at 16 bits rounds.
+      (true (opted-out-p opt))
+      (let ((rounded (written-error opt 16)))
+        (dolist (edited (list (snapshot opt :here) (trim opt (fr 0) (fr 50)) (reverse-sound opt)
+                              (reverse-sound opt :region (span 20 80) :crossfade 0)
+                              (apply-to-region opt (span 20 80) (lambda (x) (add-mark x :m (fr 3))))
+                              (copy opt (make-selection 0 50 :channels '(0)))
+                              (gain opt 0.0d0) (to-stereo opt)
+                              (join-sounds (list opt (make-silence (fr 9) :sample-rate 1000 :format :f64)))
+                              (join-sounds (list opt (exact-sound 50)))
+                              (join-sounds (list (exact-sound 50) opt))))
+          (true (opted-out-p edited))
+          ;; Constant input rounds to one value unless it's dithered.
+          (is = rounded (written-error edited 16))))
+      ;; Joined to a sound that didn't opt out and isn't exact at 16 bits.
+      (dolist (edited (list (join-sounds (list opt plain)) (join-sounds (list plain opt))
+                            (join-sounds (list opt (exact-sound 50 :bits 24)))
+                            (merge-channels (list opt plain))
+                            (join-sounds (list opt (dither plain :method :none :bits 24)))
+                            (gain opt -1.0d0) (overlay opt opt :at (fr 100))))
+        (false (opted-out-p edited))
+        (is eql nil (nami-sound::sound-dither-none-bits edited))))
+    ;; Opting out at a depth below a sound's own keeps both facts.
+    (let* ((opt8 (dither (exact-sound 200) :method :none :bits 8))
+           (edited (trim opt8 (fr 10) (fr 100))))
+      (is eql 16 (exact-bits edited))
+      (is eql 8 (nami-sound::sound-dither-none-bits edited))
+      (true (opted-out-p edited))
+      (is = 0.0d0 (written-error edited 16))
+      (is <= (/ 0.5d0 128) (written-error edited 8)))))
+
+;;; Many copies
+
+(define-test many-copies-of-a-region-tests
+  :parent nami-sound/tests
+  (let ((s (repeat (marked-sound 4 :r) 16000)))
+    (is = 16000 (length (sound-regions s)))
+    (is = 15999 (length (sound-regions (cut s (fr 6) (fr 10)))))))

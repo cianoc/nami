@@ -47,6 +47,7 @@ Examples:
                      (:linear (float amount 1.0d0)))))
         (make-local-sound
          sound (list :gain amount :unit unit)
+         (identity-map sound :kept (= scale 1.0d0))
          (lambda (in start end)
            (let* ((nch (length in))
                   (n (- end start))
@@ -77,6 +78,7 @@ Examples:
       (let ((target-lin (%db->linear target-db)))
         (make-analyse-local-sound
          sound (list :normalize-peak target-db)
+         (identity-map sound)
          (lambda (parent)
            (let ((n (sound-frames parent))
                  (nch (sound-channels parent))
@@ -123,6 +125,7 @@ Examples:
       (let ((target-lin (%db->linear target-db)))
         (make-analyse-local-sound
          sound (list :normalize-rms target-db)
+         (identity-map sound)
          (lambda (parent)
            (let ((n (sound-frames parent))
                  (nch (sound-channels parent))
@@ -178,6 +181,7 @@ Examples:
         (%fade-curve 0.5d0 curve)
         (make-local-sound
          sound (list :fade :in in-f :out out-f :curve curve)
+         (identity-map sound :kept (= 0 in-f out-f))
          (lambda (ch-in start end)
            (let* ((nch (length ch-in))
                   (n (- end start))
@@ -240,6 +244,7 @@ Examples:
                          :format format
                          :parent nil
                          :operation (list :silence frames)
+                         :exact-pcm-bits +silence-bits+
                          :op-kind :root
                          :source (list :generator gen))))
     (notify-change :created s :detail (list :silence frames))
@@ -316,7 +321,7 @@ Examples:
 
 (defun truncate-silence (sound &key (threshold-db -50.0d0) (min-duration 0.2d0) (keep 0.05d0))
   "Shortens any silent span below THRESHOLD-DB lasting longer than MIN-DURATION
-down to KEEP (seconds or NAMI:SAMPLES). Regions follow through the position map.
+down to KEEP (seconds or NAMI:SAMPLES). Regions follow their audio.
 
 Examples:
 (let ((arr (make-array 100 :element-type 'double-float :initial-element 0.0d0)))
@@ -334,25 +339,13 @@ Examples:
          (segs '())
          (in-cursor 0)
          (out-cursor 0))
-    (dolist (sp silences)
-      (let* ((sa (first sp))
-             (sb (second sp))
-             (slen (- sb sa)))
-        (when (> slen keep-f)
-          ;; Keep audio from in-cursor up to (+ sa keep-f)
-          (let ((keep-end (+ sa keep-f)))
-            (when (> keep-end in-cursor)
-              (let ((len (- keep-end in-cursor)))
-                (push (make-pos-segment :out-start out-cursor :out-end (+ out-cursor len)
-                                        :source sound :in-start in-cursor :in-end keep-end)
-                      segs)
-                (incf out-cursor len)))
-            (setf in-cursor sb)))))
-    (when (< in-cursor n)
-      (let ((len (- n in-cursor)))
-        (push (make-pos-segment :out-start out-cursor :out-end (+ out-cursor len)
-                                :source sound :in-start in-cursor :in-end n)
-              segs)
-        (incf out-cursor len)))
+    (flet ((keep-until (end)
+             (setf segs (nreconc (%segment sound in-cursor end out-cursor) segs))
+             (incf out-cursor (max 0 (- end in-cursor)))))
+      (loop for (sa sb) in silences
+            when (> (- sb sa) keep-f)
+              do (keep-until (+ sa keep-f))
+                 (setf in-cursor sb))
+      (keep-until n))
     (make-remap-sound sound (list :truncate-silence threshold-db min-duration keep)
                       (nreverse segs) out-cursor)))

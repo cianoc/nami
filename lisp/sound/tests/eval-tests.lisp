@@ -7,6 +7,7 @@
 (defun make-test-gain (parent factor &key on-chunk)
   (nami-sound::make-local-sound
    parent (list :test-gain factor)
+   (nami-sound::identity-map parent)
    (lambda (in start end)
      (when on-chunk (funcall on-chunk start end))
      (let* ((nch (length in))
@@ -22,6 +23,7 @@
 (defun make-test-peak-norm (parent &key on-analyse)
   (nami-sound::make-analyse-local-sound
    parent '(:test-peak-norm)
+   (nami-sound::identity-map parent)
    (lambda (p)
      (when on-analyse (funcall on-analyse))
      (let ((ch (sound-samples p))
@@ -62,6 +64,7 @@
 (defun make-test-whole-flip (parent &key on-eval)
   (nami-sound::make-whole-buffer-sound
    parent '(:test-whole-flip)
+   (nami-sound::identity-map parent)
    (lambda (p cancel-fn)
      (when on-eval (funcall on-eval))
      (let* ((ch (nami-sound::pull-frames p 0 (sound-frames p) :cancel-check-fn cancel-fn))
@@ -264,6 +267,7 @@
          (root (make-sound-from-arrays #(0.5d0 0.5d0) :format :f64))
          (flaky (nami-sound::make-analyse-local-sound
                  root '(:flaky)
+                 (nami-sound::identity-map root)
                  (lambda (p)
                    (declare (ignore p))
                    (if should-fail

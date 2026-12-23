@@ -71,13 +71,14 @@ Examples:
   (make-local-sound
    sound
    (list :dither :method :tpdf :bits bits :seed seed)
+   (identity-map sound)
    (lambda (in start end)
      (declare (ignore end))
      (let* ((nch (length in))
             (out (make-array nch)))
        (dotimes (c nch out)
          (setf (aref out c) (%apply-tpdf-channel (aref in c) bits c start seed)))))
-   :exact-pcm-bits bits))
+   :exact-bits bits))
 
 (defun dither (sound &key (method :tpdf) (bits 16) (seed 20261220))
   "Applies dithering to SOUND for target bit depth BITS (default 16).
@@ -85,8 +86,10 @@ METHOD must be :TPDF (default; :NOISE-SHAPED arrives in S1b) or :NONE
 (explicitly opts out of dithering for BITS-bit writes and records :DITHER :NONE
 in the version history and SOUND-METADATA). :TPDF marks the version as exact at
 BITS; :NONE records a depth-specific opt-out at BITS (so writing at a higher
-depth still dithers unless already exact), which survives sample-preserving
-edits such as TRIM, REVERSE-SOUND, JOIN-SOUNDS, and annotation edits.
+depth still dithers unless already exact). Exactness and the opt-out both
+survive any edit that doesn't change sample values, such as TRIM, REVERSE-SOUND,
+JOIN-SOUNDS with another exact sound, annotation edits, and TO-STEREO of a mono
+sound. Silence is exact at every depth.
 
 Examples:
 (let ((s (make-sound-from-arrays #(0.0d0 0.5d0) :format :f64)))
@@ -97,14 +100,11 @@ Examples:
   (ecase method
     (:tpdf (dither-tpdf sound :bits bits :seed seed))
     (:none
-     (let ((meta (copy-plist (sound-metadata sound))))
-       (setf (getf meta :dither) :none)
-       (make-local-sound
-        sound
-        (list :dither :method :none :bits bits)
-        (lambda (in start end)
-          (declare (ignore start end))
-          in)
-        :metadata meta
-        :exact-pcm-bits (sound-exact-pcm-bits sound)
-        :dither-none-bits bits)))))
+     (make-local-sound
+      sound
+      (list :dither :method :none :bits bits)
+      (identity-map sound :kept t)
+      (lambda (in start end)
+        (declare (ignore start end))
+        in)
+      :none-bits bits))))

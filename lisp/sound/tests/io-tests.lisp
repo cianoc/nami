@@ -337,7 +337,7 @@ libsndfile directly so read-sound can be tested on Ogg and MP3 without external 
            (write-sound (dither s :method :none :bits 16) p1 :bit-depth :pcm16)
            (let* ((r16 (read-sound p1 :format :f64))
                   (trimmed (reverse-sound (trim r16 (engine:samples 100) (engine:samples 500))))
-                  (gained (gain trimmed 0.0d0))
+                  (gained (gain trimmed -1.0d0))
                   (flt (make-sound-from-arrays (make-array 400 :element-type 'double-float
                                                            :initial-element (/ 100.0d0 32768.0d0))
                                                :sample-rate 48000 :format :f64)))
@@ -393,7 +393,7 @@ libsndfile directly so read-sound can be tested on Ogg and MP3 without external 
                                                 :sample-rate 48000 :format :f64))
                   (opt16 (dither frac :method :none :bits 16))
                   (opt24 (dither frac :method :none :bits 24))
-                  (gained-opt (gain opt16 0.0d0))
+                  (gained-opt (gain opt16 -1.0d0))
                   (tpdf-opt (dither-tpdf opt16 :bits 16))
                   (p-nb1a (make-temp-audio-path "nb1-opt16-at-24" "wav"))
                   (p-nb1b (make-temp-audio-path "nb1-opt24-at-24" "wav")))

@@ -56,7 +56,9 @@ Examples:
 `(sound name start end &key channels text)`
 
 Returns a new SOUND version with a named REGION [START, END) attached.
-START and END may be seconds or (NAMI:SAMPLES n).
+START and END may be seconds or (NAMI:SAMPLES n). CHANNELS, a list of channel
+numbers, limits the region to those channels (default all); it follows them
+through later edits.
 
 Examples:
 
@@ -241,7 +243,8 @@ Examples:
 
 Returns a new SOUND with the span [START, END) removed from SOUND.
 Regions before START stay fixed, regions spanning [START, END) shorten, and
-regions after END shift earlier.
+regions after END shift earlier. A file loop that's cut into is dropped with a
+warning.
 
 Examples:
 
@@ -297,8 +300,10 @@ METHOD must be :TPDF (default; :NOISE-SHAPED arrives in S1b) or :NONE
 (explicitly opts out of dithering for BITS-bit writes and records :DITHER :NONE
 in the version history and SOUND-METADATA). :TPDF marks the version as exact at
 BITS; :NONE records a depth-specific opt-out at BITS (so writing at a higher
-depth still dithers unless already exact), which survives sample-preserving
-edits such as TRIM, REVERSE-SOUND, JOIN-SOUNDS, and annotation edits.
+depth still dithers unless already exact). Exactness and the opt-out both
+survive any edit that doesn't change sample values, such as TRIM, REVERSE-SOUND,
+JOIN-SOUNDS with another exact sound, annotation edits, and TO-STEREO of a mono
+sound. Silence is exact at every depth.
 
 Examples:
 
@@ -711,7 +716,9 @@ Examples:
 CDP-style iterate: repeats SOUND COUNT times with onset spacing DELAY
 (seconds or NAMI:SAMPLES; defaults to SOUND's length), per-iteration linear
 amplitude multiplier GAIN-DECAY (default 1.0), and optional deterministic
-onset JITTER (max random shift in seconds or NAMI:SAMPLES).
+onset JITTER (max random shift in seconds or NAMI:SAMPLES). The copies are
+added together, so the regions of each are tracked separately (compare REPEAT).
+With the default spacing, gain and jitter it's the same as REPEAT.
 
 Examples:
 
@@ -726,7 +733,7 @@ Examples:
 `(sounds &key (crossfade 0))`
 
 Concatenates a non-empty list of compatible SOUNDS in order. When CROSSFADE
-is 0 (default), joins cleanly via a single position map; when positive, uses
+is 0 (default), joins cleanly in a single step; when positive, uses
 overlapping raised-cosine crossfades of CROSSFADE seconds.
 
 Examples:
@@ -836,7 +843,7 @@ Examples:
 
 `(sound duration)`
 
-Loops SOUND to exact DURATION (seconds or NAMI:SAMPLES) via a position map.
+Loops SOUND to exact DURATION (seconds or NAMI:SAMPLES).
 
 Examples:
 
@@ -1002,7 +1009,10 @@ Examples:
 `(sounds)`
 
 Combines a non-empty list of SOUNDS (with equal sample rate and frame count)
-into a single multi-channel SOUND by stacking their channels in order.
+into a single multi-channel SOUND by stacking their channels in order. Regions
+of each sound stay on the channels they came from; a region that is the same on
+several channels, as after SPLIT-CHANNELS, becomes one again. Marks, labels and
+loops of every sound are kept.
 
 Examples:
 
@@ -1019,7 +1029,7 @@ Examples:
 
 Mixes a non-empty list of compatible SOUNDS by summing their samples (length
 is the maximum of the inputs). Optional GAINS is a list of linear scale factors
-(one per sound, default 1.0).
+(one per sound, default 1.0). The regions of each sound are tracked separately.
 
 Examples:
 
@@ -1068,7 +1078,9 @@ Examples:
 `(base other &key (at 0) (gain 1.0d0))`
 
 Overlays OTHER (scaled by linear GAIN, default 1.0) onto BASE starting at
-time or sample offset AT, extending the output length if needed.
+time or sample offset AT, extending the output length if needed. Regions of
+OTHER are tracked separately and never join those of BASE, even if both are the
+same sound (compare REPEAT).
 
 Examples:
 
@@ -1450,7 +1462,10 @@ Examples (engine):
 
 `(sound count)`
 
-Repeats SOUND COUNT times (a non-negative integer) via a position map.
+Repeats SOUND COUNT times (a non-negative integer). Each copy keeps its own
+regions. The copies are one after another in a single sound, so a cut from
+inside one copy to a later position in the next leaves one region; copies made
+by OVERLAY, MIX or ITERATE stay separate.
 
 Examples:
 
@@ -1487,8 +1502,7 @@ Examples:
 
 `(sound &key region (crossfade *default-crossfade*))`
 
-Reverses SOUND (or REGION when supplied, spliced with CROSSFADE) via a
-reversed position map.
+Reverses SOUND (or REGION when supplied, spliced with CROSSFADE).
 
 Examples:
 
@@ -1847,6 +1861,7 @@ Examples:
 `(sound)`
 
 Splits SOUND into a list of mono SOUNDs, one per channel, evaluated lazily.
+Each has the regions that are on its channel.
 
 Examples:
 
@@ -1929,7 +1944,7 @@ Examples:
 
 Returns a new SOUND containing only the span [START, END) of SOUND.
 START and END may be seconds or (NAMI:SAMPLES n). Regions, marks, and labels
-follow through the position map.
+follow their audio.
 
 Examples:
 
@@ -1960,7 +1975,7 @@ Examples:
 `(sound &key (threshold-db -50.0d0) (min-duration 0.2d0) (keep 0.05d0))`
 
 Shortens any silent span below THRESHOLD-DB lasting longer than MIN-DURATION
-down to KEEP (seconds or NAMI:SAMPLES). Regions follow through the position map.
+down to KEEP (seconds or NAMI:SAMPLES). Regions follow their audio.
 
 Examples:
 

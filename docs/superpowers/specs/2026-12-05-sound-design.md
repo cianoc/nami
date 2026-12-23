@@ -39,7 +39,7 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
 ## Anti-goals (failure even if it works)
 
 - **An edit that loses the original,** or any earlier version still held.
-- **Silent loss of precision:** Writing at a lower bit depth applies TPDF dither unless the version is already exact at that depth, which includes a version produced by `dither`. To truncate deliberately, use `(dither s :method :none)`; the choice is recorded in the version history. Clipping is reported on write, and resampling never uses a low-quality algorithm without saying so.
+- **Silent loss of precision:** Writing at a lower bit depth applies TPDF dither unless the version is already exact at that depth, which includes a version produced by `dither`. To truncate deliberately, use `(dither s :method :none)`; the choice is recorded in the version history. Exactness, and the `:none` choice, survive any edit that doesn't change sample values, such as plain channel duplication. Silence is exact at every depth. Clipping is reported on write, and resampling never uses a low-quality algorithm without saying so.
 - **A REPL that freezes during a long render** with no way to see progress or cancel.
 - **Recomputing everything for a small change:** editing the last second of a ten-minute file must not re-render ten minutes.
 
@@ -93,6 +93,7 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
   3. **Remapping operations** (reverse, cut, paste, splice, repeat, zigzag): each piece of output comes from a known, different piece of the input (the end of the input, for reverse), so they are still computed piece by piece once the input's length is known.
   4. **Truly whole-buffer operations** (most spectral transformations that look across the whole sound, waveset reordering, some granular processes): the output depends on all of the input at once. The first request computes the whole result in one go, which is then cached for that version. They are still lazy and non-destructive (nothing happens until it's needed, and earlier versions are untouched), just not piecewise.
 - **Each operation declares its kind,** so the evaluator knows what to compute. Cached whole results count against the cache budget; if evicted, they are recomputed on the next request. Analyses (category 2) are computed once per version and kept.
+- **Segment maps.** Every operation declares a segment map: for each span of its output, the source (or sources, for mixes), the start position, the direction, the channels, and whether sample values are unchanged. Regions, marks, labels, loops and exactness are all derived from it by one function.
 - **Pull-based.** A request for a range travels back through the chain, so a later local operation on top of a whole-buffer one only recomputes its own part, using the cached whole result beneath it.
 - **Large files are not loaded whole.** A file root reads on demand through libsndfile's seeking.
 - **Storage** is f32 by default (as the engine stores loaded files); processing is f64. `:format :f64` keeps f64 storage when wanted.
@@ -107,7 +108,9 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
   - at silences;
   - from Audacity label files (import and export);
   - from file markers (BWF, AIFF, `cue` and `smpl` chunks).
-- **Regions follow edits** where that is defined: a cut before a region shifts it. Cutting inside a region shortens it; a region appears more than once only where its audio does (a repeat, a loop, a joined copy).
+- **Regions follow edits** where that is defined: a cut before a region shifts it. Cutting inside a region shortens it; a region appears more than once only where its audio does (a repeat, a loop, a joined copy). A region continues while its source position moves on in the same direction, including over a cut; a backward jump starts a new one. Each overlapping copy made by a mix is tracked separately. A region limited to some channels follows those channels.
+- **Loops:** A file loop survives an edit only whole; otherwise it is dropped with a warning.
+- **Duplicate names:** Naming a region that occurs more than once signals `invalid-region`, listing the matches, with a `use-first` restart that takes the earliest. Pass a region or a span to choose another.
 - **Marks** are single positions; **labels** are named marks or regions with text.
 
 ### The three kinds of process
@@ -130,7 +133,7 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
 - **I/O:**
   - read and write WAV, BWF, RF64, AIFF and FLAC; read Ogg and MP3;
   - metadata and markers;
-  - bit depth and format chosen on write. Writing at a lower bit depth applies TPDF dither unless the version is already exact at that depth, which includes a version produced by `dither`. To truncate deliberately, use `(dither s :method :none)`; the choice is recorded in the version history.
+  - bit depth and format chosen on write. Writing at a lower bit depth applies TPDF dither unless the version is already exact at that depth, which includes a version produced by `dither`. To truncate deliberately, use `(dither s :method :none)`; the choice is recorded in the version history. Exactness, and the `:none` choice, survive any edit that doesn't change sample values, such as plain channel duplication. Silence is exact at every depth.
 - **Editing:**
   - trim, cut, copy, paste and insert;
   - splice and join, with crossfades;
@@ -190,7 +193,7 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
 
 | Plan | Contents |
 |---|---|
-| **S1a. Sound core: versions, I/O, regions, editing, envelopes, analysis & audition** | Versions and pull-based lazy evaluation (with position maps, LRU cache, `sound-future`), named sounds (`defsound`), selections/regions/marks/labels, `libsndfile` I/O with TPDF dither on bit-depth reduction, editing, channels, basic levels/fades/silence, envelopes, analysis (`stat`, peak overviews, onsets), auditioning (macOS `afplay` / write-WAV restart until 3c), stream processes through the harness and offline render |
+| **S1a. Sound core: versions, I/O, regions, editing, envelopes, analysis & audition** | Versions and pull-based lazy evaluation (with segment maps, LRU cache, `sound-future`), named sounds (`defsound`), selections/regions/marks/labels, `libsndfile` I/O with TPDF dither on bit-depth reduction, editing, channels, basic levels/fades/silence, envelopes, analysis (`stat`, peak overviews, onsets), auditioning (macOS `afplay` / write-WAV restart until 3c), stream processes through the harness and offline render |
 | **S1b. Mastering basics, SRC, stretch & pitch** | EBU R128 loudness and 4× oversampled true-peak, true-peak look-ahead limiter, noise-shaped dither, sample-rate conversion (`libsamplerate` interim + crude methods), length and pitch changes (Rubber Band offline + characterful bad methods) |
 | **S2. Sound: spectral** | Spectral analysis objects, the spectral families above |
 | **S3. Wavesets, granular, radical** | As listed |

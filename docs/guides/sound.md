@@ -82,7 +82,10 @@ Every edit returns a new version. `snapshot` names a point in the chain,
 `write-sound` supports WAV, BWF, RF64, AIFF, and FLAC. Writing at a lower bit
 depth applies TPDF dither unless the version is already exact at that depth
 (which includes a version produced by `dither`); to truncate deliberately, use
-`(dither s :method :none :bits n)`. Clipping is reported on write.
+`(dither s :method :none :bits n)`. A version stays exact, and keeps that choice,
+through any edit that doesn't change sample values: cutting, joining, reversing,
+annotating, copying a mono channel to stereo. Silence is exact at every depth.
+Clipping is reported on write.
 `read-sound` opens WAV, BWF, RF64, AIFF, FLAC, Ogg, and MP3 lazily via
 `libsndfile` seeking without loading large files whole.
 
@@ -110,8 +113,7 @@ not reload unchanged files:
 
 ## Regions, marks, labels and editing
 
-Attach named regions and marks to a sound, and they follow subsequent edits
-through the remapping position map:
+Attach named regions and marks to a sound, and they follow later edits:
 
 ```lisp
 (defparameter *annotated*
@@ -127,6 +129,54 @@ Trimming `[0.05, 0.45)` shifts the region and mark by `-0.05` s (`-2400` frames)
       (mark-position (find-mark *trimmed* :hit)))
 => (2400 12000 7200)
 ```
+
+A region goes on for as long as its audio moves on in the same direction, so a
+cut inside a region only shortens it. Where the audio jumps back, a new region
+starts. `repeat` therefore gives one region for each copy:
+
+```lisp
+(defun spans (sound)
+  (mapcar (lambda (r) (list (region-start r) (region-end r))) (sound-regions sound)))
+(defparameter *phrase* (add-region (trim *tone* (samples 0) (samples 1000)) :phrase (samples 0) (samples 1000)))
+(spans (repeat *phrase* 2))
+=> ((0 1000) (1000 2000))
+```
+
+`overlay`, `mix` and `iterate` add sounds together instead of placing them one
+after another, so each added copy is tracked on its own and never joins the
+original. You can hear no difference when the copies are end to end, but a cut
+across them shows it. Here the cut takes frames 400 to 1600, from the first copy
+into the second. After `repeat`, the audio moves on from frame 399 of the phrase
+to frame 600, so one region covers it. After `overlay`, there are still two:
+
+```lisp
+(spans (cut (repeat *phrase* 2) (samples 400) (samples 1600)))
+=> ((0 800))
+```
+
+```lisp
+(spans (cut (overlay *phrase* *phrase* :at (samples 1000)) (samples 400) (samples 1600)))
+=> ((0 400) (400 800))
+```
+
+Once a name occurs more than once, using it signals `invalid-region` and lists
+the matches. The `use-first` restart takes the earliest; to choose another, pass
+the region itself:
+
+```lisp
+(region-start (handler-bind ((invalid-region #'use-first))
+                (find-region (repeat *phrase* 2) :phrase)))
+=> 0
+```
+
+```lisp
+(sound-frames (copy (repeat *phrase* 2) (second (sound-regions (repeat *phrase* 2)))))
+=> 1000
+```
+
+A region limited to some channels (`:channels` in `add-region`) follows those
+channels through `split-channels`, `merge-channels` and `remix`. A file loop
+survives an edit only whole; otherwise it's dropped with a warning.
 
 Any operation accepts `:region` (a name, span, or selection) and splices the
 processed result back with a 10 ms raised-cosine crossfade by default

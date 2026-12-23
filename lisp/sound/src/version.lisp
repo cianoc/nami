@@ -105,7 +105,7 @@ Examples:
   (loop-tracks nil :read-only t)
   (source nil :read-only t)
   (op-fn nil :read-only t)
-  (position-map nil :read-only t)
+  (segment-map nil :read-only t)
   (analysis-fn nil :read-only t)
   (analysis-lock (bt2:make-lock :name "sound analysis") :read-only t)
   (analysis-computed-p nil)
@@ -248,6 +248,7 @@ Examples:
                            :regions (copy-list regions)
                            :marks (copy-list marks)
                            :labels (copy-list labels)
+                           :loop-tracks (%metadata-loop-tracks metadata)
                            :op-kind :root
                            :source (list :arrays copied))))
       (notify-change :created s :detail '(:source :array))
@@ -306,24 +307,12 @@ Examples:
   (list (sound-snapshot-name s1) (eq (sound-parent s1) s0)))
 => (:BEFORE-EDIT T)"
   (check-type sound sound)
-  (let ((s (%make-sound :frames (sound-frames sound)
-                        :rate (sound-rate sound)
-                        :channels (sound-channels sound)
-                        :format (sound-format sound)
-                        :parent sound
-                        :operation (list :snapshot name)
-                        :metadata (copy-plist (sound-metadata sound))
-                        :regions (copy-list (sound-regions sound))
-                        :marks (copy-list (sound-marks sound))
-                        :labels (copy-list (sound-labels sound))
-                        :snapshot-name name
-                        :exact-pcm-bits (sound-exact-pcm-bits sound)
-                        :dither-none-bits (sound-dither-none-bits sound)
-                        :loop-tracks (sound-loop-tracks sound)
-                        :op-kind :local
-                        :op-fn (lambda (buf start end)
-                                 (declare (ignore start end))
-                                 buf))))
+  (let ((s (%derive-sound sound (list :snapshot name) (identity-map sound :kept t)
+                          :op-kind :local
+                          :op-fn (lambda (in start end)
+                                   (declare (ignore start end))
+                                   in)
+                          :snapshot-name name)))
     (notify-change :snapshot s :detail name)
     s))
 

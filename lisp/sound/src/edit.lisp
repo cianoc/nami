@@ -1,6 +1,6 @@
 (in-package #:nami-sound)
 
-;;;; Non-destructive editing operations built on position maps and lazy evaluation.
+;;;; Non-destructive editing operations built on segment maps and lazy evaluation.
 ;;;; Operations are verb-first (reverse-sound, loop-sound, join-sounds).
 
 (defun %check-compatible (a b op-name)
@@ -16,7 +16,7 @@
 (defun trim (sound start end)
   "Returns a new SOUND containing only the span [START, END) of SOUND.
 START and END may be seconds or (NAMI:SAMPLES n). Regions, marks, and labels
-follow through the position map.
+follow their audio.
 
 Examples:
 (let ((s (make-sound-from-arrays #(10.0d0 20.0d0 30.0d0 40.0d0) :format :f64)))
@@ -31,18 +31,13 @@ Examples:
       (error 'invalid-region :region-spec (list start end)
                              :message (format nil "trim: [~D, ~D) out of bounds for ~D frames." a b n)))
     (let ((len (- b a)))
-      (make-remap-sound
-       sound (list :trim a b)
-       (if (plusp len)
-           (list (make-pos-segment :out-start 0 :out-end len
-                                   :source sound :in-start a :in-end b))
-           '())
-       len))))
+      (make-remap-sound sound (list :trim a b) (%segment sound a b 0) len))))
 
 (defun cut (sound start end)
   "Returns a new SOUND with the span [START, END) removed from SOUND.
 Regions before START stay fixed, regions spanning [START, END) shorten, and
-regions after END shift earlier.
+regions after END shift earlier. A file loop that's cut into is dropped with a
+warning.
 
 Examples:
 (let ((s (make-sound-from-arrays #(10.0d0 20.0d0 30.0d0 40.0d0) :format :f64)))
@@ -56,17 +51,9 @@ Examples:
     (unless (<= 0 a b n)
       (error 'invalid-region :region-spec (list start end)
                              :message (format nil "cut: [~D, ~D) out of bounds for ~D frames." a b n)))
-    (let ((tail (- n b))
-          (segs '()))
-      (when (> a 0)
-        (push (make-pos-segment :out-start 0 :out-end a
-                                :source sound :in-start 0 :in-end a)
-              segs))
-      (when (> tail 0)
-        (push (make-pos-segment :out-start a :out-end (+ a tail)
-                                :source sound :in-start b :in-end n)
-              segs))
-      (make-remap-sound sound (list :cut a b) (nreverse segs) (+ a tail)))))
+    (make-remap-sound sound (list :cut a b)
+                      (append (%segment sound 0 a 0) (%segment sound b n a))
+                      (+ a (- n b)))))
 
 (defun copy (sound region-spec)
   "Extracts REGION-SPEC (a span, SELECTION, REGION, or region name) from SOUND
@@ -84,6 +71,7 @@ Examples:
           (let ((nch (length ch)))
             (make-local-sound
              sliced (list :copy region-spec)
+             (identity-map sliced :kept t :channel-map (map 'vector #'list ch))
              (lambda (in start end)
                (declare (ignore start end))
                (let ((out (make-array nch)))
@@ -112,20 +100,11 @@ Examples:
     (unless (<= 0 pos n)
       (error 'invalid-region :region-spec at
                              :message (format nil "insert: position ~D out of bounds [0, ~D]." pos n)))
-    (let ((segs '()))
-      (when (> pos 0)
-        (push (make-pos-segment :out-start 0 :out-end pos
-                                :source sound :in-start 0 :in-end pos)
-              segs))
-      (when (> m 0)
-        (push (make-pos-segment :out-start pos :out-end (+ pos m)
-                                :source other :in-start 0 :in-end m)
-              segs))
-      (when (< pos n)
-        (push (make-pos-segment :out-start (+ pos m) :out-end (+ n m)
-                                :source sound :in-start pos :in-end n)
-              segs))
-      (make-remap-sound sound (list :insert pos m) (nreverse segs) (+ n m)))))
+    (make-remap-sound sound (list :insert pos m)
+                      (append (%segment sound 0 pos 0)
+                              (%segment other 0 m pos)
+                              (%segment sound pos n (+ pos m)))
+                      (+ n m))))
 
 (defun paste (sound other at &key (crossfade 0))
   "Pastes OTHER over SOUND starting at AT (overwriting frames [AT, AT+M) and
@@ -151,20 +130,11 @@ Examples:
     (let ((end-pos (+ pos m))
           (out-len (max n (+ pos m))))
       (if (zerop xf)
-          (let ((segs '()))
-            (when (> pos 0)
-              (push (make-pos-segment :out-start 0 :out-end pos
-                                      :source sound :in-start 0 :in-end pos)
-                    segs))
-            (when (> m 0)
-              (push (make-pos-segment :out-start pos :out-end end-pos
-                                      :source other :in-start 0 :in-end m)
-                    segs))
-            (when (< end-pos n)
-              (push (make-pos-segment :out-start end-pos :out-end n
-                                      :source sound :in-start end-pos :in-end n)
-                    segs))
-            (make-remap-sound sound (list :paste pos m) (nreverse segs) out-len))
+          (make-remap-sound sound (list :paste pos m)
+                            (append (%segment sound 0 pos 0)
+                                    (%segment other 0 m pos)
+                                    (%segment sound end-pos n end-pos))
+                            out-len)
           (apply-to-region sound
                            (list (engine:samples pos) (engine:samples (min n end-pos)))
                            (lambda (sub) (declare (ignore sub)) other)
@@ -190,70 +160,52 @@ Examples:
          (xf (min (time->frames crossfade sr) na nb))
          (out-len (+ na nb (- xf))))
     (if (zerop xf)
-        (let ((segs (remove nil
-                            (list (when (> na 0)
-                                    (make-pos-segment :out-start 0 :out-end na
-                                                      :source a :in-start 0 :in-end na))
-                                  (when (> nb 0)
-                                    (make-pos-segment :out-start na :out-end out-len
-                                                      :source b :in-start 0 :in-end nb))))))
-          (make-remap-sound a (list :splice :crossfade 0) segs out-len))
+        (make-remap-sound a (list :splice :crossfade 0)
+                          (append (%segment a 0 na 0) (%segment b 0 nb na)) out-len)
         (let* ((xf-start (- na xf))
-               (xf-end na)
-               ;; Position map for annotation propagation: A covers [0, na), B covers [na-xf, out-len)
-               (segs (remove nil
-                             (list (when (> na 0)
-                                     (make-pos-segment :out-start 0 :out-end na
-                                                       :source a :in-start 0 :in-end na))
-                                   (when (> nb 0)
-                                     (make-pos-segment :out-start xf-start :out-end out-len
-                                                       :source b :in-start 0 :in-end nb))))))
-          (multiple-value-bind (regs marks lbls) (propagate-annotations a segs)
-            (multiple-value-bind (eff-meta eff-loops) (propagate-metadata a segs)
-              (make-local-sound
-               a (list :splice :crossfade crossfade)
-               (lambda (in-unused start end)
-                 (declare (ignore in-unused))
-                 (let* ((n (- end start))
-                        (out (allocate-f64-channels nch n)))
-                   ;; 1. Pure A: [0, xf-start)
-                   (let ((p (max start 0)) (q (min end xf-start)))
-                     (when (< p q)
-                       (let ((ch (pull-frames a p q)))
-                         (dotimes (c nch)
-                           (replace (aref out c) (aref ch c) :start1 (- p start) :end1 (- q start))))))
-                   ;; 2. Crossfade overlap: [xf-start, xf-end)
-                   (let ((p (max start xf-start)) (q (min end xf-end)))
-                     (when (< p q)
-                       (let* ((len (- q p))
-                              (ca (pull-frames a p q))
-                              (cb (pull-frames b (- p xf-start) (- q xf-start))))
-                         (dotimes (c nch)
-                           (let ((dst (aref out c))
-                                 (va (aref ca c))
-                                 (vb (aref cb c)))
-                             (dotimes (i len)
-                               (let* ((pos (+ p i))
-                                      (u (/ (float (+ 0.5d0 (- pos xf-start)) 1.0d0) (float xf 1.0d0)))
-                                      (w (%raised-cosine u)))
-                                 (setf (aref dst (- pos start))
-                                       (+ (* (- 1.0d0 w) (aref va i)) (* w (aref vb i)))))))))))
-                   ;; 3. Pure B: [xf-end, out-len)
-                   (let ((p (max start xf-end)) (q (min end out-len)))
-                     (when (< p q)
-                       (let ((ch (pull-frames b (- p xf-start) (- q xf-start))))
-                         (dotimes (c nch)
-                           (replace (aref out c) (aref ch c) :start1 (- p start) :end1 (- q start))))))
-                   out))
-               :pull-parent-p nil
-               :frames out-len
-               :metadata eff-meta
-               :loop-tracks eff-loops
-               :regions regs :marks marks :labels lbls)))))))
+               (xf-end na))
+          (make-local-sound
+           a (list :splice :crossfade crossfade)
+           (list (%segment a 0 na 0 :kept t) (%segment b 0 nb xf-start :kept t))
+           (lambda (in-unused start end)
+             (declare (ignore in-unused))
+             (let* ((n (- end start))
+                    (out (allocate-f64-channels nch n)))
+               ;; 1. Pure A: [0, xf-start)
+               (let ((p (max start 0)) (q (min end xf-start)))
+                 (when (< p q)
+                   (let ((ch (pull-frames a p q)))
+                     (dotimes (c nch)
+                       (replace (aref out c) (aref ch c) :start1 (- p start) :end1 (- q start))))))
+               ;; 2. Crossfade overlap: [xf-start, xf-end)
+               (let ((p (max start xf-start)) (q (min end xf-end)))
+                 (when (< p q)
+                   (let* ((len (- q p))
+                          (ca (pull-frames a p q))
+                          (cb (pull-frames b (- p xf-start) (- q xf-start))))
+                     (dotimes (c nch)
+                       (let ((dst (aref out c))
+                             (va (aref ca c))
+                             (vb (aref cb c)))
+                         (dotimes (i len)
+                           (let* ((pos (+ p i))
+                                  (u (/ (float (+ 0.5d0 (- pos xf-start)) 1.0d0) (float xf 1.0d0)))
+                                  (w (%raised-cosine u)))
+                             (setf (aref dst (- pos start))
+                                   (+ (* (- 1.0d0 w) (aref va i)) (* w (aref vb i)))))))))))
+               ;; 3. Pure B: [xf-end, out-len)
+               (let ((p (max start xf-end)) (q (min end out-len)))
+                 (when (< p q)
+                   (let ((ch (pull-frames b (- p xf-start) (- q xf-start))))
+                     (dotimes (c nch)
+                       (replace (aref out c) (aref ch c) :start1 (- p start) :end1 (- q start))))))
+               out))
+           :pull-parent-p nil
+           :frames out-len)))))
 
 (defun join-sounds (sounds &key (crossfade 0))
   "Concatenates a non-empty list of compatible SOUNDS in order. When CROSSFADE
-is 0 (default), joins cleanly via a single position map; when positive, uses
+is 0 (default), joins cleanly in a single step; when positive, uses
 overlapping raised-cosine crossfades of CROSSFADE seconds.
 
 Examples:
@@ -270,22 +222,18 @@ Examples:
     (dolist (s (rest sounds))
       (%check-compatible first-s s "join-sounds"))
     (if (zerop xf)
-        (let ((segs '())
-              (cursor 0))
-          (dolist (s sounds)
-            (let ((n (sound-frames s)))
-              (when (> n 0)
-                (push (make-pos-segment :out-start cursor :out-end (+ cursor n)
-                                        :source s :in-start 0 :in-end n)
-                      segs)
-                (incf cursor n))))
-          (make-remap-sound first-s (list :join-sounds (length sounds)) (nreverse segs) cursor))
+        (let ((cursor 0))
+          (make-remap-sound first-s (list :join-sounds (length sounds))
+                            (loop for s in sounds
+                                  append (%segment s 0 (sound-frames s) cursor)
+                                  do (incf cursor (sound-frames s)))
+                            (reduce #'+ sounds :key #'sound-frames)))
         (reduce (lambda (acc next) (splice acc next :crossfade crossfade)) sounds))))
 
 (defun mix (sounds &key gains)
   "Mixes a non-empty list of compatible SOUNDS by summing their samples (length
 is the maximum of the inputs). Optional GAINS is a list of linear scale factors
-(one per sound, default 1.0).
+(one per sound, default 1.0). The regions of each sound are tracked separately.
 
 Examples:
 (let ((a (make-sound-from-arrays #(0.25d0 0.5d0) :format :f64))
@@ -305,43 +253,39 @@ Examples:
                     (make-list (length sounds) :initial-element 1.0d0))))
     (dolist (s (rest sounds))
       (%check-compatible first-s s "mix"))
-    (let ((segs (loop for s in sounds
-                      when (> (sound-frames s) 0)
-                        collect (make-pos-segment :out-start 0 :out-end (sound-frames s)
-                                                  :source s :in-start 0 :in-end (sound-frames s)))))
-      (multiple-value-bind (regs marks lbls) (propagate-annotations first-s segs)
-        (multiple-value-bind (eff-meta eff-loops) (propagate-metadata first-s segs)
-          (make-local-sound
-           first-s (list :mix (length sounds) :gains glist)
-           (lambda (in-unused start end)
-             (declare (ignore in-unused))
-             (let* ((n (- end start))
-                    (out (allocate-f64-channels nch n)))
-               (loop for s in sounds
-                     for g in glist
-                     for slen = (sound-frames s)
-                     for a = (max start 0)
-                     for b = (min end slen)
-                     when (< a b)
-                       do (let ((ch (pull-frames s a b))
-                                (len (- b a))
-                                (dst-off (- a start)))
-                            (dotimes (c nch)
-                              (let ((dst (aref out c))
-                                    (src (aref ch c)))
-                                (declare (type (simple-array double-float (*)) dst src))
-                                (dotimes (i len)
-                                  (incf (aref dst (+ dst-off i)) (* g (aref src i))))))))
-               out))
-           :pull-parent-p nil
-           :frames out-len
-           :metadata eff-meta
-           :loop-tracks eff-loops
-           :regions regs :marks marks :labels lbls))))))
+    (make-local-sound
+     first-s (list :mix (length sounds) :gains glist)
+     (loop for s in sounds
+           for g in glist
+           collect (%segment s 0 (sound-frames s) 0 :kept (= g 1.0d0)))
+     (lambda (in-unused start end)
+       (declare (ignore in-unused))
+       (let* ((n (- end start))
+              (out (allocate-f64-channels nch n)))
+         (loop for s in sounds
+               for g in glist
+               for slen = (sound-frames s)
+               for a = (max start 0)
+               for b = (min end slen)
+               when (< a b)
+                 do (let ((ch (pull-frames s a b))
+                          (len (- b a))
+                          (dst-off (- a start)))
+                      (dotimes (c nch)
+                        (let ((dst (aref out c))
+                              (src (aref ch c)))
+                          (declare (type (simple-array double-float (*)) dst src))
+                          (dotimes (i len)
+                            (incf (aref dst (+ dst-off i)) (* g (aref src i))))))))
+         out))
+     :pull-parent-p nil
+     :frames out-len)))
 
 (defun overlay (base other &key (at 0) (gain 1.0d0))
   "Overlays OTHER (scaled by linear GAIN, default 1.0) onto BASE starting at
-time or sample offset AT, extending the output length if needed.
+time or sample offset AT, extending the output length if needed. Regions of
+OTHER are tracked separately and never join those of BASE, even if both are the
+same sound (compare REPEAT).
 
 Examples:
 (let ((a (make-sound-from-arrays #(1.0d0 1.0d0 1.0d0) :format :f64))
@@ -357,49 +301,42 @@ Examples:
          (no (sound-frames other))
          (off (time->frames at sr))
          (g (float gain 1.0d0))
-         (out-len (max nb (+ off no)))
-         (segs (remove nil
-                       (list (when (> nb 0)
-                               (make-pos-segment :out-start 0 :out-end nb
-                                                 :source base :in-start 0 :in-end nb))
-                             (when (> no 0)
-                               (make-pos-segment :out-start off :out-end (+ off no)
-                                                 :source other :in-start 0 :in-end no))))))
-    (multiple-value-bind (regs marks lbls) (propagate-annotations base segs)
-      (multiple-value-bind (eff-meta eff-loops) (propagate-metadata base segs)
-        (make-local-sound
-         base (list :overlay :at off :gain g)
-         (lambda (in-unused start end)
-           (declare (ignore in-unused))
-           (let* ((n (- end start))
-                  (out (allocate-f64-channels nch n)))
-             ;; Base
-             (let ((a (max start 0)) (b (min end nb)))
-               (when (< a b)
-                 (let ((ch (pull-frames base a b)))
-                   (dotimes (c nch)
-                     (replace (aref out c) (aref ch c) :start1 (- a start) :end1 (- b start))))))
-             ;; Other shifted by off
-             (let ((a (max start off)) (b (min end (+ off no))))
-               (when (< a b)
-                 (let ((ch (pull-frames other (- a off) (- b off)))
-                       (len (- b a))
-                       (dst-off (- a start)))
-                   (dotimes (c nch)
-                     (let ((dst (aref out c))
-                           (src (aref ch c)))
-                       (declare (type (simple-array double-float (*)) dst src))
-                       (dotimes (i len)
-                         (incf (aref dst (+ dst-off i)) (* g (aref src i)))))))))
-             out))
-         :pull-parent-p nil
-         :frames out-len
-         :metadata eff-meta
-         :loop-tracks eff-loops
-         :regions regs :marks marks :labels lbls)))))
+         (out-len (max nb (+ off no))))
+    (make-local-sound
+     base (list :overlay :at off :gain g)
+     (list (%segment base 0 nb 0 :kept t)
+           (%segment other 0 no off :kept (= g 1.0d0)))
+     (lambda (in-unused start end)
+       (declare (ignore in-unused))
+       (let* ((n (- end start))
+              (out (allocate-f64-channels nch n)))
+         ;; Base
+         (let ((a (max start 0)) (b (min end nb)))
+           (when (< a b)
+             (let ((ch (pull-frames base a b)))
+               (dotimes (c nch)
+                 (replace (aref out c) (aref ch c) :start1 (- a start) :end1 (- b start))))))
+         ;; Other shifted by off
+         (let ((a (max start off)) (b (min end (+ off no))))
+           (when (< a b)
+             (let ((ch (pull-frames other (- a off) (- b off)))
+                   (len (- b a))
+                   (dst-off (- a start)))
+               (dotimes (c nch)
+                 (let ((dst (aref out c))
+                       (src (aref ch c)))
+                   (declare (type (simple-array double-float (*)) dst src))
+                   (dotimes (i len)
+                     (incf (aref dst (+ dst-off i)) (* g (aref src i)))))))))
+         out))
+     :pull-parent-p nil
+     :frames out-len)))
 
 (defun repeat (sound count)
-  "Repeats SOUND COUNT times (a non-negative integer) via a position map.
+  "Repeats SOUND COUNT times (a non-negative integer). Each copy keeps its own
+regions. The copies are one after another in a single sound, so a cut from
+inside one copy to a later position in the next leaves one region; copies made
+by OVERLAY, MIX or ITERATE stay separate.
 
 Examples:
 (let ((s (make-sound-from-arrays #(1.0d0 2.0d0) :format :f64)))
@@ -407,18 +344,13 @@ Examples:
 => #(1.0d0 2.0d0 1.0d0 2.0d0 1.0d0 2.0d0)"
   (check-type sound sound)
   (check-type count (integer 0))
-  (let* ((n (sound-frames sound))
-         (segs (if (and (> n 0) (> count 0))
-                   (loop for k below count
-                         collect (make-pos-segment :out-start (* k n)
-                                                   :out-end (* (1+ k) n)
-                                                   :source sound
-                                                   :in-start 0 :in-end n))
-                   '())))
-    (make-remap-sound sound (list :repeat count) segs (* n count))))
+  (let ((n (sound-frames sound)))
+    (make-remap-sound sound (list :repeat count)
+                      (loop for k below count append (%segment sound 0 n (* k n)))
+                      (* n count))))
 
 (defun loop-sound (sound duration)
-  "Loops SOUND to exact DURATION (seconds or NAMI:SAMPLES) via a position map.
+  "Loops SOUND to exact DURATION (seconds or NAMI:SAMPLES).
 
 Examples:
 (let ((s (make-sound-from-arrays #(1.0d0 2.0d0 3.0d0) :format :f64)))
@@ -429,21 +361,14 @@ Examples:
          (target (time->frames duration (sound-rate sound))))
     (when (and (> target 0) (zerop n))
       (error 'sound-error :message "loop-sound: cannot loop an empty sound to positive duration."))
-    (let ((segs '())
-          (cursor 0))
-      (loop while (< cursor target)
-            do (let ((take (min n (- target cursor))))
-                 (push (make-pos-segment :out-start cursor
-                                         :out-end (+ cursor take)
-                                         :source sound
-                                         :in-start 0 :in-end take)
-                       segs)
-                 (incf cursor take)))
-      (make-remap-sound sound (list :loop-sound target) (nreverse segs) target))))
+    (make-remap-sound sound (list :loop-sound target)
+                      (when (plusp n)
+                        (loop for at from 0 below target by n
+                              append (%segment sound 0 (min n (- target at)) at)))
+                      target)))
 
 (defun reverse-sound (sound &key region (crossfade *default-crossfade*))
-  "Reverses SOUND (or REGION when supplied, spliced with CROSSFADE) via a
-reversed position map.
+  "Reverses SOUND (or REGION when supplied, spliced with CROSSFADE).
 
 Examples:
 (let ((s (make-sound-from-arrays #(1.0d0 2.0d0 3.0d0) :format :f64)))
@@ -453,14 +378,7 @@ Examples:
   (if region
       (apply-to-region sound region #'reverse-sound :crossfade crossfade)
       (let ((n (sound-frames sound)))
-        (make-remap-sound
-         sound '(:reverse-sound)
-         (if (plusp n)
-             (list (make-pos-segment :out-start 0 :out-end n
-                                     :source sound :in-start 0 :in-end n
-                                     :reversed-p t))
-             '())
-         n))))
+        (make-remap-sound sound '(:reverse-sound) (%segment sound 0 n 0 :reversed-p t) n))))
 
 (defun zigzag (sound times &key (crossfade 0))
   "CDP-style zigzag extension: walks through SOUND along the list of time
@@ -483,41 +401,36 @@ Examples:
       (unless (<= 0 p n)
         (error 'invalid-region :region-spec times
                                :message (format nil "zigzag: position ~D out of bounds [0, ~D]." p n))))
-    (if (zerop xf)
-        (let ((segs '())
-              (cursor 0))
-          (loop for (a b) on pts while b
-                do (cond
-                     ((< a b)
-                      (let ((len (- b a)))
-                        (push (make-pos-segment :out-start cursor :out-end (+ cursor len)
-                                                :source sound :in-start a :in-end b
-                                                :reversed-p nil)
-                              segs)
-                        (incf cursor len)))
-                     ((> a b)
-                      (let ((len (- a b)))
-                        (push (make-pos-segment :out-start cursor :out-end (+ cursor len)
-                                                :source sound :in-start b :in-end a
-                                                :reversed-p t)
-                              segs)
-                        (incf cursor len)))))
-          (make-remap-sound sound (list :zigzag pts) (nreverse segs) cursor))
-        (let ((pieces
-                (loop for (a b) on pts while b
-                      unless (= a b)
-                        collect (if (< a b)
-                                    (trim sound (engine:samples a) (engine:samples b))
-                                    (reverse-sound (trim sound (engine:samples b) (engine:samples a)))))))
-          (if pieces
-              (join-sounds pieces :crossfade crossfade)
-              (trim sound (engine:samples 0) (engine:samples 0)))))))
+    (let* ((legs (loop for (a b) on pts while b
+                       unless (= a b) collect (list (min a b) (max a b) (> a b))))
+           (op (append (list :zigzag pts) (when (plusp xf) (list :crossfade xf))))
+           (at 0)
+           ;; Each leg starts its crossfade before the end of what's there so far.
+           (segments (loop for (a b reversed) in legs
+                           for start = (max 0 (- at (min xf at (- b a))))
+                           collect (%segment sound a b start :reversed-p reversed :kept t)
+                           do (setf at (+ start (- b a))))))
+      (if (zerop xf)
+          (make-remap-sound sound op (reduce #'append segments) at)
+          (let ((joined (when legs
+                          (join-sounds (loop for (a b reversed) in legs
+                                             for leg = (%subsound-slice sound a b)
+                                             collect (if reversed (reverse-sound leg) leg))
+                                       :crossfade crossfade))))
+            (make-local-sound sound op segments
+                              (lambda (in start end)
+                                (declare (ignore in))
+                                (pull-frames joined start end))
+                              :pull-parent-p nil
+                              :frames at))))))
 
 (defun iterate (sound count &key (delay nil) (gain-decay 1.0d0) (jitter 0) (seed 20261220))
   "CDP-style iterate: repeats SOUND COUNT times with onset spacing DELAY
 (seconds or NAMI:SAMPLES; defaults to SOUND's length), per-iteration linear
 amplitude multiplier GAIN-DECAY (default 1.0), and optional deterministic
-onset JITTER (max random shift in seconds or NAMI:SAMPLES).
+onset JITTER (max random shift in seconds or NAMI:SAMPLES). The copies are
+added together, so the regions of each are tracked separately (compare REPEAT).
+With the default spacing, gain and jitter it's the same as REPEAT.
 
 Examples:
 (let ((s (make-sound-from-arrays #(1.0d0 1.0d0) :format :f64)))
@@ -547,35 +460,29 @@ Examples:
                    for off = (max 0 (+ base-off j))
                    for g = (expt decay k)
                    collect (cons off g)))
-           (out-len (reduce #'max instances :key (lambda (p) (+ (car p) n))))
-           (segs (loop for (off . nil) in instances
-                       collect (make-pos-segment :out-start off :out-end (+ off n)
-                                                 :source sound :in-start 0 :in-end n))))
-      (multiple-value-bind (regs marks lbls) (propagate-annotations sound segs)
-        (multiple-value-bind (eff-meta eff-loops) (propagate-metadata sound segs)
-          (make-local-sound
-           sound (list :iterate count :delay step :gain-decay decay :jitter jit)
-           (lambda (in-unused start end)
-             (declare (ignore in-unused))
-             (let* ((len (- end start))
-                    (out (allocate-f64-channels nch len)))
-               (dolist (inst instances out)
-                 (let* ((off (car inst))
-                        (g (cdr inst))
-                        (a (max start off))
-                        (b (min end (+ off n))))
-                   (when (< a b)
-                     (let ((ch (pull-frames sound (- a off) (- b off)))
-                           (olen (- b a))
-                           (dst-off (- a start)))
-                       (dotimes (c nch)
-                         (let ((dst (aref out c))
-                               (src (aref ch c)))
-                           (declare (type (simple-array double-float (*)) dst src))
-                           (dotimes (i olen)
-                             (incf (aref dst (+ dst-off i)) (* g (aref src i))))))))))))
-           :pull-parent-p nil
-           :frames out-len
-           :metadata eff-meta
-           :loop-tracks eff-loops
-           :regions regs :marks marks :labels lbls))))))
+           (out-len (reduce #'max instances :key (lambda (p) (+ (car p) n)))))
+      (make-local-sound
+       sound (list :iterate count :delay step :gain-decay decay :jitter jit)
+       (loop for (off . g) in instances
+             collect (%segment sound 0 n off :kept (= g 1.0d0)))
+       (lambda (in-unused start end)
+         (declare (ignore in-unused))
+         (let* ((len (- end start))
+                (out (allocate-f64-channels nch len)))
+           (dolist (inst instances out)
+             (let* ((off (car inst))
+                    (g (cdr inst))
+                    (a (max start off))
+                    (b (min end (+ off n))))
+               (when (< a b)
+                 (let ((ch (pull-frames sound (- a off) (- b off)))
+                       (olen (- b a))
+                       (dst-off (- a start)))
+                   (dotimes (c nch)
+                     (let ((dst (aref out c))
+                           (src (aref ch c)))
+                       (declare (type (simple-array double-float (*)) dst src))
+                       (dotimes (i olen)
+                         (incf (aref dst (+ dst-off i)) (* g (aref src i))))))))))))
+       :pull-parent-p nil
+       :frames out-len))))

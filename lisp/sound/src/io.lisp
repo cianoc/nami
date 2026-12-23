@@ -928,6 +928,7 @@ Examples:
                                 :marks file-marks
                                 :labels file-labels
                                 :exact-pcm-bits exact-bits
+                                :loop-tracks (%metadata-loop-tracks meta)
                                 :op-kind :root
                                 :source (list :file reader-fn native))))
             (notify-change :created s :detail (list :source :file native))

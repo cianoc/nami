@@ -72,6 +72,12 @@ Examples (engine):
                                         synthdef num-in nch)))
               (make-whole-buffer-sound
                sound (list :apply-synth synthdef :args args :tail tail-f :latency latency)
+               (list (append (%segment sound 0 n 0
+                                       :channel-map (unless (= out-ch nch)
+                                                      ;; Any input may reach any output.
+                                                      (make-array out-ch :initial-element
+                                                                  (loop for c below nch collect c))))
+                             (%segment nil 0 tail-f n)))
                (lambda (parent cancel-check-fn)
                  (%check-cancel cancel-check-fn)
                  (let* ((in-ch (pull-frames parent 0 n :cancel-check-fn cancel-check-fn))

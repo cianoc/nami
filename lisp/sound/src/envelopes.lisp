@@ -218,6 +218,7 @@ Examples:
       (let ((inv-sr (/ 1.0d0 (float (sound-rate sound) 1.0d0))))
         (make-local-sound
          sound (list :impose-envelope env)
+         (identity-map sound)
          (lambda (in start end)
            (let* ((nch (length in))
                   (n (- end start))

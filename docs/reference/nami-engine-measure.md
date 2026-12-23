@@ -1238,7 +1238,7 @@ Examples:
 
 ### define-contract-tests
 
-`(&key (ugens :all) (seed 1))`
+`(&key (ugens :all) (seed 1) input-widths)`
 
 Defines a Parachute test contract/<ugen> in the current package for each
 of UGENS (a list of names, or :ALL for every ugen registered when the form is
@@ -1253,10 +1253,31 @@ failure's message names the check, the ugen, the input signal, the
 parameters and the seed. UGENS is not evaluated. Returns the number of tests
 defined.
 
+An input declared :expand nil gets the channels its :width declares.
+INPUT-WIDTHS, not evaluated, gives a width to those that declare none: a list
+of (ugen-name :input width ...). An input with neither runs at one channel,
+and the test prints a note that says so.
+
+Every check covers every output channel, and names the channel when the ugen
+has several. For a ugen with several output channels or an input several
+channels wide, each input channel has noise of its own, and:
+- latency is measured with an impulse into each input channel in turn. The
+  earliest onset of each output channel, and the earliest each input channel
+  causes, must be the declared latency; a later one on a single path is a
+  note, and so is an input channel that reaches no output;
+- a :cutoff or :center frequency is measured from each input channel to the
+  output channel it reaches most strongly, and to each output channel from
+  the input channel that reaches it most strongly, so all output channels
+  must have the :characteristic;
+- with no input that expands, (5) compares SIMD and scalar at width 1.
+
 Examples:
 
 ```lisp
 (define-contract-tests :ugens (onepole) :seed 7)
+=> 1
+(nami:defugen doc-spread ((x :expand nil)) (- x (mix x)))
+(define-contract-tests :ugens (doc-spread) :input-widths ((doc-spread :x 5)))
 => 1
 ```
 

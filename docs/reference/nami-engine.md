@@ -1386,7 +1386,7 @@ Examples:
 
 ### ugen-test-synthdef
 
-`(ugen-name &key (block-size 64) (width 1) (simd *simd*))`
+`(ugen-name &key (block-size 64) (width 1) (simd *simd*) input-widths)`
 
 Defines and builds (for BLOCK-SIZE, with BUILD-SYNTHDEF's SIMD) the test
 wrapper of ugen UGEN-NAME (a symbol, matched by name), of WIDTH lanes (see
@@ -1395,7 +1395,14 @@ is cached by content hash like any synthdef's. The wrapper is made afresh
 on each call; redefining a ugen it uses drops it from the registry (it is
 not a dependent; see propagate.lisp). The wrapper has a parameter for each
 ranged input, named like it, and reads each unranged input from the
-harness's input channels.
+harness's input channels. It writes all the ugen's output channels, lane by
+lane.
+
+An input declared :expand nil gets the channels its :width declares, else its
+width in INPUT-WIDTHS, a plist from input name to width, else 1. A ranged one
+N channels wide, N above 1, is the parameters NAME/0 to NAME/N-1. It is an
+error for INPUT-WIDTHS to name any other input, or to give a width that
+differs from the declared one.
 
 Examples:
 
@@ -1405,6 +1412,9 @@ Examples:
 => (NAMI::UGEN-TEST/LPF T)
 (synthdef-params 'nami::ugen-test/lpf)
 => (("freq" 1000.0d0) ("q" 0.707d0))
+(defugen doc-spread ((x :expand nil)) (- x (mix x)))
+(synthdef-num-outputs (ugen-test-synthdef 'doc-spread :input-widths '(:x 5)))
+=> 5
 ```
 
 ## Macros

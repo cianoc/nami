@@ -91,22 +91,26 @@ extension a + jb, by two forward transforms."
 ;;; Running ugens through their test wrappers
 
 (defvar *wrapper-paths* (make-hash-table :test 'equal)
-  "(ugen name, block size, width, simd, cache directory) -> (ugen object . library path).")
+  "(ugen name, block size, width, simd, input channels, cache directory) ->
+(ugen object . library path).")
 
-(defun ugen-wrapper-path (ugen block-size &key (width 1) (simd t))
+(defun ugen-wrapper-path (ugen block-size &key (width 1) (simd t) input-widths)
   "The library of UGEN's test wrapper of WIDTH lanes (see
-NAMI:UGEN-TEST-SYNTHDEF) for BLOCK-SIZE, built with :SIMD SIMD, once per
-ugen definition, block size, width, SIMD and synthdef cache directory. The
+NAMI:UGEN-TEST-SYNTHDEF, also for INPUT-WIDTHS) for BLOCK-SIZE, built with
+:SIMD SIMD, once per ugen definition, block size, width, SIMD, width of each
+input and synthdef cache directory. The
 sample rate is not part of the build; it is given when the library is
 opened."
   (let* ((object (nami::find-ugen ugen))
          (key (list (symbol-name ugen) block-size width (and simd t)
+                    (nami::ugen-input-channels object input-widths)
                     (namestring (nami::synthdef-cache-directory))))
          (entry (gethash key *wrapper-paths*)))
     (if (and entry (eq (car entry) object) (probe-file (cdr entry)))
         (cdr entry)
         (let ((path (nth-value 1 (nami:ugen-test-synthdef ugen :block-size block-size
-                                                             :width width :simd simd))))
+                                                             :width width :simd simd
+                                                             :input-widths input-widths))))
           (setf (gethash key *wrapper-paths*) (cons object path))
           path))))
 
@@ -171,7 +175,7 @@ of RUN-SYNTHDEF's channel 0. SEED is the node's random seed."
       (unwind-protect
            (let ((num-in (synthdef-info-num-in (aref (library-defs lib) 0))))
              (multiple-value-bind (outs elapsed)
-                 (run-synthdef lib :frames frames :args args :seed seed
+                 (run-synthdef lib :frames frames :args (wide-args ugen args 1) :seed seed
                                    :inputs (loop for i below num-in collect (funcall input-fn i)))
                (funcall fn (first outs) elapsed)))
         (close-synthdef-library lib)))))
@@ -294,7 +298,11 @@ Examples:
 => \"-3.01\""
   (unless (typep n '(integer 2))
     (measurement-error "measure-response: n = ~S: at least 2 samples are needed." n))
-  (let* ((ir (impulse-response ugen-spec :sample-rate sample-rate :n n))
+  (response-of (impulse-response ugen-spec :sample-rate sample-rate :n n) sample-rate))
+
+(defun response-of (ir sample-rate)
+  "The RESPONSE of the impulse response IR (at least 2 samples)."
+  (let* ((n (length ir))
          (size (next-power-of-two n))
          (padded (/= size n))
          (x (make-array size :element-type 'double-float :initial-element 0d0)))
@@ -923,13 +931,16 @@ for an even length), as a double."
 
 (defun wide-args (ugen args width)
   "The ugen spec plist ARGS as arguments of UGEN's test wrapper of WIDTH
-lanes: an expanding input's value goes to every lane's parameter."
+lanes: an expanding input's value goes to every lane's parameter, and that of
+an :expand nil input declared several channels wide (:width) to each of its
+channels' parameters."
   (loop for (key value) on args by #'cddr
         for input = (find (string key) (nami::ugen-inputs (nami::find-ugen ugen))
                           :key (lambda (i) (symbol-name (nami::input-name i))) :test #'string-equal)
         append (if (and input (nami::input-range input))
-                   (loop for lane below (if (nami::input-expands-p input) width 1)
-                         append (list (intern (symbol-name (nami::ugen-test-param-name input lane width))
+                   (loop with channels = (or (nami::input-width input) 1)
+                         for i below (if (nami::input-expands-p input) width channels)
+                         append (list (intern (symbol-name (nami::ugen-test-param-name input i width i channels))
                                               :keyword)
                                       value))
                    (list key value))))
@@ -1233,6 +1244,32 @@ below the peak, as for a bandpass)."
                      (setf stop mid))))
       (/ (+ pass stop) 2))))
 
+(defparameter +fundamental-frames+ 65536
+  "The samples CHARACTERISTIC-FREQUENCY takes a :FUNDAMENTAL from (a power of two).")
+
+(defun fundamental-frequency (out sample-rate)
+  "The parabolic-interpolated peak above DC's main lobe, in Hz, of the signal
+OUT (its length a power of two)."
+  (let* ((n (length out))
+         (w (window :blackman-harris n))
+         (x (make-array n :element-type 'double-float)))
+    (dotimes (i n) (setf (aref x i) (* (aref w i) (aref out i))))
+    (multiple-value-bind (re im) (fft-real x)
+      (let* ((power (power-spectrum re im))
+             (db (map 'dvec #'power-db power))
+             (k (peak-bin db 4)))
+        (/ (* (+ k (parabolic-peak db k)) sample-rate) n)))))
+
+(defun response-frequency (r kind)
+  "The :CUTOFF or :CENTER frequency of the RESPONSE R (see
+CHARACTERISTIC-FREQUENCY)."
+  (ecase kind
+    (:cutoff (cutoff-frequency r))
+    (:center
+     (let* ((mag (response-magnitude-db r))
+            (k (peak-bin mag 0)))
+       (/ (* (+ k (parabolic-peak mag k)) (response-sample-rate r)) (response-fft-size r))))))
+
 (defun characteristic-frequency (ugen-spec kind &key (sample-rate *sample-rate*))
   "UGEN-SPEC's characteristic frequency in Hz. KIND :FUNDAMENTAL is the
 parabolic-interpolated peak (in dB, Blackman-Harris window, above DC's main
@@ -1249,23 +1286,10 @@ Examples:
 => 1000"
   (ecase kind
     (:fundamental
-     (let* ((n 65536)
-            (out (ugen-output ugen-spec n :sample-rate sample-rate))
-            (w (window :blackman-harris n))
-            (x (make-array n :element-type 'double-float)))
-       (dotimes (i n) (setf (aref x i) (* (aref w i) (aref out i))))
-       (multiple-value-bind (re im) (fft-real x)
-         (let* ((power (power-spectrum re im))
-                (db (map 'dvec #'power-db power))
-                (k (peak-bin db 4)))
-           (/ (* (+ k (parabolic-peak db k)) sample-rate) n)))))
-    (:cutoff
-     (cutoff-frequency (measure-response ugen-spec :sample-rate sample-rate)))
-    (:center
-     (let* ((r (measure-response ugen-spec :sample-rate sample-rate))
-            (mag (response-magnitude-db r))
-            (k (peak-bin mag 0)))
-       (/ (* (+ k (parabolic-peak mag k)) (response-sample-rate r)) (response-fft-size r))))))
+     (fundamental-frequency (ugen-output ugen-spec +fundamental-frames+ :sample-rate sample-rate)
+                            sample-rate))
+    ((:cutoff :center)
+     (response-frequency (measure-response ugen-spec :sample-rate sample-rate) kind))))
 
 ;;; Assertions
 

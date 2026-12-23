@@ -209,6 +209,11 @@ at 48 kHz and block size 64 unless it says otherwise:
    its parameters.
 6. Determinism: two runs are bit-identical.
 
+Every check covers every output channel. An input declared `:expand nil`
+gets the channels its `:width` declares, or those you give it with
+`:input-widths ((my-ugen :x 8))`. With neither it runs at one channel, and
+the test prints a note that says so.
+
 So `my-lowpass` passes with its NaN notes: NaN in gives NaN out, which the
 engine handles by muting the node. Two things the contract tests do not
 do: they never call the `:reference`, and they do not check an
@@ -431,7 +436,8 @@ any timing. Do the same in your own tests.
 
 There is no `:characteristic` here: with more than one stage, the −3 dB
 point lies below `freq`, so the sample-rate check would fail. Without it,
-that check is skipped and the others run:
+that check is skipped and the others run. A note says that `stages` ran
+one channel wide, which is what it is meant to be:
 
 ```lisp
 (measure:define-contract-tests :ugens (my-cascade))

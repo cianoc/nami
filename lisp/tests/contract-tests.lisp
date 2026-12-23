@@ -222,3 +222,378 @@ returns (values failed-descriptions passed-descriptions)."
       (remove-bad-ugens)
       (remove-all-tests-in-package package)
       (delete-package package))))
+
+;;; Multichannel ugens (3b2 Task 7): :expand nil inputs at their width, and
+;;; every output channel in every check.
+
+(defun run-with-skips (test)
+  "Runs TEST outside the current test; (values failed passed skip-reasons
+printed-output), the first three lists of descriptions. A test that an error
+ended counts as failed, though none of its results did."
+  (let* ((report nil)
+         (printed (with-output-to-string (*standard-output*)
+                    (setf report (let ((org.shirakumo.parachute::*parent* nil)
+                                       (org.shirakumo.parachute::*context* nil))
+                                   (test test :report 'quiet)))))
+         (skips '()))
+    (labels ((walk (r)
+               (when (and (eq (status r) :skipped) (description r))
+                 (pushnew (description r) skips :test #'equal))
+               (when (typep r 'parent-result)
+                 (loop for child across (results r) do (walk child)))))
+      (walk report))
+    (flet ((with-status (status)
+             (loop for r in (leaf-results report)
+                   when (eq (status r) status) collect (or (description r) (princ-to-string r)))))
+      (values (or (with-status :failed)
+                  (when (eq (status report) :failed) (list "the test did not finish")))
+              (with-status :passed) skips printed))))
+
+(defun run-generated-contract (ugen &optional input-widths)
+  "Generates UGEN's contract test with DEFINE-CONTRACT-TESTS, in a package of
+its own, and runs it as RUN-WITH-SKIPS does. INPUT-WIDTHS is a plist."
+  (let ((package (make-package (format nil "NAMI-ENGINE/CONTRACT-TESTS/~A" (gensym "GENERATED")) :use '())))
+    (unwind-protect
+         (progn
+           (let ((*package* package))
+             (eval `(define-contract-tests :ugens (,ugen)
+                                           ,@(when input-widths
+                                               `(:input-widths ((,ugen ,@input-widths)))))))
+           (run-with-skips (find-test (find-symbol (format nil "CONTRACT/~A" (symbol-name ugen)) package)
+                                      package)))
+      (remove-all-tests-in-package package)
+      (delete-package package))))
+
+(defmacro with-test-ugens ((&rest definitions) &body body)
+  "Runs BODY with the ugens DEFINITIONS (DEFUGEN's arguments) defined."
+  `(unwind-protect
+        (progn ,@(loop for d in definitions collect `(eval '(nami:defugen ,@d)))
+               ,@body)
+     (dolist (name ',(mapcar (lambda (d) (symbol-name (first d))) definitions))
+       (remhash name nami::*ugens*))))
+
+(defun with-text (descriptions &rest parts)
+  "The DESCRIPTIONS that contain every string of PARTS."
+  (remove-if-not (lambda (d) (every (lambda (p) (search p d)) parts)) descriptions))
+
+(defun check-only-fails (failed check &rest parts)
+  "Checks that something failed, and that every failure is of CHECK (a
+number) and contains every string of PARTS."
+  (true failed "nothing failed in check ~D" check)
+  (dolist (d failed)
+    (dolist (part (cons (format nil "contract ~D (" check) parts))
+      (true (search part d) "~S is not in the failure: ~A" part d))))
+
+(define-test contract-hadamard
+  ;; Four channels in and four out pass, and every check that applies ran on
+  ;; each of the four.
+  (with-test-ugens ((had4 ((x :expand nil :width 4))
+                      (let ((a (chan x 0)) (b (chan x 1)) (c (chan x 2)) (d (chan x 3)))
+                        (* 0.5d0 (list (+ a b c d) (- (+ a c) (+ b d)) (- (+ a b) (+ c d)) (- (+ a d) (+ b c)))))))
+    (is = 4 (nami:synthdef-num-outputs (nami:ugen-test-synthdef 'had4)))
+    (multiple-value-bind (failed passed skips printed) (run-generated-contract 'had4)
+      (is equal '() failed)
+      (dotimes (c 4)
+        (is = 1 (length (with-text passed "contract 1 (" (format nil "output channel ~D:" c))) "channel ~D" c)
+        (is = 1 (length (with-text passed "contract 1 (" (format nil "input channel ~D:" c))) "input ~D" c)
+        (is = 32 (length (with-text passed "contract 2 (" (format nil "output channel ~D:" c) "peak |y|")))
+        (dolist (check '(3 5 6))
+          (is = 1 (length (with-text passed (format nil "contract ~D (" check) (format nil "output channel ~D:" c)))
+              "check ~D, channel ~D" check c)))
+      (true (with-text passed "contract 5 (" "SIMD and scalar are bit-identical"))
+      ;; Only check 4 is skipped (there is no :characteristic).
+      (is = 1 (length skips) "skips: ~S" skips)
+      (true (with-text skips "contract 4 ("))
+      (false (search "fallback" printed)))))
+
+(define-test contract-any-width
+  (with-test-ugens ((hh ((x :expand nil)) (- x (* (/ 2 (f64 (length x))) (mix x)))))
+    (multiple-value-bind (failed passed skips printed) (run-generated-contract 'hh '(:x 5))
+      (declare (ignore skips))
+      (is equal '() failed)
+      (dolist (check '(1 2 3 5 6))
+        (true (with-text passed (format nil "contract ~D (" check) "output channel 4:") "check ~D" check)
+        (false (with-text passed (format nil "contract ~D (" check) "output channel 5:") "check ~D" check))
+      (false (search "fallback" printed))
+      (false (with-text passed "fallback")))))
+
+(define-test contract-fallback-width-noted
+  ;; A pass at width 1 because nothing gave a width is noted, once per input,
+  ;; in the printed output and as a result; a width given, even 1, is not.
+  (with-test-ugens ((hh ((x :expand nil)) (- x (* (/ 2 (f64 (length x))) (mix x))))
+                    (hh1 ((x :expand nil :width 1)) (* 0.5d0 x)))
+    (multiple-value-bind (failed passed skips printed) (run-generated-contract 'hh)
+      (declare (ignore skips))
+      (is equal '() failed)
+      (dolist (texts (list (list printed) passed))
+        (is = 1 (length (with-text texts "contract hh: input x: run at the fallback width 1; declare :width or give :input-widths")))))
+    (dolist (run (list (multiple-value-list (run-generated-contract 'hh '(:x 1)))
+                       (multiple-value-list (run-generated-contract 'hh1))))
+      (destructuring-bind (failed passed skips printed) run
+        (declare (ignore skips))
+        (is equal '() failed)
+        (false (with-text passed "fallback"))
+        (false (search "fallback" printed))))))
+
+(define-test contract-input-widths-errors
+  (with-test-ugens ((iw ((x :expand nil) (y :expand nil :width 2) (z)) (+ (mix x) (mix y) z)))
+    (flet ((message (input-widths)
+             (handler-case (progn (nami:ugen-test-synthdef 'iw :input-widths input-widths) "")
+               (error (e) (princ-to-string e)))))
+      (is string= "" (message '(:x 3 :y 2)))
+      (loop for (widths . parts) in '(((:y 3) "Y" "3" ":width 2")
+                                      ((:z 2) "Z" "not declared :expand nil")
+                                      ((:w 2) "no input" "W")
+                                      ((:x 0) "X" "0" "positive integer")
+                                      ((:x 2 :x 3) "X" "twice")
+                                      ((:x) "plist"))
+            do (dolist (part parts)
+                 (true (search part (message widths)) "~S: ~S not in ~S" widths part (message widths)))))
+    ;; DEFINE-CONTRACT-TESTS refuses them when expanded, and an entry for a
+    ;; ugen it does not test, or two for one.
+    (dolist (bad '(((iw :y 3)) ((onepole)) ((iw :x 2) (iw :x 3)) (iw)))
+      (fail (macroexpand-1 `(define-contract-tests :ugens (iw) :input-widths ,bad)) error "~S" bad))))
+
+(define-test wrapper-channels
+  ;; Three lanes of a ugen with an expanding input, a shared two-channel one, a
+  ;; shared three-channel parameter and two output channels: outputs lane by
+  ;; lane, the shared inputs' channels once.
+  (with-test-ugens ((wrapped (a (x :expand nil :width 2) (g :range (0 10) :default 1 :expand nil :width 3))
+                      (list (+ (* a (chan g 0)) (* (chan x 0) (chan g 1)))
+                            (+ (* a (chan g 2)) (chan x 1)))))
+    (multiple-value-bind (name path) (nami:ugen-test-synthdef 'wrapped :width 3 :block-size 64)
+      (is = 6 (nami:synthdef-num-outputs name))
+      (is equal '(("g/0" 1d0) ("g/1" 1d0) ("g/2" 1d0)) (nami:synthdef-params name))
+      (let ((lib (open-synthdef-library path :sample-rate 48000 :block-size 64)))
+        (unwind-protect
+             (is equalp
+                 (loop for a in '(1d0 2d0 3d0)
+                       collect (vector (+ (* a 2) (* 10 3))) collect (vector (+ (* a 4) 20)))
+                 (run-synthdef lib :frames 1 :args '(:g/0 2 :g/1 3 :g/2 4)
+                                   :inputs (mapcar (lambda (x) (make-array 1 :element-type 'double-float
+                                                                             :initial-element x))
+                                                   '(1d0 2d0 3d0 10d0 20d0))))
+          (close-synthdef-library lib))))
+    ;; A spec's value for the shared parameter goes to each of its channels.
+    (is equalp #(2d0) (ugen-output '(wrapped :g 2) 1 :inputs (list (impulse 1))))
+    ;; Its whole contract passes, each lane of check 5 against a width-1 run.
+    (multiple-value-bind (failed passed) (run-generated-contract 'wrapped)
+      (is equal '() failed)
+      (is = (* 2 (+ 2 3 4)) (length (with-text passed "contract 5 (" "SIMD and scalar are bit-identical"
+                                      "bit-identical to a width-1 run"))))))
+
+;;; Review Focus 2. For each check, a fault only in the last output channel,
+;;; and one only in a non-first input channel, fails that check and no other.
+
+(defmacro with-function ((name (original &rest lambda-list) &body definition) &body body)
+  "Runs BODY with the global function NAME replaced by one of LAMBDA-LIST and
+DEFINITION, in which ORIGINAL is bound to the function replaced."
+  `(let ((,original (fdefinition ',name)))
+     (declare (ignorable ,original))
+     (unwind-protect
+          (progn (setf (fdefinition ',name) (lambda ,lambda-list ,@definition))
+                 ,@body)
+       (setf (fdefinition ',name) ,original))))
+
+(define-test contract-multichannel-latency
+  (with-test-ugens ((late-out ((x :expand nil :width 4))
+                      (list (chan x 0) (chan x 1) (chan x 2) (z1 (chan x 3))))
+                    (late-last (in) (list in in in (z1 in)))
+                    (late-in ((x :expand nil :width 4))
+                      (+ (chan x 0) (chan x 1) (chan x 2) (z1 (chan x 3))))
+                    (late-pair ((x :expand nil :width 2))
+                      (list (+ (chan x 0) (* 0.5d0 (z1 (chan x 1)))) (chan x 1)))
+                    (picks ((x :expand nil :width 2)) (chan x 0))
+                    (silent-out ((x :expand nil :width 2)) (list (chan x 0) (* 0d0 (chan x 1)))))
+    (let ((failed (run-generated-contract 'late-out)))
+      (check-only-fails failed 1 "channel 3" "sample 1")
+      (is = 1 (length (with-text failed "output channel 3:"))))
+    (check-only-fails (run-generated-contract 'late-last) 1 "output channel 3:" "sample 1")
+    (check-only-fails (run-generated-contract 'late-in) 1 "input channel 3:" "sample 1")
+    ;; Crossfeed that arrives later than the direct sound is no fault, but it
+    ;; is reported; so is an input channel that reaches no output.
+    (multiple-value-bind (failed passed) (run-generated-contract 'late-pair)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "contract 1 (" "input channel 1 reaches output channel 0 at sample 1"))))
+    (multiple-value-bind (failed passed) (run-generated-contract 'picks)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "contract 1 (" "input channel 1 reaches no output"))))
+    (check-only-fails (run-generated-contract 'silent-out) 1 "output channel 1:" "no sample")))
+
+(define-test contract-multichannel-bounded
+  (with-test-ugens ((loud-out ((x :expand nil :width 4))
+                      (list (chan x 0) (chan x 1) (chan x 2) (* 1d7 (chan x 3))))
+                    (loud-in ((x :expand nil :width 4))
+                      (+ (chan x 0) (chan x 1) (chan x 2) (* 1d7 (chan x 3))))
+                    (nan-out ((x :expand nil :width 2) (g :range (0 1) :default 1/2 :expand nil :width 3))
+                      (list (* (chan x 0) (max 0d0 (min 1d0 (+ (chan g 0) (chan g 1)))))
+                            (/ (chan x 1) (+ 1d0 (chan g 2))))))
+    (let ((failed (run-generated-contract 'loud-out)))
+      (check-only-fails failed 2 "output channel 3:" "peak |y| = ")
+      (is = 32 (length failed)))
+    (is = 32 (let ((failed (run-generated-contract 'loud-in)))
+               (check-only-fails failed 2 "peak |y| = ")
+               (length failed)))
+    ;; Special values: through each channel of a parameter, and the notes name
+    ;; the output channel.
+    (multiple-value-bind (failed passed) (run-generated-contract 'nan-out)
+      (is equal '() failed)
+      (dolist (key '(":g/0" ":g/1" ":g/2"))
+        (is = 14 (length (remove-duplicates
+                          (loop for d in (with-text passed (format nil "parameter ~A = " key) "output channel 1:")
+                                collect (subseq d 0 (search ": output" d)))
+                          :test #'string=))))
+      (true (with-text passed "parameter :g/2 = nan at start" "output channel 1: non-finite"))
+      (false (with-text passed "parameter :g/2 = nan" "output channel 0: non-finite"))
+      (true (with-text passed "output channel 1: input :nan (64 samples" "non-finite")))))
+
+(define-test contract-multichannel-block-size
+  ;; (local-feedback (y :block) ...) depends on the block size, and the check
+  ;; skips a ugen that uses it; here it is the fault, so the skip is off.
+  (with-test-ugens ((block-out ((x :expand nil :width 4))
+                      (list (chan x 0) (chan x 1) (chan x 2)
+                            (local-feedback (y :block) (+ (chan x 3) (* 0.5d0 y)))))
+                    (block-in ((x :expand nil :width 4))
+                      (+ (chan x 0) (chan x 1) (chan x 2)
+                         (local-feedback (y :block) (+ (chan x 3) (* 0.5d0 y))))))
+    (with-function (nami-engine/measure::block-size-check-skip-reason (original &rest args)
+                     (declare (ignore args)) nil)
+      (let ((failed (run-generated-contract 'block-out)))
+        (check-only-fails failed 3 "output channel 3:" "first differ at sample")
+        (is = 1 (length failed)))
+      (check-only-fails (run-generated-contract 'block-in) 3 "first differ at sample"))
+    (true (with-text (nth-value 2 (run-generated-contract 'block-out)) "contract 3 (" ":BLOCK"))))
+
+(define-test contract-multichannel-sample-rate
+  (with-test-ugens ((bank ((x :expand nil :width 3) (freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:cutoff freq)
+                      (lpf x freq 0.707d0))
+                    (off-out ((x :expand nil :width 3) (freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:cutoff freq)
+                      (list (lpf (chan x 0) freq 0.707d0) (lpf (chan x 1) freq 0.707d0)
+                            (lpf (chan x 2) (* 1.1d0 freq) 0.707d0)))
+                    (off-in ((x :expand nil :width 3) (freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:cutoff freq)
+                      (+ (lpf (chan x 0) freq 0.707d0) (lpf (chan x 1) freq 0.707d0)
+                         (lpf (chan x 2) (* 1.1d0 freq) 0.707d0)))
+                    (off-osc ((freq :range (20 20000) :default 1000 :units "Hz" :expand nil :width 3))
+                      :characteristic (:fundamental freq)
+                      (list (sin-osc (chan freq 0)) (sin-osc (chan freq 1)) (sin-osc (* 1.1d0 (chan freq 2)))))
+                    (off-mono (in (freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:cutoff freq)
+                      (list (lpf in freq 0.707d0) (lpf in (* 1.1d0 freq) 0.707d0))))
+    (multiple-value-bind (failed passed) (run-generated-contract 'bank)
+      (is equal '() failed)
+      (dotimes (c 3)
+        (is = 3 (length (with-text passed "contract 4 (" (format nil "output channel ~D:" c))))))
+    (loop for (ugen . parts) in '((off-out "input channel 2, output channel 2:")
+                                  (off-in "input channel 2, output channel 0:")
+                                  (off-osc "output channel 2:")
+                                  (off-mono "output channel 1:"))
+          do (let ((failed (run-generated-contract ugen)))
+               (apply #'check-only-fails failed 4 "(error " parts)
+               (is = 3 (length failed) "~A: ~S" ugen failed)))))
+
+(defun call-with-emitter-mutant (mutate fn)
+  "Calls FN with every SIMD arithmetic expression passed through MUTATE, a
+function of the operator, the operand expressions, the lanes and the
+expression that returns an expression; in a synthdef cache of its own."
+  (let ((cache (merge-pathnames (format nil "build/test-lisp-synthdefs-~D-channel-mutant/"
+                                        (cffi:foreign-funcall "getpid" :int))
+                                (nami:repository-root))))
+    (unwind-protect
+         (let ((nami:*synthdef-cache-directory* cache))
+           (with-function (nami::node-expression (original op args &key lanes)
+                            (let ((expression (funcall original op args :lanes lanes)))
+                              (if lanes (funcall mutate op args lanes expression) expression)))
+             (funcall fn)))
+      (uiop:delete-directory-tree cache :validate t :if-does-not-exist :ignore))))
+
+(define-test contract-multichannel-simd
+  (with-test-ugens (;; State makes the vector lanes channels, not samples.
+                    (quad ((x :expand nil :width 4)) (fb (y) (+ x (* 0.7d0 y))))
+                    (quad-sum ((x :expand nil :width 4)) (mix (fb (y) (+ x (* 0.7d0 y)))))
+                    (tri (in (g :range (0 1) :default 1/2)) (* g (+ in (list 0.1d0 0.2d0 0.3d0)))))
+    ;; One ulp in the last vector lane of the sums: the last channel only.
+    (call-with-emitter-mutant
+     (lambda (op args lanes expression)
+       (declare (ignore args))
+       (if (and (eq op :+) (= lanes 4))
+           (format nil "(~A * #simd[4]f64{1, 1, 1, 1.0000000000000002})" expression)
+           expression))
+     (lambda ()
+       (let ((failed (run-generated-contract 'quad)))
+         (check-only-fails failed 5 "output channel 3:" "SIMD and scalar first differ at sample")
+         (is = 1 (length failed)))
+       (check-only-fails (run-generated-contract 'quad-sum) 5 "SIMD and scalar first differ at sample")))
+    ;; The last lane reads the lane before it: seen only because the channels
+    ;; of an input carry different signals.
+    (call-with-emitter-mutant
+     (lambda (op args lanes expression)
+       (declare (ignore args))
+       (if (and (eq op :+) (= lanes 4))
+           (format nil "intrinsics.simd_shuffle(~A, ~:*~A, 0, 1, 2, 2)" expression)
+           expression))
+     (lambda ()
+       (let ((failed (run-generated-contract 'quad)))
+         (check-only-fails failed 5 "output channel 3:" "SIMD and scalar first differ at sample")
+         (is = 1 (length failed)))))
+    ;; Every one of W x k channels is compared, with the scalar build and with
+    ;; the width-1 run.
+    (multiple-value-bind (failed passed) (run-generated-contract 'tri)
+      (is equal '() failed)
+      (loop for width in '(2 3 4)
+            do (dotimes (lane width)
+                 (dotimes (c 3)
+                   (is = 1 (length (with-text passed "contract 5 ("
+                                     (format nil "width ~D, lane ~D, output channel ~D:" width lane c)
+                                     "SIMD and scalar are bit-identical"
+                                     "bit-identical to a width-1 run")))))))
+    ;; A fault in the last channel of the last lane, the same in both builds:
+    ;; only the comparison with the width-1 run sees it.
+    (with-function (nami-engine/measure::run-outputs (original &rest args)
+                     (let ((outs (apply original args)))
+                       (when (> (length outs) 3)
+                         (incf (aref (first (last outs)) 17) 1d-9))
+                       outs))
+      (let ((failed (run-generated-contract 'tri)))
+        (check-only-fails failed 5 "output channel 2:" "SIMD and scalar are bit-identical"
+                          "first differs from a width-1 run at sample 17 ")
+        (is = 3 (length failed))
+        (loop for width in '(2 3 4)
+              do (is = 1 (length (with-text failed (format nil "width ~D, lane ~D," width (1- width))))))))))
+
+(define-test contract-output-count-checked
+  ;; A wrapper that gives fewer channels than the ugen has is an error, not a
+  ;; comparison of the channels there are.
+  (with-test-ugens ((pair-out (in) (list in (* 0.5d0 in))))
+    (with-function (nami-engine/measure::output-channels (original &rest args)
+                     (1+ (apply original args)))
+      (is equal '("the test did not finish") (run-generated-contract 'pair-out)))))
+
+(define-test contract-multichannel-random
+  ;; A random ugen with several output channels: SIMD vs scalar on all W x k,
+  ;; and no lane-vs-width-1 comparison.
+  (with-test-ugens ((noise-pair (in) (list (* in (white-noise)) (white-noise))))
+    (multiple-value-bind (failed passed skips) (run-generated-contract 'noise-pair)
+      (is equal '() failed)
+      (is = (* 2 (+ 2 3 4)) (length (with-text passed "contract 5 (" "SIMD and scalar are bit-identical"
+                                      "not compared with a width-1 run")))
+      (is = 1 (length (with-text skips "contract 5 (" "draws random numbers"))))))
+
+(define-test contract-multichannel-determinism
+  (with-test-ugens ((drift-out ((x :expand nil :width 4))
+                      (list (chan x 0) (chan x 1) (chan x 2) (* (chan x 3) (white-noise))))
+                    (drift-in ((x :expand nil :width 4))
+                      (+ (chan x 0) (chan x 1) (chan x 2) (* (chan x 3) (white-noise)))))
+    ;; Each run of the block-64 wrapper gets a seed of its own, so that two
+    ;; runs differ where the output is random; checks 3 and 5 see it too.
+    (let ((seed 0))
+      (with-function (nami-engine/measure::run-synthdef (original lib &rest args)
+                       (apply original lib :seed (incf seed) args))
+        (flet ((check-6 (ugen)
+                 (remove-if-not (lambda (d) (search "contract 6 (" d)) (run-generated-contract ugen))))
+          (let ((failed (check-6 'drift-out)))
+            (check-only-fails failed 6 "output channel 3:" "first differ at sample")
+            (is = 1 (length failed)))
+          (check-only-fails (check-6 'drift-in) 6 "first differ at sample"))))))

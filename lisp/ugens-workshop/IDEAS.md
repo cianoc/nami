@@ -6,15 +6,13 @@ When a plan provides a prerequisite listed here, that plan's last task adds the 
 
 ## Open
 
-- `householder-mix` at any width N: needs the width of a multichannel (`:expand nil`) input inside a ugen body (`length` takes only arrays today). No plan provides it yet; plan 3b2's small vectors and matrices may. Tolerance: none (exact on dyadic values, like the fixed widths).
-- `adaa-1`, swept aliasing check: needs plan 3b2's `alias-energy` over a sweep. Tolerance: aliasing reduction against tanh across the sweep.
-- Contract tests for the matrix ugens (`hadamard-4`, `-8`, `householder-4`, `-8`): need the test wrapper to give an `:expand nil` input its full width; queued for plan 3b2. Tolerance: none (the contract tests' own).
+Nothing: plan 3b2 provided what the last three needed.
 
 ## Done
 
-- In `helpers.lisp`: `clamp`, `freq-clamp`, `tau->coeff`, `hz->pole`, `t60->coeff` (ugens); `measure-null-test`; `reference-mismatch`, which covers `assert-matches-reference` until plan 3b2's contract tests check `:reference`.
+- In `helpers.lisp`: `clamp`, `freq-clamp`, `tau->coeff`, `hz->pole`, `t60->coeff` (ugens); `measure-null-test`. The draft's `assert-matches-reference` isn't needed: contract check 7 compares a ugen with its `:reference` (plan 3b2), and `tests.lisp` compares at more sample rates, block sizes and parameter values.
 - In `family.lisp`: `define-ugen-family`, one `defugen` per mode.
-- In `building-blocks.lisp`: `polyblep`, `polyblamp`, `hermite4`, `lagrange-interp`, `tanh-fast`, `hadamard-4`, `hadamard-8`, `householder-4`, `householder-8` (fixed widths), `phase-advance`, `tpt-1pole`, `allpass-1`, `thiran-1`, `env-follow-ar-peak` and `env-follow-ar-rms` (a family; the draft's `:mode` keyword can't be a ugen input), `adaa-1` (with a fixed-frequency aliasing check).
+- In `building-blocks.lisp`: `polyblep`, `polyblamp`, `hermite4`, `lagrange-interp`, `tanh-fast`, `hadamard-4`, `hadamard-8`, `householder-4`, `householder-8` (each `:width` 4 or 8), `householder-mix` (any width, by `length`), `phase-advance`, `tpt-1pole`, `allpass-1`, `thiran-1`, `env-follow-ar-peak` and `env-follow-ar-rms` (a family; the draft's `:mode` keyword can't be a ugen input), `adaa-1` (with aliasing checks at fixed frequencies, and over a sweep against tanh with `sweep-alias-energy`; the swept reduction is printed until Cian approves a limit). The five matrix ugens have contract tests; their energy error on random inputs is printed until Cian approves a limit.
 - In `measurements.lisp`: `measure-filter-sweep`, `measure-gain-reduction`, `measure-attack-release`, `measure-rt60`.
 
 ## Not needed

@@ -146,31 +146,3 @@ Examples:
             :rms-db (db (if (zerop n) 0d0 (sqrt (/ sum n))))
             :max-difference peak
             :at at))))
-
-(defun reference-mismatch (ugen params &key (frames 4096) (sample-rate 48000)
-                                            (block-size measure:*block-size*))
-  "The first sample where UGEN's compiled output and its :REFERENCE
-differ, or NIL when they agree bit for bit on all FRAMES samples. UGEN's
-first input is its audio input, fed white noise (seed 1); PARAMS lists the
-values of its other inputs, in order. The compiled ugen runs in its test
-wrapper at SAMPLE-RATE (default 48000) and BLOCK-SIZE (default
-MEASURE:*BLOCK-SIZE*, 64), the reference at SAMPLE-RATE.
-
-The function from docs/guides/writing-ugens.md, with SAMPLE-RATE and
-BLOCK-SIZE added. Remove it once the contract tests check :REFERENCE (plan
-3b2).
-
-Examples:
-(reference-mismatch 'onepole '(1234.5d0))
-=> NIL
-(reference-mismatch 'onepole '(1234.5d0) :sample-rate 96000 :block-size 1)
-=> NIL"
-  (let* ((noise (measure:white-noise frames :seed 1))
-         (keys (mapcar (lambda (input) (intern (symbol-name (first input)) :keyword))
-                       (rest (getf (ugen-metadata ugen) :inputs))))
-         (got (let ((measure:*block-size* block-size))
-                (measure:ugen-output (cons ugen (mapcan #'list keys params)) frames
-                                     :inputs (list noise) :sample-rate sample-rate)))
-         (ref (funcall (getf (ugen-metadata ugen) :reference) sample-rate))
-         (want (map '(vector double-float) (lambda (x) (funcall ref (cons x params))) noise)))
-    (mismatch got want)))

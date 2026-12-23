@@ -33,16 +33,68 @@
         (format t "~&~S: ~A~%  expected ~A~%  got ~A~%" sym form expected actual)))
     (is = 0 (length failures))))
 
-;;; Contract tests, from each ugen's metadata. The matrix ugens
-;;; (hadamard-4, -8, householder-4, -8) are left out: the test wrapper feeds
-;;; an :expand nil input one channel, and they need 4 or 8. Their bit-exact
-;;; and algebraic tests are below.
+;;; Contract tests, from each ugen's metadata. They compare a ugen with its
+;;; :REFERENCE at 48 kHz, 64-sample blocks, on noise and at two values of each
+;;; parameter; other rates, block sizes, values and signals are below.
 
 (measure:define-contract-tests
  :ugens (w:clamp w:freq-clamp w:hz->pole w:tau->coeff w:t60->coeff w:workshop-lowpass
          w:polyblep w:polyblamp w:hermite4 w:lagrange-interp w:tanh-fast
          w:phase-advance w:tpt-1pole w:allpass-1 w:thiran-1
-         w:env-follow-ar-peak w:env-follow-ar-rms w:adaa-1))
+         w:env-follow-ar-peak w:env-follow-ar-rms w:adaa-1
+         w:hadamard-4 w:hadamard-8 w:householder-4 w:householder-8 w:householder-mix)
+ :input-widths ((w:householder-mix :x 3)))
+
+(define-test householder-mix-contract-at-4-and-8
+  ;; DEFINE-CONTRACT-TESTS makes one test per ugen, at one width. This is the
+  ;; body of the tests it would make at the other two.
+  (dolist (width '(4 8))
+    (measure::run-contract-checks 'w:householder-mix 1 (list :x width))))
+
+(define-test fixed-width-matrices-refuse-other-widths
+  (loop for (ugen width) in '((w:hadamard-4 4) (w:hadamard-8 8) (w:householder-4 4) (w:householder-8 8))
+        do (dolist (given (list (1- width) (1+ width)))
+             (let ((message (handler-case
+                                (progn (eval `(nami:defsynth wrong-width ()
+                                                (out 0 (,ugen (list ,@(loop for i below given collect i))))))
+                                       "")
+                              (error (e) (princ-to-string e)))))
+               (dolist (part (list (string-downcase ugen) (format nil "~D" width) (format nil "~D" given)))
+                 (true (search part message :test #'char-equal)
+                       "~A given ~D channels: ~S is not in ~S" ugen given part message))))))
+
+;;; Compiled output against the :REFERENCE, beyond the contract tests' one run:
+;;; at any sample rate, block size and parameter values.
+
+(defun noise-reference-mismatch (ugen params &key (frames 4096) (sample-rate 48000) (block-size 64))
+  "The first sample where UGEN's compiled output and its :REFERENCE differ, or
+NIL when they agree bit for bit on all FRAMES samples. UGEN's first input is
+its audio input, fed white noise (seed 1); PARAMS lists the values of its
+others, in order."
+  (let* ((noise (measure:white-noise frames :seed 1))
+         (keys (mapcar (lambda (input) (intern (symbol-name (first input)) :keyword))
+                       (rest (getf (nami:ugen-metadata ugen) :inputs))))
+         (got (let ((measure:*block-size* block-size))
+                (measure:ugen-output (cons ugen (mapcan #'list keys params)) frames
+                                     :inputs (list noise) :sample-rate sample-rate)))
+         (ref (funcall (getf (nami:ugen-metadata ugen) :reference) sample-rate))
+         (want (map '(vector double-float) (lambda (x) (funcall ref (cons x params))) noise)))
+    (mismatch got want)))
+
+(nami:defugen test-wrong-reference (in (g :range (0 1) :default 1/2))
+  :description "G times IN; its reference is wrong from sample 100 on."
+  :reference (lambda (sample-rate)
+               (declare (ignore sample-rate))
+               (let ((n -1))
+                 (lambda (inputs)
+                   (* (if (< (incf n) 100) 1d0 (+ 1d0 double-float-epsilon double-float-epsilon))
+                      (first inputs) (second inputs)))))
+  (* g in))
+
+(define-test noise-reference-mismatch-compares
+  (false (noise-reference-mismatch 'onepole '(1234.5d0)))
+  (false (noise-reference-mismatch 'onepole '(1234.5d0) :sample-rate 96000 :block-size 1))
+  (is = 100 (noise-reference-mismatch 'test-wrong-reference '(1/2))))
 
 ;;; The example ugen against its reference, and against ONEPOLE.
 
@@ -50,8 +102,8 @@
   (dolist (sample-rate '(44100 48000 96000))
     (dolist (block-size '(1 64 256))
       (dolist (freq '(1d0 1234.5d0 20000d0))
-        (false (w:reference-mismatch 'w:workshop-lowpass (list freq)
-                                     :sample-rate sample-rate :block-size block-size)
+        (false (noise-reference-mismatch 'w:workshop-lowpass (list freq)
+                                         :sample-rate sample-rate :block-size block-size)
                "Mismatch at ~D Hz, block size ~D, freq ~A."
                sample-rate block-size freq)))))
 
@@ -95,7 +147,7 @@
 
 ;;; Building blocks against their references. Ugens whose first input is
 ;;; their only audio input and whose others are parameters go through
-;;; REFERENCE-MISMATCH (white noise in). The others run in a pair of synths
+;;; NOISE-REFERENCE-MISMATCH (white noise in). The others run in a pair of synths
 ;;; on the same oscillator sources: one outputs the sources, one the ugen
 ;;; called on them; the reference runs on the first synth's output.
 
@@ -134,8 +186,8 @@ output channel; or NIL."
                                       (w:tanh-fast ()))
         do (dolist (params params-list)
              (loop for (sample-rate block-size) in *grid*
-                   do (false (w:reference-mismatch ugen params :sample-rate sample-rate
-                                                               :block-size block-size)
+                   do (false (noise-reference-mismatch ugen params :sample-rate sample-rate
+                                                                   :block-size block-size)
                              "~A ~A at ~D Hz, block size ~D." ugen params sample-rate block-size)))))
 
 (defparameter *swept-freq* '(+ 3000 (* 2500 (sin-osc 7.3d0)))
@@ -158,19 +210,37 @@ output channel; or NIL."
                                                                     :block-size block-size)
                              "~A at ~D Hz, block size ~D." ugen sample-rate block-size)))))
 
+(defparameter *matrices* '((w:hadamard-4 4) (w:hadamard-8 8) (w:householder-4 4) (w:householder-8 8)
+                           (w:householder-mix 1) (w:householder-mix 3) (w:householder-mix 4)
+                           (w:householder-mix 8))
+  "(ugen width): each mixing matrix, and HOUSEHOLDER-MIX at several widths.")
+
 (defun matrix-sources (width)
   (loop for i below width
         collect `(* ,(/ (1+ i) width) (saw ,(+ 97.3d0 (* 41.9d0 i))))))
 
 (define-test matrix-ugens-match-references
-  (loop for (ugen width) in '((w:hadamard-4 4) (w:hadamard-8 8) (w:householder-4 4) (w:householder-8 8))
+  (loop for (ugen width) in *matrices*
         do (loop for (sample-rate block-size) in *grid*
                  do (false (synth-reference-mismatch
                             ugen (matrix-sources width)
                             :call (lambda (args) `(,ugen (list ,@args)))
                             :reference-inputs #'list
                             :sample-rate sample-rate :block-size block-size)
-                           "~A at ~D Hz, block size ~D." ugen sample-rate block-size))))
+                           "~A, ~D channels, at ~D Hz, block size ~D." ugen width sample-rate block-size))))
+
+(define-test householder-mix-is-the-fixed-width-ugens
+  (loop for (fixed width) in '((w:householder-4 4) (w:householder-8 8))
+        for sources = (matrix-sources width)
+        do (eval `(nami:defsynth mix-against-fixed ()
+                    (out 0 (w:householder-mix (list ,@sources)))
+                    (out ,width (,fixed (list ,@sources)))))
+           (let ((channels (measure:run-synthdef 'mix-against-fixed :frames 4096)))
+             (is = (* 2 width) (length channels))
+             (loop for a in channels
+                   for b in (nthcdr width channels)
+                   do (true (some #'plusp a))
+                      (false (mismatch a b) "~A" fixed)))))
 
 ;;; Exact algebraic checks (dyadic values, so the arithmetic is exact).
 
@@ -185,17 +255,23 @@ output channel; or NIL."
 (define-test matrix-ugens-are-orthogonal
   (dolist (xs '((1 2 3 4) (-7 0 5 1/2) (3/4 -1/8 9 -2)))
     (let ((xs (mapcar (lambda (x) (float x 1d0)) xs)))
-      (dolist (ugen '(w:hadamard-4 w:householder-4))
+      (dolist (ugen '(w:hadamard-4 w:householder-4 w:householder-mix))
         (let ((once (matrix-run ugen xs)))
           (is = (sum-squares xs) (sum-squares once) "~A keeps the energy of ~A." ugen xs)
           (is equal xs (matrix-run ugen once) "~A is its own inverse on ~A." ugen xs))))))
 
 (define-test householder-8-is-orthogonal
-  (dolist (xs '((1 2 3 4 5 6 7 8) (-7 0 5 1/2 3 -3 1/4 2)))
-    (let* ((xs (mapcar (lambda (x) (float x 1d0)) xs))
-           (once (matrix-run 'w:householder-8 xs)))
-      (is = (sum-squares xs) (sum-squares once))
-      (is equal xs (matrix-run 'w:householder-8 once)))))
+  (dolist (ugen '(w:householder-8 w:householder-mix))
+    (dolist (xs '((1 2 3 4 5 6 7 8) (-7 0 5 1/2 3 -3 1/4 2)))
+      (let* ((xs (mapcar (lambda (x) (float x 1d0)) xs))
+             (once (matrix-run ugen xs)))
+        (is = (sum-squares xs) (sum-squares once) "~A keeps the energy of ~A." ugen xs)
+        (is equal xs (matrix-run ugen once) "~A is its own inverse on ~A." ugen xs)))))
+
+(define-test householder-mix-edges
+  ;; One channel: x - 2x. Two: the channels swapped and negated.
+  (is equal '(-3d0) (matrix-run 'w:householder-mix '(3)))
+  (is equal '(-5d0 -3d0) (matrix-run 'w:householder-mix '(3 5))))
 
 (define-test hadamard-8-is-the-sylvester-matrix
   ;; Each output is (1/sqrt 8) times the exact integer sum
@@ -268,6 +344,7 @@ output channel; or NIL."
 
 (defun sig (xs) (map '(vector double-float) (lambda (x) (float x 1d0)) xs))
 (defun db (x) (* 20 (log (abs x) 10)))
+(defun finite-p (x) (not (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))))
 
 (define-test tanh-fast-error
   ;; The formula's own error: 0.02352 at x = 1.566.
@@ -289,6 +366,44 @@ output channel; or NIL."
             (ey (reduce #'+ y :key (lambda (c) (expt (aref c i) 2)))))
         (when (plusp ex) (setf worst (max worst (/ (abs (- ey ex)) ex))))))
     (true (<= worst 1d-14) "largest relative error ~A" worst)))
+
+(defun exact-energy (channels i)
+  "The sum of the squares of sample I of CHANNELS, a rational."
+  (reduce #'+ channels :key (lambda (c) (expt (rational (aref c i)) 2))))
+
+(defun energy-inputs (kind width frames)
+  "WIDTH channels of FRAMES samples: :NOISE, white noise; :SCALED, white noise
+times a power of two from 2^-20 to 2^20 of its own at every sample; :ALIKE,
+1 plus white noise / 1000, so that the sum is as large as it can be."
+  (loop for c below width
+        for noise = (measure:white-noise frames :seed (+ 11 c))
+        for exponents = (measure:white-noise frames :seed (+ 111 c))
+        collect (ecase kind
+                  (:noise noise)
+                  (:scaled (map '(simple-array double-float (*))
+                                (lambda (x e) (scale-float x (round (* 20 e)))) noise exponents))
+                  (:alike (map '(simple-array double-float (*)) (lambda (x) (+ 1 (/ x 1000))) noise)))))
+
+(defun energy-error (ugen width kind &key (frames 4096))
+  "The largest relative difference, over FRAMES samples, between the energy of
+UGEN's output channels and its input's, both summed exactly."
+  (let* ((x (energy-inputs kind width frames))
+         (y (measure:run-synthdef
+             (nami:ugen-test-synthdef ugen :input-widths (when (eq ugen 'w:householder-mix) (list :x width)))
+             :frames frames :inputs x)))
+    (loop for i below frames
+          for ex = (exact-energy x i)
+          when (plusp ex)
+            maximize (float (/ (abs (- (exact-energy y i) ex)) ex) 1d0))))
+
+(define-test matrix-ugens-energy
+  ;; Printed, not bounded: Cian approves a limit first (plan 3b2, M3).
+  (loop for (ugen width) in *matrices*
+        for errors = (loop for kind in '(:noise :scaled :alike) collect (energy-error ugen width kind))
+        do (format t "~&~(~A~), ~D channel~:P: relative energy error ~{~,2E (noise), ~,2E (scaled noise), ~,2E (channels alike)~}~%"
+                   ugen width errors)
+           (dolist (e errors)
+             (true (finite-p e) "~A, ~D channels" ugen width))))
 
 (defun tpt-h (hz cutoff sample-rate)
   "The exact response at HZ of the bilinear one-pole lowpass at CUTOFF."
@@ -347,6 +462,20 @@ output channel; or NIL."
            (tanh (subseq (measure:ugen-output '(w::tanh-exp) 16384 :inputs (list in)) 8192))
            (gain (- (measure:alias-energy tanh 48000 hz) (measure:alias-energy adaa 48000 hz))))
       (true (>= gain 3) "~A Hz: ~A dB" hz gain))))
+
+(define-test adaa-1-swept-aliasing
+  ;; Printed, not bounded: Cian approves a limit first (plan 3b2, M2). A sine
+  ;; of level 1/100 makes almost no harmonics, so what ADAA-1 reads there is
+  ;; its floor, set by its half-sample delay and its rolloff (tanh reads
+  ;; -114 dB there).
+  (let ((floor (measure:sweep-alias-energy '(w:adaa-1) :input :in :level 1/100))
+        (tanh (measure:sweep-alias-energy '(w::tanh-exp) :input :u :level 4))
+        (adaa (measure:sweep-alias-energy '(w:adaa-1) :input :in :level 4)))
+    (format t "~&swept aliasing at level 4: tanh ~,2F dB, adaa-1 ~,2F dB, ~,2F dB less; adaa-1's floor ~,2F dB~%"
+            tanh adaa (- tanh adaa) floor)
+    (dolist (x (list floor tanh adaa))
+      (true (finite-p x)))
+    (true (< adaa tanh))))
 
 (define-test filter-sweep-tracking
   ;; Measured at most 8.6 cents (tpt-1pole) and 12.0 cents (lpf).

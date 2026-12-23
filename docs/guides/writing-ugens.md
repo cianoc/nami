@@ -364,12 +364,14 @@ if you give neither.)
 => T
 ```
 
-On an Apple M-series Mac the driven filter reads about −32 dB, and the plain
-one, which cannot alias, about −61 dB. That second figure is the floor of the
-measurement for this filter: its gain changes as the sweep passes, and it
-starts from silence, and neither is quite a steady harmonic. A reading at the
-floor says nothing about how much lower the aliasing is, so measure a clean
-ugen of the same kind before you trust a low number.
+On an Apple M-series Mac the driven filter reads about −31 dB, and the plain
+one, which cannot alias, about −76 dB. That second figure is the floor of the
+measurement for this filter: its gain changes as the sweep passes, so the
+sine it lets through is not quite a steady harmonic. (Its start-up from silence
+does not count: `:settle` ignores the start of the output, about 0.17 seconds
+by default.) A reading at the floor says nothing about how much lower the
+aliasing is, so measure a clean ugen of the same kind before you trust a low
+number.
 
 Last, cost: `measure:cost-ns-per-sample` times the wrapper over a million
 samples of white noise and returns the best of five runs, in nanoseconds

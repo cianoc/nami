@@ -989,7 +989,7 @@ Examples:
 
 ### sweep-alias-energy
 
-`(ugen-spec &key param input level (from 100) (to 10000) (seconds 2) (order 2) (frame 8192) (hop 2048) (sample-rate *sample-rate*))`
+`(ugen-spec &key param input level (from 100) (to 10000) (seconds 2) (order 2) (frame 8192) (hop 2048) settle (sample-rate *sample-rate*))`
 
 The energy of a ugen's output that is neither DC nor a harmonic of its
 fundamental, while that sweeps exponentially from FROM to TO Hz over SECONDS,
@@ -1009,21 +1009,30 @@ it fits DC and every harmonic by least squares and subtracts them. Harmonic k
 stops at the sample where k times the fundamental reaches Nyquist; what an
 oscillator folds back from there is left, and counts. ORDER is the order of the
 polynomial in time that each harmonic's amplitude may follow within a frame, so
-that a filter's changing gain is not read as aliasing. Every sample counts
-once, however many frames cover it.
+that a filter's changing gain is not read as aliasing. Every sample after SETTLE
+counts once, however many frames cover it.
+
+The first SETTLE seconds of the output (default: one FRAME, FRAME /
+SAMPLE-RATE) count in nothing, so that a filter's start-up from silence is not
+read as aliasing. The ugen runs from the start of the sweep all the same, so
+what is measured starts above FROM: at 148 Hz for the default sweep. With
+SETTLE 0 every sample counts.
 
 The floor. A ugen whose gain or delay changes with frequency does not read as
 clean even with no aliasing at all. At the defaults a sine reads about -79 dB
-through a mean of two samples, -61 dB through ONEPOLE, -55 dB through LPF and
--50 dB through BPF (each at 1 kHz), and a band-limited saw through a one-pole
-at 1 kHz -39 dB. A reading at or below the floor of a comparable filter means
-nothing: the aliasing may be far lower. A higher ORDER lowers the floor, but
-not what the ugen's start-up from silence leaves, most of it for the one-pole.
+through a mean of two samples, -76 dB through ONEPOLE, -58 dB through LPF and
+HPF and -54 dB through BPF (each at 1 kHz), and a band-limited saw -61 dB
+through the mean and -69 dB through a one-pole at 1 kHz. A reading at or below
+the floor of a comparable filter means nothing: the aliasing may be far lower.
+For the sines each step of ORDER lowers the floor by 18 dB or more, and for the
+three SVF filters half the FRAME does by about 18 dB. The saw's hardly moves
+above ORDER 2: the filter rings on after each harmonic stops at Nyquist, and
+that is no harmonic.
 A delay reads as aliasing unless the ugen declares it as its :latency, which is
 allowed for: a sine one sample late reads about -73 dB, 16 samples late about
 -15 dB. Aliasing that falls on a harmonic, or that the fit can imitate, is
-missed: a naive saw reads 0.02 dB low at ORDER 0 and 0.06 dB low at ORDER 3, and
-a steady tone 0.2 dB low at the defaults.
+missed: a naive saw reads 0.02 dB low at ORDER 0 and 0.05 dB low at ORDER 3, and
+a steady tone 0.1 dB low at the defaults.
 
 The fit has 2 (ORDER + 1) unknowns per harmonic below Nyquist, and FRAME must
 be at least twice their number. The default sweep takes a few seconds, most of
@@ -1031,8 +1040,8 @@ it at the low end: a higher FROM is much faster.
 
 Signals MEASUREMENT-ERROR when both PARAM and INPUT are given, when UGEN-SPEC
 gives PARAM a value, for a name the ugen does not have, for a sweep that does
-not rise, reaches Nyquist, leaves PARAM's range or is shorter than FRAME, for a
-FRAME too short for the harmonics, and for an output that is silent or not
+not rise, reaches Nyquist, leaves PARAM's range or has less than one FRAME left
+after SETTLE, for a FRAME too short for the harmonics, and for an output that is silent or not
 finite.
 
 Examples:

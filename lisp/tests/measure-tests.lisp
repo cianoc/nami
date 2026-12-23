@@ -890,8 +890,7 @@ breakage such as a debug build or the wrong library."
     (let ((got (am:alias-energy x 48000 300)))
       (true (< got -120) "pure 300 Hz sine alias energy ~A dB" got))))
 
-;;; SWEEP-ALIAS-ENERGY. Its numbers are printed, not asserted, until they are
-;;; agreed (plan 3b2, M1).
+;;; SWEEP-ALIAS-ENERGY. The only measured numbers asserted are M1's (plan 3b2).
 
 (defun finite-p (x)
   (and (floatp x) (not (sb-ext:float-infinity-p x)) (not (sb-ext:float-nan-p x))))
@@ -919,15 +918,56 @@ GATED is NIL (it then folds back)."
 
 (define-test sweep-alias-known-answer
   ;; 100 Hz to 10 kHz in 2 s, 20 harmonics, and a tone at 7777.7 Hz (on no
-  ;; harmonic for long) 60 dB below them.
+  ;; harmonic for long) 60 dB below them. The limits are M1 of plan 3b2, on the
+  ;; whole signal; what is left after the default settle is printed.
   (multiple-value-bind (f p) (sweep-parts 100 10000 96000 48000)
     (let* ((x (harmonic-sweep f p 48000 20))
+           (with-tone (add-tone x 7777.7d0 -60 48000))
            (clean (am::sweep-alias-energy-of-signal x f p 48000d0))
-           (toned (am::sweep-alias-energy-of-signal (add-tone x 7777.7d0 -60 48000) f p 48000d0)))
-      (format t "~&sweep-alias-known-answer (M1, not asserted): ~,4F dB with a tone at -60 dB, ~,4F dB without~%"
-              toned clean)
-      (true (finite-p clean))
-      (true (finite-p toned)))))
+           (toned (am::sweep-alias-energy-of-signal with-tone f p 48000d0)))
+      (format t "~&sweep-alias-known-answer (M1): ~,4F dB with a tone at -60 dB, ~,4F dB without; ~
+from sample 8192 on, ~,4F and ~,4F dB~%"
+              toned clean
+              (am::sweep-alias-energy-of-signal (subseq with-tone 8192) (subseq f 8192) (subseq p 8192) 48000d0)
+              (am::sweep-alias-energy-of-signal (subseq x 8192) (subseq f 8192) (subseq p 8192) 48000d0))
+      (true (<= (abs (- toned -60)) 0.5d0) "~A dB with a tone at -60 dB" toned)
+      (true (<= clean -120) "~A dB without a tone" clean))))
+
+(define-test sweep-alias-settle
+  (with-measurement-cache
+    (multiple-value-bind (f p) (sweep-parts 2000 10000 24000 48000)
+      (flet ((reading (spec &rest keys)
+               (apply #'am:sweep-alias-energy spec :from 2000 :seconds 1/2 keys))
+             (from-sample (start &rest keys)
+               ;; The saw is exact: SWEEP-ALIAS-PHASE-MATCHES-OSCILLATORS.
+               (apply #'am::sweep-alias-energy-of-signal
+                      (map '(simple-array double-float (*)) (lambda (v) (- (* 2 v) 1)) (subseq p start))
+                      (subseq f start) (subseq p start) 48000d0 keys)))
+        ;; Counted from the first sample at 0, else from the sample SETTLE
+        ;; gives, in the residual, the total and every frame; one FRAME by default.
+        (is = (from-sample 0) (reading '(saw) :settle 0))
+        (is = (from-sample 8192) (reading '(saw)))
+        (is = (from-sample 4096 :frame 4096 :hop 1024) (reading '(saw) :frame 4096 :hop 1024))
+        (is = (from-sample 4800) (reading '(saw) :settle 1/10))
+        ;; To the nearest sample.
+        (is = (from-sample 4800) (reading '(saw) :settle 0.10001d0)))
+      (unwind-protect
+           (progn
+             (eval '(nami:defugen settle-late (in)
+                     :latency 16 (delay-n (onepole in 1000) (/ 16 (sample-rate)) :max 0.001d0)))
+             (flet ((reading (spec &rest keys)
+                      (apply #'am:sweep-alias-energy spec :input :in :from 1000 :seconds 1/2 keys)))
+               ;; A one-pole starting from silence has a transient and no aliasing.
+               (true (< (reading '(onepole)) (reading '(onepole) :settle 0)))
+               ;; An infinity is an error even where nothing counts.
+               (eval '(nami:defugen settle-infinite (in)
+                       (state (n 0)) (let ((y (/ in n))) (setf n (+ n 1)) (+ (/ 1 n) (/ 1 (- n 1)) (* 0 y)))))
+               (fail (reading '(settle-infinite)) am:measurement-error)
+               ;; The declared latency is allowed for as well.
+               (dolist (settle '(0 1/10))
+                 (is = (reading '(onepole) :settle settle) (reading '(settle-late) :settle settle)))))
+        (remhash "SETTLE-LATE" nami::*ugens*)
+        (remhash "SETTLE-INFINITE" nami::*ugens*)))))
 
 (define-test sweep-alias-harmonics-stop-at-nyquist
   ;; The same harmonics, folding back at Nyquist instead of stopping there:
@@ -1022,9 +1062,15 @@ GATED is NIL (it then folds back)."
       (check ":order -1 is not an integer" '(saw) :order -1)
       (check ":hop 8193 is not an integer from 1 to :frame, 8192" '(saw) :hop 8193)
       (check ":hop 0 is not" '(saw) :hop 0)
+      (dolist (settle '(-1 :a #c(1 1)))
+        (check (format nil ":settle ~S is not a number of seconds" settle) '(saw) :settle settle))
       ;; Shorter than one frame; one frame exactly is enough.
-      (check "8191 samples: at least 8192" '(saw) :from 2000 :seconds 8191/48000)
-      (true (finite-p (am:sweep-alias-energy '(saw) :from 2000 :seconds 8192/48000)))
+      (check "8191 samples: at least 8192" '(saw) :from 2000 :seconds 8191/48000 :settle 0)
+      (true (finite-p (am:sweep-alias-energy '(saw) :from 2000 :seconds 8192/48000 :settle 0)))
+      ;; After the settle, one frame by default.
+      (check "leaves 8191 samples: at least 8192" '(saw) :from 2000 :seconds 16383/48000)
+      (true (finite-p (am:sweep-alias-energy '(saw) :from 2000 :seconds 16384/48000)))
+      (check "leaves 0 samples: at least 8192" '(saw) :settle 3)
       ;; 240 harmonics below Nyquist, 1435 unknowns.
       (check "too many for a frame of 2048 samples" '(saw) :frame 2048)
       (check "the output is silent" '(onepole) :param :freq))

@@ -85,12 +85,12 @@ END ANALYSIS)."
   (%announce (%derive-sound parent operation map
                             :op-kind :analyse-local :analysis-fn analysis-fn :op-fn op-fn)))
 
-(defun make-remap-sound (parent operation segments out-frames &key slice-p)
+(defun make-remap-sound (parent operation segments out-frames)
   "Creates a lazy :REMAP sound of OUT-FRAMES frames derived from PARENT. SEGMENTS
 is a single layer of POS-SEGMENTs, which both gives the audio and is the segment
 map. The evaluator copies the samples, so every segment keeps its values."
   (%announce (%derive-sound parent operation (list (mapcar #'%kept-segment segments))
-                            :frames out-frames :slice-p slice-p :op-kind :remap)))
+                            :frames out-frames :op-kind :remap)))
 
 (defun make-whole-buffer-sound (parent operation map op-fn
                                 &key (frames (sound-frames parent))

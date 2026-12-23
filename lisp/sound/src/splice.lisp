@@ -19,10 +19,8 @@ Examples:
   (* 0.5d0 (- 1.0d0 (cos (* pi u)))))
 
 (defun %subsound-slice (sound start end)
-  "Internal zero-copy slice [START, END) of SOUND. Keeps cut-off loops without
-warning, so that they can be whole again once the slice is put back."
-  (make-remap-sound sound (list :slice start end) (%segment sound start end 0) (- end start)
-                    :slice-p t))
+  "Internal zero-copy slice [START, END) of SOUND, for a step inside %AS-ONE-EDIT."
+  (make-remap-sound sound (list :slice start end) (%segment sound start end 0) (- end start)))
 
 (defun %subset-map (nch channels)
   "A channel map that reaches only CHANNELS of NCH."
@@ -35,6 +33,10 @@ with a raised-cosine crossfade of CROSSFADE seconds (or NAMI:SAMPLES; default
 *DEFAULT-CROSSFADE* = 10 ms; 0 for no crossfade). When REGION-SPEC is NIL,
 applies FN to the whole SOUND.
 
+Whatever FN does counts as one edit. A file loop survives if it's whole in the
+result, even if a step in FN cut into it; otherwise it's dropped with one
+warning.
+
 Examples:
 (let* ((s (make-sound-from-arrays #(1.0d0 1.0d0 1.0d0 1.0d0) :format :f64))
        (s2 (apply-to-region s (list (nami:samples 1) (nami:samples 3))
@@ -45,8 +47,12 @@ Examples:
   (aref (sound-samples s2) 0))
 => #(1.0d0 0.0d0 0.0d0 1.0d0)"
   (check-type sound sound)
-  (when (null region-spec)
-    (return-from apply-to-region (funcall fn sound)))
+  (%as-one-edit (sound)
+    (if region-spec
+        (%apply-to-region sound region-spec fn crossfade)
+        (funcall fn sound))))
+
+(defun %apply-to-region (sound region-spec fn crossfade)
   (multiple-value-bind (r-start r-end r-channels) (resolve-region sound region-spec)
     (let* ((sr (sound-rate sound))
            (orig-len (sound-frames sound))

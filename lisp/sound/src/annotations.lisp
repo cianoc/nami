@@ -261,9 +261,10 @@ Examples:
                :start (label-start label) :end (label-end label)))
 
 (defstruct loop-track
-  "A file loop as edits see it. LENGTH is the whole loop's length. SOURCES is
-only set inside a region operation: the loops of the surrounding sound that
-this one, possibly only a part, was cut from."
+  "A file loop as edits see it, or a part of one that was cut into: edits keep
+the parts, so that a later one can put them back together. LENGTH is the whole
+loop's length. NAME is the same for one loop in every version of a sound, and
+differs between the loops of one version, copies included."
   (id 0 :type integer :read-only t)
   (mode :forward :read-only t)
   (count 0 :read-only t)
@@ -272,7 +273,10 @@ this one, possibly only a part, was cut from."
   (end 0 :type (integer 0) :read-only t)
   (copy 0 :type integer :read-only t)
   (spans nil :read-only t)
-  (sources nil :read-only t))
+  (name (%next-annotation-id) :type integer :read-only t))
+
+(defun %whole-loop-p (track)
+  (= (loop-track-length track) (- (loop-track-end track) (loop-track-start track))))
 
 (defun %metadata-loop-tracks (metadata)
   "Returns loop tracks for the :LOOPS entry of a root sound's METADATA."

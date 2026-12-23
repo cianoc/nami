@@ -60,7 +60,7 @@ Approved by Cian on 2026-12-20. **Medium tier** (written plan, direct implementa
 - Regions: named spans stored with the sound (hand-created, silence-based, onset-based, file markers, Audacity label import/export).
 - Marks (single positions) and labels (named marks or regions with text), accessed via `sound-regions`, `sound-marks`, `sound-labels`.
 - Regions follow edits through segment maps: cutting inside a region shortens it; a region appears more than once only where its audio does (a repeat, a loop, a joined copy). A region continues while its source position moves on in the same direction, including over a cut; a backward jump starts a new one. Each overlapping copy made by a mix is tracked separately. A region limited to some channels follows those channels. Task 5 builds the propagation rule and tests it on simple remaps; Task 6 tests every editing operation plus a property test verifying that regions after a random chain of edits match where the samples went.
-- A file loop survives an edit only whole; otherwise it is dropped with a warning.
+- A file loop survives if the result holds it whole and continuous from one copy, even if an earlier step cut it; otherwise it is dropped with one warning. Everything a region function does counts as one edit.
 - Naming a region that occurs more than once signals `invalid-region`, listing the matches, with a `use-first` restart that takes the earliest. Pass a region or a span to choose another.
 - Every operation accepts `:region` (span or region name) and splices the result back with a raised-cosine edge crossfade (`10 ms` default; `:crossfade 0` disables).
 

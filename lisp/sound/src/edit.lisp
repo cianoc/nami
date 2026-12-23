@@ -412,17 +412,19 @@ Examples:
                            do (setf at (+ start (- b a))))))
       (if (zerop xf)
           (make-remap-sound sound op (reduce #'append segments) at)
-          (let ((joined (when legs
-                          (join-sounds (loop for (a b reversed) in legs
-                                             for leg = (%subsound-slice sound a b)
-                                             collect (if reversed (reverse-sound leg) leg))
-                                       :crossfade crossfade))))
-            (make-local-sound sound op segments
-                              (lambda (in start end)
-                                (declare (ignore in))
-                                (pull-frames joined start end))
-                              :pull-parent-p nil
-                              :frames at))))))
+          ;; JOINED is only there for its audio; SEGMENTS say what became of loops.
+          (%as-one-edit (sound)
+            (let ((joined (when legs
+                            (join-sounds (loop for (a b reversed) in legs
+                                               for leg = (%subsound-slice sound a b)
+                                               collect (if reversed (reverse-sound leg) leg))
+                                         :crossfade crossfade))))
+              (make-local-sound sound op segments
+                                (lambda (in start end)
+                                  (declare (ignore in))
+                                  (pull-frames joined start end))
+                                :pull-parent-p nil
+                                :frames at)))))))
 
 (defun iterate (sound count &key (delay nil) (gain-decay 1.0d0) (jitter 0) (seed 20261220))
   "CDP-style iterate: repeats SOUND COUNT times with onset spacing DELAY

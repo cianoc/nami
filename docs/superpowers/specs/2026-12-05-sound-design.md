@@ -109,7 +109,7 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
   - from Audacity label files (import and export);
   - from file markers (BWF, AIFF, `cue` and `smpl` chunks).
 - **Regions follow edits** where that is defined: a cut before a region shifts it. Cutting inside a region shortens it; a region appears more than once only where its audio does (a repeat, a loop, a joined copy). A region continues while its source position moves on in the same direction, including over a cut; a backward jump starts a new one. Each overlapping copy made by a mix is tracked separately. A region limited to some channels follows those channels.
-- **Loops:** A file loop survives an edit only whole; otherwise it is dropped with a warning.
+- **Loops:** A file loop survives if the result holds it whole and continuous from one copy, even if an earlier step cut it; otherwise it is dropped with one warning. Everything a region function does counts as one edit.
 - **Duplicate names:** Naming a region that occurs more than once signals `invalid-region`, listing the matches, with a `use-first` restart that takes the earliest. Pass a region or a span to choose another.
 - **Marks** are single positions; **labels** are named marks or regions with text.
 

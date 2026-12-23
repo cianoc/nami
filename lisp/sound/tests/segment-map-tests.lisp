@@ -282,6 +282,56 @@ if it wasn't dithered."
               :warned '((600 900)))
         (edit (apply-to-region s (span 700 800) (lambda (x) (reverse-sound (reverse-sound x))) :crossfade 0)
               :loops '((600 900)))
+        ;; Only the result counts, not the steps on the way to it. A piece of an
+        ;; older version put back in place completes the loop again.
+        (let ((s2 (add-mark s :m (fr 1))))
+          (flet ((put-back (a b oa ob)
+                   (apply-to-region s2 (span a b)
+                                    (lambda (x) (declare (ignore x)) (trim s (fr oa) (fr ob)))
+                                    :crossfade 0)))
+            (edit (put-back 650 700 650 700) :loops '((600 900)))
+            (edit (put-back 500 700 500 700) :loops '((600 900)))
+            (edit (put-back 500 950 500 950) :loops '((600 900)))
+            ;; Out of place by 10 frames, it's one lost loop, whichever version cut it.
+            (edit (put-back 650 700 660 710) :warned '((600 900)))
+            (edit (put-back 500 950 500 800) :warned '((600 900)))
+            ;; The loop outside the region is still whole.
+            (edit (put-back 0 200 700 900) :loops '((600 900)))))
+        ;; The warning gives the loop's position in the sound being edited.
+        (edit (apply-to-region (cut s (fr 0) (fr 100)) (span 550 600)
+                               (lambda (x) (declare (ignore x)) (trim s (fr 660) (fr 710))) :crossfade 0)
+              :warned '((500 800)))
+        (edit (apply-to-region s (span 500 1000)
+                               (lambda (x) (insert (cut x (fr 200) (fr 250)) (trim x (fr 200) (fr 250)) (fr 200)))
+                               :crossfade 0)
+              :loops '((600 900)))
+        (edit (apply-to-region s nil (lambda (x) (join-sounds (list (trim x (fr 0) (fr 700)) (trim x (fr 700) (fr 1000))))))
+              :loops '((600 900)))
+        ;; A copy that one step made and a later one cut was never in the sound.
+        (edit (apply-to-region s (span 500 1000)
+                               (lambda (x) (trim (gain (repeat x 2) -3.0d0) (fr 0) (fr 700)))
+                               :crossfade 0)
+              :loops '((600 900)))
+        ;; Nested region functions settle with the outermost one.
+        (edit (apply-to-region s (span 500 1000)
+                               (lambda (x)
+                                 (let ((y (apply-to-region x (span 200 250) #'reverse-sound :crossfade 0)))
+                                   (apply-to-region y (span 200 250) #'reverse-sound :crossfade 0)))
+                               :crossfade 0)
+              :loops '((600 900)))
+        ;; A version saved from inside a region function is an ordinary sound once
+        ;; the operation is over, so losing its loop warns, at its own position.
+        (let (saved)
+          (edit (apply-to-region s (span 500 1000) (lambda (x) (setf saved x)) :crossfade 0)
+                :loops '((600 900)))
+          (edit (cut saved (fr 150) (fr 200)) :warned '((100 400))))
+        ;; Edits outside a function each report what they lose, and the loop comes
+        ;; back once its parts are together again.
+        (let ((piece (muffling (trim s (fr 700) (fr 750)))) (rest (muffling (cut s (fr 700) (fr 750)))))
+          (is equal '() (append (loop-spans piece) (loop-spans rest)))
+          (edit (insert rest piece (fr 700)) :loops '((600 900)))
+          (edit (insert rest piece (fr 690)))
+          (edit (reverse-sound rest)))
         ;; A loop in another sound, trimmed inside the function, was lost there.
         (let ((other (looped-sound 400 '(100 300))))
           (edit (apply-to-region s (span 0 200)
@@ -428,4 +478,20 @@ if it wasn't dithered."
   :parent nami-sound/tests
   (let ((s (repeat (marked-sound 4 :r) 16000)))
     (is = 16000 (length (sound-regions s)))
-    (is = 15999 (length (sound-regions (cut s (fr 6) (fr 10)))))))
+    (is = 15999 (length (sound-regions (cut s (fr 6) (fr 10))))))
+  ;; Ten times the copies should take about ten times as long to cut, not a
+  ;; hundred times. On 2026-12-23 (Apple Silicon Mac, SBCL 2.6.11) one cut took
+  ;; 1.1 ms with 1,600 copies and 12.2 ms with 16,000: a ratio of about 11.
+  (flet ((cut-time (copies)
+           ;; The fastest of several runs, with enough cuts in each to time.
+           (let ((s (repeat (marked-sound 4 :r) copies))
+                 (cuts (floor 160000 copies)))
+             (sb-ext:gc :full t)
+             (loop repeat 5
+                   minimize (let ((start (get-internal-real-time)))
+                              (dotimes (i cuts) (cut s (fr 6) (fr 10)))
+                              (/ (- (get-internal-real-time) start) cuts))))))
+    (let ((few (cut-time 1600)) (many (cut-time 16000)))
+      (true (< (/ many few) 30)
+            "Cutting 16,000 copies took ~,2F ms, 1,600 took ~,2F ms"
+            (/ many internal-time-units-per-second 1/1000) (/ few internal-time-units-per-second 1/1000)))))

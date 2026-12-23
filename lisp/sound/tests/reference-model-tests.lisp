@@ -13,13 +13,16 @@
 ;;;;   - every layer of a mix after the first is a separate copy;
 ;;;;   - regions belong to channels; labels, marks and loops to the whole sound,
 ;;;;     so ones that end up differing between channels are separate copies;
-;;;;   - a loop survives only if all of it comes through as one unbroken run.
+;;;;   - a loop is there if all of it is there as one unbroken run of one copy. A
+;;;;     cut-off loop isn't, but a later edit can put the missing part back.
 
 (defvar *ann-count* 0)
 
 (defstruct ann (id (incf *ann-count*)) kind name length text)
 
-(defstruct cell ann copy pos dir inst)
+(defstruct cell ann copy pos dir
+  inst   ; during an edit, the whole loops of its sources that this came from
+  name)  ; for loops: the same in every version, but not in two loops of one
 
 (defstruct (ref (:constructor %make-ref))
   (frames 0) (channels 1)
@@ -52,10 +55,12 @@
         (let ((new (copy-ref m)))
           (setf (ref-points new) (append (ref-points m) (list (list ann a (ref-all-channels m)))))
           new)
-        (ref-map-cells m (lambda (c i cells)
-                           (if (and (<= a i) (< i b) (or (null channels) (member c channels)))
-                               (append cells (list (make-cell :ann ann :copy '() :pos (- i a) :dir 1)))
-                               cells))))))
+        (let ((loop-name (gensym "LOOP")))
+          (ref-map-cells m (lambda (c i cells)
+                             (if (and (<= a i) (< i b) (or (null channels) (member c channels)))
+                                 (append cells (list (make-cell :ann ann :copy '() :pos (- i a) :dir 1
+                                                                :name loop-name)))
+                                 cells)))))))
 
 (defun ref-remove-name (m kind name)
   (flet ((hit (ann) (and (eq kind (ann-kind ann)) (equal name (ann-name ann)))))
@@ -67,16 +72,14 @@
 
 ;;; Reading runs off the samples
 
-(defun ref-continues-p (prev next strict)
+(defun ref-continues-p (prev next)
   (and next
        (= (cell-dir prev) (cell-dir next))
-       (let ((moved (* (cell-dir prev) (- (cell-pos next) (cell-pos prev)))))
-         (if strict (= moved 1) (plusp moved)))))
+       (plusp (* (cell-dir prev) (- (cell-pos next) (cell-pos prev))))))
 
 (defun ref-channel-runs (m channel kind)
   "Runs of KIND on CHANNEL, each (ANN COPY START END POSITIONS CELLS)."
   (let ((lane (aref (ref-cells m) channel))
-        (strict (eq kind :loop))
         (runs '()))
     (flet ((find-cell (i cell)
              (when (< i (ref-frames m))
@@ -89,11 +92,11 @@
         (dolist (cell (aref lane i))
           (when (eq kind (ann-kind (cell-ann cell)))
             (let ((before (and (plusp i) (find-cell (1- i) cell))))
-              (unless (and before (ref-continues-p before cell strict))
+              (unless (and before (ref-continues-p before cell))
                 (let ((cells (list cell)))
                   (loop for j from (1+ i)
                         for next = (find-cell j cell)
-                        while (and next (ref-continues-p (first cells) next strict))
+                        while (and next (ref-continues-p (first cells) next))
                         do (push next cells))
                   (setf cells (nreverse cells))
                   (push (list (cell-ann cell) (cell-copy cell) i (+ i (length cells))
@@ -120,6 +123,7 @@ Each is (ANN START END CHANNELS CELLS), with CHANNELS NIL for every channel."
                         cells))))
 
 (defun ref-whole-loop-p (run)
+  ;; A run never goes back, so one of full length has every sample in order.
   (= (- (third run) (second run)) (ann-length (first run))))
 
 ;;; Arranging cells
@@ -131,7 +135,7 @@ can be recognised after an edit. Returns (VALUES MODEL OCCURRENCES)."
         (owner (make-hash-table :test #'eq)))
     (dolist (run (ref-runs m :loop))
       (when (ref-whole-loop-p run)
-        (let ((occ (list (second run) (third run))))
+        (let ((occ (list (second run) (third run) (cell-name (first (fifth run))))))
           (push occ occurrences)
           (dolist (cell (fifth run)) (setf (gethash cell owner) occ)))))
     (values (ref-map-cells m (lambda (c i cells)
@@ -225,36 +229,51 @@ such run on all channels."
                 collect (list ann pos (if (eq (ann-kind ann) :region) channels (ref-all-channels m)))))
     new))
 
-(defun ref-settle (m occurrences)
-  "Drops loop cells that aren't part of a whole loop. Returns the model and the
-OCCURRENCES of which no whole loop is left."
-  (let ((keep (make-hash-table :test #'eq))
+(defun ref-copy-depth (run)
+  "How many times RUN was made a separate copy."
+  (loop for copy = (cell-copy (first (fifth run))) then (third copy) while copy count t))
+
+(defun ref-settle (m occurrences by-name)
+  "Returns M ready for the next edit, and the OCCURRENCES of which no whole loop
+is left. BY-NAME, a loop that several SOURCES have is one loop."
+  (let ((new-name (make-hash-table :test #'eq))
+        (used '())
         (alive '()))
-    (dolist (run (ref-runs m :loop))
+    ;; The first whole one keeps the name. Of two at one place, that's the original,
+    ;; not a copy mixed in with it.
+    (dolist (run (stable-sort (stable-sort (ref-runs m :loop) #'< :key #'ref-copy-depth)
+                              #'< :key #'second))
       (when (ref-whole-loop-p run)
-        (dolist (cell (fifth run))
-          (setf (gethash cell keep) t)
-          (dolist (occ (cell-inst cell)) (pushnew occ alive :test #'eq)))))
+        (let ((name (cell-name (first (fifth run)))))
+          (when (member name used) (setf name (gensym "LOOP")))
+          (push name used)
+          (dolist (cell (fifth run))
+            (setf (gethash cell new-name) name)
+            (dolist (occ (cell-inst cell)) (pushnew occ alive :test #'eq))))))
     (values (ref-map-cells m (lambda (c i cells)
                                (declare (ignore c i))
                                (loop for cell in cells
-                                     when (or (not (eq :loop (ann-kind (cell-ann cell))))
-                                              (gethash cell keep))
-                                       collect (let ((new (copy-cell cell)))
-                                                 (setf (cell-inst new) nil)
-                                                 new))))
-            (remove-if (lambda (occ) (member occ alive :test #'eq)) occurrences))))
+                                     collect (let ((new (copy-cell cell)))
+                                               (setf (cell-inst new) nil
+                                                     (cell-name new) (gethash cell new-name (cell-name cell)))
+                                               new))))
+            (if by-name
+                (remove-duplicates
+                 (remove-if (lambda (occ) (member (third occ) alive :key #'third)) occurrences)
+                 :key #'third :from-end t)
+                (remove-if (lambda (occ) (member occ alive :test #'eq)) occurrences)))))
 
-(defun ref-edit (sources builder)
+(defun ref-edit (sources builder &key by-name)
   "One top-level edit. BUILDER gets the tagged SOURCES and returns the new model.
-Returns (VALUES MODEL LOST-LOOPS)."
+Returns (VALUES MODEL LOST-LOOPS). A region operation, whatever its function
+does, is one edit in which loops count BY-NAME."
   (let ((occurrences '()) (tagged '()))
     (dolist (m sources)
       (multiple-value-bind (new occs) (ref-tag-loops m)
         (push new tagged)
         (setf occurrences (append occurrences occs))))
-    (multiple-value-bind (m lost) (ref-settle (apply builder (nreverse tagged)) occurrences)
-      (values (ref-spread m) lost))))
+    (multiple-value-bind (m lost) (ref-settle (apply builder (nreverse tagged)) occurrences by-name)
+      (values (ref-spread m) (loop for (start end) in lost collect (list start end))))))
 
 (defun ref-slice (m a b)
   (ref-arrange (- b a) (ref-channels m) (list (list :model m :a a :b b))))
@@ -299,7 +318,9 @@ Marks, labels and loops have no channels, so they follow MIDDLE."
 
 (defun ref-view (m kind)
   (sort-rows
-   (append (loop for (ann start end channels) in (ref-runs m kind)
+   (append (loop for run in (ref-runs m kind)
+                 for (ann start end channels) = run
+                 when (or (not (eq kind :loop)) (ref-whole-loop-p run))
                  collect (ecase kind
                            (:region (list (ann-name ann) start end channels (ann-text ann)))
                            (:label (list (ann-name ann) start end (ann-text ann)))
@@ -409,11 +430,11 @@ or NIL when the chosen edit doesn't fit."
          (old (nth (random (length older) rng) older))
          (oa (random (floor (sound-frames (car old)) 2) rng))
          (ob (+ oa 4 (random (- (sound-frames (car old)) oa 4) rng))))
-    (macrolet ((edit (name kept sources sound-form model-form)
+    (macrolet ((edit (name kept sources sound-form model-form &optional by-name)
                  ;; MODEL-FORM sees the tagged SOURCES under their own names.
                  `(multiple-value-bind (new-s warnings) (collecting-warnings ,sound-form)
                     (multiple-value-bind (new-m lost)
-                        (ref-edit (list ,@sources) (lambda ,sources ,model-form))
+                        (ref-edit (list ,@sources) (lambda ,sources ,model-form) :by-name ,by-name)
                       (return-from random-step
                         (values new-s new-m lost warnings ,kept ,name)))))
                (region-edit (name kept region-fn middle)
@@ -421,8 +442,30 @@ or NIL when the chosen edit doesn't fit."
                         (apply-to-region s (span a b) ,region-fn :crossfade 0)
                         (let ((sub (ref-slice m a b)))
                           (declare (ignorable sub))
-                          (ref-replace m a b ,middle)))))
-      (case (random 38 rng)
+                          (ref-replace m a b ,middle))
+                        t)))
+      (case (random 43 rng)
+        ;; A part cut off by one step and put back by a later one
+        ((38 39) (let ((pm (ref-edit (list m) (lambda (x) (ref-slice x a b))))
+                       (cm (ref-edit (list m) (lambda (x) (ref-concat (ref-slice x 0 a) (ref-slice x b n)))))
+                       (piece (muffling (trim s (fr a) (fr b))))
+                       (rest (muffling (cut s (fr a) (fr b)))))
+                   (edit :put-back t (cm pm) (insert rest piece (fr a))
+                         (ref-concat (ref-slice cm 0 a) pm (ref-slice cm a (- n (- b a)))))))
+        (40 (region-edit :put-back-in-region t
+                         (lambda (x) (insert (cut x (fr 2) (fr 5)) (trim x (fr 2) (fr 5)) (fr 2)))
+                         sub))
+        ((41 42)
+         (when (= channels (sound-channels (car old)))
+           (let ((om (cdr old)) (oa oa) (ob ob))
+             (when (and (<= b (sound-frames (car old))) (plusp (random 3 rng)))
+               (setf oa a ob b))
+             (edit :older-in-region t (m om)
+                   (apply-to-region s (span a b)
+                                    (lambda (x) (declare (ignore x)) (trim (car old) (fr oa) (fr ob)))
+                                    :crossfade 0)
+                   (ref-replace m a b (ref-slice om oa ob))
+                   t))))
         (0 (edit :trim t (m) (trim s (fr a) (fr b)) (ref-slice m a b)))
         ((1 2) (let ((b (min b (+ a 1 (random 60 rng)))))
                  (edit :cut t (m) (cut s (fr a) (fr b))
@@ -637,6 +680,8 @@ or NIL when the chosen edit doesn't fit."
     (true (> (gethash :insert-older stats 0) 50))
     (true (> (gethash :overlay-self stats 0) 50))
     (true (> (gethash :insert-unmoved stats 0) 20))
+    (true (> (gethash :put-back stats 0) 20))
+    (true (> (gethash :older-in-region stats 0) 20))
     (true (> (gethash :blend-in-region stats 0) 10))
     (true (> (gethash :zigzag-crossfade stats 0) 5))
     (true (> (gethash :reverse-one-channel stats 0) 10))))

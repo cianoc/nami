@@ -17,7 +17,9 @@
 ;;;; - Each layer after the first makes separate copies, which never join the
 ;;;;   original, even where their positions line up.
 ;;;; - A region limited to some channels follows those channels.
-;;;; - A loop survives only whole; losing one warns.
+;;;; - A loop is there only whole. Edits keep the parts of one that was cut into,
+;;;;   so it comes back if they're put together again. Losing one warns. The steps
+;;;;   of a region function count as one edit: only its result matters.
 ;;;; - A sound is exact at a bit depth if every sample is an unchanged sample of
 ;;;;   a sound that is, or silence.
 
@@ -429,50 +431,105 @@ repeats of an annotation at one position."
         collect (%make-mark :id (mark-id m) :name (mark-name m) :text (mark-text m)
                             :position position)))
 
-(defun %derive-loops (parent map channels namer slice-p)
-  "Returns the loop tracks for the output and warns for each loop that is lost.
-With SLICE-P the output is the inside of a region operation on PARENT: cut-off
-loops are kept, and remember which of PARENT's loops they came from, so that
-putting the region back can tell which of those survived."
-  (let ((tracks '())
-        (whole-sources (make-hash-table :test #'eq))
-        (own (make-hash-table :test #'eq)))
-    (dolist (tr (sound-loop-tracks parent)) (setf (gethash tr own) t))
-    (loop for (id copy run)
-            in (%follow-spans map channels :loop
+(defstruct pending-loops
+  "What the steps of one edit did to loops. ORIGINS maps each loop track made by
+a step to the loops, from before the edit, that it's made of. LOST has the
+loops of which some step left no whole one."
+  (origins (make-hash-table :test #'eq))
+  (lost (make-hash-table :test #'eq)))
+
+(defvar *pending-loops* nil
+  "The PENDING-LOOPS of the edit that's under way, or NIL outside one.")
+
+(defun %loop-origins (track)
+  "The whole loops from before the current edit that TRACK is made of. Outside
+an edit of several steps, that's TRACK itself if it's whole."
+  (multiple-value-bind (origins found)
+      (if *pending-loops* (gethash track (pending-loops-origins *pending-loops*)) (values nil nil))
+    (cond (found origins)
+          ((%whole-loop-p track) (list track)))))
+
+(defun %note-origins (track sources)
+  "Records during an edit of several steps that TRACK is made of the loops SOURCES."
+  (when *pending-loops*
+    (setf (gethash track (pending-loops-origins *pending-loops*))
+          (remove-duplicates (loop for tr in sources append (%loop-origins tr)))))
+  track)
+
+(defun %warn-lost-loop (track)
+  (warn "Loop [~D, ~D) did not survive edit and was dropped."
+        (loop-track-start track) (loop-track-end track)))
+
+(defun %call-as-one-edit (parent thunk)
+  "Calls THUNK, which edits PARENT in several steps, and returns its result. The
+steps don't warn about loops. Each loop that some step lost, and that isn't whole
+in the result, gives one warning, whichever versions of it the steps used."
+  (if *pending-loops*
+      (funcall thunk)                   ; part of a larger edit
+      (let* ((*pending-loops* (make-pending-loops))
+             (result (funcall thunk))
+             (kept (make-hash-table))
+             (own (and (soundp parent) (sound-loop-tracks parent))))
+        (when (soundp result)
+          (dolist (tr (sound-loop-tracks result))
+            (when (%whole-loop-p tr)
+              (dolist (origin (%loop-origins tr))
+                (setf (gethash (loop-track-name origin) kept) t)))))
+        ;; Warning about a loop once settles it. PARENT's own position for it is
+        ;; the one to report, so PARENT's loops come first.
+        (let ((lost (pending-loops-lost *pending-loops*)))
+          (dolist (tr (append (remove-if-not (lambda (tr) (gethash tr lost)) own)
+                              (loop for tr being the hash-keys of lost collect tr)))
+            (unless (gethash (loop-track-name tr) kept)
+              (setf (gethash (loop-track-name tr) kept) t)
+              (%warn-lost-loop tr))))
+        result)))
+
+(defmacro %as-one-edit ((parent) &body body)
+  `(%call-as-one-edit ,parent (lambda () ,@body)))
+
+(defun %derive-loops (parent map channels namer)
+  "Returns the loop tracks for the output, whole and cut off, and reports each
+loop that is lost: with a warning, or to the edit that this is a step of."
+  (let ((runs (stable-sort
+               (%follow-spans map channels :loop
                               (lambda (source)
                                 (loop for tr in (sound-loop-tracks source)
                                       collect (make-item tr (loop-track-id tr) (loop-track-copy tr)
                                                          (loop-track-start tr) (loop-track-end tr)
                                                          (loop-track-spans tr))))
                               namer)
-          for objects = (run-objects run)
-          for track = (first objects)
-          ;; A run never repeats a position, so one of full length has all of it.
-          for whole = (= (- (run-end run) (run-start run)) (loop-track-length track))
-          for sources = (remove-duplicates
-                         (loop for tr in objects
-                               append (or (loop-track-sources tr) (and slice-p (list tr)))))
-          ;; This edit settles the fate of PARENT's own loops.
-          for unsettled = (if slice-p sources (remove-if (lambda (tr) (gethash tr own)) sources))
-          do (when whole
-               (dolist (tr (append objects sources)) (setf (gethash tr whole-sources) t)))
-             (when (or whole unsettled)
-               (push (make-loop-track :id id :copy copy :mode (loop-track-mode track)
-                                      :count (loop-track-count track)
-                                      :length (loop-track-length track)
-                                      :start (run-start run) :end (run-end run)
-                                      :spans (reverse (run-spans run)) :sources unsettled)
-                     tracks)))
-    (unless slice-p
+               #'< :key (lambda (entry) (run-start (third entry)))))
+        (names (make-hash-table))
+        (kept (make-hash-table :test #'eq)))
+    (prog1
+        (loop for (id copy run) in runs
+              for objects = (run-objects run)
+              for first = (first objects)
+              ;; A run never repeats a position, so one of full length has all of it.
+              for whole = (= (- (run-end run) (run-start run)) (loop-track-length first))
+              for name = (loop-track-name first)
+              do (when whole
+                   ;; The next whole copy of a loop is a loop of its own.
+                   (when (gethash name names) (setf name (%next-annotation-id)))
+                   (setf (gethash name names) t)
+                   (dolist (tr objects)
+                     (dolist (origin (%loop-origins tr)) (setf (gethash origin kept) t))))
+              collect (%note-origins
+                       (make-loop-track :id id :copy copy :mode (loop-track-mode first)
+                                        :count (loop-track-count first)
+                                        :length (loop-track-length first)
+                                        :start (run-start run) :end (run-end run)
+                                        :spans (reverse (run-spans run)) :name name)
+                       objects))
       (dolist (source (adjoin parent (%map-sources map)))
         (dolist (tr (sound-loop-tracks source))
-          ;; A loop with SOURCES is a stand-in for one the surrounding region
-          ;; operation will report on.
-          (unless (or (loop-track-sources tr) (gethash tr whole-sources))
-            (warn "Loop [~D, ~D) did not survive edit and was dropped."
-                  (loop-track-start tr) (loop-track-end tr))))))
-    (stable-sort (nreverse tracks) #'< :key #'loop-track-start)))
+          (when (%whole-loop-p tr)
+            (dolist (origin (%loop-origins tr))
+              (unless (gethash origin kept)
+                (if *pending-loops*
+                    (setf (gethash origin (pending-loops-lost *pending-loops*)) t)
+                    (%warn-lost-loop origin))))))))))
 
 ;;; Exactness
 
@@ -563,7 +620,7 @@ did too or is exact."
 reference moves with the start, and entries that no longer hold are removed."
   (let ((meta (%strip-dither-meta (sound-metadata parent)))
         (loops (loop for tr in tracks
-                     when (= (loop-track-length tr) (- (loop-track-end tr) (loop-track-start tr)))
+                     when (%whole-loop-p tr)
                        collect (list :mode (loop-track-mode tr) :start (loop-track-start tr)
                                      :end (loop-track-end tr) :count (loop-track-count tr))))
         (bwf (getf (sound-metadata parent) :bwf)))
@@ -587,14 +644,6 @@ reference moves with the start, and entries that no longer hold are removed."
 
 ;;; The one way to make a sound from another
 
-(defun %loop-in-slice (track)
-  "TRACK, unmoved, as the inside of a region operation sees it."
-  (make-loop-track :id (loop-track-id track) :mode (loop-track-mode track)
-                   :count (loop-track-count track) :length (loop-track-length track)
-                   :start (loop-track-start track) :end (loop-track-end track)
-                   :copy (loop-track-copy track) :spans (loop-track-spans track)
-                   :sources (or (loop-track-sources track) (list track))))
-
 (defun %untouched-p (parent map)
   "True if MAP is just PARENT in place, so its annotations stay as they are."
   (and (null (rest map))
@@ -607,7 +656,7 @@ reference moves with the start, and entries that no longer hold are removed."
                       &key (frames (sound-frames parent)) (rate (sound-rate parent))
                         (channels (sound-channels parent)) (format (sound-format parent))
                         op-kind op-fn analysis-fn (pull-parent-p t) snapshot-name
-                        slice-p annotations exact-bits none-bits)
+                        annotations exact-bits none-bits)
   "Makes the version of PARENT that OPERATION returns. Regions, marks, labels,
 loops, exactness and position-dependent metadata all come from MAP. Only an
 operation that edits annotations passes ANNOTATIONS, a list of regions, marks
@@ -617,13 +666,11 @@ and labels; only DITHER passes EXACT-BITS or NONE-BITS."
     (multiple-value-bind (map-exact-bits map-none-bits) (%derive-exactness map)
       (let* ((none-bits (or none-bits (unless exact-bits map-none-bits)))
              (tracks (if untouched
-                         (if slice-p
-                             ;; The whole of PARENT, but still inside a region operation.
-                             (mapcar #'%loop-in-slice (sound-loop-tracks parent))
-                             ;; Each version has its own, so that a later edit can
-                             ;; tell which version's loop it lost.
-                             (mapcar #'copy-loop-track (sound-loop-tracks parent)))
-                         (%derive-loops parent map channels namer slice-p)))
+                         ;; Each version has its own, so that a later edit can
+                         ;; tell which version's loop it lost.
+                         (loop for tr in (sound-loop-tracks parent)
+                               collect (%note-origins (copy-loop-track tr) (list tr)))
+                         (%derive-loops parent map channels namer)))
              (metadata (if untouched
                            (let ((meta (%strip-dither-meta (sound-metadata parent))))
                              (when none-bits (setf (getf meta :dither) :none))

@@ -103,6 +103,10 @@ with a raised-cosine crossfade of CROSSFADE seconds (or NAMI:SAMPLES; default
 *DEFAULT-CROSSFADE* = 10 ms; 0 for no crossfade). When REGION-SPEC is NIL,
 applies FN to the whole SOUND.
 
+Whatever FN does counts as one edit. A file loop survives if it's whole in the
+result, even if a step in FN cut into it; otherwise it's dropped with one
+warning.
+
 Examples:
 
 ```lisp

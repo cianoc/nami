@@ -175,8 +175,11 @@ the region itself:
 ```
 
 A region limited to some channels (`:channels` in `add-region`) follows those
-channels through `split-channels`, `merge-channels` and `remix`. A file loop
-survives an edit only whole; otherwise it's dropped with a warning.
+channels through `split-channels`, `merge-channels` and `remix`.
+
+A file loop survives if the result holds it whole and continuous from one copy;
+otherwise it's dropped with one warning. If a later edit puts the parts of a cut
+loop back together, the loop comes back.
 
 Any operation accepts `:region` (a name, span, or selection) and splices the
 processed result back with a 10 ms raised-cosine crossfade by default

@@ -27,7 +27,8 @@
 (defstruct (ref (:constructor %make-ref))
   (frames 0) (channels 1)
   cells      ; [channel][frame] -> list of CELLs
-  points)    ; list of (ANN POSITION CHANNELS): marks and zero-length annotations
+  points     ; list of (ANN POSITION CHANNELS): marks and zero-length annotations
+  slivers)   ; list of (ANN COPY DIR COV-LO COV-HI POS CHANNELS INST NAME): zero-length loop slivers
 
 (defun ref-new (frames &optional (channels 1))
   (%make-ref :frames frames :channels channels
@@ -40,7 +41,8 @@
 
 (defun ref-map-cells (m fn)
   "Copy of M with (FUNCALL FN CHANNEL FRAME CELLS) in place of every cell list."
-  (%make-ref :frames (ref-frames m) :channels (ref-channels m) :points (ref-points m)
+  (%make-ref :frames (ref-frames m) :channels (ref-channels m)
+             :points (ref-points m) :slivers (ref-slivers m)
              :cells (coerce (loop for c below (ref-channels m)
                                   for lane = (aref (ref-cells m) c)
                                   collect (let ((new (make-array (ref-frames m))))
@@ -68,7 +70,8 @@
     (let ((new (ref-map-cells m (lambda (c i cells)
                                   (declare (ignore c i))
                                   (remove-if (lambda (cell) (hit (cell-ann cell))) cells)))))
-      (setf (ref-points new) (remove-if (lambda (p) (hit (car p))) (ref-points m)))
+      (setf (ref-points new) (remove-if (lambda (p) (hit (car p))) (ref-points m))
+            (ref-slivers new) (remove-if (lambda (s) (hit (car s))) (ref-slivers m)))
       new)))
 
 ;;; Reading runs off the samples
@@ -196,9 +199,107 @@ touching-coverage spans per (ANN, COPY). Returns a hash-table mapping
     (maphash (lambda (k v) (setf (gethash k by-key) (nreverse v))) by-key)
     by-key))
 
-(defun %ref-cov-touches-p (d1 cs1 ce1 d2 cs2 ce2)
-  (and (= d1 d2)
-       (if (plusp d1) (= ce1 cs2) (= cs1 ce2))))
+(defun %ref-find-point (x-of olen rev pos)
+  "Finds the output frame offset for source position POS by searching X-OF
+frame by frame (no formulas from src/)."
+  (if rev
+      (or (loop for u below olen
+                when (>= (aref x-of u) pos)
+                  maximize u into best
+                finally (return best))
+          0)
+      (or (loop for u below olen
+                when (>= (aref x-of u) pos)
+                  return u)
+          olen)))
+
+(defun %ref-chain-entries (entries)
+  "Groups ENTRIES of one (ANN, COPY) into chains of touching spans.
+Each entry is (US POS-START POS-END DIR COV-LO COV-HI TMPL), where US is the
+sorted list of output frames (NIL for an unheard span at POS-START = POS-END).
+Touching means adjacent/coincident output bounds, same direction, and touching
+coverage."
+  (flet ((pair-touches-p (e1 e2)
+           (destructuring-bind (us1 s1 e1-end d1 lo1 hi1 tmpl1) e1
+             (declare (ignore tmpl1))
+             (destructuring-bind (us2 s2 e2-end d2 lo2 hi2 tmpl2) e2
+               (declare (ignore tmpl2))
+               (and (= d1 d2)
+                    (if (plusp d1) (= hi1 lo2) (= lo1 hi2))
+                    (cond
+                      ((and us1 us2) (= e1-end s2))
+                      ((and us1 (null us2)) (<= s1 s2 e1-end))
+                      ((and (null us1) us2) (<= s2 s1 e2-end))
+                      (t (= s1 s2))))))))
+    ;; Order by coverage progression within each direction, preserving output order.
+    (let ((ordered (stable-sort (copy-list entries) #'< :key #'second))
+          (chains '()))
+      ;; Build chains greedily: attach each entry to an existing chain whose tail
+      ;; touches it, or whose head it precedes; otherwise start a new chain.
+      (dolist (e ordered)
+        (let ((attached nil))
+          (dolist (ch chains)
+            (when (pair-touches-p (car (last ch)) e)
+              (nconc ch (list e))
+              (setf attached t)
+              (return)))
+          (unless attached
+            (loop for cell on chains
+                  when (pair-touches-p e (first (car cell)))
+                    do (setf (car cell) (cons e (car cell))
+                             attached t)
+                       (return)))
+          (unless attached
+            (push (list e) chains))))
+      ;; Merge any two chains whose ends now touch.
+      (loop with changed = t
+            while changed
+            do (setf changed nil)
+               (block merge-pass
+                 (loop for c1 in chains do
+                   (loop for c2 in chains
+                         unless (eq c1 c2)
+                           when (pair-touches-p (car (last c1)) (first c2))
+                             do (nconc c1 c2)
+                                (setf chains (delete c2 chains :test #'eq)
+                                      changed t)
+                                (return-from merge-pass)))))
+      (nreverse chains))))
+
+(defun %ref-handoff-chain (chain)
+  "Given a chain of touching entries (US POS-START POS-END DIR COV-LO COV-HI TMPL),
+gives each unheard span's coverage to the nearest heard span in the chain,
+earlier output first. Returns (VALUES HEARD-ENTRIES UNHEARD-SLIVER)."
+  (let* ((vec (coerce chain 'vector))
+         (len (length vec))
+         (heard-indices (loop for i below len when (first (aref vec i)) collect i)))
+    (if (null heard-indices)
+        ;; Whole chain unheard: collapse into one sliver at the first entry's position.
+        (let* ((e0 (aref vec 0))
+               (lo (reduce #'min chain :key #'fifth))
+               (hi (reduce #'max chain :key #'sixth)))
+          (values nil (list (second e0) (fourth e0) lo hi (seventh e0))))
+        (let ((cov-lo (make-array len))
+              (cov-hi (make-array len)))
+          (dotimes (i len)
+            (setf (aref cov-lo i) (fifth (aref vec i))
+                  (aref cov-hi i) (sixth (aref vec i))))
+          (dotimes (i len)
+            (unless (first (aref vec i))
+              ;; Nearest heard index in the chain; ties go to earlier output first.
+              (let ((best nil) (best-dist most-positive-fixnum) (best-out most-positive-fixnum))
+                (dolist (h heard-indices)
+                  (let ((d (abs (- h i)))
+                        (out-s (second (aref vec h))))
+                    (when (or (< d best-dist)
+                              (and (= d best-dist) (< out-s best-out)))
+                      (setf best h best-dist d best-out out-s))))
+                (setf (aref cov-lo best) (min (aref cov-lo best) (fifth (aref vec i)))
+                      (aref cov-hi best) (max (aref cov-hi best) (sixth (aref vec i)))))))
+          (values (loop for h in heard-indices
+                        for e = (aref vec h)
+                        collect (list (first e) (fourth e) (aref cov-lo h) (aref cov-hi h) (seventh e)))
+                  nil)))))
 
 (defun ref-arrange (frames channels parts)
   "Builds a model from PARTS, each a plist: :MODEL, :A and :B (the source span),
@@ -206,8 +307,11 @@ touching-coverage spans per (ANN, COPY). Returns a hash-table mapping
 :LAYER (default 0), :ROUTE (function from output channel to a list of source
 channels, or :NONE), :KINDS (kinds that follow)."
   (let ((out (ref-new frames channels))
-        (tag (gensym "MIX")))
-    (dolist (part parts out)
+        (tag (gensym "MIX"))
+        (layer-entries (make-hash-table :test #'equal)))
+    ;; 1. Collect per-(layer, channel, ann, copy) entries across all parts so
+    ;;    empty-span hand-off crosses segment boundaries too.
+    (dolist (part parts)
       (destructuring-bind (&key model (a 0) (b (ref-frames model)) out-frames (at 0) rev (layer 0)
                              (route #'list) (kinds '(:region :label :loop :mark)))
           part
@@ -215,119 +319,116 @@ channels, or :NONE), :KINDS (kinds that follow)."
                (olen (or out-frames in-len))
                (flip (and rev (> olen 1))))
           (when (and (plusp in-len) (plusp olen))
-            (let ((inv-ratio (/ in-len olen)))
-              (flet ((sample-at (u)
-                       (if rev
-                           (values (- b (* (+ u 1/2) inv-ratio))
-                                   (- b 1 (floor (* (+ u 1/2) inv-ratio))))
-                           (let ((x (+ a (* (+ u 1/2) inv-ratio))))
-                             (values x (floor x))))))
-                ;; Precompute per-output-frame source index directly from x(u).
-                (let ((src-of (make-array olen))
-                      (x-of (make-array olen)))
-                  (dotimes (u olen)
-                    (multiple-value-bind (x src) (sample-at u)
-                      (setf (aref x-of u) x
-                            (aref src-of u) src)))
-                  (dotimes (c channels)
-                    (let ((sources (funcall route c)))
-                      (unless (eq sources :none)
-                        (dolist (sc sources)
-                          (let ((by-key (%ref-extract-spans (aref (ref-cells model) sc) a b kinds)))
-                            (maphash
-                             (lambda (key spans)
-                               (declare (ignore key))
-                               (let ((ordered (if rev (reverse spans) spans))
-                                     (emitted '())
-                                     (pending nil))
-                                 (flet ((frames-adjacent-p (a1 b1 a2 b2)
-                                          (if rev (= a1 b2) (= b1 a2))))
-                                   (dolist (sp ordered)
-                                     (destructuring-bind (s-a s-b dir cs ce tmpl) sp
-                                       (let ((out-dir (if flip (- dir) dir))
-                                             (us (loop for u below olen
-                                                       for src = (aref src-of u)
-                                                       when (and (<= s-a src) (< src s-b))
-                                                         collect u)))
-                                         (cond
-                                           (us
-                                            (when (and pending
-                                                       (frames-adjacent-p (fourth pending) (fifth pending) s-a s-b)
-                                                       (%ref-cov-touches-p (first pending) (second pending) (third pending)
-                                                                           out-dir cs ce))
-                                              (setf cs (min cs (second pending))
-                                                    ce (max ce (third pending))))
-                                            (setf pending nil)
-                                            (push (list us out-dir cs ce tmpl s-a s-b) emitted))
-                                           ((and emitted
-                                                 (frames-adjacent-p (sixth (first emitted)) (seventh (first emitted)) s-a s-b)
-                                                 (%ref-cov-touches-p (second (first emitted))
-                                                                     (third (first emitted))
-                                                                     (fourth (first emitted))
-                                                                     out-dir cs ce))
-                                            (setf (third (first emitted)) (min (third (first emitted)) cs)
-                                                  (fourth (first emitted)) (max (fourth (first emitted)) ce)
-                                                  (sixth (first emitted)) (min (sixth (first emitted)) s-a)
-                                                  (seventh (first emitted)) (max (seventh (first emitted)) s-b)))
-                                           ((and pending
-                                                 (frames-adjacent-p (fourth pending) (fifth pending) s-a s-b)
-                                                 (%ref-cov-touches-p (first pending) (second pending) (third pending)
-                                                                     out-dir cs ce))
-                                            (setf (second pending) (min (second pending) cs)
-                                                  (third pending) (max (third pending) ce)
-                                                  (fourth pending) (min (fourth pending) s-a)
-                                                  (fifth pending) (max (fifth pending) s-b)))
-                                           (t
-                                            (setf pending (list out-dir cs ce s-a s-b))))))))
-                                 ;; Spread coverage evenly over each emitted span's output frames.
-                                 (dolist (em (nreverse emitted))
-                                   (destructuring-bind (us out-dir cs ce tmpl s-a s-b) em
-                                     (declare (ignore s-a s-b))
-                                     (let* ((k (length us))
-                                            (w (/ (- ce cs) k)))
-                                       (loop for u in us
-                                             for idx from 0
-                                             for i = (+ at u)
-                                             for c-lo = (if (plusp out-dir)
-                                                            (+ cs (* idx w))
-                                                            (- ce (* (1+ idx) w)))
-                                             for c-hi = (if (plusp out-dir)
-                                                            (+ cs (* (1+ idx) w))
-                                                            (- ce (* idx w)))
-                                             do (let ((new (copy-cell tmpl)))
-                                                  (setf (cell-dir new) out-dir
-                                                        (cell-cov-lo new) c-lo
-                                                        (cell-cov-hi new) c-hi)
-                                                  (when (plusp layer)
-                                                    (setf (cell-copy new) (list tag layer (cell-copy tmpl))))
-                                                  (pushnew new (aref (aref (ref-cells out) c) i)
-                                                           :test #'equalp))))))))
-                             by-key))))))
-                  ;; Derive marks by searching x(u) frame by frame (no formulas from src/).
-                  (loop for (ann pos from) in (ref-points model)
-                        for to = (cond ((and (<= a pos) (< pos b))
-                                        (if rev
-                                            (let ((last-u (loop for u below olen
-                                                                when (>= (aref x-of u) pos)
-                                                                  maximize u into best
-                                                                finally (return best))))
-                                              (+ at (or last-u 0)))
-                                            (let ((first-u (loop for u below olen
-                                                                 when (>= (aref x-of u) pos)
-                                                                   return u)))
-                                              (+ at (or first-u olen)))))
-                                       ((and (= pos b (ref-frames model)) (< a b))
-                                        (if rev at (+ at olen))))
-                        for reached = (loop for c below channels
-                                            for sources = (funcall route c)
-                                            when (and (listp sources) (intersection sources from))
-                                              collect c)
-                        when (and to reached (member (ann-kind ann) kinds))
-                          do (let ((there (find-if (lambda (p) (and (eq ann (first p)) (= to (second p))))
-                                                   (ref-points out))))
-                               (if there
-                                   (setf (third there) (sort (union reached (third there)) #'<))
-                                   (push (list ann to reached) (ref-points out))))))))))))))
+            (let ((inv-ratio (/ in-len olen))
+                  (x-of (make-array olen))
+                  (src-of (make-array olen)))
+              ;; Direct x(u) sampling; both forward and reversed use (floor x(u)),
+              ;; so regions mirror like marks at exact 1/2 ties.
+              (dotimes (u olen)
+                (let ((x (if rev
+                             (- b (* (+ u 1/2) inv-ratio))
+                             (+ a (* (+ u 1/2) inv-ratio)))))
+                  (setf (aref x-of u) x
+                        (aref src-of u) (floor x))))
+              (dotimes (c channels)
+                (let ((sources (funcall route c)))
+                  (unless (eq sources :none)
+                    (dolist (sc sources)
+                      ;; Collect cell spans from [a, b).
+                      (let ((by-key (%ref-extract-spans (aref (ref-cells model) sc) a b kinds)))
+                        (maphash
+                         (lambda (key spans)
+                           (dolist (sp spans)
+                             (destructuring-bind (s-a s-b dir cs ce tmpl) sp
+                               (let* ((out-dir (if flip (- dir) dir))
+                                      (us (loop for u below olen
+                                                for src = (aref src-of u)
+                                                when (and (<= s-a src) (< src s-b))
+                                                  collect (+ at u)))
+                                      (out-start (if us
+                                                     (first us)
+                                                     (+ at (if rev
+                                                               (or (loop for u below olen
+                                                                         when (< (aref x-of u) s-b)
+                                                                           return u)
+                                                                   olen)
+                                                               (or (loop for u below olen
+                                                                         when (>= (aref x-of u) s-a)
+                                                                           return u)
+                                                                   olen)))))
+                                      (out-end (if us (1+ (car (last us))) out-start))
+                                      (bucket (list layer c (car key) (cdr key))))
+                                 (push (list us out-start out-end out-dir cs ce tmpl)
+                                       (gethash bucket layer-entries))))))
+                         by-key))
+                      ;; Collect zero-length loop slivers from [a, b].
+                      (dolist (sl (ref-slivers model))
+                        (destructuring-bind (ann copy dir cs ce pos sl-ch inst name) sl
+                          (when (and (member (ann-kind ann) kinds)
+                                     (member sc sl-ch)
+                                     (<= a pos b)
+                                     (or (< pos b) (= pos b (ref-frames model))))
+                            (let* ((out-dir (if flip (- dir) dir))
+                                   (to (if (= pos b (ref-frames model))
+                                           (if rev at (+ at olen))
+                                           (+ at (%ref-find-point x-of olen rev pos))))
+                                   (tmpl (make-cell :ann ann :copy copy :dir dir
+                                                    :cov-lo cs :cov-hi ce :inst inst :name name))
+                                   (bucket (list layer c ann copy)))
+                              (push (list nil to to out-dir cs ce tmpl)
+                                    (gethash bucket layer-entries))))))))))
+              ;; Derive marks by searching x(u) frame by frame (no formulas from src/).
+              (loop for (ann pos from) in (ref-points model)
+                    for to = (cond ((and (<= a pos) (< pos b))
+                                    (+ at (%ref-find-point x-of olen rev pos)))
+                                   ((and (= pos b (ref-frames model)) (< a b))
+                                    (if rev at (+ at olen))))
+                    for reached = (loop for c below channels
+                                        for sources = (funcall route c)
+                                        when (and (listp sources) (intersection sources from))
+                                          collect c)
+                    when (and to reached (member (ann-kind ann) kinds))
+                      do (let ((there (find-if (lambda (p) (and (eq ann (first p)) (= to (second p))))
+                                               (ref-points out))))
+                           (if there
+                               (setf (third there) (sort (union reached (third there)) #'<))
+                               (push (list ann to reached) (ref-points out))))))))))
+    ;; 2. Run the chain hand-off rule per (layer, channel, ann, copy), then spread
+    ;;    coverage evenly across each heard span's output frames.
+    (maphash
+     (lambda (bucket entries)
+       (destructuring-bind (layer c ann copy) bucket
+         (declare (ignore ann copy))
+         (dolist (chain (%ref-chain-entries (nreverse entries)))
+           (multiple-value-bind (heard sliver) (%ref-handoff-chain chain)
+             (dolist (em heard)
+               (destructuring-bind (us out-dir cs ce tmpl) em
+                 (let* ((k (length us))
+                        (w (/ (- ce cs) k)))
+                   (loop for i in us
+                         for idx from 0
+                         for c-lo = (if (plusp out-dir)
+                                        (+ cs (* idx w))
+                                        (- ce (* (1+ idx) w)))
+                         for c-hi = (if (plusp out-dir)
+                                        (+ cs (* (1+ idx) w))
+                                        (- ce (* idx w)))
+                         do (let ((new (copy-cell tmpl)))
+                              (setf (cell-dir new) out-dir
+                                    (cell-cov-lo new) c-lo
+                                    (cell-cov-hi new) c-hi)
+                              (when (plusp layer)
+                                (setf (cell-copy new) (list tag layer (cell-copy tmpl))))
+                              (pushnew new (aref (aref (ref-cells out) c) i)
+                                       :test #'equalp))))))
+             (when (and sliver (eq :loop (ann-kind (cell-ann (fifth sliver)))))
+               (destructuring-bind (pos out-dir cs ce tmpl) sliver
+                 (let ((new-copy (if (plusp layer) (list tag layer (cell-copy tmpl)) (cell-copy tmpl))))
+                   (push (list (cell-ann tmpl) new-copy out-dir cs ce pos (list c)
+                               (cell-inst tmpl) (cell-name tmpl))
+                         (ref-slivers out)))))))))
+     layer-entries)
+    out))
 
 (defun ref-separate-channels (m kinds &key spread)
   "Gives runs of KINDS that aren't on the lowest channel their annotation reaches
@@ -365,7 +466,10 @@ such run on all channels."
   (let ((new (ref-separate-channels m '(:label :loop) :spread t)))
     (setf (ref-points new)
           (loop for (ann pos channels) in (ref-points m)
-                collect (list ann pos (if (eq (ann-kind ann) :region) channels (ref-all-channels m)))))
+                collect (list ann pos (if (eq (ann-kind ann) :region) channels (ref-all-channels m))))
+          (ref-slivers new)
+          (loop for (ann copy dir cs ce pos channels inst name) in (ref-slivers m)
+                collect (list ann copy dir cs ce pos (ref-all-channels m) inst name)))
     new))
 
 (defun ref-copy-depth (run)
@@ -865,49 +969,56 @@ reverse and rejoin."
                         (values new-s new-m lost warnings ,name))))))
       (case (random 10 rng)
         ((0 1 2)
-         (let* ((factors '(1/4 1/3 1/2 2/3 3/4 5/4 3/2 2))
+         (let* ((factors '(1/32 1/16 1/8 1/4 1/3 1/2 2/3 3/4 5/4 3/2 2))
                 (f (nth (random (length factors) rng) factors))
-                (out-n (max 1 (round (* n f))))
+                (out-n (if (zerop (random 5 rng))
+                           (+ 1 (random 3 rng))
+                           (max 1 (round (* n f)))))
                 (rev (zerop (random 3 rng))))
            (when (or small (<= out-n n))
              (edit (if rev :scale-reversed :scale) (m)
                    (test-scale-sound s out-n :reversed-p rev)
                    (ref-scale m out-n :rev rev)))))
         ((3 4 5)
-         (let* ((sub-n (- b a))
-                (factors '(1/4 1/3 1/2 2/3 3/2 2))
-                (f (nth (random (length factors) rng) factors))
-                (out-sub (max 1 (round (* sub-n f)))))
-           (when (or small (<= out-sub sub-n))
-             (edit :scale-region (m)
-                   (apply-to-region s (span a b) (lambda (x) (test-scale-sound x out-sub)) :crossfade 0)
-                   (ref-replace m a b (ref-scale (ref-slice m a b) out-sub))
-                   t))))
-        (6 (edit :cut (m) (cut s (fr a) (fr b))
-                 (ref-concat (ref-slice m 0 a) (ref-slice m b n))))
-        (7 (let* ((pm (ref-edit (list m) (lambda (x) (ref-slice x a b))))
-                  (cm (ref-edit (list m) (lambda (x) (ref-concat (ref-slice x 0 a) (ref-slice x b n)))))
-                  (piece (muffling (trim s (fr a) (fr b))))
-                  (rest (muffling (cut s (fr a) (fr b)))))
-             (edit :put-back (cm pm) (insert rest piece (fr a))
-                   (ref-concat (ref-slice cm 0 a) pm (ref-slice cm a (- n (- b a)))))))
+         (when (> n 4)
+           (let* ((sub-n (- b a))
+                  (factors '(1/4 1/3 1/2 2/3 3/2 2))
+                  (f (nth (random (length factors) rng) factors))
+                  (out-sub (max 1 (round (* sub-n f)))))
+             (when (or small (<= out-sub sub-n))
+               (edit :scale-region (m)
+                     (apply-to-region s (span a b) (lambda (x) (test-scale-sound x out-sub)) :crossfade 0)
+                     (ref-replace m a b (ref-scale (ref-slice m a b) out-sub))
+                     t)))))
+        (6 (when (> n 4)
+             (edit :cut (m) (cut s (fr a) (fr b))
+                   (ref-concat (ref-slice m 0 a) (ref-slice m b n)))))
+        (7 (when (> n 4)
+             (let* ((pm (ref-edit (list m) (lambda (x) (ref-slice x a b))))
+                    (cm (ref-edit (list m) (lambda (x) (ref-concat (ref-slice x 0 a) (ref-slice x b n)))))
+                    (piece (muffling (trim s (fr a) (fr b))))
+                    (rest (muffling (cut s (fr a) (fr b)))))
+               (edit :put-back (cm pm) (insert rest piece (fr a))
+                     (ref-concat (ref-slice cm 0 a) pm (ref-slice cm a (- n (- b a))))))))
         (8 (edit :reverse (m) (reverse-sound s) (ref-reverse m)))
-        (9 (let* ((cut-pt (+ 2 (random (max 1 (- n 4)) rng)))
-                  (lm (ref-edit (list m) (lambda (x) (ref-slice x 0 cut-pt))))
-                  (rm (ref-edit (list m) (lambda (x) (ref-slice x cut-pt n))))
-                  (l-out (max 1 (round (* cut-pt (if (zerop (random 2 rng)) 1/2 3/2)))))
-                  (r-out (max 1 (round (* (- n cut-pt) (if (zerop (random 2 rng)) 1/2 3/2)))))
-                  (ls (test-scale-sound (muffling (trim s (fr 0) (fr cut-pt))) l-out))
-                  (rs (test-scale-sound (muffling (trim s (fr cut-pt) (fr n))) r-out))
-                  (lm2 (ref-edit (list lm) (lambda (x) (ref-scale x l-out))))
-                  (rm2 (ref-edit (list rm) (lambda (x) (ref-scale x r-out)))))
-             (when (or small (<= (+ l-out r-out) n))
-               (edit :split-scale-rejoin (lm2 rm2)
-                     (join-sounds (list ls rs))
-                     (ref-concat lm2 rm2)))))))))
+        (9 (when (> n 5)
+             (let* ((cut-pt (+ 2 (random (max 1 (- n 4)) rng)))
+                    (lm (ref-edit (list m) (lambda (x) (ref-slice x 0 cut-pt))))
+                    (rm (ref-edit (list m) (lambda (x) (ref-slice x cut-pt n))))
+                    (l-out (max 1 (round (* cut-pt (if (zerop (random 2 rng)) 1/2 3/2)))))
+                    (r-out (max 1 (round (* (- n cut-pt) (if (zerop (random 2 rng)) 1/2 3/2)))))
+                    (ls (muffling (test-scale-sound (muffling (trim s (fr 0) (fr cut-pt))) l-out)))
+                    (rs (muffling (test-scale-sound (muffling (trim s (fr cut-pt) (fr n))) r-out)))
+                    (lm2 (ref-edit (list lm) (lambda (x) (ref-scale x l-out))))
+                    (rm2 (ref-edit (list rm) (lambda (x) (ref-scale x r-out)))))
+               (when (or small (<= (+ l-out r-out) n))
+                 (edit :split-scale-rejoin (lm2 rm2)
+                       (join-sounds (list ls rs))
+                       (ref-concat lm2 rm2))))))))))
 
 (defun run-scale-heavy-chains (trials seed)
-  "Runs TRIALS scale-heavy random chains. Returns (VALUES MISMATCHES COUNT)."
+  "Runs TRIALS scale-heavy random chains (including 1 to 3 frame scales).
+Returns (VALUES MISMATCHES COUNT)."
   (let ((rng (sb-ext:seed-random-state seed))
         (mismatches '())
         (steps 0))
@@ -916,7 +1027,7 @@ reverse and rejoin."
           (random-annotated-pair (+ 80 (random 60 rng)) (1+ (random 2 rng)) rng 16)
         (let ((names '()))
           (dotimes (step (+ 4 (random 6 rng)))
-            (when (> (sound-frames s) 8)
+            (when (>= (sound-frames s) 1)
               (multiple-value-bind (new-s new-m lost warnings name)
                   (random-scale-heavy-step s m rng)
                 (when new-s

@@ -456,6 +456,26 @@ string) of UGEN's metadata."
   (is equal (nami:ugen-metadata 'lpf) (nami:ugen-metadata 'nami::lpf))
   (false (nami:ugen-metadata 'no-such-ugen)))
 
+(define-test built-in-ugens-named-from-any-package
+  ;; Users write 'lpf in their own package; the symbol need not be NAMI's.
+  (let ((package (make-package "PLAIN-USER-PACKAGE" :use '())))
+    (unwind-protect
+         (let ((lpf (intern "LPF" package)))
+           (is eq package (symbol-package lpf))
+           (is equal (nami:ugen-metadata 'nami::lpf) (nami:ugen-metadata lpf))
+           (is equal (multiple-value-list (nami:ugen-test-synthdef 'nami::lpf))
+               (multiple-value-list (nami:ugen-test-synthdef lpf))))
+      (delete-package package))))
+
+(define-test sample-time-exported
+  ;; NAMI:SAMPLE-TIME and its reader are public (nami-sound converts times).
+  (let ((time (nami:samples 123)))
+    (true (typep time 'nami:sample-time))
+    (false (typep 123 'nami:sample-time))
+    (is = 123 (nami:sample-time-n time))
+    (is = -5 (nami:sample-time-n (nami:samples -5)))
+    (fail (nami:sample-time-n (read-from-string "123")) 'type-error)))
+
 (define-test input-op-is-internal
   ;; (%input k) is not part of the user language.
   (fail (nami:defsynth uses-input () (out 0 (%input 0))) 'nami:synth-compile-error))

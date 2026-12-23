@@ -96,6 +96,8 @@
    #:free
    #:now
    #:samples
+   #:sample-time
+   #:sample-time-n
    #:render-offline
    ;; Conditions
    #:engine-error

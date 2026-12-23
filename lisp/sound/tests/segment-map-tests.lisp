@@ -842,7 +842,66 @@ SRC/stretch ops exist."
     (multiple-value-bind (s6 w6)
         (collecting-warnings (apply-to-region s (span 29 40) (lambda (sub) (test-scale-sound sub 6)) :crossfade 0))
       (is equal '((10 30)) (loop-spans s6))
-      (is equal '() w6))))
+      (is equal '() w6))
+    ;; Fix 7: loop [10, 30) of 40 with [29, 40) -> 1 reversed (kept).
+    (multiple-value-bind (s1r w1r)
+        (collecting-warnings (apply-to-region s (span 29 40)
+                                              (lambda (sub) (test-scale-sound sub 1 :reversed-p t))
+                                              :crossfade 0))
+      (is equal '((10 29)) (loop-spans s1r))
+      (is equal '() w1r))
+    ;; Fix 3: loop [10, 30) of 40 with reversed R ([29, 40) -> 5) and reversed L ([0, 29)) joined -> kept.
+    (let* ((l (muffling (trim s (fr 0) (fr 29))))
+           (r (muffling (test-scale-sound (muffling (trim s (fr 29) (fr 40))) 5)))
+           (joined (join-sounds (list (reverse-sound r) (reverse-sound l)))))
+      (is equal '((5 24)) (loop-spans joined))))
+  ;; Fix 2: loop [0, 4) of 4, join [2, 4) then [0, 2), scale to 1 frame -> no loop.
+  (let* ((s (make-sound-from-arrays (make-array 4 :initial-element 0.0d0)
+                                    :sample-rate 1000 :format :f64
+                                    :metadata '(:loops ((:mode :forward :start 0 :end 4 :count 0)))))
+         (swapped (muffling (join-sounds (list (muffling (trim s (fr 2) (fr 4)))
+                                               (muffling (trim s (fr 0) (fr 2)))))))
+         (c1 (test-scale-sound swapped 1)))
+    (is equal '() (loop-spans c1)))
+  ;; Fix 4: removing (setf run nil) in %join-pieces: loop [0, 6) with an untouching
+  ;; sliver sitting at boundary 3 between [1, 3) (cov [0,2)) and [3, 9) (cov [2,6))
+  ;; must still join into [1, 9).
+  (let* ((s (make-sound-from-arrays (make-array 6 :initial-element 0.0d0)
+                                    :sample-rate 1000 :format :f64
+                                    :metadata '(:loops ((:mode :forward :start 0 :end 6 :count 0)))))
+         (sil (make-silence (fr 1) :sample-rate 1000 :format :f64))
+         (a (muffling (trim s (fr 0) (fr 2))))
+         (b0 (muffling (join-sounds (list (muffling (trim s (fr 5) (fr 6)))
+                                          (muffling (trim s (fr 2) (fr 6)))))))
+         (b2 (muffling (test-scale-sound b0 2)))
+         (b (muffling (test-scale-sound b2 6)))
+         (joined (join-sounds (list sil a b))))
+    (is equal '((1 9)) (loop-spans joined)))
+  ;; Fix 5: on equal starts, zero-length pieces sort before non-empty pieces.
+  ;; x = join(trim(0, 5), sl_at_1) has rank-0 [0,5) (cov [0,5)) and rank-1 sliver at 6 (cov [5,6)).
+  ;; Scaling x reversed to 2 frames puts both at start 0; sliver must sort first to keep loop (0 2).
+  (let* ((s (make-sound-from-arrays (make-array 6 :initial-element 0.0d0)
+                                    :sample-rate 1000 :format :f64
+                                    :metadata '(:loops ((:mode :forward :start 0 :end 6 :count 0)))))
+         (sil2 (make-silence (fr 2) :sample-rate 1000 :format :f64))
+         (sl (muffling (test-scale-sound (muffling (join-sounds (list sil2 (muffling (trim s (fr 5) (fr 6)))))) 1)))
+         (x (muffling (join-sounds (list (muffling (trim s (fr 0) (fr 5))) sl))))
+         (r2 (test-scale-sound x 2 :reversed-p t)))
+    (is equal '((0 2)) (loop-spans r2)))
+  ;; Ruling: when two heard pieces in a chain are equidistant from a middle sliver,
+  ;; earlier output wins (so cutting the later piece leaves the earlier piece with the sliver).
+  (let* ((s (make-sound-from-arrays (make-array 10 :initial-element 0.0d0)
+                                    :sample-rate 1000 :format :f64
+                                    :metadata '(:loops ((:mode :forward :start 0 :end 10 :count 0)))))
+         ;; [0, 4) -> 8, [4, 5) stays 1, [5, 10) -> 10 (total 19); compress 19 -> 5 so [8, 9) collapses
+         ;; between [0, 2) (cov [0, 4)) and [2, 5) (cov [5, 10)). Earlier piece [0, 2) gets [4, 5).
+         (m1 (apply-to-region s (span 0 4) (lambda (sub) (test-scale-sound sub 8)) :crossfade 0))
+         (m2 (apply-to-region m1 (span 9 14) (lambda (sub) (test-scale-sound sub 10)) :crossfade 0))
+         (c5 (test-scale-sound m2 5))
+         ;; Take earlier piece [0, 2) (must now hold cov [0, 5)) and rejoin with original [5, 10) -> whole!
+         (rejoined (join-sounds (list (muffling (trim c5 (fr 0) (fr 2)))
+                                      (muffling (trim s (fr 5) (fr 10)))))))
+    (is equal '((0 7)) (loop-spans rejoined))))
 
 (define-test reversed-marks-mirror-tests
   :parent nami-sound/tests

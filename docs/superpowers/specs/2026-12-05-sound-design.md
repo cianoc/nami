@@ -111,7 +111,7 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
 - **Regions follow edits** where that is defined: a cut before a region shifts it. Cutting inside a region shortens it; a region appears more than once only where its audio does (a repeat, a loop, a joined copy). A region continues while its source position moves on in the same direction, including over a cut; a backward jump starts a new one. Each overlapping copy made by a mix is tracked separately. A region limited to some channels follows those channels. Under time-scaling (`resample`, `time-stretch`, `varispeed`), regions, marks and labels scale with the segment map (and regions straddling a `:region`-scoped stretch continue across its boundaries); a region compressed to zero output frames is dropped.
 - **Loops:** A file loop survives if the result holds it whole and continuous from one copy (covering its full original source range with no gaps and at least one output frame), even if an earlier step cut it; otherwise it is dropped with one warning. Loops scale under `resample`, `time-stretch` and `varispeed` when whole, and stay in place under `pitch-shift`. Everything a region function does counts as one edit.
 - **Duplicate names:** Naming a region that occurs more than once signals `invalid-region`, listing the matches, with a `use-first` restart that takes the earliest. Pass a region or a span to choose another.
-- **Marks** are single positions; **labels** are named marks or regions with text.
+- **Marks** are single positions (frame starts: reversing maps a mark at `p` to `N − 1 − p`, and the end mark `N` to `0`); **labels** are named marks or regions with text.
 
 ### The three kinds of process
 

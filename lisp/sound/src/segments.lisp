@@ -176,20 +176,24 @@ chains of coprime region stretches; this is accepted for now."
          (out-len (- out-end out-start)))
     (when (and (plusp in-len) (plusp out-len))
       (let* ((ratio (/ out-len in-len))
-             (rev (pos-segment-reversed-p seg))
              (backward (%backward-p seg))
              (item-len (- (item-end item) (item-start item))))
         (if (zerop item-len)
             ;; Zero-length loop sliver at (item-start item): carry it forward to
-            ;; its mapped boundary position.
-            (let* ((pos (item-start item))
-                   (to (%follow-point pos seg)))
-              (when to
-                (loop for (nil nil dir cov-start cov-end) in (item-spans item)
-                      collect (make-piece :start to :length 0
-                                          :dir (if backward (- dir) dir)
-                                          :cov-start cov-start :cov-end cov-end
-                                          :mask mask :object (item-object item)))))
+            ;; its mapped boundary position (rounded like a region edge, keeping
+            ;; the segment-ownership rule).
+            (let ((pos (item-start item)))
+              (when (or (and (<= in-start pos) (< pos in-end))
+                        (= pos in-end (sound-frames (pos-segment-source seg))))
+                (let ((to (+ out-start
+                             (if backward
+                                 (floor (+ (* (- in-end pos) ratio) 1/2))
+                                 (ceiling (- (* (- pos in-start) ratio) 1/2))))))
+                  (loop for (nil nil dir cov-start cov-end) in (item-spans item)
+                        collect (make-piece :start to :length 0
+                                            :dir (if backward (- dir) dir)
+                                            :cov-start cov-start :cov-end cov-end
+                                            :mask mask :object (item-object item))))))
             (let* ((raw-spans (or (item-spans item)
                                   (list (list 0 item-len 1 0 item-len))))
                    (ordered (if backward (reverse raw-spans) raw-spans)))
@@ -208,11 +212,12 @@ chains of coprime region stretches; this is accepted for now."
                                                  (+ cov-start (* f1 cov-w))
                                                  (- cov-end (* f0 cov-w))))
                                      (out-dir (if backward (- dir) dir))
-                                     ;; Reversed regions mirror forward regions at exact 1/2 ties.
-                                     (u-start (if rev
+                                     ;; Reversed regions mirror forward regions at exact 1/2 ties
+                                     ;; (using BACKWARD so 1-frame outputs keep forward edges).
+                                     (u-start (if backward
                                                   (floor (+ (* (- in-end b) ratio) 1/2))
                                                   (ceiling (- (* (- a in-start) ratio) 1/2))))
-                                     (u-end (if rev
+                                     (u-end (if backward
                                                 (floor (+ (* (- in-end a) ratio) 1/2))
                                                 (ceiling (- (* (- b in-start) ratio) 1/2)))))
                                 (make-piece :start (+ out-start u-start)
@@ -223,21 +228,24 @@ chains of coprime region stretches; this is accepted for now."
                                             :mask mask
                                             :object (item-object item))))))))))
 
+(defun %piece-before-p (a b)
+  "Orders pieces by start ascending, with zero-length pieces before non-empty
+pieces at the same start."
+  (or (< (piece-start a) (piece-start b))
+      (and (= (piece-start a) (piece-start b))
+           (zerop (piece-length a))
+           (plusp (piece-length b)))))
+
 (defun %pieces-touch-in-chain-p (p1 p2)
   "True if piece P1 is immediately followed by P2 in a touching chain (same
-direction, touching source coverage, and meeting/coincident output bounds)."
+direction, touching source coverage, and meeting output boundary e1 = s2)."
   (and (%cov-touches-p (piece-dir p1) (piece-cov-start p1) (piece-cov-end p1)
                        (piece-dir p2) (piece-cov-start p2) (piece-cov-end p2))
-       (let ((s1 (piece-start p1)) (e1 (+ (piece-start p1) (piece-length p1)))
-             (s2 (piece-start p2)) (e2 (+ (piece-start p2) (piece-length p2))))
-         (cond
-           ((and (plusp (piece-length p1)) (plusp (piece-length p2))) (= e1 s2))
-           ((and (plusp (piece-length p1)) (zerop (piece-length p2))) (<= s1 s2 e1))
-           ((and (zerop (piece-length p1)) (plusp (piece-length p2))) (<= s2 s1 e2))
-           (t (= s1 s2))))))
+       (= (+ (piece-start p1) (piece-length p1)) (piece-start p2))))
 
 (defun %handoff-empty-pieces (pieces keep-empty-p)
   "Resolves zero-length pieces in PIECES by grouping touching pieces into chains
+(append-only, earliest output chain first when two copies compete for one sliver)
 and handing each empty piece's coverage to the nearest heard piece in its chain
 (earlier output first). Chains with no heard pieces are kept as a single
 zero-length piece when KEEP-EMPTY-P is true, or dropped otherwise."
@@ -246,33 +254,16 @@ zero-length piece when KEEP-EMPTY-P is true, or dropped otherwise."
       (let ((chains '()))
         (dolist (p pieces)
           (let ((attached nil))
+            ;; Chains are stored in output order so earlier output wins ties.
             (dolist (ch chains)
               (when (%pieces-touch-in-chain-p (car (last ch)) p)
                 (nconc ch (list p))
                 (setf attached t)
                 (return)))
             (unless attached
-              (loop for cell on chains
-                    when (%pieces-touch-in-chain-p p (first (car cell)))
-                      do (setf (car cell) (cons p (car cell))
-                               attached t)
-                         (return)))
-            (unless attached
-              (push (list p) chains))))
-        (loop with changed = t
-              while changed
-              do (setf changed nil)
-                 (block merge-pass
-                   (loop for c1 in chains do
-                     (loop for c2 in chains
-                           unless (eq c1 c2)
-                             when (%pieces-touch-in-chain-p (car (last c1)) (first c2))
-                               do (nconc c1 c2)
-                                  (setf chains (delete c2 chains :test #'eq)
-                                        changed t)
-                                  (return-from merge-pass)))))
+              (setf chains (nconc chains (list (list p)))))))
         (let ((result '()))
-          (dolist (ch (nreverse chains))
+          (dolist (ch chains)
             (let* ((vec (coerce ch 'vector))
                    (len (length vec))
                    (heard-idx (loop for i below len
@@ -306,7 +297,7 @@ zero-length piece when KEEP-EMPTY-P is true, or dropped otherwise."
                    (setf (piece-cov-start p) (reduce #'min ch :key #'piece-cov-start)
                          (piece-cov-end p) (reduce #'max ch :key #'piece-cov-end))
                    (push p result))))))
-          (stable-sort (nreverse result) #'< :key #'piece-start)))))
+          (stable-sort (nreverse result) #'%piece-before-p)))))
 
 (defun %join-pieces (pieces mask &optional keep-empty-p)
   "Joins PIECES, all of one copy of one annotation on the same channels, into
@@ -318,13 +309,11 @@ runs. PIECES are in output order and don't overlap."
              (dir (piece-dir p))
              (cov-start (piece-cov-start p)) (cov-end (piece-cov-end p)))
         (if (zerop length)
-            (progn
-              (setf run nil)
-              (push (make-run :start start :end start :mask mask
-                              :spans (list (list 0 0 dir cov-start cov-end))
-                              :objects (list (piece-object p))
-                              :first-object (piece-object p))
-                    runs))
+            (push (make-run :start start :end start :mask mask
+                            :spans (list (list 0 0 dir cov-start cov-end))
+                            :objects (list (piece-object p))
+                            :first-object (piece-object p))
+                  runs)
             (if (and run
                      (= start (run-end run))
                      (destructuring-bind (offset last-length last-dir last-cs last-ce)
@@ -360,7 +349,7 @@ runs. PIECES are in output order and don't overlap."
 (defun %runs-of-copy (pieces channels &optional keep-empty-p)
   "Joins the PIECES of one copy of one annotation, channel by channel. A run
 that is the same on several channels is one run."
-  (let ((pieces (stable-sort pieces #'< :key #'piece-start))
+  (let ((pieces (stable-sort pieces #'%piece-before-p))
         (mask (piece-mask (first pieces))))
     (if (every (lambda (p) (= mask (piece-mask p))) pieces)
         (%join-pieces pieces mask keep-empty-p)

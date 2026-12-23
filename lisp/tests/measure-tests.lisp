@@ -166,6 +166,51 @@
   (is = 1d0 (aref (am:window :rect 8) 3))
   (fail (am:window :nope 8)))
 
+(define-test window-kinds-and-parameters
+  ;; Each keyword reaches its own window (the formulas are checked in
+  ;; engine/dsp/dsp_test.odin): the value at x = 1/8 by the documented formula.
+  (flet ((at-eighth (kind) (aref (am:window kind 64) 8))
+         (c (k) (cos (* 2 pi k 1/8))))
+    (loop for (kind want)
+            in `((:rect 1d0) (:hann ,(- 0.5d0 (* 0.5d0 (c 1))))
+                 (:blackman-harris ,(+ 0.35875d0 (* -0.48829d0 (c 1)) (* 0.14128d0 (c 2)) (* -0.01168d0 (c 3))))
+                 (:bartlett 0.25d0)
+                 (:hamming ,(- 0.54d0 (* 0.46d0 (c 1))))
+                 (:blackman ,(+ 0.42d0 (* -0.5d0 (c 1)) (* 0.08d0 (c 2))))
+                 (:blackman-nuttall ,(+ 0.3635819d0 (* -0.4891775d0 (c 1)) (* 0.1365995d0 (c 2))
+                                        (* -0.0106411d0 (c 3))))
+                 (:sine ,(sin (* pi 1/8)))
+                 ;; 12 (1/8 - 1/2) = -4.5
+                 ((:gaussian 3) ,(exp (/ (* -4.5d0 4.5d0) 18)))
+                 ((:kaiser 0) 1d0)
+                 ((:sinc 2) ,(/ (sin (* pi 3/2)) (* pi 3/2)))
+                 ((:tukey 1/2) 0.5d0))
+          for got = (at-eighth kind)
+          do (true (< (abs (- got want)) 1d-14) "~S: ~A, formula ~A" kind got want)))
+  ;; The defaults, and any real as a parameter.
+  (loop for (name default) in `((:gaussian 2) (:kaiser ,(* 3 pi)) (:sinc 1) (:tukey 1/4))
+        do (is equalp (am:window (list name default) 64) (am:window name 64) "default of ~S" name))
+  (is equalp (am:window '(:tukey 0.25d0) 64) (am:window '(:tukey 1/4) 64))
+  ;; Refused: malformed kinds, parameters where none is taken or out of range.
+  (dolist (kind '(:nope (:nope 1) (:hann 1) (:kaiser) (:kaiser 6 7) (:kaiser . 6) (:kaiser :six) (:kaiser nil)
+                  (:gaussian 0) (:gaussian -1) (:kaiser -1) (:kaiser 701) (:sinc 0) (:tukey -1/4) (:tukey 5/4)
+                  nil "hann" 1))
+    (fail (am:window kind 8) am:harness-error "~S accepted" kind)))
+
+;;; Both libraries are loaded into this process. On Linux, a symbol both export
+;;; is bound to whichever loaded first, so the harness ran the client's copy of
+;;; Odin's runtime (tools/shared-library-exports.map).
+#+linux
+(define-test shared-libraries-export-only-their-c-functions
+  (loop for (library prefix) in '(("client" "ac_") ("harness" "ah_"))
+        for path = (merge-pathnames (format nil "build/libnami_~A.so" library) (nami:repository-root))
+        for symbols = (mapcar (lambda (line) (subseq line (1+ (position #\Space line :from-end t))))
+                              (uiop:run-program (list "nm" "-D" "--defined-only" (uiop:native-namestring path))
+                                                :output :lines))
+        do (true symbols "~A exports nothing" library)
+           (is equal '() (remove-if (lambda (s) (uiop:string-prefix-p prefix s)) symbols)
+               "~A exports more than ~A*" library prefix)))
+
 ;;; Test wrappers of ugens (lisp/src/compiler/wrap.lisp), run in the harness.
 
 (defun input-spec (ugen name)

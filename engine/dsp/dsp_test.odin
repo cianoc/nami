@@ -118,3 +118,141 @@ test_windows :: proc(t: ^testing.T) {
 	testing.expect(t, !fft_real(16, a, b, c, d[:31]), "short work accepted")
 	testing.expect(t, !ifft_real(6, b, c, a, d), "ifft n=6 accepted")
 }
+
+// I0(x) as (1/pi) * the integral of exp(x cos a) over 0..pi, independent of
+// bessel_i0's series. The trapezoid rule converges exponentially here.
+@(private = "file")
+i0_integral :: proc(x: f64) -> f64 {
+	M :: 256
+	sum := (math.exp(x) + math.exp(-x)) / 2
+	for k in 1 ..< M {sum += math.exp(x * math.cos(math.PI * f64(k) / M))}
+	return sum / M
+}
+
+@(private = "file")
+Window_Case :: struct {
+	w:     Window,
+	param: f64,
+}
+
+@(private = "file")
+WINDOW_CASES := [?]Window_Case {
+	{.Bartlett, 0}, {.Hamming, 0}, {.Blackman, 0}, {.Blackman_Nuttall, 0}, {.Sine, 0},
+	{.Gaussian, 2}, {.Gaussian, 0.7},
+	{.Kaiser, 0}, {.Kaiser, 6}, {.Kaiser, 3 * math.PI}, {.Kaiser, 30},
+	{.Sinc, 1}, {.Sinc, 3}, {.Sinc, 1.5},
+	{.Tukey, 0}, {.Tukey, 0.25}, {.Tukey, 0.3}, {.Tukey, 1},
+}
+
+// The published formulas at x = t/n, in 0..1.
+@(private = "file")
+window_formula :: proc(c: Window_Case, x: f64) -> f64 {
+	cx :: proc(k, x: f64) -> f64 {return math.cos(2 * math.PI * k * x)}
+	a := c.param
+	#partial switch c.w {
+	case .Bartlett:
+		return 1 - abs(2 * x - 1)
+	case .Hamming:
+		return 0.54 - 0.46 * cx(1, x)
+	case .Blackman:
+		return 0.42 - 0.5 * cx(1, x) + 0.08 * cx(2, x)
+	case .Blackman_Nuttall:
+		return 0.3635819 - 0.4891775 * cx(1, x) + 0.1365995 * cx(2, x) - 0.0106411 * cx(3, x)
+	case .Sine:
+		return math.sin(math.PI * x)
+	case .Gaussian:
+		// Csound GEN20: 12 (x - 1/2) is the abscissa, a the standard deviation.
+		z := 12 * (x - 0.5)
+		return math.exp(-z * z / (2 * a * a))
+	case .Kaiser:
+		r := 2 * x - 1
+		return i0_integral(a * math.sqrt(1 - r * r)) / i0_integral(a)
+	case .Sinc:
+		z := 2 * math.PI * a * (x - 0.5)
+		return 1 if z == 0 else math.sin(z) / z
+	case .Tukey:
+		if x < a / 2 {return 0.5 * (1 + math.cos(math.PI * (2 * x / a - 1)))}
+		if x > 1 - a / 2 {return 0.5 * (1 + math.cos(math.PI * (2 * x / a - 2 / a + 1)))}
+		return 1
+	}
+	return math.nan_f64()
+}
+
+@(test)
+test_window_formulas :: proc(t: ^testing.T) {
+	for c in WINDOW_CASES {
+		for n in ([]int{1, 2, 15, 16, 255, 1024}) {
+			w := make([]f64, n)
+			defer delete(w)
+			window_fill(c.w, w, c.param)
+			for v, i in w {
+				want := window_formula(c, f64(i) / f64(n))
+				if !(abs(v - want) <= 1e-13) {
+					testing.expectf(t, false, "%v %v n %d [%d]: %v, formula %v", c.w, c.param, n, i, v, want)
+					break
+				}
+			}
+		}
+	}
+}
+
+// w[i] and w[n - i] are the same bits, and an even n has its peak, 1, at n/2.
+@(test)
+test_window_symmetry_and_peak :: proc(t: ^testing.T) {
+	for c in WINDOW_CASES {
+		for n in ([]int{15, 16, 255, 1024}) {
+			w := make([]f64, n)
+			defer delete(w)
+			window_fill(c.w, w, c.param)
+			for i in 1 ..< n {
+				testing.expectf(t, w[i] == w[n - i], "%v %v n %d: [%d] %v, [%d] %v", c.w, c.param, n, i, w[i], n - i, w[n - i])
+			}
+			if n % 2 == 0 {
+				testing.expectf(t, abs(w[n / 2] - 1) <= 1e-15, "%v %v n %d: peak %v", c.w, c.param, n, w[n / 2])
+				for v in w {testing.expectf(t, v <= w[n / 2], "%v %v n %d: %v above the peak", c.w, c.param, n, v)}
+			}
+		}
+	}
+}
+
+// Sums with a closed form: a periodic cosine-sum window's is its constant
+// term times n, Bartlett's n/2 for even n, Tukey's n (1 - a/2) when each
+// taper, n a/2, is a whole number of samples.
+@(test)
+test_window_sums :: proc(t: ^testing.T) {
+	n :: 256
+	cases := []struct {
+		using c: Window_Case,
+		sum:     f64,
+	} {
+		{{.Bartlett, 0}, 0.5 * n},
+		{{.Hamming, 0}, 0.54 * n},
+		{{.Blackman, 0}, 0.42 * n},
+		{{.Blackman_Nuttall, 0}, 0.3635819 * n},
+		{{.Tukey, 0}, n},
+		{{.Tukey, 0.25}, 0.875 * n},
+		{{.Tukey, 1}, 0.5 * n},
+	}
+	for c in cases {
+		w := make([]f64, n)
+		defer delete(w)
+		window_fill(c.w, w, c.param)
+		sum: f64
+		for v in w {sum += v}
+		testing.expectf(t, abs(sum - c.sum) < 1e-9, "%v %v: sum %v, expected %v", c.w, c.param, sum, c.sum)
+	}
+}
+
+// Tukey 0 and Kaiser 0 are rect; Tukey 1 is Hann.
+@(test)
+test_window_special_cases :: proc(t: ^testing.T) {
+	n :: 256
+	w, hann: [n]f64
+	window_fill(.Tukey, w[:], 0)
+	for v in w {testing.expect_value(t, v, 1.0)}
+	window_fill(.Kaiser, w[:], 0)
+	for v in w {testing.expect_value(t, v, 1.0)}
+	window_fill(.Hann, hann[:])
+	window_fill(.Tukey, w[:], 1)
+	for v, i in w {testing.expectf(t, abs(v - hann[i]) <= 1e-15, "[%d] %v, hann %v", i, v, hann[i])}
+}

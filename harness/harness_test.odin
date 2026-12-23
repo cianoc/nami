@@ -1,9 +1,11 @@
 package harness
 
 import "core:fmt"
+import "core:math"
 import "core:testing"
 import "core:time"
 import "engine:core"
+import "engine:dsp"
 import "engine:fpenv"
 
 fixture_path :: proc() -> cstring {
@@ -137,10 +139,27 @@ test_harness_fft_and_window :: proc(t: ^testing.T) {
 	for k in 0 ..= N / 2 {testing.expect_value(t, re[k], 1.0)}
 	testing.expect(t, ah_fft_real(12, raw_data(x[:]), raw_data(re[:]), raw_data(im[:])) < 0)
 	w: [N]f64
-	testing.expect_value(t, ah_window_fill(1, N, raw_data(w[:])), 0)
+	testing.expect_value(t, ah_window_fill(1, 0, N, raw_data(w[:])), 0)
 	testing.expect_value(t, w[0], 0.0)
 	testing.expect_value(t, w[N / 2], 1.0)
-	testing.expect(t, ah_window_fill(7, N, raw_data(w[:])) < 0)
+	// Unknown kinds and parameters out of range are refused, NaN and infinity included.
+	testing.expect(t, ah_window_fill(12, 0, N, raw_data(w[:])) < 0)
+	testing.expect(t, ah_window_fill(-1, 0, N, raw_data(w[:])) < 0)
+	nan, inf := math.nan_f64(), math.inf_f64(1)
+	bad := []struct {
+		kind:  dsp.Window,
+		param: f64,
+	} {
+		{.Gaussian, 0}, {.Gaussian, -1}, {.Gaussian, nan}, {.Gaussian, inf},
+		{.Kaiser, -1}, {.Kaiser, 701}, {.Kaiser, nan}, {.Kaiser, inf},
+		{.Sinc, 0}, {.Sinc, -1}, {.Sinc, nan}, {.Sinc, inf},
+		{.Tukey, -0.1}, {.Tukey, 1.1}, {.Tukey, nan},
+	}
+	for b in bad {
+		testing.expectf(t, ah_window_fill(i32(b.kind), b.param, N, raw_data(w[:])) < 0, "%v %v accepted", b.kind, b.param)
+	}
+	testing.expect_value(t, ah_window_fill(i32(dsp.Window.Kaiser), 700, N, raw_data(w[:])), 0)
+	testing.expect_value(t, w[N / 2], 1.0)
 }
 
 // fp_probe outputs the smallest normal double times 0.25: +0 under FTZ, the

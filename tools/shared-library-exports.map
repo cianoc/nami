@@ -1,0 +1,3 @@
+/* Linux: the only symbols build/libnami_client.so (ac_*) and
+   build/libnami_harness.so (ah_*) export; see the Makefile. */
+{ global: ac_*; ah_*; local: *; };

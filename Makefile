@@ -75,14 +75,23 @@ build/libnami_fpenv.a: build/fpenv.o
 	rm -f $@
 	$(AR) rcs $@ build/fpenv.o
 
+# Lisp loads the client and harness libraries into one process. On Linux an Odin
+# library exports every procedure by default, and the one loaded second then
+# binds to the other's copies (runtime::__type_info_of, for one, which reads the
+# wrong library's type table: enum names print as ""). So export only the C
+# functions. macOS binds each library to its own symbols already.
+ifeq ($(OS),linux)
+SHARED_LIB_FLAGS := '-extra-linker-flags:-Wl,--version-script=$(CURDIR)/tools/shared-library-exports.map'
+endif
+
 client:
 	@mkdir -p build
-	$(ODIN) build client -build-mode:dll $(COLLECTION) -out:build/libnami_client.$(EXT)
+	$(ODIN) build client -build-mode:dll $(COLLECTION) $(SHARED_LIB_FLAGS) -out:build/libnami_client.$(EXT)
 
 # Offline synthdef harness (harness/harness.odin), loaded by the Lisp system nami-engine/measure.
 harness: fpenv
 	@mkdir -p build
-	$(ODIN) build harness -build-mode:dll $(COLLECTION) -out:build/libnami_harness.$(EXT)
+	$(ODIN) build harness -build-mode:dll $(COLLECTION) $(SHARED_LIB_FLAGS) -out:build/libnami_harness.$(EXT)
 
 fixtures: $(FIXTURE_LIBS)
 

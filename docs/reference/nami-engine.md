@@ -814,6 +814,26 @@ Examples:
 => 3
 ```
 
+### sample-time-n
+
+`(instance)`
+
+Returns the sample number (an integer) of INSTANCE, an exact sample time (a
+SAMPLE-TIME) made by SAMPLES. Signals a TYPE-ERROR for anything else.
+
+Examples:
+
+```lisp
+(sample-time-n (samples 96))
+=> 96
+(flet ((frames (time sample-rate)
+         (if (typep time 'sample-time)
+             (sample-time-n time)
+             (round (* time sample-rate)))))
+  (list (frames (samples 96) 48000) (frames 1/2 48000)))
+=> (96 24000)
+```
+
 ### samples
 
 `(n)`
@@ -2957,6 +2977,21 @@ Examples:
 ```lisp
 (typep (make-future 7) 'future)
 => T
+```
+
+### sample-time
+
+The type of an exact sample time, as made by SAMPLES; SAMPLE-TIME-N reads its
+sample number. Immutable. PLAY, SET-PARAM, FREE and RENDER-OFFLINE's duration
+take one wherever they take a time in seconds.
+
+Examples:
+
+```lisp
+(typep (samples 96) 'sample-time)
+=> T
+(typep 96 'sample-time)
+=> NIL
 ```
 
 ### server

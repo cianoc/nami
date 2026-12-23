@@ -5,7 +5,7 @@
 - [x] **Track: P2b — Timelines**
   *Link: [./tracks/p2b_timelines_20261215/index.md](./tracks/p2b_timelines_20261215/index.md)*
 
-- [~] **Track: P2b-fixes**
+- [x] **Track: P2b-fixes** (#18 merged Dec 19)
   *Link: [./tracks/p2b_fixes_20261219/index.md](./tracks/p2b_fixes_20261219/index.md)*
 
 - [x] **Track: P2-names**
@@ -19,3 +19,6 @@
 
 - [x] **Track: S1a — Sound Core: Versions, I/O, Regions, Editing, Envelopes, Analysis & Audition**
   *Link: [./tracks/s1a_sound_core_20261220/index.md](./tracks/s1a_sound_core_20261220/index.md)*
+
+- [~] **Track: S1b — Sound: Mastering Basics, SRC, Stretch & Pitch**
+  *Link: [./tracks/s1b_mastering_src_stretch_20261223/index.md](./tracks/s1b_mastering_src_stretch_20261223/index.md)*

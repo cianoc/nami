@@ -1,0 +1,10 @@
+{
+  "track_id": "s1b_mastering_src_stretch_20261223",
+  "type": "feature",
+  "status": "in_progress",
+  "tier": "Medium",
+  "branch": "sound-s1b",
+  "created_at": "2026-12-23T09:46:00-05:00",
+  "updated_at": "2026-12-23T09:46:00-05:00",
+  "description": "S1b: time-scaled segment maps, EBU R128 loudness & 4x true-peak, true-peak look-ahead limiter, noise-shaped dither, libsamplerate SRC + crude methods, varispeed, Rubber Band offline stretch/pitch + characterful bad methods, sound-future integration"
+}

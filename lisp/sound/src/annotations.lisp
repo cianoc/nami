@@ -7,9 +7,11 @@
 ;;;;   ID     identifies the annotation, and is kept by every edit.
 ;;;;   COPY   tells apart copies of it that can sound at the same time.
 ;;;;   SPANS  lists the pieces of the original annotation it's made of, each
-;;;;          (OFFSET LENGTH FIRST DIRECTION): from frame OFFSET of this one,
-;;;;          LENGTH frames play the original from position FIRST, forward (1)
-;;;;          or backward (-1). NIL means the whole original, unchanged.
+;;;;          (OFFSET LENGTH FIRST STEP COV-START COV-END): from frame OFFSET
+;;;;          of this one, LENGTH frames sample the original at rational
+;;;;          coordinates FIRST + i * STEP (positive STEP forward, negative
+;;;;          backward), covering original source interval [COV-START, COV-END).
+;;;;          NIL means the whole original, unchanged.
 
 (defvar *annotation-id-lock* (bt2:make-lock :name "nami-sound annotation-id"))
 (defvar *next-annotation-id* 0)
@@ -275,8 +277,29 @@ differs between the loops of one version, copies included."
   (spans nil :read-only t)
   (name (%next-annotation-id) :type integer :read-only t))
 
+(defun %whole-spans-p (spans orig-length)
+  "True if SPANS (in output order) cover [0, ORIG-LENGTH) continuously without
+gaps in source coordinates."
+  (when (and spans (plusp orig-length))
+    (let ((dir (signum (fourth (first spans)))))
+      (if (plusp dir)
+          (and (= 0 (fifth (first spans)))
+               (= orig-length (sixth (car (last spans))))
+               (loop for (s1 s2) on spans while s2
+                     always (= (sixth s1) (fifth s2))))
+          (and (= orig-length (sixth (first spans)))
+               (= 0 (fifth (car (last spans))))
+               (loop for (s1 s2) on spans while s2
+                     always (= (fifth s1) (sixth s2))))))))
+
 (defun %whole-loop-p (track)
-  (= (loop-track-length track) (- (loop-track-end track) (loop-track-start track))))
+  (let ((len (- (loop-track-end track) (loop-track-start track)))
+        (orig (loop-track-length track))
+        (spans (loop-track-spans track)))
+    (and (plusp len)
+         (if spans
+             (%whole-spans-p spans orig)
+             (= orig len)))))
 
 (defun %metadata-loop-tracks (metadata)
   "Returns loop tracks for the :LOOPS entry of a root sound's METADATA."

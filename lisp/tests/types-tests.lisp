@@ -566,15 +566,29 @@ channels). Returns the number of outputs per op, in order."
                       (and m (aref (third inputs) (first m)))
                       (second m) (third m))))))
 
+(defun numbered-name (base &rest parts)
+  "The symbol BASE-PART-PART..., a name for each synthdef of a batch."
+  (intern (format nil "~A~{-~A~}" base parts) '#:nami-engine/measure-tests))
+
+(defun prebuild-simd-and-scalar (names)
+  "Builds the synthdefs NAMES in two batches, with SIMD and without."
+  (dolist (simd '(t nil))
+    (nami-engine/contract-tests::prebuild-synthdefs names :block-size 64 :simd simd)))
+
 (define-test int-reference
   (at::with-scratch-synthdef-cache (cache)
     (let* ((n (length (int-test-values)))
            (frames (* n n))
            (inputs (pair-inputs frames)))
-      (dolist (type *int-types*)
-        (define-int-synth 'int-reference (first type))
-        (check-int-synth 'int-reference (first type) inputs frames :simd t)
-        (check-int-synth 'int-reference (first type) inputs frames :simd nil)))))
+      (prebuild-simd-and-scalar
+       (loop for (type) in *int-types*
+             for name = (numbered-name 'int-reference type)
+             do (define-int-synth name type)
+             collect name))
+      (loop for (type) in *int-types*
+            for name = (numbered-name 'int-reference type)
+            do (check-int-synth name type inputs frames :simd t)
+               (check-int-synth name type inputs frames :simd nil)))))
 
 ;;; The same synth across 2, 3 and 4 channels (SIMD across channels) equals
 ;;; its scalar build bit for bit.
@@ -583,17 +597,23 @@ channels). Returns the number of outputs per op, in order."
   (at::with-scratch-synthdef-cache (cache)
     (let* ((n (length (int-test-values)))
            (frames (* n n)))
+      (prebuild-simd-and-scalar
+       (loop for (type) in *int-types*
+             append (loop for width in '(2 3 4)
+                          for name = (numbered-name 'int-simd type width)
+                          do (define-int-synth name type :width width)
+                          collect name)))
       (dolist (type *int-types*)
         (dolist (width '(2 3 4))
-          (define-int-synth 'int-simd (first type) :width width)
           (true (find-if (lambda (r) (and (eq (getf r :kind) :per-sample) (= (getf r :width) width)))
-                         (nami:synthdef-regions 'int-simd))
+                         (nami:synthdef-regions (numbered-name 'int-simd (first type) width)))
                 "~A width ~D: no SIMD region" (first type) width)
-          (let* ((per-channel (loop for c below width collect (pair-inputs frames :rotate (* 97 c))))
+          (let* ((name (numbered-name 'int-simd (first type) width))
+                 (per-channel (loop for c below width collect (pair-inputs frames :rotate (* 97 c))))
                  (inputs (loop for k below 3
                                append (loop for c below width collect (nth k (nth c per-channel)))))
-                 (simd (am:run-synthdef 'int-simd :frames frames :inputs inputs :simd t))
-                 (scalar (am:run-synthdef 'int-simd :frames frames :inputs inputs :simd nil)))
+                 (simd (am:run-synthdef name :frames frames :inputs inputs :simd t))
+                 (scalar (am:run-synthdef name :frames frames :inputs inputs :simd nil)))
             (is = (length scalar) (length simd))
             (loop for s in simd
                   for c in scalar
@@ -641,24 +661,31 @@ channels). Returns the number of outputs per op, in order."
   (at::with-scratch-synthdef-cache (cache)
     (let* ((n (length (int-test-values)))
            (frames (* n n))
-           (inputs (pair-inputs frames)))
-      (loop for (source . targets) in '((i8 u16 u32 u64) (i16 u32 u64) (i32 u64))
-            do (dolist (target targets)
-                 (dolist (form '(:direct :via-i64 :plus-1))
-                   (let ((*int-ops* (list (signed-to-unsigned-op source target form))))
-                     (define-int-synth 'int-signed-to-unsigned source)
-                     (dolist (simd '(t nil))
-                       (let ((got (first (am:run-synthdef 'int-signed-to-unsigned
-                                                          :frames frames :simd simd
-                                                          ;; A and B only.
-                                                          :inputs (subseq inputs 0 2))))
-                             (want (first (int-expected source inputs frames))))
-                         (let ((m (first-mismatch got want)))
-                           (false m "~A~:[ scalar~; SIMD~]: frame ~D (a ~A, b ~A) got ~A want ~A"
-                                  (first (first *int-ops*)) simd (first m)
-                                  (and m (aref (first inputs) (first m)))
-                                  (and m (aref (second inputs) (first m)))
-                                  (second m) (third m))))))))))))
+           (inputs (pair-inputs frames))
+           (cases (loop for (source . targets) in '((i8 u16 u32 u64) (i16 u32 u64) (i32 u64))
+                        append (loop for target in targets
+                                     append (loop for form in '(:direct :via-i64 :plus-1)
+                                                  collect (list source target form))))))
+      (prebuild-simd-and-scalar
+       (loop for (source target form) in cases
+             for name = (numbered-name 'int-convert source target form)
+             do (let ((*int-ops* (list (signed-to-unsigned-op source target form))))
+                  (define-int-synth name source))
+             collect name))
+      (loop for (source target form) in cases
+            do (let ((*int-ops* (list (signed-to-unsigned-op source target form))))
+                 (dolist (simd '(t nil))
+                   (let ((got (first (am:run-synthdef (numbered-name 'int-convert source target form)
+                                                      :frames frames :simd simd
+                                                      ;; A and B only.
+                                                      :inputs (subseq inputs 0 2))))
+                         (want (first (int-expected source inputs frames))))
+                     (let ((m (first-mismatch got want)))
+                       (false m "~A~:[ scalar~; SIMD~]: frame ~D (a ~A, b ~A) got ~A want ~A"
+                              (first (first *int-ops*)) simd (first m)
+                              (and m (aref (first inputs) (first m)))
+                              (and m (aref (second inputs) (first m)))
+                              (second m) (third m))))))))))
 
 ;;; Integer state in a defugen.
 
@@ -704,9 +731,12 @@ channels). Returns the number of outputs per op, in order."
                                                  (logand (logxor (ash s -16) (ash s -13)) 1))))))
              (false (first-mismatch got want))
              ;; Period 2^17 - 1: every state once, then again.
+             ;; Keyed by integers: whole doubles hash to few values, and the
+             ;; table takes seconds to fill.
              (let ((seen (make-hash-table)))
+               (true (every (lambda (x) (= x (round x))) got) "a state is not a whole number")
                (dotimes (i period)
-                 (setf (gethash (aref got i) seen) t))
+                 (setf (gethash (round (aref got i)) seen) t))
                (is = period (hash-table-count seen)))
              (true (loop for i below 16 always (= (aref got i) (aref got (+ i period)))))))
       (remhash "INT-LFSR" nami::*ugens*))))
@@ -774,10 +804,12 @@ returns their names."
       (out 5 (mix (hpf (list (%input 0) (%input 1) (%input 2)) (list 200d0 300d0 400d0))))
       (out 6 (bpf (onepole (%input 0) 300d0) 900d0 2d0)))
     :internal t)
-  (append '(at::test-tone pin-fb-stereo pin-splay pin-vector pin-wide)
-          (loop for u in '(saw sin-osc pulse lpf hpf bpf onepole)
-                collect (nami:ugen-test-synthdef u)
-                collect (nami:ugen-test-synthdef u :width 3))))
+  (let ((wrappers (loop for u in '(saw sin-osc pulse lpf hpf bpf onepole)
+                        collect (nami::define-ugen-test-synthdef u)
+                        collect (nami::define-ugen-test-synthdef u :width 3))))
+    (nami-engine/contract-tests::prebuild-synthdefs wrappers)
+    (append '(at::test-tone pin-fb-stereo pin-splay pin-vector pin-wide)
+            (mapcar #'nami::%synthdef-name wrappers))))
 
 (defun f64-pin (name)
   "(name ir-digest source-digest-simd source-digest-scalar): SHA-256 of the
@@ -953,52 +985,54 @@ parameter event mapped back to their form before EVENT_PARAM gained a count."
 
 (define-test array-literal-no-expand
   (at::with-scratch-synthdef-cache (cache)
-    (flet ((run (body &optional (frames 2))
-             (nami::define-synthdef 'arr '() body :internal t)
-             (loop for simd in '(t nil)
-                   collect (mapcar (lambda (v) (aref v 0))
-                                   (am:run-synthdef 'arr :frames frames :simd simd)))))
-      ;; A literal index is clamped to [0, length - 1].
-      (is equal '((3d0) (3d0)) (run '((out 0 (aref #(1 2 3) 5)))))
-      (is equal '((1d0) (1d0)) (run '((out 0 (aref #(1 2 3) -1)))))
-      (is equal '((2d0) (2d0)) (run '((out 0 (aref #(1 2 3) 1)))))
-      ;; An empty array gives 0.
-      (is equal '((0d0) (0d0)) (run '((out 0 (aref #() 2)))))
-      ;; LENGTH is an i64 (shown here as f64 at OUT); CHANNELS a flat value.
-      (is equal '((3d0) (3d0)) (run '((out 0 (length #(4 5 6))))))
-      (is equal '((4d0 5d0 6d0) (4d0 5d0 6d0)) (run '((out 0 (channels #(4 5 6))))))
-      ;; Bound by LET, an array is still one value; a list still expands.
-      (is equal '((6d0 3d0) (6d0 3d0))
-          (run '((out 0 (let ((a #(4 5 6))) (list (aref a 9) (length a)))))))
-      (is equal '((4d0 8d0) (4d0 8d0)) (run '((out 0 (* (list 1 2) (aref #(4 5 6) 0))))))
-      ;; An integer index computed at run time (an i64 counter) is clamped too.
-      (unwind-protect
-           (progn
-             (nami::register-ugen 'arr-counter '()
-                                  '((state (n -1 :type i64))
-                                    (let ((y n)) (setf n (+ n 1)) y)))
-             (is equal '((10d0 10d0 20d0 30d0 30d0) (10d0 10d0 20d0 30d0 30d0))
-                 (loop for simd in '(t nil)
-                       collect (progn
-                                 (nami::define-synthdef 'arr '()
-                                   '((out 0 (list (aref #(10 20 30) (arr-counter)))))
-                                   :internal t)
-                                 (coerce (first (am:run-synthdef 'arr :frames 5 :simd simd)) 'list)))))
-        (remhash "ARR-COUNTER" nami::*ugens*))
-      ;; A u64 index at run time is clamped as a u64: 2^63, 2^64 - 1 and 2^40
-      ;; select the last element (they do not wrap to a negative i64), 1 the
-      ;; second.
-      (unwind-protect
-           (dolist (case (list (list (expt 2 63) 30d0) (list (1- (expt 2 64)) 30d0)
-                               (list (expt 2 40) 30d0) (list 1 20d0)))
-             (destructuring-bind (index want) case
-               (nami::register-ugen 'arr-u64 '()
-                                    `((state (n ,index :type u64))
-                                      n))
-               (is equal (list (list want) (list want))
-                   (run '((out 0 (aref #(10 20 30) (arr-u64)))))
-                   "index ~D" index)))
-        (remhash "ARR-U64" nami::*ugens*)))
+    (at::with-scratch-ugens (arr-counter arr-u64-0 arr-u64-1 arr-u64-2 arr-u64-3)
+      (nami::register-ugen 'arr-counter '()
+                           '((state (n -1 :type i64))
+                             (let ((y n)) (setf n (+ n 1)) y)))
+      (loop for name in '(arr-u64-0 arr-u64-1 arr-u64-2 arr-u64-3)
+            for index in (list (expt 2 63) (1- (expt 2 64)) (expt 2 40) 1)
+            do (nami::register-ugen name '() `((state (n ,index :type u64)) n)))
+      ;; A form, and the outputs it gives at the first sample.
+      (let ((cases '(;; A literal index is clamped to [0, length - 1].
+                     ((aref #(1 2 3) 5) (3d0))
+                     ((aref #(1 2 3) -1) (1d0))
+                     ((aref #(1 2 3) 1) (2d0))
+                     ;; An empty array gives 0.
+                     ((aref #() 2) (0d0))
+                     ;; LENGTH is an i64 (shown here as f64 at OUT); CHANNELS a
+                     ;; flat value.
+                     ((length #(4 5 6)) (3d0))
+                     ((channels #(4 5 6)) (4d0 5d0 6d0))
+                     ;; Bound by LET, an array is still one value; a list
+                     ;; still expands.
+                     ((let ((a #(4 5 6))) (list (aref a 9) (length a))) (6d0 3d0))
+                     ((* (list 1 2) (aref #(4 5 6) 0)) (4d0 8d0))
+                     ;; A u64 index at run time is clamped as a u64: 2^63,
+                     ;; 2^64 - 1 and 2^40 select the last element (they do not
+                     ;; wrap to a negative i64), 1 the second.
+                     ((aref #(10 20 30) (arr-u64-0)) (30d0))
+                     ((aref #(10 20 30) (arr-u64-1)) (30d0))
+                     ((aref #(10 20 30) (arr-u64-2)) (30d0))
+                     ((aref #(10 20 30) (arr-u64-3)) (20d0)))))
+        (loop for (form) in cases
+              for k from 0
+              do (nami::define-synthdef (numbered-name 'arr k) '() `((out 0 ,form)) :internal t))
+        ;; An integer index computed at run time (an i64 counter).
+        (nami::define-synthdef 'arr-counted '() '((out 0 (list (aref #(10 20 30) (arr-counter)))))
+          :internal t)
+        (prebuild-simd-and-scalar
+         (cons 'arr-counted (loop for k below (length cases) collect (numbered-name 'arr k))))
+        (loop for (form want) in cases
+              for k from 0
+              do (is equal (list want want)
+                     (loop for simd in '(t nil)
+                           collect (mapcar (lambda (v) (aref v 0))
+                                           (am:run-synthdef (numbered-name 'arr k) :frames 2 :simd simd)))
+                     "~S" form))
+        ;; It is clamped too.
+        (is equal '((10d0 10d0 20d0 30d0 30d0) (10d0 10d0 20d0 30d0 30d0))
+            (loop for simd in '(t nil)
+                  collect (coerce (first (am:run-synthdef 'arr-counted :frames 5 :simd simd)) 'list)))))
     ;; An array is never expanded over a ugen input: an error naming the
     ;; ugen and the input.
     (flet ((message-has (body &rest parts)

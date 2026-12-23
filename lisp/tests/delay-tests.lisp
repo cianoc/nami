@@ -303,14 +303,39 @@ BODY), BODY (+ INPUT (* 1/2 y)) by default."
   (at::with-scratch-synthdef-cache (cache)
     (let* ((frames 1000)                ; not a multiple of 64 or 16: a shorter last call
            (x (test-input-signal frames))
-           (x2 (map '(simple-array double-float (*)) (lambda (v) (* -3/4 v)) x)))
+           (x2 (map '(simple-array double-float (*)) (lambda (v) (* -3/4 v)) x))
+           (d-combs '((2 . lfb-comb-d2) (3 . lfb-comb-d3) (5 . lfb-comb-d5) (100 . lfb-comb-d100))))
+      ;; Every synthdef first, so that they are built in few batches; what
+      ;; each one is for is said where it runs.
+      (define-comb 'lfb-comb '(:delay 37))
+      (define-comb 'lfb-comb-samples '(:delay (samples 37)))
+      (loop for (d . name) in d-combs do (define-comb name `(:delay ,d)))
+      (define-comb 'lfb-comb-2 '(:delay 37) :input '(list (%input 0) (%input 1)))
+      (define-comb 'lfb-comb-z1 '(:delay 5) :body '(+ (%input 0) (* 1/2 (z1 y))))
+      (define-comb 'lfb-comb-1 '(:delay 1))
+      (nami::define-synthdef 'lfb-fb '() '((out 0 (fb (y) (+ (%input 0) (* 1/2 y))))) :internal t)
+      (nami::define-synthdef 'lfb-nested '()
+        '((out 0 (local-feedback (a :delay 37)
+                  (local-feedback (b :delay 11) (+ (%input 0) (* 1/2 a) (* 1/4 b))))))
+        :internal t)
+      (nami::define-synthdef 'lfb-loop '()
+        '((out 0 (loop for i from 1 to 3 sum (local-feedback (y :delay 5) (+ (* i (%input 0)) (* 1/2 y))))))
+        :internal t)
+      (define-comb 'lfb-sin '(:delay 8) :body '(sin (+ (%input 0) (* 1/2 y))))
+      (define-comb 'lfb-unread '(:delay 4) :body '(%input 0))
+      (dolist (simd '(t nil))
+        (loop for (block-size . names)
+                in `((64 lfb-comb lfb-comb-samples ,@(mapcar #'cdr d-combs) lfb-comb-2 lfb-comb-z1
+                         lfb-comb-1 lfb-fb lfb-nested lfb-loop lfb-sin lfb-unread)
+                     (16 lfb-comb lfb-comb-samples ,@(mapcar #'cdr d-combs))
+                     (1 lfb-comb lfb-comb-samples lfb-comb-z1))
+              do (nami-engine/contract-tests::prebuild-synthdefs names :block-size block-size :simd simd)))
       ;; The comb against its reference at block sizes 64, 16 and 1, SIMD
       ;; and scalar; (samples 37) is 37.
-      (dolist (option '((:delay 37) (:delay (samples 37))))
-        (define-comb 'lfb-comb option)
+      (loop for (option name) in '(((:delay 37) lfb-comb) ((:delay (samples 37)) lfb-comb-samples)) do
         (dolist (block-size '(64 16 1))
           (dolist (simd '(t nil))
-            (let ((got (first (am:run-synthdef 'lfb-comb :frames frames :inputs (list x)
+            (let ((got (first (am:run-synthdef name :frames frames :inputs (list x)
                                                          :block-size block-size :simd simd))))
               (false (first-mismatch got (comb-reference x 37))
                      "~S block ~D ~:[scalar~;SIMD~]" option block-size simd)))))
@@ -323,16 +348,14 @@ BODY), BODY (+ INPUT (* 1/2 y)) by default."
                                                      :start-offset 10 :simd simd))))
           (false (first-mismatch got (comb-reference x 37 :start 10)) "mid-block ~:[scalar~;SIMD~]" simd)))
       ;; Delays below the SIMD width and above the block size.
-      (dolist (d '(2 3 5 100))
-        (define-comb 'lfb-comb-d `(:delay ,d))
+      (loop for (d . name) in d-combs do
         (dolist (simd '(t nil))
           (dolist (block-size '(64 16))
-            (false (first-mismatch (first (am:run-synthdef 'lfb-comb-d :frames frames :inputs (list x)
+            (false (first-mismatch (first (am:run-synthdef name :frames frames :inputs (list x)
                                                                        :block-size block-size :simd simd))
                                    (comb-reference x d))
                    "d ~D block ~D ~:[scalar~;SIMD~]" d block-size simd))))
       ;; Width 2: each channel its own comb, SIMD equal to scalar.
-      (define-comb 'lfb-comb-2 '(:delay 37) :input '(list (%input 0) (%input 1)))
       (let ((outs (loop for simd in '(t nil)
                         collect (am:run-synthdef 'lfb-comb-2 :frames frames :inputs (list x x2) :simd simd))))
         (dolist (o outs)
@@ -345,7 +368,6 @@ BODY), BODY (+ INPUT (* 1/2 y)) by default."
                                         (nami:synthdef-regions 'lfb-comb-2)))
       ;; With other state in the loop (z1 of y), one sample at a time, still
       ;; exact: v[n] = x[n] + 1/2 y[n - 1].
-      (define-comb 'lfb-comb-z1 '(:delay 5) :body '(+ (%input 0) (* 1/2 (z1 y))))
       (is eq :per-sample (getf (first (nami:synthdef-regions 'lfb-comb-z1)) :kind))
       (let ((want (let ((v (make-array frames :element-type 'double-float :initial-element 0d0)))
                     (dotimes (i frames v)
@@ -357,18 +379,12 @@ BODY), BODY (+ INPUT (* 1/2 y)) by default."
                                    want)
                    "z1 block ~D ~:[scalar~;SIMD~]" block-size simd))))
       ;; d = 1 is fb: the same IR and output as the body written with fb.
-      (define-comb 'lfb-comb-1 '(:delay 1))
-      (nami::define-synthdef 'lfb-fb '() '((out 0 (fb (y) (+ (%input 0) (* 1/2 y))))) :internal t)
       (is equal (nami:synthdef-ir 'lfb-fb) (nami:synthdef-ir 'lfb-comb-1))
       (false (first-mismatch (first (am:run-synthdef 'lfb-comb-1 :frames frames :inputs (list x)))
                              (first (am:run-synthdef 'lfb-fb :frames frames :inputs (list x)))))
       (false (first-mismatch (first (am:run-synthdef 'lfb-comb-1 :frames frames :inputs (list x)))
                              (comb-reference x 1)))
       ;; Nested: an outer comb of 37 around an inner one of 11.
-      (nami::define-synthdef 'lfb-nested '()
-        '((out 0 (local-feedback (a :delay 37)
-                  (local-feedback (b :delay 11) (+ (%input 0) (* 1/2 a) (* 1/4 b))))))
-        :internal t)
       (let ((want (let ((v (make-array frames :element-type 'double-float :initial-element 0d0)))
                     (dotimes (i frames v)
                       (setf (aref v i) (+ (+ (aref x i) (* 0.5d0 (if (>= i 37) (aref v (- i 37)) 0d0)))
@@ -380,9 +396,6 @@ BODY), BODY (+ INPUT (* 1/2 y)) by default."
                  "nested ~:[scalar~;SIMD~]" simd)))
       ;; In a constant LOOP, one comb per iteration (a three-channel
       ;; local-feedback), summed in order.
-      (nami::define-synthdef 'lfb-loop '()
-        '((out 0 (loop for i from 1 to 3 sum (local-feedback (y :delay 5) (+ (* i (%input 0)) (* 1/2 y))))))
-        :internal t)
       (let ((want (let ((combs (loop for i from 1 to 3
                                      collect (comb-reference (map '(simple-array double-float (*))
                                                                   (lambda (v) (* (float i 1d0) v)) x)
@@ -395,7 +408,6 @@ BODY), BODY (+ INPUT (* 1/2 y)) by default."
                  "constant loop ~:[scalar~;SIMD~]" simd)))
       ;; A libm call in a chunked region: four lanes at a time, as the
       ;; scalar code (sin of each lane).
-      (define-comb 'lfb-sin '(:delay 8) :body '(sin (+ (%input 0) (* 1/2 y))))
       (is eq :chunked (getf (first (nami:synthdef-regions 'lfb-sin)) :kind))
       (let ((want (let ((v (make-array frames :element-type 'double-float :initial-element 0d0)))
                     (dotimes (i frames v)
@@ -405,10 +417,10 @@ BODY), BODY (+ INPUT (* 1/2 y)) by default."
                                  want)
                  "sin ~:[scalar~;SIMD~]" simd)))
       ;; A body that does not read y is its own value.
-      (define-comb 'lfb-unread '(:delay 4) :body '(%input 0))
       (false (first-mismatch (first (am:run-synthdef 'lfb-unread :frames frames :inputs (list x))) x))
       ;; Reset clears the lines: a reset instance renders what a fresh one does.
-      (let ((lib (am:open-synthdef-library (nami:build-synthdef 'lfb-comb :block-size 64) :block-size 64)))
+      (let ((lib (multiple-value-bind (path hash) (nami:build-synthdef 'lfb-comb :block-size 64)
+                   (am:open-synthdef-library path :block-size 64 :hash hash))))
         (unwind-protect
              (am:with-synthdef-instance (inst lib)
                (am:start-synthdef-instance inst)
@@ -459,6 +471,7 @@ BODY), BODY (+ INPUT (* 1/2 y)) by default."
         (eval '(nami:defugen lfb-fixed-echo ((x))
                 :description "Test only: an echo 37 samples later."
                 (local-feedback (y :delay 37) (+ x (* 1/2 y)))))
+        (nami-engine/contract-tests::prebuild-contracts '(lfb-block-echo lfb-fixed-echo))
         (let ((reason (am::block-size-check-skip-reason 'lfb-block-echo)))
           (true (and reason (search "block size" reason) (search ":BLOCK" reason)) "~S" reason))
         (false (am::block-size-check-skip-reason 'lfb-fixed-echo))

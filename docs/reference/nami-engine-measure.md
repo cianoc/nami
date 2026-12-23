@@ -537,9 +537,11 @@ Examples:
 
 ### new-synthdef-instance
 
-`(lib &key (def 0) (ftz t))`
+`(lib &key (def (library-default-def lib)) (ftz t))`
 
-A new instance of synthdef DEF of LIB: zeroed state, then `prepare`.
+A new instance of synthdef DEF of LIB (an index; default: the one
+OPEN-SYNTHDEF-LIBRARY's :HASH chose, or the only one): zeroed state, then
+`prepare`.
 FTZ is RUN-SYNTHDEF's, for its later START- and RENDER-SYNTHDEF-INSTANCE.
 Returns a SYNTHDEF-INSTANCE; free it with FREE-SYNTHDEF-INSTANCE.
 
@@ -588,15 +590,18 @@ Examples:
 
 ### open-synthdef-library
 
-`(path &key (sample-rate 48000) block-size)`
+`(path &key (sample-rate 48000) block-size hash)`
 
 Opens the synthdef library at PATH in the harness: every synthdef's
 shared data is built and `load` called at SAMPLE-RATE. BLOCK-SIZE, required,
 is the block size the library was built for (BUILD-SYNTHDEF's :BLOCK-SIZE), a
 power of two: `load` is given it in Load_Env.block_size, it is recorded, and
-RUN-SYNTHDEF refuses any other. Returns a HARNESS-LIBRARY. Signals
-HARNESS-ERROR for a missing or invalid BLOCK-SIZE or SAMPLE-RATE, or a
-library the harness cannot open.
+RUN-SYNTHDEF refuses any other. HASH, a synthdef's content hash
+(BUILD-SYNTHDEF's second value), chooses the synthdef that runs when no :DEF
+is given: a library built in a batch (BUILD-SYNTHDEFS) holds several, and
+without HASH running it needs :DEF. Returns a HARNESS-LIBRARY. Signals
+HARNESS-ERROR for a missing or invalid BLOCK-SIZE or SAMPLE-RATE, a library
+the harness cannot open, or one without a synthdef of HASH.
 
 Examples:
 
@@ -607,6 +612,14 @@ Examples:
   (unwind-protect (library-sample-rate lib)
     (close-synthdef-library lib)))
 => 48000
+(nami:defsynth doc-quiet () (out 0 1/8))
+(destructuring-bind (tone (library hash))
+    (nami:build-synthdefs '(doc-tone doc-quiet) :block-size 64)
+  (declare (ignore tone))
+  (let ((lib (open-synthdef-library library :block-size 64 :hash hash)))
+    (unwind-protect (run-synthdef lib :frames 2)
+      (close-synthdef-library lib))))
+=> (#(0.125d0 0.125d0))
 ```
 
 ### param-ramp
@@ -797,9 +810,10 @@ Examples:
 
 ### run-synthdef
 
-`(lib &rest keys &key (def 0) frames inputs args events (start-offset 0) (block-size nil block-size-p) (ftz t) (seed 0) (simd t simd-p) (sample-rate *sample-rate* sample-rate-p))`
+`(lib &rest keys &key def frames inputs args events (start-offset 0) (block-size nil block-size-p) (ftz t) (seed 0) (simd t simd-p) (sample-rate *sample-rate* sample-rate-p))`
 
-Runs synthdef DEF (an index) of LIB for FRAMES frames and returns its
+Runs synthdef DEF of LIB (an index; default: the one
+OPEN-SYNTHDEF-LIBRARY's :HASH chose, or the only one) for FRAMES frames and returns its
 outputs: a list of (simple-array double-float (FRAMES)), one per output
 channel; the second value is the wall time of `ah_run` in nanoseconds (by
 `ah_now_ns`). A new instance is made, prepared and started for each call.

@@ -282,35 +282,22 @@ GLOBAL, the node given :SEED SEED when SEED."
     (fail (eval '(nami:defsynth random-test-bits-outside () (out 0 (%random-bits))))
         'nami:synth-compile-error)))
 
-(defun run-quietly-with-skips (test)
-  "Runs TEST outside the current test; (values failed passed skipped), each
-a list of the results' descriptions. (A skip's reason is the description
-of the result that holds the skipped ones.)"
-  (let ((all '()))
-    (labels ((walk (r)
-               (pushnew r all)
-               (when (typep r 'org.shirakumo.parachute:parent-result)
-                 (loop for child across (results r) do (walk child)))))
-      (walk (let ((org.shirakumo.parachute::*parent* nil)
-                  (org.shirakumo.parachute::*context* nil))
-              (test test :report 'quiet))))
-    (flet ((with-status (status)
-             (loop for r in (reverse all)
-                   when (and (eq (status r) status) (not (typep r 'test-result))
-                             (or (description r)
-                                 (not (typep r 'org.shirakumo.parachute:parent-result))))
-                     collect (or (description r) ""))))
-      (values (with-status :failed) (with-status :passed) (with-status :skipped)))))
-
 (define-test random-contracts
-  ;; The contract tests of the random ugens pass. Check 5 compares SIMD and
-  ;; scalar for a random ugen with an expanding input, and skips comparing a
-  ;; lane with a width-1 run, saying why (plan 3b2 S6).
-  (dolist (ugen '(white-noise rand-uniform rand-bipolar irand dust lf-noise0 lf-noise1))
-    (let ((test (find-test (format nil "CONTRACT/~A" (symbol-name ugen)) :nami-engine/contract-tests)))
-      (true test "no contract test for ~A" ugen)
-      (when test
-        (multiple-value-bind (failed passed skipped) (run-quietly-with-skips test)
+  ;; The random ugens have contract tests, which the contract suite runs. Here
+  ;; only their check 5: it compares SIMD and scalar for a random ugen with an
+  ;; expanding input, and skips comparing a lane with a width-1 run, saying why
+  ;; (plan 3b2 S6).
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((ugens '(white-noise rand-uniform rand-bipolar irand dust lf-noise0 lf-noise1)))
+      (prebuild-simd-and-scalar
+       (loop for ugen in ugens
+             append (loop for width from 1 to 4
+                          collect (nami::define-ugen-test-synthdef ugen :width width))))
+      (dolist (ugen ugens)
+        (true (find-test (format nil "CONTRACT/~A" (symbol-name ugen)) :nami-engine/contract-tests)
+              "no contract test for ~A" ugen)
+        (multiple-value-bind (failed passed skipped)
+            (nami-engine/contract-tests::run-checks ugen '(am::check-simd))
           (is equal '() failed "~A failed: ~S" ugen failed)
           (when (member ugen '(lf-noise0 lf-noise1 rand-uniform irand dust))
             (dolist (width '(2 3 4))

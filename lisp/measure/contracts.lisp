@@ -195,19 +195,16 @@ too narrow to hold enough values keeps the one it had.)"
   "Runs BODY with LIB bound to the library of UGEN's test wrapper. Signals an
 error when the wrapper of one lane does not have as many outputs as the ugen
 has output channels, so that no check covers fewer."
-  (let ((bs (gensym "BLOCK-SIZE")))
-    `(let* ((,bs ,block-size)
-            (,lib (open-synthdef-library (ugen-wrapper-path ,ugen ,bs :width ,width :simd ,simd
-                                                                 :input-widths ,input-widths)
-                                         :sample-rate ,sample-rate :block-size ,bs)))
-       (unwind-protect (progn
-                         (when (= ,width 1)
-                           (check-wrapper-outputs ,lib ,ugen ,input-widths))
-                         ,@body)
-         (close-synthdef-library ,lib)))))
+  `(let ((,lib (open-ugen-wrapper ,ugen ,block-size ,sample-rate :width ,width :simd ,simd
+                                                                 :input-widths ,input-widths)))
+     (unwind-protect (progn
+                       (when (= ,width 1)
+                         (check-wrapper-outputs ,lib ,ugen ,input-widths))
+                       ,@body)
+       (close-synthdef-library ,lib))))
 
 (defun check-wrapper-outputs (lib ugen input-widths)
-  (let ((outputs (synthdef-info-num-out (aref (library-defs lib) 0)))
+  (let ((outputs (synthdef-info-num-out (library-default-info lib)))
         (channels (output-channels ugen input-widths)))
     (unless (= outputs channels)
       (error "The test wrapper of ~A has ~D outputs, not the ugen's ~D." ugen outputs channels))))
@@ -225,7 +222,7 @@ order and all different, from one array input to another too."
   "The arguments, a plist, that fill every array parameter of the wrapper LIB,
 one per array input of its ugen, in declaration order, with CONTRACT-ARRAY."
   (loop with position = -1
-        for (name nil nil nil kind max) in (synthdef-info-params (aref (library-defs lib) 0))
+        for (name nil nil nil kind max) in (synthdef-info-params (library-default-info lib))
         when (eq kind :array)
           append (list name (contract-array max (incf position)))))
 

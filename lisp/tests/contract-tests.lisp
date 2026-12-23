@@ -11,9 +11,57 @@
 ;;;; every test so that each wrapper is built once.
 
 (defun run (&key (report 'plain))
-  "Runs this package's tests with a scratch synthdef cache; returns the report."
+  "Runs this package's tests with a scratch synthdef cache; returns the report.
+The wrappers of the generated contracts are built first, together."
   (at::with-scratch-synthdef-cache (cache)
+    ;; An error here is not lost: the ugen's own contract test meets it again.
+    (handler-case (prebuild-contracts (nami-engine/measure::registered-ugen-names))
+      (error (e) (format *error-output* "~&Building the contracts' wrappers together: ~A~%" e)))
     (test :nami-engine/contract-tests :report report)))
+
+;;; Building several synthdefs at once. An `odin build` costs about the same
+;;; for one synthdef as for a few, so a test that runs many builds them first.
+
+(defun prebuild-synthdefs (names &key (block-size *block-size*) (simd t))
+  "Builds the synthdefs NAMES (names or SYNTHDEF objects) for BLOCK-SIZE, with
+BUILD-SYNTHDEF's SIMD, in one batch, so that later RUN-SYNTHDEF calls find
+them in the cache. That needs the same cache, block size and SIMD: any other
+call builds as if this had not run. A name stands for its definition now, so
+each synthdef of the batch has a name of its own."
+  (let ((nami:*simd* (and simd t)))
+    (nami:build-synthdefs names :block-size block-size)))
+
+(defun contract-wrappers (ugen)
+  "The test wrappers a whole contract of UGEN runs, as (width block-size simd)
+lists: check 3's two block sizes, and what CHECK-SIMD compares."
+  (let* ((object (nami::find-ugen ugen))
+         (expands (some #'nami::input-expands-p (nami::ugen-inputs object)))
+         (multichannel (nami-engine/measure::multichannel-p ugen nil))
+         (widths (append (when (and multichannel (or (not expands) (nami::ugen-random-p object))) '(1))
+                         (when expands '(2 3 4)))))
+    (list* (list 1 64 t)
+           (list 1 (nami::ugen-min-block-size object) t)
+           (loop for width in widths
+                 collect (list width 64 t) collect (list width 64 nil)))))
+
+(defun prebuild-contracts (ugens &key width-1)
+  "PREBUILD-SYNTHDEFS for the test wrappers that the contracts of UGENS run,
+and for the width-1 wrappers of the ugens WIDTH-1, of which only checks 4, 7
+or 8 are run. A wrapper this misses is built when it is run."
+  (let ((batches '()))                  ; ((block-size simd) . synthdefs)
+    (flet ((add (ugen width block-size simd)
+             (let ((key (list block-size simd)))
+               (unless (assoc key batches :test #'equal)
+                 (push (list key) batches))
+               (push (nami::define-ugen-test-synthdef ugen :width width)
+                     (rest (assoc key batches :test #'equal))))))
+      (dolist (ugen ugens)
+        (loop for (width block-size simd) in (contract-wrappers ugen)
+              do (add ugen width block-size simd)))
+      (dolist (ugen width-1)
+        (add ugen 1 64 t)))
+    (loop for ((block-size simd) . synthdefs) in batches
+          do (prebuild-synthdefs synthdefs :block-size block-size :simd simd))))
 
 ;;; Every registered ugen: contract/saw, contract/lpf, ...
 
@@ -179,6 +227,7 @@ returns (values failed-descriptions passed-descriptions)."
     (unwind-protect
          (progn
            (define-bad-ugens)
+           (prebuild-contracts '(bad-gain drifting-osc))
            (let ((*package* package))
              (eval '(nami-engine/measure:define-contract-tests
                      :ugens (nami-engine/contract-tests::bad-gain nami-engine/contract-tests::drifting-osc))))
@@ -436,6 +485,7 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                       (list (+ (chan x 0) (* 0.5d0 (z1 (chan x 1)))) (chan x 1)))
                     (picks ((x :expand nil :width 2)) (chan x 0))
                     (silent-out ((x :expand nil :width 2)) (list (chan x 0) (* 0d0 (chan x 1)))))
+    (prebuild-contracts '(late-out late-last late-in late-pair picks silent-out))
     (let ((failed (run-generated-contract 'late-out)))
       (check-only-fails failed 1 "channel 3" "sample 1")
       (is = 1 (length (with-text failed "output channel 3:"))))
@@ -459,6 +509,7 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                     (nan-out ((x :expand nil :width 2) (g :range (0 1) :default 1/2 :expand nil :width 3))
                       (list (* (chan x 0) (max 0d0 (min 1d0 (+ (chan g 0) (chan g 1)))))
                             (/ (chan x 1) (+ 1d0 (chan g 2))))))
+    (prebuild-contracts '(loud-out loud-in nan-out))
     (let ((failed (run-generated-contract 'loud-out)))
       (check-only-fails failed 2 "output channel 3:" "peak |y| = ")
       (is = 32 (length failed)))
@@ -553,6 +604,9 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                     (dry-path (in (freq :range (20 20000) :default 1000 :units "Hz"))
                       :characteristic (:cutoff freq)
                       (list (lpf in freq 0.707d0) in)))
+    (prebuild-contracts '(bank off-out off-in off-osc off-mono low-in low-mono weak-path faint-path
+                          off-second residue unreached)
+                        :width-1 '(dry-path off-one under-floor))
     (multiple-value-bind (failed passed) (run-generated-contract 'bank)
       (is equal '() failed)
       (dotimes (c 3)
@@ -601,6 +655,7 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                     (huge-bank (in (freq :range (20 20000) :default 1000 :units "Hz"))
                       :characteristic (:cutoff freq)
                       (* 1d200 (lpf in freq 0.707d0))))
+    (prebuild-contracts '(nan-last nan-only inf-only nan-bank nan-osc huge-bank))
     (flet ((later-checks-ran (passed)
              (dolist (check '(3 5 6))
                (true (with-text passed (format nil "contract ~D (" check)) "check ~D did not run" check))))
@@ -692,6 +747,7 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
   (with-test-ugens ((table ((a :type (array :max 4)) (g :range (0 1) :default 1)) (* g (mix (channels a))))
                     (table-in (in (a :type (array :max 4)) (g :range (0 1) :default 1))
                       (* in g (mix (channels a)))))
+    (prebuild-contracts '(table table-in))
     (is equal '(nil 1) (nami::ugen-input-channels (nami::find-ugen 'table)))
     (dolist (ugen '(table table-in))
       (multiple-value-bind (failed passed skips printed) (run-generated-contract ugen)
@@ -828,6 +884,7 @@ which SAMPLES, a function, returns true."
                       :reference (lambda (sr) (declare (ignore sr))
                                    (lambda (x) (destructuring-bind (in (a b c)) x (declare (ignore c)) (* in (+ a b 2)))))
                       (* in (+ (chan g 0) (chan g 1) (chan g 2)))))
+    (prebuild-contracts '(four-end) :width-1 '(four-last four-middle moved moved-wide))
     (loop for (ugen channel sample) in '((four-last "output channel 3:" 0) (four-middle "output channel 1:" 0)
                                          (four-end "output channel 2:" 8191) (moved "" 1000) (moved-wide "" 1000))
           do (let ((failed (if (eq ugen 'four-end) (run-generated-contract ugen) (run-check-7 ugen))))
@@ -890,6 +947,9 @@ which SAMPLES, a function, returns true."
                     ;; -0.0 where IN is negative, until G moves off 0.
                     (closed (in (g :range (0 1) :default 0)) :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (* (second x) (first x))))
                       (* g in)))
+    (prebuild-contracts '(signals)
+                        :width-1 '(nan-both nan-ref inf-pair no-closure short-list one-for-two nothing
+                                   integers one-list minus-zero closed))
     (progn
       (loop for (ugen count . parts)
               in '((nan-both 1 "non-finite output at sample 0: compiled NaN (#x" "reference NaN (#x")
@@ -949,6 +1009,7 @@ which SAMPLES, a function, returns true."
                                    (let ((z 1d0)) (lambda (x) (prog1 (list 1d-310 z) (setf z (* z (first x)))))))
                       (state (z 1))
                       (let ((y z)) (setf z (* z r)) (list 1 y))))
+    (prebuild-contracts '() :width-1 '(decays small-state wrong nearly half))
     (let ((why "the compiled code matches the reference when run without flushing subnormal numbers to zero"))
       (let ((d (first (run-check-7 'decays))))
         (true (search why d))
@@ -974,6 +1035,7 @@ which SAMPLES, a function, returns true."
                       (* 3 (- a b)))
                     (takes-a (a b) :reference (lambda (sr) (declare (ignore sr)) #'second) (+ a (* 0 b)))
                     (loud-mono (a b (g :range (0 1) :default 0)) (+ a (* 1d8 (- b a)))))
+    (prebuild-contracts '(diff loud-mono) :width-1 '(takes-a))
     (let ((failed (run-generated-contract 'diff)))
       (is = 1 (length (with-text failed "contract 7 (" "white-noise (seeds 1 2 by input channel)" "first differ at sample 0")))
       (is = 32 (length (with-text failed "contract 8 (" "white-noise (seeds 1 2 by input channel)")))
@@ -1013,6 +1075,7 @@ which SAMPLES, a function, returns true."
                     (many (in (p :range (0 1) :default 1/2 :expand nil :width 9) (q :range (0 1) :default 3/8 :expand nil :width 9)
                               (one :range (2 2) :default 2) (two :range (2 2) :default 2))
                       (+ in (mix p) (mix q) one two)))
+    (prebuild-contracts '() :width-1 '(follower three-12 three-23 three-13 alike))
     (dolist (ugen '(follower three-12 three-23 three-13))
       (let ((failed (run-check-7 ugen)))
         (check-only-fails failed 7 "first differ at sample 1000:")
@@ -1071,6 +1134,7 @@ which SAMPLES, a function, returns true."
                     (ulp-over (in) :output-range (-1 1) (+ 1.0000000000000002d0 (* 0 in)))
                     (ulp-under (in) :output-range (-1 1) (- -1.0000000000000002d0 (* 0 in)))
                     (at-bounds (in) :output-range (-1 1) (if (> in 0) 1d0 -1d0)))
+    (prebuild-contracts '(over) :width-1 '(under nan-out inf-out ulp-over ulp-under at-bounds))
     (multiple-value-bind (failed passed) (run-generated-contract 'over)
       (check-only-fails failed 8 "white-noise (seed 1)" "params (:g " "moved at sample 48040 to (:g " "seed 1:"
                         " is 1.0000001d0, not in the :output-range (-1.0d0 1.0d0)")
@@ -1107,6 +1171,7 @@ which SAMPLES, a function, returns true."
                       (let ((y (if (< last 0) in (if (= last g) in 1.5d0))))
                         (setf last g)
                         y)))
+    (prebuild-contracts '(at-the-end) :width-1 '(wide-last wide-middle on-a-move))
     (is = 56232 nami-engine/measure::+range-frames+)
     (loop for (ugen . parts) in '((wide-last "output channel 3: ") (wide-middle "output channel 1: ")
                                   (at-the-end "output channel 1: " ": sample 56231 is 1.5d0")
@@ -1207,6 +1272,7 @@ expression that returns an expression; in a synthdef cache of its own."
            (format nil "(~A * #simd[4]f64{1, 1, 1, 1.0000000000000002})" expression)
            expression))
      (lambda ()
+       (prebuild-contracts '(quad quad-sum))
        (let ((failed (run-generated-contract 'quad)))
          (check-only-fails failed 5 "output channel 3:" "SIMD and scalar first differ at sample")
          (is = 1 (length failed)))
@@ -1225,6 +1291,7 @@ expression that returns an expression; in a synthdef cache of its own."
          (is = 1 (length failed)))))
     ;; Every one of W x k channels is compared, with the scalar build and with
     ;; the width-1 run.
+    (prebuild-contracts '(tri))
     (multiple-value-bind (failed passed) (run-generated-contract 'tri)
       (is equal '() failed)
       (loop for width in '(2 3 4)
@@ -1271,6 +1338,7 @@ expression that returns an expression; in a synthdef cache of its own."
                       (list (chan x 0) (chan x 1) (chan x 2) (* (chan x 3) (white-noise))))
                     (drift-in ((x :expand nil :width 4))
                       (+ (chan x 0) (chan x 1) (chan x 2) (* (chan x 3) (white-noise)))))
+    (prebuild-contracts '(drift-out drift-in))
     ;; Each run of the block-64 wrapper gets a seed of its own, so that two
     ;; runs differ where the output is random; checks 3 and 5 see it too.
     (let ((seed 0))

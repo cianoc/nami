@@ -1391,6 +1391,39 @@ of it in a cache of its own (under CACHE), and not silently."
       (is = 0 (- (getf (nami:build-statistics) :builds) before) "odin build ran ~D times"
           (- (getf (nami:build-statistics) :builds) before)))))
 
+(define-test batched-synthdefs-run-by-name
+  ;; A synthdef built in a batch shares its library with the others: by name,
+  ;; as a ugen spec and in a contract test's wrapper it is still the one that
+  ;; runs. Nothing is built again.
+  (at::with-scratch-synthdef-cache (cache)
+    (loop for (name value) in '((batch-three 3d0) (batch-five 5d0) (batch-seven 7d0))
+          do (nami::define-synthdef name '() `((out 0 ,value)) :internal t))
+    (let ((saw (nami:ugen-test-synthdef 'saw :block-size 64))
+          (other-cache (merge-pathnames "batched/" cache)))
+      (let* ((nami:*synthdef-cache-directory* other-cache)
+             (results (nami:build-synthdefs (list 'batch-three 'batch-five saw 'batch-seven) :block-size 64))
+             (library (first (first results)))
+             (before (nami::odin-build-count)))
+        (is = 1 (length (remove-duplicates (mapcar #'first results) :test #'equal)))
+        (loop for (name value) in '((batch-three 3d0) (batch-five 5d0) (batch-seven 7d0))
+              do (is equalp (list (vector value value)) (am:run-synthdef name :frames 2) "~A" name))
+        (check-bit-equal (am:ugen-output '(saw :freq 1000) 64)
+                         (reference-run 'saw 64 (constantly '(1000d0)))
+                         "a ugen spec")
+        (is = 0 (- (nami::odin-build-count) before) "built again")
+        ;; A library opened by path: the hash chooses; without it a library of
+        ;; several refuses to guess.
+        (let ((lib (am:open-synthdef-library library :block-size 64 :hash (second (second results)))))
+          (unwind-protect
+               (progn
+                 (is equalp '(#(5d0)) (am:run-synthdef lib :frames 1))
+                 (is equalp '(#(7d0)) (am:run-synthdef lib :frames 1 :def 3)))
+            (am:close-synthdef-library lib)))
+        (with-harness-library (lib library)
+          (is equalp '(#(3d0)) (am:run-synthdef lib :frames 1 :def 0))
+          (fail (am:run-synthdef lib :frames 1) am:harness-error))
+        (fail (am:open-synthdef-library library :block-size 64 :hash "no such hash") am:harness-error)))))
+
 (defun broken-source-hook (name)
   "Test only (NAMI::*SYNTHDEF-SOURCE-HOOK*): BATCH-BROKEN's Odin does not
 compile (an undeclared identifier)."
@@ -1441,7 +1474,8 @@ compile (an undeclared identifier)."
 (defun run-unary-synthdef (name params body &key inputs args events (frames 64) (start-offset 0))
   "Defines the internal synthdef NAME, builds it and runs it in the harness."
   (nami::define-synthdef name params body :internal t)
-  (let ((lib (am:open-synthdef-library (nami:build-synthdef name :block-size 64) :block-size 64)))
+  (let ((lib (multiple-value-bind (path hash) (nami:build-synthdef name :block-size 64)
+               (am:open-synthdef-library path :block-size 64 :hash hash))))
     (unwind-protect (am:run-synthdef lib :frames frames :inputs inputs :args args :events events
                                          :start-offset start-offset)
       (am:close-synthdef-library lib))))
@@ -1549,6 +1583,12 @@ compile (an undeclared identifier)."
     (= 2 ,(lambda (a b) (bool-double (= a b))))
     (/= 2 ,(lambda (a b) (bool-double (/= a b))))))
 
+(defun operator-synth (name arity)
+  "The name and body of the synthdef that applies the operator NAME to its
+ARITY inputs."
+  (values (intern (format nil "EXPR-~A" name) :nami-engine/tests)
+          `((out 0 (,name ,@(loop for i below arity collect `(%input ,i)))))))
+
 (defun check-expression-operator (name arity fn signals)
   (let* ((frames 4096)
          (sweep (sweep-signal frames))
@@ -1556,9 +1596,8 @@ compile (an undeclared identifier)."
          (inputs (cond ((eq signals :ramp) (list (ramp-signal frames)))
                        ((= arity 1) (list sweep))
                        (t (list sweep noise))))
-         (body `((out 0 (,name ,@(loop for i below arity collect `(%input ,i))))))
-         (synth (intern (format nil "EXPR-~A" name) :nami-engine/tests))
-         (outs (run-unary-synthdef synth '() body :inputs inputs :frames frames))
+         (outs (multiple-value-bind (synth body) (operator-synth name arity)
+                 (run-unary-synthdef synth '() body :inputs inputs :frames frames)))
          (mismatches '()))
     (dotimes (i frames)
       (let ((want (+ 0d0 (sb-int:with-float-traps-masked (:divide-by-zero :invalid :overflow :inexact)
@@ -1570,8 +1609,8 @@ compile (an undeclared identifier)."
           (car (last mismatches)))
     ;; Binary operators also on a signal against itself (equal operands).
     (when (and (= arity 2) (not (eq signals :ramp)))
-      (let* ((outs (run-unary-synthdef synth '() `((out 0 (,name (%input 0) (%input 1))))
-                                       :inputs (list sweep sweep) :frames frames)))
+      (let* ((outs (multiple-value-bind (synth body) (operator-synth name arity)
+                     (run-unary-synthdef synth '() body :inputs (list sweep sweep) :frames frames))))
         (dotimes (i frames)
           (is = (nami::double-bits (+ 0d0 (funcall fn (aref sweep i) (aref sweep i))))
               (nami::double-bits (aref (first outs) i))
@@ -1579,6 +1618,12 @@ compile (an undeclared identifier)."
 
 (define-test expression-operators-match-lisp
   (at::with-scratch-synthdef-cache (cache)
+    (nami:build-synthdefs
+     (loop for (name arity) in *operator-reference-table*
+           collect (multiple-value-bind (synth body) (operator-synth name arity)
+                     (nami::define-synthdef synth '() body :internal t)
+                     synth))
+     :block-size 64)
     (loop for (name arity fn signals) in *operator-reference-table*
           do (check-expression-operator name arity fn signals))))
 

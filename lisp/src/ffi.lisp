@@ -54,17 +54,31 @@ Examples:
   #+darwin "dylib"
   #-darwin "so")
 
+(defvar *repository-root* nil
+  "REPOSITORY-ROOT's value once looked up, else NIL.")
+
+(defun forget-repository-root ()
+  "On SB-EXT:*INIT-HOOKS*, run when a saved image starts: the image may have
+been moved to another checkout, or another machine, since it was saved."
+  (setf *repository-root* nil))
+
+(pushnew 'forget-repository-root sb-ext:*init-hooks*)
+
 (defun repository-root ()
   "Returns the repository directory, a pathname: the parent of the directory
 holding nami-engine.asd. The default engine, library and build paths are
-relative to it.
+relative to it. It is looked up once per process, through ASDF (which reads
+the file system), and again when a saved image starts.
 
 Examples:
 (uiop:directory-pathname-p (repository-root))
 => T
 (and (probe-file (merge-pathnames \"lisp/nami-engine.asd\" (repository-root))) t)
 => T"
-  (uiop:pathname-parent-directory-pathname (asdf:system-source-directory "nami-engine")))
+  (or *repository-root*
+      (setf *repository-root*
+            (uiop:pathname-parent-directory-pathname
+             (asdf:system-source-directory "nami-engine")))))
 
 (defun odin-path ()
   (or *odin-path*

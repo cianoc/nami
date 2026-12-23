@@ -92,7 +92,7 @@ extension a + jb, by two forward transforms."
 
 (defvar *wrapper-paths* (make-hash-table :test 'equal)
   "(ugen name, block size, width, simd, input channels, cache directory) ->
-(ugen object . library path).")
+(ugen object library-path hash).")
 
 (defun ugen-wrapper-path (ugen block-size &key (width 1) (simd t) input-widths)
   "The library of UGEN's test wrapper of WIDTH lanes (see
@@ -100,19 +100,26 @@ NAMI:UGEN-TEST-SYNTHDEF, also for INPUT-WIDTHS) for BLOCK-SIZE, built with
 :SIMD SIMD, once per ugen definition, block size, width, SIMD, width of each
 input and synthdef cache directory. The
 sample rate is not part of the build; it is given when the library is
-opened."
+opened. The second value is the wrapper's hash, OPEN-SYNTHDEF-LIBRARY's :HASH."
   (let* ((object (nami::find-ugen ugen))
          (key (list (symbol-name ugen) block-size width (and simd t)
                     (nami::ugen-input-channels object input-widths)
                     (namestring (nami::synthdef-cache-directory))))
          (entry (gethash key *wrapper-paths*)))
-    (if (and entry (eq (car entry) object) (probe-file (cdr entry)))
-        (cdr entry)
-        (let ((path (nth-value 1 (nami:ugen-test-synthdef ugen :block-size block-size
-                                                             :width width :simd simd
-                                                             :input-widths input-widths))))
-          (setf (gethash key *wrapper-paths*) (cons object path))
-          path))))
+    (if (and entry (eq (first entry) object) (probe-file (second entry)))
+        (values-list (rest entry))
+        (multiple-value-bind (name path hash)
+            (nami:ugen-test-synthdef ugen :block-size block-size :width width :simd simd
+                                        :input-widths input-widths)
+          (declare (ignore name))
+          (setf (gethash key *wrapper-paths*) (list object path hash))
+          (values path hash)))))
+
+(defun open-ugen-wrapper (ugen block-size sample-rate &rest keys)
+  "The library of UGEN-WRAPPER-PATH (KEYS are its keys) opened at SAMPLE-RATE
+to run the wrapper, whatever else a batch put in it."
+  (multiple-value-bind (path hash) (apply #'ugen-wrapper-path ugen block-size keys)
+    (open-synthdef-library path :sample-rate sample-rate :block-size block-size :hash hash)))
 
 (defun spec-double (x)
   "X as a double, by the path PLAY and RUN-SYNTHDEF use
@@ -170,10 +177,9 @@ of RUN-SYNTHDEF's channel 0. SEED is the node's random seed."
     (unless (typep frames '(integer 1))
       (measurement-error "~(~A~): ~S frames: at least 1 is needed." who frames))
     (let* ((sr (positive-rate sample-rate who))
-           (lib (open-synthdef-library (ugen-wrapper-path ugen *block-size* :simd simd)
-                                       :sample-rate sr :block-size *block-size*)))
+           (lib (open-ugen-wrapper ugen *block-size* sr :simd simd)))
       (unwind-protect
-           (let ((num-in (synthdef-info-num-in (aref (library-defs lib) 0))))
+           (let ((num-in (synthdef-info-num-in (library-default-info lib))))
              (multiple-value-bind (outs elapsed)
                  (run-synthdef lib :frames frames :args (wide-args ugen args 1) :seed seed
                                    :inputs (loop for i below num-in collect (funcall input-fn i)))
@@ -1184,8 +1190,8 @@ the ramp in SWEEP-SYNTHDEF, and that ramp."
             ((destructuring-bind (lo hi) (nami::input-range input) (or (< from lo) (> (/ to ratio) hi)))
              (measurement-error "~(~A~): the sweep leaves the range of ~S of ~A, ~{~F to ~F~}."
                                 who param name (nami::input-range input))))
-      (let ((lib (open-synthdef-library (sweep-synthdef ugen input simd)
-                                        :sample-rate sr :block-size *block-size*)))
+      (let ((lib (multiple-value-bind (path hash) (sweep-synthdef ugen input simd)
+                   (open-synthdef-library path :sample-rate sr :block-size *block-size* :hash hash))))
         (unwind-protect
              (values-list (run-synthdef lib :frames frames
                                             :args (list* :%sweep-from from :%sweep-ratio ratio
@@ -1522,24 +1528,24 @@ channels' parameters."
   "Opens the library SPEC names (a ugen spec's test wrapper of WIDTH lanes, or
 a synthdef by name) built for BLOCK-SIZE with :SIMD, and calls FN with the
 library and the start arguments; closes it after."
-  (multiple-value-bind (lib-path args)
+  (multiple-value-bind (path hash args)
       (cond ((consp spec)
              (multiple-value-bind (ugen params spec-simd) (parse-ugen-spec spec who)
                (let ((given (spec-simd-given spec)))
                  (when (and simd-p (not (eq given :absent)) (not (eq given simd)))
                    (measurement-error "~(~A~): ~S has :simd ~S, and :simd ~S was given." who spec given simd))
-                 (values (ugen-wrapper-path ugen block-size :width width
-                                                            :simd (if simd-p simd spec-simd))
-                         (wide-args ugen params width)))))
+                 (multiple-value-call #'values
+                   (ugen-wrapper-path ugen block-size :width width :simd (if simd-p simd spec-simd))
+                   (wide-args ugen params width)))))
             ((and spec (symbolp spec))
              (unless (= width 1)
                (measurement-error "~(~A~): a synthdef by name (~S) has no width-~D wrapper; widths apply to ugen specs."
                                   who spec width))
-             (values (nami:build-synthdef spec :block-size block-size :simd simd) '()))
+             (nami:build-synthdef spec :block-size block-size :simd simd))
             (t (measurement-error "~(~A~): ~S is neither a ugen spec (ugen-name :param value ...) nor a synthdef name."
                                   who spec)))
-    (let ((lib (open-synthdef-library lib-path :sample-rate (positive-rate sample-rate who)
-                                               :block-size block-size)))
+    (let ((lib (open-synthdef-library path :sample-rate (positive-rate sample-rate who)
+                                           :block-size block-size :hash hash)))
       (unwind-protect (funcall fn lib args)
         (close-synthdef-library lib)))))
 
@@ -1572,7 +1578,7 @@ and the wall time of the ah_run_grouped call)."
   (call-with-cost-library
    spec simd simd-p block-size sample-rate width who
    (lambda (lib args)
-     (let* ((info (aref (library-defs lib) 0))
+     (let* ((info (library-default-info lib))
             (inputs (loop for i below (synthdef-info-num-in info) collect (funcall input-fn i frames)))
             (warm-up (* +cost-warm-up-blocks+ block-size))
             (block-ns (make-array (floor frames block-size) :element-type '(unsigned-byte 64)

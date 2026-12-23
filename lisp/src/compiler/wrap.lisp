@@ -97,33 +97,9 @@ wrapper, its inputs as wide as UGEN-INPUT-CHANNELS gives for INPUT-WIDTHS."
                                             collect (or channels (input-array-max input))))))
     (aref (template-widths template) (template-output template))))
 
-(defun ugen-test-synthdef (ugen-name &key (block-size 64) (width 1) (simd *simd*)
-                                     input-widths)
-  "Defines and builds (for BLOCK-SIZE, with BUILD-SYNTHDEF's SIMD) the test
-wrapper of ugen UGEN-NAME (a symbol, matched by name), of WIDTH lanes (see
-the file comment). Returns (values synthdef-name library-path). The build
-is cached by content hash like any synthdef's. The wrapper is made afresh
-on each call; redefining a ugen it uses drops it from the registry (it is
-not a dependent; see propagate.lisp). The wrapper has a parameter for each
-ranged input, named like it, and reads each unranged input from the
-harness's input channels. It writes all the ugen's output channels, lane by
-lane.
-
-An input declared :expand nil gets the channels its :width declares, else its
-width in INPUT-WIDTHS, a plist from input name to width, else 1. A ranged one
-N channels wide, N above 1, is the parameters NAME/0 to NAME/N-1. It is an
-error for INPUT-WIDTHS to name any other input, or to give a width that
-differs from the declared one.
-
-Examples:
-(multiple-value-bind (name library) (ugen-test-synthdef 'lpf)
-  (list name (pathnamep library)))
-=> (NAMI::UGEN-TEST/LPF T)
-(synthdef-params 'nami::ugen-test/lpf)
-=> ((\"freq\" 1000.0d0) (\"q\" 0.707d0))
-(defugen doc-spread ((x :expand nil)) (- x (mix x)))
-(synthdef-num-outputs (ugen-test-synthdef 'doc-spread :input-widths '(:x 5)))
-=> 5"
+(defun define-ugen-test-synthdef (ugen-name &key (width 1) input-widths)
+  "Defines the test wrapper UGEN-TEST-SYNTHDEF builds, without building it,
+and returns it (a SYNTHDEF object, whose name is UGEN-TEST-SYNTHDEF-NAME's)."
   (check-type width (integer 1))
   (let* ((ugen (or (find-ugen ugen-name)
                    (error "No ugen named ~S is defined." ugen-name)))
@@ -165,12 +141,42 @@ Examples:
                       `(let ((y ,call))
                          (list ,@(loop for lane below width
                                        append (loop for c below outputs
-                                                    collect `(chan (chan y ,lane) ,c)))))))
-           ;; Built from the object compiled here: a redefinition of the
-           ;; ugen on another thread may drop or replace the registered one.
-           (synthdef (bt2:with-recursive-lock-held (*definition-lock*)
-                       (define-synthdef name (nreverse params)
-                                        `((out 0 ,value))
-                                        :param-ranges ranges :internal t :test-wrapper t)
-                       (find-synthdef name))))
-      (values name (build-synthdef synthdef :block-size block-size :simd simd)))))
+                                                    collect `(chan (chan y ,lane) ,c))))))))
+      (bt2:with-recursive-lock-held (*definition-lock*)
+        (define-synthdef name (nreverse params)
+                         `((out 0 ,value))
+                         :param-ranges ranges :internal t :test-wrapper t)
+        (find-synthdef name)))))
+
+(defun ugen-test-synthdef (ugen-name &key (block-size 64) (width 1) (simd *simd*)
+                                     input-widths)
+  "Defines and builds (for BLOCK-SIZE, with BUILD-SYNTHDEF's SIMD) the test
+wrapper of ugen UGEN-NAME (a symbol, matched by name), of WIDTH lanes (see
+the file comment). Returns (values synthdef-name library-path hash). The build
+is cached by content hash like any synthdef's. The wrapper is made afresh
+on each call; redefining a ugen it uses drops it from the registry (it is
+not a dependent; see propagate.lisp). The wrapper has a parameter for each
+ranged input, named like it, and reads each unranged input from the
+harness's input channels. It writes all the ugen's output channels, lane by
+lane.
+
+An input declared :expand nil gets the channels its :width declares, else its
+width in INPUT-WIDTHS, a plist from input name to width, else 1. A ranged one
+N channels wide, N above 1, is the parameters NAME/0 to NAME/N-1. It is an
+error for INPUT-WIDTHS to name any other input, or to give a width that
+differs from the declared one.
+
+Examples:
+(multiple-value-bind (name library) (ugen-test-synthdef 'lpf)
+  (list name (pathnamep library)))
+=> (NAMI::UGEN-TEST/LPF T)
+(synthdef-params 'nami::ugen-test/lpf)
+=> ((\"freq\" 1000.0d0) (\"q\" 0.707d0))
+(defugen doc-spread ((x :expand nil)) (- x (mix x)))
+(synthdef-num-outputs (ugen-test-synthdef 'doc-spread :input-widths '(:x 5)))
+=> 5"
+  ;; Built from the object defined here: a redefinition of the ugen on
+  ;; another thread may drop or replace the registered one.
+  (let ((synthdef (define-ugen-test-synthdef ugen-name :width width :input-widths input-widths)))
+    (multiple-value-bind (path hash) (build-synthdef synthdef :block-size block-size :simd simd)
+      (values (%synthdef-name synthdef) path hash))))

@@ -407,6 +407,41 @@
       (uiop:delete-file-if-exists copy)
       (uiop:delete-file-if-exists core))))
 
+;;; The repository directory is looked up once: asking ASDF reads the file
+;;; system, and every harness call needs the harness library's path.
+
+(defun count-source-directory-lookups (thunk)
+  "Calls THUNK; returns (values lookups value), LOOKUPS the calls of
+ASDF:SYSTEM-SOURCE-DIRECTORY it made."
+  (let ((lookups 0))
+    (sb-int:encapsulate 'asdf:system-source-directory 'count-lookups
+                        (lambda (function &rest args)
+                          (incf lookups)
+                          (apply function args)))
+    (unwind-protect (let ((value (funcall thunk))) (values lookups value))
+      (sb-int:unencapsulate 'asdf:system-source-directory 'count-lookups))))
+
+(define-test repository-root-cached
+  (let ((root (uiop:pathname-parent-directory-pathname
+               (asdf:system-source-directory "nami-engine"))))
+    (is equal root (nami:repository-root))
+    (multiple-value-bind (lookups last)
+        (count-source-directory-lookups
+         (lambda () (loop repeat 1000 for last = (nami:repository-root) finally (return last))))
+      (is = 0 lookups "~D lookups in 1000 calls" lookups)
+      (is equal root last))
+    ;; A saved image looks it up again when it starts: the init hook forgets
+    ;; it, and the next calls make one lookup.
+    (true (member 'nami::forget-repository-root sb-ext:*init-hooks*))
+    (multiple-value-bind (lookups last)
+        (count-source-directory-lookups
+         (lambda ()
+           (nami::forget-repository-root)
+           (nami:repository-root)
+           (nami:repository-root)))
+      (is = 1 lookups "~D lookups after the image starts" lookups)
+      (is equal root last))))
+
 ;;; LOAD_SYNTHDEF entries (protocol v3). The fixture library
 ;;; build/fixtures/fixture.<ext> (make fixtures) holds two synthdefs,
 ;;; fixture_level and fixture_ramp.

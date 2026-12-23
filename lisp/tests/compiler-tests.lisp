@@ -1998,10 +1998,22 @@ through conversions to f64; NIL when it is not a constant."
       ;; A count that is not a length: the widths alone made these fail.
       (eval '(nami:defugen ll-count ((x :expand nil) n)
               (+ (mix x) (loop for i below n :max 8 sum i))))
-      (flet ((value (ugen width &rest more)
-               (define-internal 'll-synth
-                   `(out 0 (,ugen (list ,@(loop for k from 1 to width collect (* 10 k))) ,@more)))
-               (remove-duplicates (render-mono 'll-synth 128))))
+      (labels ((synth (ugen width more)
+                 (let ((name (intern (format nil "~A-~D" ugen width) :nami-engine/tests)))
+                   (define-internal name
+                       `(out 0 (,ugen (list ,@(loop for k from 1 to width collect (* 10 k))) ,@more)))
+                   name))
+               (value (ugen width &rest more)
+                 (remove-duplicates (render-mono (synth ugen width more) 128))))
+        ;; Built together first. One whose definition is an error is left out
+        ;; here, and reported by its own assertion below.
+        (nami:build-synthdefs
+         (loop for n in '(1 2 3 4 8)
+               append (loop for (ugen . more) in '((ll-index) (ll-chan) (ll-mix) (ll-beside) (ll-do)
+                                                   (ll-from) (ll-count 4))
+                            for name = (ignore-errors (synth ugen n more))
+                            when name collect name))
+         :block-size 64)
         (loop for (n indices sum) in '((1 0 10) (2 1 30) (3 3 60) (4 6 100) (8 28 360))
               do (loop for (ugen want . more) in `((ll-index ,indices)
                                                    (ll-chan ,(* 10 (+ indices n)))

@@ -769,7 +769,8 @@ Examples (engine):
 
 Returns the repository directory, a pathname: the parent of the directory
 holding nami-engine.asd. The default engine, library and build paths are
-relative to it.
+relative to it. It is looked up once per process, through ASDF (which reads
+the file system), and again when a saved image starts.
 
 Examples:
 
@@ -1411,7 +1412,7 @@ Examples:
 
 Defines and builds (for BLOCK-SIZE, with BUILD-SYNTHDEF's SIMD) the test
 wrapper of ugen UGEN-NAME (a symbol, matched by name), of WIDTH lanes (see
-the file comment). Returns (values synthdef-name library-path). The build
+the file comment). Returns (values synthdef-name library-path hash). The build
 is cached by content hash like any synthdef's. The wrapper is made afresh
 on each call; redefining a ugen it uses drops it from the registry (it is
 not a dependent; see propagate.lisp). The wrapper has a parameter for each

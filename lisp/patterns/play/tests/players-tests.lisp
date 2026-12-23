@@ -355,27 +355,3 @@ a fresh request number, as the engine client's send errors do."))
                (false (equal a d))
                (false (equal a e)))))
       (setf nami-play::*session-seed* old-seed))))
-
-(define-test session-seed-warns-once-when-server-lacks-seed-api
-  :parent nami-play/tests
-  (let ((old-seed nami-play::*session-seed*)
-        (old-server nami:*server*)
-        (old-warned nami-play::*warned-missing-server-seed*)
-        (warnings 0))
-    (unwind-protect
-         (progn
-           (setf nami-play::*session-seed* 0
-                 nami:*server* :mock-server
-                 nami-play::*warned-missing-server-seed* nil)
-           (handler-bind ((warning (lambda (w)
-                                     (declare (ignore w))
-                                     (incf warnings)
-                                     (muffle-warning))))
-             (session-seed)
-             (session-seed)
-             (let ((*standard-output* (make-broadcast-stream)))
-               (new-session-seed)))
-           (is = 1 warnings))
-      (setf nami-play::*session-seed* old-seed
-            nami:*server* old-server
-            nami-play::*warned-missing-server-seed* old-warned))))

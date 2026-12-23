@@ -2,7 +2,7 @@ name: patterns
 
 on:
   push:
-    branches: [main, 'patterns-*']
+    branches: [main]
     paths: ['lisp/**', 'engine/**', 'harness/**', 'client/**', 'Makefile', 'tools/odin-version', 'tools/sbcl-version', 'docs/guides/**', 'docs/reference/**', '.github/workflows/patterns.yml']
   pull_request:
     paths: ['lisp/**', 'engine/**', 'harness/**', 'client/**', 'Makefile', 'tools/odin-version', 'tools/sbcl-version', 'docs/guides/**', 'docs/reference/**', '.github/workflows/patterns.yml']

@@ -307,6 +307,16 @@ if it wasn't dithered."
               :loops '((600 900)))
         (edit (apply-to-region s nil (lambda (x) (join-sounds (list (trim x (fr 0) (fr 700)) (trim x (fr 700) (fr 1000))))))
               :loops '((600 900)))
+        ;; A result that isn't made from S at all loses S's loop, whether the whole
+        ;; sound is given as NIL or as a span.
+        (dolist (whole (list nil (span 0 1000)))
+          (edit (apply-to-region s whole (lambda (x) (declare (ignore x)) (silent-sound 400)) :crossfade 0)
+                :warned '((600 900)))
+          (edit (apply-to-region s whole (lambda (x) (declare (ignore x)) (looped-sound 400 '(100 300)))
+                                 :crossfade 0)
+                :loops '((100 300)) :warned '((600 900)))
+          (edit (apply-to-region s whole (lambda (x) (declare (ignore x)) (gain s -3.0d0)) :crossfade 0)
+                :loops '((600 900))))
         ;; A copy that one step made and a later one cut was never in the sound.
         (edit (apply-to-region s (span 500 1000)
                                (lambda (x) (trim (gain (repeat x 2) -3.0d0) (fr 0) (fr 700)))
@@ -351,8 +361,22 @@ if it wasn't dithered."
         ;; Removing nothing from the loop but adding inside it.
         (edit (insert s (silent-sound 10) (fr 700)) :warned '((600 900)))
         (edit (insert s (silent-sound 10) (fr 600)) :loops '((610 910)))
+        ;; An edit that leaves nothing of the sound still reports its loop.
+        (edit (paste s (silent-sound 1000) (fr 0)) :warned '((600 900)))
         ;; Metadata and annotation edits leave loops alone.
         (edit (snapshot (add-mark s :m (fr 700)) :here) :loops '((600 900)))))))
+
+(define-test loops-keep-their-mode-and-count-tests
+  :parent nami-sound/tests
+  (let ((s (silent-sound 1000 :metadata '(:loops ((:mode :backward :start 200 :end 300 :count 3)
+                                                  (:mode :alternating :start 600 :end 900 :count 7))))))
+    (flet ((rows (s)
+             (mapcar (lambda (lp) (list (getf lp :mode) (getf lp :start) (getf lp :end) (getf lp :count)))
+                     (getf (sound-metadata s) :loops))))
+      (is equal '((:backward 100 200 3) (:alternating 500 800 7)) (rows (cut s (fr 0) (fr 100))))
+      (is equal '((:backward 200 300 3) (:alternating 600 900 7))
+          (rows (apply-to-region s (span 250 700) (lambda (x) (reverse-sound (reverse-sound x)))
+                                 :crossfade 0))))))
 
 ;;; Exactness and the :NONE choice
 
@@ -467,6 +491,57 @@ if it wasn't dithered."
       (true (opted-out-p edited))
       (is = 0.0d0 (written-error edited 16))
       (is <= (/ 0.5d0 128) (written-error edited 8)))))
+
+(define-test level-changes-are-dithered-tests
+  :parent nami-sound/tests
+  (let ((s (exact-sound 200)))
+    ;; MIX and ITERATE put nothing on top of anything here, so only the gain counts.
+    (loop for (name edited)
+            in (list (list :impose-envelope (impose-envelope s (make-envelope '(1 0.5) '(0.2))))
+                     (list :normalize-rms (normalize-rms s))
+                     (list :mix-gains (mix (list s) :gains '(0.7d0)))
+                     (list :iterate-decay (iterate s 2 :delay (fr 300) :gain-decay 0.7d0)))
+          do (is eql nil (exact-bits edited) "~A changes sample values." name)
+             ;; Opting out writes the plain rounding, which dither must differ from.
+             (true (/= (written-error edited 16)
+                       (written-error (dither edited :method :none :bits 16) 16))
+                   "~A should be dithered." name))))
+
+;;; The crossfade of a region function
+
+(define-test unchanged-audio-is-not-crossfaded-tests
+  :parent nami-sound/tests
+  (let ((s (exact-sound 200 :channels 2)))
+    (flet ((edited (fn &rest options) (apply #'apply-to-region s (span 50 150) fn options))
+           (same-samples-p (a b) (equalp (sound-samples a) (sound-samples b))))
+      ;; The same samples in the same places: a fade would only add rounding.
+      (loop for (name fn)
+              in (list (list :itself #'identity)
+                       (list :annotated (lambda (x) (add-mark x :m (fr 3))))
+                       (list :rejoined (lambda (x) (join-sounds (list (trim x (fr 0) (fr 40))
+                                                                      (trim x (fr 40) (fr 100)))))))
+            do (true (same-samples-p s (edited fn)) "~A changes no samples." name)
+               (is eql 16 (exact-bits (edited fn)) "~A needs no crossfade." name))
+      ;; Each of these differs from the original in one way only.
+      (loop for (name fn)
+              in (list (list :moved (lambda (x) (join-sounds (list (trim x (fr 10) (fr 100))
+                                                                   (trim x (fr 0) (fr 10))))))
+                       (list :channels-swapped (lambda (x) (remix x '((0 1) (1 0)))))
+                       ;; No segment covers the last 60 frames, so they're silent.
+                       (list :partly-covered
+                             (lambda (x)
+                               (nami-sound::make-remap-sound x '(:test-gap) (nami-sound::%segment x 0 40 0) 100)))
+                       (list :values-changed (lambda (x) (gain x -6.0d0))))
+            do (false (same-samples-p (edited fn) (edited fn :crossfade 0))
+                      "~A should be crossfaded." name))))
+  ;; Going through single floats rounds, even where the segment map keeps values.
+  (let* ((s (float-sound 200))
+         (through-f32 (lambda (x)
+                        (paste (make-sound-from-arrays (make-array 100 :initial-element 0)
+                                                       :sample-rate 1000 :format :f32)
+                               x (fr 0)))))
+    (false (equalp (sound-samples (apply-to-region s (span 50 150) through-f32))
+                   (sound-samples (apply-to-region s (span 50 150) through-f32 :crossfade 0))))))
 
 ;;; Regions given to a new root sound belong to its audio, not to where they came from
 

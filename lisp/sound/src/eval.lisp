@@ -97,7 +97,8 @@ map. The evaluator copies the samples, so every segment keeps its values."
                                      (channels (sound-channels parent)))
   "Creates a lazy :WHOLE-BUFFER sound derived from PARENT through segment map MAP.
 OP-FN is called once as (FUNCALL OP-FN PARENT CANCEL-CHECK-FN) returning a vector
-of f64 channel arrays of length FRAMES, which is cached under the LRU budget."
+of f64 channel arrays of length FRAMES. The version holds the result, outside the
+chunk cache, and it's freed with the version."
   (%announce (%derive-sound parent operation map
                             :frames frames :channels channels :op-kind :whole-buffer :op-fn op-fn)))
 

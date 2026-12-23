@@ -464,14 +464,18 @@ an edit of several steps, that's TRACK itself if it's whole."
 
 (defun %call-as-one-edit (parent thunk)
   "Calls THUNK, which edits PARENT in several steps, and returns its result. The
-steps don't warn about loops. Each loop that some step lost, and that isn't whole
-in the result, gives one warning, whichever versions of it the steps used."
+steps don't warn about loops. Each loop of PARENT, and each that some step lost,
+gives one warning if it isn't whole in the result, whichever versions of it the
+steps used."
   (if *pending-loops*
       (funcall thunk)                   ; part of a larger edit
       (let* ((*pending-loops* (make-pending-loops))
              (result (funcall thunk))
              (kept (make-hash-table))
-             (own (and (soundp parent) (sound-loop-tracks parent))))
+             ;; The result may not be made from PARENT at all, so PARENT's loops
+             ;; count even if no step lost them.
+             (own (when (soundp result)
+                    (remove-if-not #'%whole-loop-p (sound-loop-tracks parent)))))
         (when (soundp result)
           (dolist (tr (sound-loop-tracks result))
             (when (%whole-loop-p tr)
@@ -480,7 +484,7 @@ in the result, gives one warning, whichever versions of it the steps used."
         ;; Warning about a loop once settles it. PARENT's own position for it is
         ;; the one to report, so PARENT's loops come first.
         (let ((lost (pending-loops-lost *pending-loops*)))
-          (dolist (tr (append (remove-if-not (lambda (tr) (gethash tr lost)) own)
+          (dolist (tr (append own
                               (loop for tr being the hash-keys of lost collect tr)))
             (unless (gethash (loop-track-name tr) kept)
               (setf (gethash (loop-track-name tr) kept) t)

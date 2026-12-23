@@ -1,8 +1,8 @@
 (in-package #:nami-sound)
 
 ;;;; Thread-safe LRU cache with adjustable MB budget.
-;;;; Stores rendered chunks and whole-buffer results in each sound's storage
-;;;; format (:F32 = 4 bytes/sample, :F64 = 8 bytes/sample).
+;;;; Stores rendered chunks in each sound's storage format (:F32 = 4 bytes/sample,
+;;;; :F64 = 8 bytes/sample). Whole-buffer results are held by their version instead.
 
 (defvar *cache-budget-mb* 256
   "Maximum memory budget in megabytes for the LRU audio chunk cache.

@@ -1,6 +1,6 @@
 (in-package #:nami-sound/tests)
 
-;;;; Tests for Task 3: pull-based lazy evaluator, position maps, thread-safe
+;;;; Tests for Task 3: pull-based lazy evaluator, segment maps, thread-safe
 ;;;; LRU cache, sound-future, property tests, and concurrency/cancellation.
 
 ;;; Helpers for building test operations of all 4 kinds
@@ -312,10 +312,11 @@
         (fail (await-sound f :timeout 5) sound-cancelled)
         (true (nami-sound::cache-consistent-p))))))
 
-(define-test position-map-edge-cases-and-zero-length-tests
+(define-test segment-map-edge-cases-and-zero-length-tests
   :parent nami-sound/tests
   (clear-cache)
-  ;; Multi-segment position map: forward slice from A, silence gap, reversed sub-slice from B
+  ;; A segment map with several segments: forward slice from A, silence gap,
+  ;; reversed sub-slice from B
   (let* ((a (make-sound-from-arrays #(10.0d0 11.0d0 12.0d0 13.0d0 14.0d0) :format :f64))
          (b (make-sound-from-arrays #(20.0d0 21.0d0 22.0d0 23.0d0 24.0d0) :format :f64))
          ;; out [0,2) <- a[1,3) = (11 12)

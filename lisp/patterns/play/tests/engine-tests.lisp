@@ -220,23 +220,29 @@ note's end (half a beat after its onset) to the next onset."
          (with-temp-wav (p1)
            (with-temp-wav (p2)
              (with-temp-wav (p3)
-               (let ((pat (nami-patterns:per-cycle
-                           (nami-patterns:fields :instrument 'nami-play::nami-test-noise
-                                                 :amp 1/4))))
-                 (setf nami-play::*session-seed* 42)
-                 (nami-play:render-pattern pat p1 :beats 1 :tail 0)
-                 (setf nami-play::*session-seed* 99)
-                 (nami-play:render-pattern pat p2 :beats 1 :tail 0)
-                 (nami-play::call-with-null-engine
-                  (lambda (server)
-                    (declare (ignore server))
-                    (nami-play:render-pattern pat p3 :beats 1 :tail 0))
-                  :seed 42)
-                 (let ((s1 (first (wav-data (read-wav p1))))
-                       (s2 (first (wav-data (read-wav p2))))
-                       (s3 (first (wav-data (read-wav p3)))))
-                   (false (equalp s1 s2))
-                   (is equalp s1 s3))))))
+               (with-temp-wav (p4)
+                 (let ((pat (nami-patterns:per-cycle
+                             (nami-patterns:fields :instrument 'nami-play::nami-test-noise
+                                                   :amp 1/4))))
+                   (setf nami-play::*session-seed* 42)
+                   (nami-play:render-pattern pat p1 :beats 1 :tail 0)
+                   (setf nami-play::*session-seed* 99)
+                   (nami-play:render-pattern pat p2 :beats 1 :tail 0)
+                   (nami-play::call-with-null-engine
+                    (lambda (server)
+                      (declare (ignore server))
+                      (nami-play:render-pattern pat p3 :beats 1 :tail 0)
+                      ;; Explicit :seed wins over the session seed.
+                      (nami-play:render-pattern pat p4 :beats 1 :tail 0 :seed 99))
+                    :seed 42)
+                   (let ((s1 (first (wav-data (read-wav p1))))
+                         (s2 (first (wav-data (read-wav p2))))
+                         (s3 (first (wav-data (read-wav p3))))
+                         (s4 (first (wav-data (read-wav p4)))))
+                     (false (equalp s1 s2))
+                     (is equalp s1 s3)
+                     (is equalp s4 s2)
+                     (false (equalp s4 s1))))))))
       (setf nami-play::*session-seed* old-seed))))
 
 (define-test live-on-null-driver

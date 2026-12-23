@@ -997,8 +997,9 @@ Examples:
 The energy of a ugen's output that is neither DC nor a harmonic of its
 fundamental, while that sweeps exponentially from FROM to TO Hz over SECONDS,
 in dB relative to the output's total energy without its DC offset (the energy
-of the output less its mean), so an offset does not change the reading: its
-aliasing, if it is otherwise clean. UGEN-SPEC is (ugen-name . param-plist), as for UGEN-OUTPUT; channel 0 of
+of the output less its mean): its aliasing, if it is otherwise clean. An offset
+does not change the reading, except that a very large one raises a clean ugen's
+floor by rounding (a sine reads about -108 dB on an offset of 1e9). UGEN-SPEC is (ugen-name . param-plist), as for UGEN-OUTPUT; channel 0 of
 the output is measured. The sweep drives one of:
 - PARAM (default :FREQ), the parameter that sets an oscillator's fundamental.
   The oscillator must add freq / sample-rate to its phase each sample; the
@@ -1015,7 +1016,7 @@ oscillator folds back from there is left, and counts. ORDER is the order of the
 polynomial in time that each harmonic's amplitude may follow within a frame, so
 that a filter's changing gain is not read as aliasing. Every sample after SETTLE
 counts once, however many frames cover it. A FRAME near the shortest allowed
-reads low, by up to about 2.6 dB on a naive saw: with so few samples per unknown
+reads low, by up to about 3 dB on a naive saw: with so few samples per unknown
 the fit takes up some of the aliasing.
 
 The first SETTLE seconds of the output (default: one FRAME, FRAME /

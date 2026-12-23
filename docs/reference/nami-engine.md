@@ -1719,7 +1719,11 @@ input); MAX-OUTPUT, the bound on |output| (default 1e6); MIN-BLOCK-SIZE,
 the smallest block size it allows (default 1); REFERENCE, NIL or (lambda
 (sample-rate) -> (lambda (inputs) -> y)): a fresh closure per run taking
 the list of every input's value at one sample, in declaration order, and
-computing the same equations in the same order as the body.
+computing the same equations in the same order as the body. An :EXPAND NIL
+input of W channels, W above 1, is a list of W values there, and an array
+input the vector the body sees, padded with zeros to its :max elements. The
+closure returns a number, or a list of K numbers for K output channels. The
+contract tests compare it with the compiled output bit for bit.
 
 OUTPUT-RANGE, (lo hi), declares that every output sample lies in [lo, hi]
 when every input is finite. Range analysis (SYNTHDEF-VALUE-RANGE,

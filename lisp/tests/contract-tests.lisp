@@ -301,9 +301,11 @@ number) and contains every string of PARTS."
           (is = 1 (length (with-text passed (format nil "contract ~D (" check) (format nil "output channel ~D:" c)))
               "check ~D, channel ~D" check c)))
       (true (with-text passed "contract 5 (" "SIMD and scalar are bit-identical"))
-      ;; Only check 4 is skipped (there is no :characteristic).
-      (is = 1 (length skips) "skips: ~S" skips)
-      (true (with-text skips "contract 4 ("))
+      ;; Only the checks of what it does not declare are skipped.
+      (is = 3 (length skips) "skips: ~S" skips)
+      (true (with-text skips "contract 4 (" "no :characteristic"))
+      (true (with-text skips "contract 7 (" "no :reference"))
+      (true (with-text skips "contract 8 (" "no :output-range"))
       (false (search "fallback" printed)))))
 
 (define-test contract-any-width
@@ -511,7 +513,17 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                       (list (+ (lpf (chan x 0) freq 0.707d0) (* 1d-15 (chan x 1))) (lpf (chan x 1) freq 0.707d0)))
                     (unreached (in (freq :range (20 20000) :default 1000 :units "Hz"))
                       :characteristic (:cutoff freq)
-                      (list (lpf in freq 0.707d0) (* 0d0 in))))
+                      (list (lpf in freq 0.707d0) (* 0d0 in)))
+                    (under-floor (in (freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:cutoff freq)
+                      (list (lpf in freq 0.707d0) (* 1d-15 in)))
+                    (off-one (in (freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:cutoff freq)
+                      (lpf in (* 1.1d0 freq) 0.707d0))
+                    ;; A dry path has no cutoff to measure.
+                    (dry-path (in (freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:cutoff freq)
+                      (list (lpf in freq 0.707d0) in)))
     (multiple-value-bind (failed passed) (run-generated-contract 'bank)
       (is equal '() failed)
       (dotimes (c 3)
@@ -527,12 +539,22 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                                   (off-second "input channel 1, at " "cutoff frequency"))
           do (let ((failed (run-generated-contract ugen)))
                (apply #'check-only-fails failed 4 "(error " parts)
-               (is = 3 (length failed) "~A: ~S" ugen failed)))
+               (is = 3 (length failed) "~A: ~S" ugen failed)
+               ;; With several paths a failure says what they all need.
+               (is = (if (eq ugen 'off-osc) 0 3)
+                   (length (with-text failed "every path from an input to an output must have the :characteristic" "must omit it"))
+                   "~A: ~S" ugen failed)))
+    (is = 3 (length (with-text (run-generated-contract 'dry-path) "contract 4 (" "output channel 1:" "must omit it")))
+    (let ((failed (run-generated-contract 'off-one)))
+      (is = 3 (length failed))
+      (false (with-text failed "every path")))
     (multiple-value-bind (failed passed) (run-generated-contract 'residue)
       (is equal '() failed)
       (is = 3 (length (with-text passed "contract 4 (" "input channel 1, output channel 0:" "not measured"))))
     (is = 3 (length (with-text (run-generated-contract 'unreached)
-                      "contract 4 (" "output channel 1:" "no input channel reaches the output")))))
+                      "contract 4 (" "output channel 1:" "no input channel reaches the output;")))
+    (is = 3 (length (with-text (run-generated-contract 'under-floor)
+                      "contract 4 (" "output channel 1:" "no input channel reaches the output above the floor;")))))
 
 (define-test contract-non-finite-output
   ;; NaN or infinite output fails checks 1 and 4 by channel, and does not end
@@ -633,17 +655,19 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
           (true (with-text passed (format nil "contract ~D (" check) "white-noise (seeds 1 2 3 by input channel)")
                 "check ~D" check))))))
 
+;;; Array inputs.
+
 (define-test contract-array-input
-  ;; An array input is a parameter, neither an audio input nor channels: the
-  ;; contract runs with its default, the empty array, and says so.
+  ;; An array input is a parameter, neither an audio input nor channels: every
+  ;; check runs with one full array, and the contract says so.
   (with-test-ugens ((table ((a :type (array :max 4)) (g :range (0 1) :default 1)) (* g (mix (channels a))))
                     (table-in (in (a :type (array :max 4)) (g :range (0 1) :default 1))
-                      (* in g (+ 1 (mix (channels a))))))
+                      (* in g (mix (channels a)))))
     (is equal '(nil 1) (nami::ugen-input-channels (nami::find-ugen 'table)))
     (dolist (ugen '(table table-in))
       (multiple-value-bind (failed passed skips printed) (run-generated-contract ugen)
         (is equal '() failed)
-        (let ((text (format nil "contract ~(~A~): array input a: run with its default, the empty array" ugen)))
+        (let ((text (format nil "contract ~(~A~): array input a: run with one fixed array of all 4 elements" ugen)))
           (is = 1 (length (with-text passed text)))
           (true (search text printed)))
         (false (search "fallback" printed))
@@ -652,6 +676,330 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
         (false (with-text passed "channel"))
         (dolist (check '(2 3 5 6))
           (true (with-text passed (format nil "contract ~D (" check)) "~A: check ~D" ugen check))))))
+
+(define-test contract-arrays-full
+  ;; The arrays are full, in every run of every check, at every width; no two
+  ;; elements are equal, within an array or across the inputs.
+  (let ((elements (concatenate 'list (nami-engine/measure::contract-array 5 0)
+                               (nami-engine/measure::contract-array 1024 1))))
+    (is = 1029 (length (remove-duplicates elements)))
+    (true (every (lambda (x) (< 0 x 1)) elements))
+    (false (apply #'< (subseq elements 0 5)))
+    (false (apply #'> (subseq elements 0 5))))
+  (with-test-ugens ((two-tables (in (a :type (array :max 5)) (g :range (0 1) :default 1) (b :type (array :max 3)))
+                      :reference (lambda (sr)
+                                   (declare (ignore sr))
+                                   (lambda (inputs)
+                                     (destructuring-bind (in a g b) inputs
+                                       (+ (* in (+ (* 5 (aref a 1)) (aref a 4))) (* g (- (aref b 0) (aref b 2)))
+                                          (length a) (length b)))))
+                      (+ (* in (+ (* 5 (aref a 1)) (aref a 4))) (* g (- (aref b 0) (aref b 2)))
+                         (length a) (length b))))
+    (let ((runs 0) (short 0))
+      (multiple-value-bind (failed passed)
+          (with-function (nami-engine/measure::run-synthdef (original lib &rest args)
+                           (incf runs)
+                           (unless (loop for (name position count) in '(("a" 0 5) ("b" 1 3))
+                                         always (equalp (loop for (k v) on (getf args :args) by #'cddr
+                                                              when (string-equal k name) return v)
+                                                        (nami-engine/measure::contract-array count position)))
+                             (incf short))
+                           (apply original lib args))
+            (run-generated-contract 'two-tables))
+        (is equal '() failed)
+        (is = 0 short "~D of ~D runs without full arrays" short runs)
+        (true (> runs 32))
+        (is = 9 (length (with-text passed "contract 5 (" "bit-identical to a width-1 run")))
+        (is = 1 (length (with-text passed "contract 7 (" "bit-identical on 8192 samples"))))))
+  ;; A failure gives forms that return the elements.
+  (with-test-ugens ((loud-table (in (a :type (array :max 5)) (b :type (array :max 3))) (* 1d9 in (+ (aref a 0) (aref b 0)))))
+    (let ((failed (run-generated-contract 'loud-table)))
+      (check-only-fails failed 2 "; array input a: (nami-engine/measure::contract-array 5 0)"
+                        "; array input b: (nami-engine/measure::contract-array 3 1)")
+      (is equalp (nami-engine/measure::contract-array 3 1) (eval (read-after "array input b: " (first failed)))))))
+
+;;; Check 7: the compiled output is the :reference's, bit for bit.
+
+(defun off-by-an-ulp (y)
+  "The double after Y, away from zero."
+  (let ((bits (1+ (nami::double-bits y))))
+    (sb-kernel:make-double-float (let ((high (ash bits -32))) (if (logbitp 31 high) (- high (ash 1 32)) high))
+                                 (ldb (byte 32 0) bits))))
+
+(defun faulty-reference (outputs channel samples)
+  "A :REFERENCE whose closure returns what the function OUTPUTS returns for the
+inputs, a number or a list, but in CHANNEL one ulp off at each sample index for
+which SAMPLES, a function, returns true."
+  (lambda (sample-rate)
+    (declare (ignore sample-rate))
+    (let ((i -1))
+      (lambda (inputs)
+        (incf i)
+        (let ((y (funcall outputs inputs)))
+          (cond ((not (funcall samples i)) y)
+                ((listp y) (loop for v in y for c from 0
+                                 collect (if (= c channel) (off-by-an-ulp v) v)))
+                (t (off-by-an-ulp y))))))))
+
+(defun reads-back-p (description)
+  "True when the two values a check 7 failure prints have the bits it prints."
+  (let ((values (subseq description (search " at sample " description :from-end t))))
+    (flet ((agrees (prefix)
+             (let ((hex (search "(#x" values :start2 (search prefix values))))
+               (= (nami::double-bits (read-after prefix values))
+                  (parse-integer values :start (+ hex 3) :end (+ hex 19) :radix 16)))))
+      (and (agrees ": compiled ") (agrees ", reference ")))))
+
+(define-test reference-off-by-one-sample
+  (with-test-ugens ((off-2000 (in) :reference (faulty-reference (lambda (inputs) (* 0.5d0 (first inputs))) 0 (lambda (i) (= i 2000)))
+                      (* 0.5d0 in)))
+    (let ((failed (run-generated-contract 'off-2000)))
+      (check-only-fails failed 7 "white-noise (seed 1)" "compiled and reference first differ at sample 2000: compiled ")
+      (is = 1 (length failed))
+      (let* ((d (first failed))
+             (x (* 0.5d0 (aref (white-noise 8192 :seed 1) 2000))))
+        (is = x (read-after "sample 2000: compiled " d))
+        (is = (off-by-an-ulp x) (read-after ", reference " d))
+        (true (reads-back-p d))))))
+
+(define-test reference-mid-block
+  ;; Review Focus 1: the reference sees the moved value from sample 1000,
+  ;; offset 40 of a block, on. One that moves at the block's start, 960, or
+  ;; one sample to either side, fails there.
+  (with-test-ugens ((gain (in (g :range (0 4) :default 1/3))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (lambda (inputs) (* (second inputs) (first inputs))))
+                      (* g in)))
+    (multiple-value-bind (failed passed) (run-generated-contract 'gain)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "contract 7 (reference) gain: white-noise (seed 1), default params, moved at sample 1000 to (:g 1.0):"
+                        "bit-identical on 8192 samples"))))
+    (dolist (at '(960 999 1001 1024))
+      (with-function (nami-engine/measure::reference-input-readers (original ugen widths noise event-at)
+                       (declare (ignore event-at))
+                       (funcall original ugen widths noise at))
+        (check-only-fails (run-generated-contract 'gain) 7
+                          (format nil "first differ at sample ~D:" (min at 1000)))))))
+
+(define-test reference-faults-found
+  ;; One ulp, in one channel only: the last, a middle one; and only after the
+  ;; parameters move, or only on the last sample.
+  (with-test-ugens ((four-last (in) :reference (faulty-reference (lambda (x) (loop for g from 1 to 4 collect (* g (first x)))) 3 (constantly t))
+                      (list in (* 2 in) (* 3 in) (* 4 in)))
+                    (four-middle (in) :reference (faulty-reference (lambda (x) (loop for g from 1 to 4 collect (* g (first x)))) 1 (constantly t))
+                      (list in (* 2 in) (* 3 in) (* 4 in)))
+                    (four-end (in) :reference (faulty-reference (lambda (x) (loop for g from 1 to 4 collect (* g (first x)))) 2 (lambda (i) (= i 8191)))
+                      (list in (* 2 in) (* 3 in) (* 4 in)))
+                    ;; Wrong for any value of G but the default.
+                    (moved (in (g :range (0 4) :default 2)) :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (* 2 (first x))))
+                      (* g in))
+                    ;; As MOVED, for the last channel of a wide parameter.
+                    (moved-wide (in (g :range (0 4) :default 2 :expand nil :width 3))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (lambda (x) (destructuring-bind (in (a b c)) x (declare (ignore c)) (* in (+ a b 2)))))
+                      (* in (+ (chan g 0) (chan g 1) (chan g 2)))))
+    (loop for (ugen channel sample) in '((four-last "output channel 3:" 0) (four-middle "output channel 1:" 0)
+                                         (four-end "output channel 2:" 8191) (moved "" 1000) (moved-wide "" 1000))
+          do (let ((failed (run-generated-contract ugen)))
+               (check-only-fails failed 7 channel (format nil "first differ at sample ~D:" sample))
+               (is = 1 (length failed) "~A: ~S" ugen failed)
+               (true (every #'reads-back-p failed) "~A: ~S" ugen failed)))))
+
+(defvar *seen* '() "The input lists a :REFERENCE was given, the last first.")
+
+(define-test reference-input-shapes
+  ;; S5: a number for an input one channel wide, whatever gave the width; a list
+  ;; for a wider one, audio or parameter; the arrays; in declaration order.
+  (let ((*seen* '()))
+    (with-test-ugens ((shapes ((x :expand nil :width 2) (g :range (0 9) :default 1 :expand nil :width 3) in
+                               (one :expand nil :width 1) (any :expand nil) (a :type (array :max 3)) (h :range (0 4) :default 2))
+                        :reference (lambda (sr)
+                                     (assert (eql sr 48000))
+                                     (lambda (inputs)
+                                       (push inputs *seen*)
+                                       (destructuring-bind ((x0 x1) (g0 g1 g2) in one (any0 any1) a h) inputs
+                                         (list (+ (* x0 g0) (* x1 g2) (* in h)) (+ (* one g1) (- any0 any1) (aref a 2))))))
+                        (list (+ (* (chan x 0) (chan g 0)) (* (chan x 1) (chan g 2)) (* in h))
+                              (+ (* one (chan g 1)) (- (chan any 0) (chan any 1)) (aref a 2)))))
+      (multiple-value-bind (failed passed) (run-generated-contract 'shapes '(:any 2))
+        (is equal '() failed)
+        (is = 2 (length (with-text passed "contract 7 (" "white-noise (seeds 1 2 3 4 5 6 by input channel)"
+                          "bit-identical on 8192 samples"))))
+      (is = 8192 (length *seen*))
+      (let ((noise (loop for s from 1 to 6 collect (aref (white-noise 1000 :seed s) 999))))
+        (is equalp (list (subseq noise 0 2) '(1d0 1d0 1d0) (nth 2 noise) (nth 3 noise) (subseq noise 4)
+                         (nami-engine/measure::contract-array 3) 2d0)
+            (nth (- 8191 999) *seen*))
+        (is equalp (list (loop for c below 3 collect (* 9d0 (+ 0.25d0 (* 0.5d0 (/ c 3))))) 1d0)
+            (let ((x (nth (- 8191 1000) *seen*))) (list (second x) (seventh x))))))))
+
+(define-test reference-failures-named
+  ;; NaN and infinity fail, on either side or both; a :reference that signals
+  ;; an error, or returns something else, fails too. None ends the test.
+  (with-test-ugens ((nan-both (in) :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (/ (- (first x) (first x)) 0d0)))
+                      (/ (- in in) (- in in)))
+                    (nan-ref (in) :reference (lambda (sr) (declare (ignore sr))
+                                               (let ((i -1)) (lambda (x) (if (= (incf i) 70) (/ (- (first x) (first x)) 0d0) (first x)))))
+                      in)
+                    (inf-pair (in) :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (list (first x) (/ 1d0 (- (first x) (first x))))))
+                      (list in in))
+                    (signals (in) :reference (lambda (sr) (declare (ignore sr))
+                                               (let ((i -1)) (lambda (x) (if (= (incf i) 70) (error "no more") (first x)))))
+                      in)
+                    (no-closure (in) :reference (lambda () nil) in)
+                    (short-list (in) :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (list (first x) (first x))))
+                      (list in in in))
+                    (one-for-two (in) :reference (lambda (sr) (declare (ignore sr)) #'first) (list in in))
+                    (nothing (in) :reference (lambda (sr) (declare (ignore sr)) (constantly nil)) in)
+                    ;; Exact values of other number types, and a list of one.
+                    (integers (in) :reference (lambda (sr) (declare (ignore sr)) (constantly '(3 1/2 0.25f0)))
+                      (list (+ 3 (* 0 (abs in))) (+ 1/2 (* 0 (abs in))) (+ 1/4 (* 0 (abs in)))))
+                    (one-list (in) :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (list (first x)))) in)
+                    (minus-zero (in) :reference (lambda (sr) (declare (ignore sr)) (constantly -0d0))
+                      (* -1 (* 0 (abs in))))
+                    ;; -0.0 where IN is negative, until G moves off 0.
+                    (closed (in (g :range (0 1) :default 0)) :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (* (second x) (first x))))
+                      (* g in)))
+    (flet ((check-7 (ugen) (with-text (run-generated-contract ugen) "contract 7 (")))
+      (loop for (ugen count . parts)
+              in '((nan-both 1 "non-finite output at sample 0: compiled NaN (#x" "reference NaN (#x")
+                   (nan-ref 1 "non-finite output at sample 70: compiled " "reference NaN (#x")
+                   (inf-pair 1 "output channel 1:" "non-finite output at sample 0: compiled " "reference +inf (#x7FF0000000000000)")
+                   (signals 1 "the reference failed at sample 70: no more")
+                   (no-closure 1 "the reference failed at sample 0: ")
+                   (short-list 3 "the reference failed at sample 0: it returned (" "not a list of 3 numbers")
+                   (one-for-two 2 "it returned 0.40584366631770097d0, not a list of 2 numbers")
+                   (nothing 1 "it returned NIL, not a number")
+                   (integers 0) (one-list 0)
+                   ;; OUT adds to a silent bus: -0.0 comes out as 0.0.
+                   (minus-zero 0) (closed 0))
+            do (let ((failed (check-7 ugen)))
+                 (is = count (length failed) "~A: ~S" ugen failed)
+                 (is = count (length (apply #'with-text failed parts)) "~A: ~S" ugen failed)))
+      ;; Check 8 still ran, and Lisp's traps are back.
+      (true (with-text (nth-value 2 (run-generated-contract 'signals)) "contract 8 (" "no :output-range"))
+      (true (nami-engine/measure-tests::lisp-traps-division-by-zero-p)))))
+
+(define-test reference-subnormal
+  ;; Compiled code flushes subnormal numbers to zero, as in the engine; Lisp
+  ;; does not. The two differ, so the check fails, and says why.
+  (with-test-ugens ((tiny (in) :reference (lambda (sr) (declare (ignore sr))
+                                            (lambda (x) (if (> (first x) 0.5d0) (first x) (* 1d-300 (* 1d-10 (first x))))))
+                      (if (> in 0.5d0) in (* 1d-300 (* 1d-10 in)))))
+    (check-only-fails (run-generated-contract 'tiny) 7 "first differ at sample 0: compiled 0.0d0"
+                      "flushes subnormal numbers to zero")))
+
+;;; Check 8: every output sample is in the :output-range.
+
+(define-test output-range-escape
+  (with-test-ugens (;; 1.0000001 for G above 1/2.
+                    (over (in (g :range (0 1) :default 0)) :output-range (-1 1)
+                      (if (> g 0.5d0) 1.0000001d0 (* 0.5d0 in)))
+                    (under (in) :output-range (-1/2 2) in)
+                    (nan-out (in) :output-range (-1 1) (/ (- in in) (- in in)))
+                    (inf-out (in) :output-range (-1 1) (/ 1d0 (- in in))))
+    (multiple-value-bind (failed passed) (run-generated-contract 'over)
+      (check-only-fails failed 8 "white-noise (seed 1)" "params (:g " "moved at sample 48040 to (:g " "seed 1:"
+                        " is 1.0000001d0, not in the :output-range (-1.0d0 1.0d0)")
+      (is = 32 (+ (length failed) (length (with-text passed "contract 8 (" "every sample is in the :output-range"))))
+      ;; Each names the first sample outside, from its own draw or the next.
+      (dolist (d failed)
+        (is eql (if (> (getf (read-after "params " d) :g) 0.5d0) 0 48040) (number-after ": sample " d) "~A" d))
+      ;; Both kinds occurred, and draws that stay inside.
+      (true (with-text failed ": sample 0 is"))
+      (true (with-text failed ": sample 48040 is"))
+      (true (< (length failed) 32)))
+    (let* ((failed (run-generated-contract 'under))
+           (noise (white-noise 8192 :seed 1))
+           (i (position-if (lambda (x) (< x -0.5d0)) noise)))
+      (check-only-fails failed 8 (format nil "sample ~D is ~S, not in the :output-range (-0.5d0 2.0d0)" i (aref noise i))))
+    (loop for (ugen text) in '((nan-out ": sample 0 is NaN, not in") (inf-out ": sample 0 is +inf, not in"))
+          do (is = 32 (length (with-text (run-generated-contract ugen) "contract 8 (" text))))))
+
+(define-test output-range-faults-found
+  ;; Outside in one channel only, the last or a middle one; and only on the
+  ;; last sample, or only once the parameters have moved.
+  (with-test-ugens ((wide-last (in) :output-range (-1 1) (list in in in (* 1.5d0 in)))
+                    (wide-middle (in) :output-range (-1 1) (list in (* 1.5d0 in) in in))
+                    (at-the-end (in) :output-range (-1 1)
+                      (state (n 0))
+                      (let ((y (if (= n 56231) 1.5d0 in)))
+                        (setf n (+ n 1))
+                        (list in y in)))
+                    (on-a-move (in (g :range (0 1) :default 0)) :output-range (-1 1)
+                      (state (last -1))
+                      (let ((y (if (< last 0) in (if (= last g) in 1.5d0))))
+                        (setf last g)
+                        y)))
+    (is = 56232 nami-engine/measure::+range-frames+)
+    (loop for (ugen . parts) in '((wide-last "output channel 3: ") (wide-middle "output channel 1: ")
+                                  (at-the-end "output channel 1: " ": sample 56231 is 1.5d0")
+                                  (on-a-move ": sample 48040 is 1.5d0"))
+          do (let ((failed (run-generated-contract ugen)))
+               (apply #'check-only-fails failed 8 parts)
+               (is = 32 (length failed) "~A: ~S" ugen failed)))))
+
+(define-test contract-7-8-messages-reproduce
+  ;; The seeds, parameters and moves in the messages give, on the width-1
+  ;; wrapper, the values the messages report.
+  (with-test-ugens ((shown (a (x :expand nil :width 2) (h :range (0 1) :default 1/3) (g :range (0 9) :default 1 :expand nil :width 2))
+                      :output-range (-4 4)
+                      :reference (faulty-reference
+                                  (lambda (inputs)
+                                    (destructuring-bind (a (x0 x1) h (g0 g1)) inputs
+                                      (list (+ (* a g0) x0) (+ (* h g1) x1))))
+                                  1 (lambda (i) (>= i 3000)))
+                      (list (+ (* a (chan g 0)) (chan x 0)) (+ (* h (chan g 1)) (chan x 1)))))
+    (let ((failed (run-generated-contract 'shown))
+          (lib (open-synthdef-library (nth-value 1 (nami:ugen-test-synthdef 'shown :block-size 64))
+                                      :sample-rate 48000 :block-size 64)))
+      (is = 1 (length (with-text failed "contract 7 (" "output channel 1:" "first differ at sample 3000")))
+      (true (with-text failed "contract 8 (" "output channel 0:"))
+      (true (with-text failed "contract 8 (" "output channel 1:"))
+      (is = (length failed) (+ 1 (length (with-text failed "contract 8 ("))))
+      (unwind-protect
+           (dolist (d failed)
+             (let* ((seven (search "contract 7 (" d))
+                    (channel (read-after "output channel " (remove #\: d)))
+                    (seeds (let ((start (+ (search "(seeds " d) 7)))
+                             (read-from-string (format nil "(~A)" (subseq d start (search " by input channel" d))))))
+                    (at (number-after "moved at sample " d))
+                    (frames (if seven 8192 56232))
+                    (outs (run-synthdef lib :frames frames
+                                            :args (unless seven (read-after ", params " d))
+                                            :events (loop for (k v) on (read-after (format nil "moved at sample ~D to " at) d) by #'cddr
+                                                          collect (list at k v))
+                                            :inputs (loop for s in seeds collect (white-noise frames :seed s))))
+                    (prefix (if seven "differ at sample " ": sample "))
+                    (sample (read-after prefix (remove #\: d :start (+ (search prefix d) (length prefix)))))
+                    (value (read-after (format nil (if seven "sample ~D: compiled " "sample ~D is ") sample) d)))
+               (is equal '(1 2 3) seeds)
+               (is = value (aref (nth channel outs) sample) "~A" d)))
+        (close-synthdef-library lib)))))
+
+(define-test library-references
+  ;; Each library ugen with a :reference or an :output-range runs the check for
+  ;; it and passes; the others skip it with a reason.
+  (let ((referenced '(saw sin-osc pulse lpf hpf bpf onepole db->amp amp->db delay-n delay-l delay-c))
+        (ranged '(saw sin-osc pulse white-noise rand-bipolar dust lf-noise0 lf-noise1))
+        (neither '(rand-uniform irand)))
+    (dolist (ugen (union referenced (union ranged neither)))
+      (multiple-value-bind (failed passed skips) (run-generated-contract ugen)
+        (is equal '() failed)
+        (is eq (and (member ugen referenced) t) (and (getf (nami:ugen-metadata ugen) :reference) t) "~A" ugen)
+        (is eq (and (member ugen ranged) t) (and (getf (nami:ugen-metadata ugen) :output-range) t) "~A" ugen)
+        (is = (if (member ugen referenced) 1 0)
+            (length (with-text passed "contract 7 (" "bit-identical on 8192 samples")) "~A" ugen)
+        (is = (if (member ugen ranged) 32 0)
+            (length (with-text passed "contract 8 (" "every sample is in the :output-range")) "~A" ugen)
+        (is eq (not (member ugen referenced)) (and (with-text skips "contract 7 (reference)" "no :reference") t) "~A" ugen)
+        (is eq (not (member ugen ranged)) (and (with-text skips "contract 8 (output range)" "no :output-range") t) "~A" ugen)))
+    ;; No ugen of the library is missing from the lists.
+    (loop for ugen being the hash-values of nami::*ugens*
+          for name = (nami::ugen-name ugen)
+          when (and (eq (symbol-package name) (find-package '#:nami))
+                    (or (nami::ugen-reference ugen) (nami::ugen-output-range ugen)))
+            do (true (member name (append referenced ranged) :test #'string=) "~A is not in this test" name))))
 
 (defun call-with-emitter-mutant (mutate fn)
   "Calls FN with every SIMD arithmetic expression passed through MUTATE, a

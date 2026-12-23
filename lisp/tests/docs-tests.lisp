@@ -146,8 +146,9 @@ booted and left running."
           (uiop:delete-file-if-exists (symbol-value wav)))))))
 
 ;;; The writing-ugens guide runs as written, in order. Its examples use the
-;;; measurement harness, not an engine; the ugens, synthdefs and parameter
-;;; type it defines are removed afterwards so no other test sees them.
+;;; measurement harness, not an engine; the ugens, synthdefs, parameter type,
+;;; tests and package it defines are removed afterwards so no other test sees
+;;; them.
 (define-test writing-ugens-guide-examples
   :parent nami-engine/doc-tests
   (with-example-environment ()
@@ -173,8 +174,11 @@ booted and left running."
                                             (string= w s :end2 (length w))
                                             (char= #\/ (char s (length w)))))))
                                wrappers))
-                  do (remhash name nami::*synthdefs*)))
-        (remhash "COMB-TIME" nami::*param-types*)))))
+                  do (remhash name nami::*synthdefs*))
+          (remove-all-tests-in-package package)
+          (delete-package package))
+        (remhash "COMB-TIME" nami::*param-types*))))
+  (false (find-package "MY-UGENS")))
 
 (defmacro with-guide-file ((path text) &body body)
   "Runs BODY with PATH bound to a scratch Markdown file holding TEXT."

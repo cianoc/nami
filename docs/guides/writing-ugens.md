@@ -134,37 +134,14 @@ body is `(* (* -2d0 pi) freq)` here.
 => MY-LOWPASS
 ```
 
-Defining a ugen again replaces it. The reference exists so that you can
-check the compiled code against something you can read. This function runs
-both on the same white noise, at a cutoff off the usual round numbers, and
-returns the first sample where they differ:
+Defining a ugen again replaces it. The reference exists so that the
+compiled code can be checked against something you can read, and the
+contract tests, next, do that: they run both on the same white noise and
+compare every bit of every sample.
 
-```lisp
-(defun reference-mismatch (ugen params &key (frames 4096))
-  "The first sample where UGEN's compiled output and its reference differ,
-or NIL. UGEN's first input is its audio input, fed white noise; PARAMS
-lists the values of its other inputs, in order."
-  (let* ((noise (measure:white-noise frames :seed 1))
-         (keys (mapcar (lambda (input) (intern (symbol-name (first input)) :keyword))
-                       (rest (getf (ugen-metadata ugen) :inputs))))
-         (got (measure:ugen-output (cons ugen (mapcan #'list keys params)) frames
-                                   :inputs (list noise)))
-         (ref (funcall (getf (ugen-metadata ugen) :reference) 48000))
-         (want (map '(vector double-float) (lambda (x) (funcall ref (cons x params))) noise)))
-    (mismatch got want)))
-=> REFERENCE-MISMATCH
-```
-
-```lisp
-(reference-mismatch 'my-lowpass '(1234.5d0))
-=> NIL
-```
-
-`measure:ugen-output` builds the ugen's test wrapper (a synthdef with a
-parameter per ranged input and an audio input per unranged one), runs it
-in the harness at 48 kHz and returns the output. `mismatch` compares with
-`eql`, which for doubles compares every bit, so `NIL` means the compiled
-ugen and the reference agree bit for bit on all 4096 samples.
+An input declared `:expand nil` that is several channels wide is a list of
+its channels' values in the closure's list, and an array input is a vector.
+A ugen with several output channels returns a list of their values.
 
 ## Contract tests
 
@@ -182,8 +159,9 @@ should do, from its metadata alone:
 => :PASSED
 ```
 
-The test builds the ugen's wrapper several ways and runs six checks, each
-at 48 kHz and block size 64 unless it says otherwise:
+The test builds the ugen's wrapper (a synthdef with a parameter per ranged
+input and an audio input per unranged one) several ways and runs eight
+checks, each at 48 kHz and block size 64 unless it says otherwise:
 
 1. Latency: an impulse at sample 0 on the audio input gives output from
    the sample the ugen declares with `:latency` (default 0). Skipped for a
@@ -201,34 +179,76 @@ at 48 kHz and block size 64 unless it says otherwise:
    `(local-feedback (y :block) ...)`, whose output depends on the block
    size by design.
 4. Sample rate: the frequency named by `:characteristic`, set to 1000 Hz,
-   measures within 0.5% of 1000 Hz at 44.1, 48 and 96 kHz. Skipped without
-   a `:characteristic`.
+   measures within 0.5% of 1000 Hz at 44.1, 48 and 96 kHz, on every path
+   from an audio input to an output, with the other parameters at their
+   defaults. A ugen with a path that does not have the characteristic, such
+   as a dry signal beside the filtered one, must omit `:characteristic`.
+   Skipped without one.
 5. SIMD vs scalar: the wrapper widened to 2, 3 and 4 channels, each with
    its own parameters and noise, gives bit-identical output built with and
    without SIMD, and each channel is bit-identical to a one-channel run with
    its parameters.
 6. Determinism: two runs are bit-identical.
+7. Reference: over 8192 samples of white noise, with every parameter at its
+   default and then moved at sample 1000, the compiled output and the
+   `:reference` are bit-identical. There is no tolerance. Only the sign of
+   a zero is not compared, since a bus turns −0.0 into 0.0. Skipped without
+   a `:reference`.
+8. Output range: with check 2's noise and 32 sets of parameters, each run
+   moving to the next set at sample 48040, every sample is within the
+   `:output-range`. Skipped without an `:output-range`.
 
 Every check covers every output channel. An input declared `:expand nil`
 gets the channels its `:width` declares, or those you give it with
 `:input-widths ((my-ugen :x 8))`. With neither it runs at one channel, and
 the test prints a note that says so.
 
-So `my-lowpass` passes with its NaN notes: NaN in gives NaN out, which the
-engine handles by muting the node. Two things the contract tests do not
-do: they never call the `:reference`, and they do not check an
-`:output-range`. Compare with the reference in a test of your own, written
-with `measure:deftest-ugen`:
+An array input gets one full array, of all its `:max` elements, in every
+check, and the test prints a note that says so. How your ugen treats a
+shorter array is for a test of your own.
 
-```lisp
-(measure:deftest-ugen my-lowpass-matches-reference
-  (parachute:false (reference-mismatch 'my-lowpass '(1234.5d0)))
-  (parachute:false (reference-mismatch 'my-lowpass '(20000d0))))
-=> MY-LOWPASS-MATCHES-REFERENCE
+So `my-lowpass` passes with its NaN notes: NaN in gives NaN out, which the
+engine handles by muting the node. It skips check 8, since it declares no
+`:output-range`.
+
+When check 7 fails, its message gives the first sample where the two
+differ, with both values and their bits. This reference multiplies in
+another order than the body, which changes the last bit of some samples:
+
+```lisp no-run
+(defugen my-scale (in (g :range (0 1) :default 1/3))
+  :description "IN times G times 0.7."
+  :reference (lambda (sample-rate)
+               (declare (ignore sample-rate))
+               (lambda (inputs)
+                 (* (first inputs) (* (second inputs) 0.7d0))))
+  (* (* in g) 7/10))
 ```
 
+Its contract test fails, on Apple silicon with this message (one line):
+
+```text
+contract 7 (reference) my-scale: white-noise (seed 1), default params,
+moved at sample 1000 to (:g 0.25): compiled and reference first differ at
+sample 9: compiled 0.02413126959160645d0 (#x3F98B5DE16D3DFF3),
+reference 0.024131269591606448d0 (#x3F98B5DE16D3DFF2)
+```
+
+When this happens, either the reference or the body is wrong, or they
+compute the same thing in different orders; write the reference in the
+body's order. One other difference is possible: compiled code flushes subnormal numbers (below
+about 2.2e-308) to zero, as the engine does, and Lisp does not. The message
+says so when one of the two values is subnormal.
+
+What only your ugen should do goes in a test of your own, written with
+`measure:deftest-ugen`. `measure:ugen-output` runs the wrapper in the
+harness at 48 kHz and returns its output:
+
 ```lisp
-(parachute:status (parachute:test 'my-lowpass-matches-reference :report 'parachute:quiet))
+(measure:deftest-ugen my-lowpass-keeps-silence
+  (parachute:true (every #'zerop (measure:ugen-output '(my-lowpass :freq 1234.5) 4096))))
+=> MY-LOWPASS-KEEPS-SILENCE
+(parachute:status (parachute:test 'my-lowpass-keeps-silence :report 'parachute:quiet))
 => :PASSED
 ```
 
@@ -658,13 +678,11 @@ tests in a second system that depends on `nami-engine/measure`:
 `tests.lisp` defines the package `my-ugens/tests`, whose tests the
 `test-op` runs. It holds `(define-contract-tests :ugens (my-lowpass
 my-cascade ...))`, listing your own ugens (`:all` would include every
-built-in one), and your `deftest-ugen` tests, such as the reference
-comparison. It must load after `ugens.lisp`, since `define-contract-tests`
-looks the ugens up when it is compiled; the dependency on `my-ugens` sees
-to that. ASDF has to
-find `nami-engine`, for example by adding the repository's `lisp/`
-directory to its source registry, and the tests need the harness that
-`make` builds.
+built-in one), and your `deftest-ugen` tests. It must load after
+`ugens.lisp`, since `define-contract-tests` looks the ugens up when it is
+compiled; the dependency on `my-ugens` sees to that. ASDF has to find
+`nami-engine`, for example by adding the repository's `lisp/` directory to
+its source registry, and the tests need the harness that `make` builds.
 
 How third-party ugen sets are packaged and versioned, especially ones with
 native code, is still an open question in the spec ("Ugen library

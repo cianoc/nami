@@ -1248,7 +1248,15 @@ independence of the characteristic frequency, (5) SIMD vs scalar (the
 wrapper at widths 2, 3 (one pad lane) and 4, each lane with its own parameters and noise,
 built with :simd t and :simd nil: bit-equal, and each lane bit-equal to a
 width-1 run with its parameters, unless the ugen draws random numbers: each
-channel then has a stream of its own), (6) determinism. Parameters are drawn with SEED. Each
+channel then has a stream of its own), (6) determinism, (7) the :reference
+(see DEFUGEN): over 8192 samples of white noise, with default parameters, all
+moved at sample 1000, the compiled output has the bits of the reference's; no
+tolerance, and a NaN or infinity on either side fails (only the sign of a zero
+is not compared: a bus turns -0.0 into 0.0), (8) the :output-range:
+with each of check 2's parameter draws, moved late in the run to the next
+draw, every sample is within it, and a NaN is not. A check is
+skipped, with a reason, for a ugen that declares nothing for it to check.
+Parameters are drawn with SEED. Each
 failure's message names the check, the ugen, the input signal, the
 parameters and the seed. UGENS is not evaluated. Returns the number of tests
 defined.
@@ -1266,13 +1274,15 @@ channels wide, each input channel has noise of its own, and:
   causes, must be the declared latency; a later one on a single path is a
   note, and so is an input channel that reaches no output;
 - a :cutoff or :center frequency is measured from every input channel to
-  every output channel it reaches, so every path must have the
-  :characteristic. A response 240 dB below the strongest is a note;
+  every output channel it reaches, with the other parameters at their
+  defaults, so every path must have the :characteristic; a ugen with one that
+  does not must omit it. A response 240 dB below the strongest is a note;
 - with no input that expands, or random numbers, (5) also compares SIMD and
   scalar at width 1.
 
-An array input is left at its default, the empty array, and the test prints a
-note that says so.
+An array input gets the same full array, of all its :max elements, in every
+check, and the test prints a note that says so. No shorter array is checked: a
+reference is given the elements, not their number.
 
 Examples:
 

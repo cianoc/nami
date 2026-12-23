@@ -163,7 +163,9 @@ span (D2 CS2 CE2) in the same direction."
            (= cs1 ce2))))
 
 (defun %item-pieces (item seg mask)
-  "The pieces of ITEM that SEG carries.
+  "The pieces of ITEM that SEG carries (including zero-length pieces when a
+span rounds to 0 output frames, so %JOIN-PIECES can hand their coverage off
+across segment boundaries).
 Note: exact rational coverage endpoints can grow denominators across long
 chains of coprime region stretches; this is accepted for now."
   (let* ((in-start (pos-segment-in-start seg))
@@ -176,116 +178,192 @@ chains of coprime region stretches; this is accepted for now."
       (let* ((ratio (/ out-len in-len))
              (rev (pos-segment-reversed-p seg))
              (backward (%backward-p seg))
-             (item-len (- (item-end item) (item-start item)))
-             (raw-spans (or (item-spans item)
-                            (list (list 0 item-len 1 0 item-len))))
-             (ordered (if rev (reverse raw-spans) raw-spans))
-             (emitted '())
-             (pending nil))
-        (dolist (sp ordered (nreverse emitted))
-          (destructuring-bind (offset length dir cov-start cov-end) sp
-            (let* ((span-start (+ (item-start item) offset))
-                   (a (max span-start in-start))
-                   (b (min (+ span-start length) in-end)))
-              (when (< a b)
-                (let* ((f0 (/ (- a span-start) length))
-                       (f1 (/ (- b span-start) length))
-                       (cov-w (- cov-end cov-start))
-                       (sub-cs (if (plusp dir)
-                                   (+ cov-start (* f0 cov-w))
-                                   (- cov-end (* f1 cov-w))))
-                       (sub-ce (if (plusp dir)
-                                   (+ cov-start (* f1 cov-w))
-                                   (- cov-end (* f0 cov-w))))
-                       (out-dir (if backward (- dir) dir))
-                       (u-start (if rev
-                                    (ceiling (- (* (- in-end b) ratio) 1/2))
-                                    (ceiling (- (* (- a in-start) ratio) 1/2))))
-                       (u-end (if rev
-                                  (ceiling (- (* (- in-end a) ratio) 1/2))
-                                  (ceiling (- (* (- b in-start) ratio) 1/2)))))
-                  (cond
-                    ((< u-start u-end)
-                     ;; Absorb any pending touching empty-span coverage before this piece.
-                     (when (and pending
-                                (%cov-touches-p (first pending) (second pending) (third pending)
-                                                out-dir sub-cs sub-ce))
-                       (setf sub-cs (min sub-cs (second pending))
-                             sub-ce (max sub-ce (third pending))))
-                     (setf pending nil)
-                     (push (make-piece :start (+ out-start u-start)
-                                       :length (- u-end u-start)
-                                       :dir out-dir
-                                       :cov-start sub-cs
-                                       :cov-end sub-ce
-                                       :mask mask
-                                       :object (item-object item))
-                           emitted))
-                    ;; Empty piece (rounded to 0 output frames): pass its coverage to
-                    ;; its touching neighbour in the same segment.
-                    ((and emitted
-                          (%cov-touches-p (piece-dir (first emitted))
-                                          (piece-cov-start (first emitted))
-                                          (piece-cov-end (first emitted))
-                                          out-dir sub-cs sub-ce))
-                     (let ((prev (first emitted)))
-                       (setf (piece-cov-start prev) (min (piece-cov-start prev) sub-cs)
-                             (piece-cov-end prev) (max (piece-cov-end prev) sub-ce))))
-                    ((and pending
-                          (%cov-touches-p (first pending) (second pending) (third pending)
-                                          out-dir sub-cs sub-ce))
-                     (setf (second pending) (min (second pending) sub-cs)
-                           (third pending) (max (third pending) sub-ce)))
-                    (t
-                     (setf pending (list out-dir sub-cs sub-ce)))))))))))))
+             (item-len (- (item-end item) (item-start item))))
+        (if (zerop item-len)
+            ;; Zero-length loop sliver at (item-start item): carry it forward to
+            ;; its mapped boundary position.
+            (let* ((pos (item-start item))
+                   (to (%follow-point pos seg)))
+              (when to
+                (loop for (nil nil dir cov-start cov-end) in (item-spans item)
+                      collect (make-piece :start to :length 0
+                                          :dir (if backward (- dir) dir)
+                                          :cov-start cov-start :cov-end cov-end
+                                          :mask mask :object (item-object item)))))
+            (let* ((raw-spans (or (item-spans item)
+                                  (list (list 0 item-len 1 0 item-len))))
+                   (ordered (if backward (reverse raw-spans) raw-spans)))
+              (loop for (offset length dir cov-start cov-end) in ordered
+                    for span-start = (+ (item-start item) offset)
+                    for a = (max span-start in-start)
+                    for b = (min (+ span-start length) in-end)
+                    when (< a b)
+                      collect (let* ((f0 (/ (- a span-start) length))
+                                     (f1 (/ (- b span-start) length))
+                                     (cov-w (- cov-end cov-start))
+                                     (sub-cs (if (plusp dir)
+                                                 (+ cov-start (* f0 cov-w))
+                                                 (- cov-end (* f1 cov-w))))
+                                     (sub-ce (if (plusp dir)
+                                                 (+ cov-start (* f1 cov-w))
+                                                 (- cov-end (* f0 cov-w))))
+                                     (out-dir (if backward (- dir) dir))
+                                     ;; Reversed regions mirror forward regions at exact 1/2 ties.
+                                     (u-start (if rev
+                                                  (floor (+ (* (- in-end b) ratio) 1/2))
+                                                  (ceiling (- (* (- a in-start) ratio) 1/2))))
+                                     (u-end (if rev
+                                                (floor (+ (* (- in-end a) ratio) 1/2))
+                                                (ceiling (- (* (- b in-start) ratio) 1/2)))))
+                                (make-piece :start (+ out-start u-start)
+                                            :length (- u-end u-start)
+                                            :dir out-dir
+                                            :cov-start sub-cs
+                                            :cov-end sub-ce
+                                            :mask mask
+                                            :object (item-object item))))))))))
 
-(defun %join-pieces (pieces mask)
+(defun %pieces-touch-in-chain-p (p1 p2)
+  "True if piece P1 is immediately followed by P2 in a touching chain (same
+direction, touching source coverage, and meeting/coincident output bounds)."
+  (and (%cov-touches-p (piece-dir p1) (piece-cov-start p1) (piece-cov-end p1)
+                       (piece-dir p2) (piece-cov-start p2) (piece-cov-end p2))
+       (let ((s1 (piece-start p1)) (e1 (+ (piece-start p1) (piece-length p1)))
+             (s2 (piece-start p2)) (e2 (+ (piece-start p2) (piece-length p2))))
+         (cond
+           ((and (plusp (piece-length p1)) (plusp (piece-length p2))) (= e1 s2))
+           ((and (plusp (piece-length p1)) (zerop (piece-length p2))) (<= s1 s2 e1))
+           ((and (zerop (piece-length p1)) (plusp (piece-length p2))) (<= s2 s1 e2))
+           (t (= s1 s2))))))
+
+(defun %handoff-empty-pieces (pieces keep-empty-p)
+  "Resolves zero-length pieces in PIECES by grouping touching pieces into chains
+and handing each empty piece's coverage to the nearest heard piece in its chain
+(earlier output first). Chains with no heard pieces are kept as a single
+zero-length piece when KEEP-EMPTY-P is true, or dropped otherwise."
+  (if (every (lambda (p) (plusp (piece-length p))) pieces)
+      pieces
+      (let ((chains '()))
+        (dolist (p pieces)
+          (let ((attached nil))
+            (dolist (ch chains)
+              (when (%pieces-touch-in-chain-p (car (last ch)) p)
+                (nconc ch (list p))
+                (setf attached t)
+                (return)))
+            (unless attached
+              (loop for cell on chains
+                    when (%pieces-touch-in-chain-p p (first (car cell)))
+                      do (setf (car cell) (cons p (car cell))
+                               attached t)
+                         (return)))
+            (unless attached
+              (push (list p) chains))))
+        (loop with changed = t
+              while changed
+              do (setf changed nil)
+                 (block merge-pass
+                   (loop for c1 in chains do
+                     (loop for c2 in chains
+                           unless (eq c1 c2)
+                             when (%pieces-touch-in-chain-p (car (last c1)) (first c2))
+                               do (nconc c1 c2)
+                                  (setf chains (delete c2 chains :test #'eq)
+                                        changed t)
+                                  (return-from merge-pass)))))
+        (let ((result '()))
+          (dolist (ch (nreverse chains))
+            (let* ((vec (coerce ch 'vector))
+                   (len (length vec))
+                   (heard-idx (loop for i below len
+                                    when (plusp (piece-length (aref vec i)))
+                                      collect i)))
+              (cond
+                (heard-idx
+                 (let ((cs (make-array len))
+                       (ce (make-array len)))
+                   (dotimes (i len)
+                     (setf (aref cs i) (piece-cov-start (aref vec i))
+                           (aref ce i) (piece-cov-end (aref vec i))))
+                   (dotimes (i len)
+                     (when (zerop (piece-length (aref vec i)))
+                       (let ((best nil) (best-d most-positive-fixnum) (best-s most-positive-fixnum))
+                         (dolist (h heard-idx)
+                           (let ((d (abs (- h i)))
+                                 (s (piece-start (aref vec h))))
+                             (when (or (< d best-d)
+                                       (and (= d best-d) (< s best-s)))
+                               (setf best h best-d d best-s s))))
+                         (setf (aref cs best) (min (aref cs best) (piece-cov-start (aref vec i)))
+                               (aref ce best) (max (aref ce best) (piece-cov-end (aref vec i)))))))
+                   (dolist (h heard-idx)
+                     (let ((p (copy-piece (aref vec h))))
+                       (setf (piece-cov-start p) (aref cs h)
+                             (piece-cov-end p) (aref ce h))
+                       (push p result)))))
+                (keep-empty-p
+                 (let ((p (copy-piece (aref vec 0))))
+                   (setf (piece-cov-start p) (reduce #'min ch :key #'piece-cov-start)
+                         (piece-cov-end p) (reduce #'max ch :key #'piece-cov-end))
+                   (push p result))))))
+          (stable-sort (nreverse result) #'< :key #'piece-start)))))
+
+(defun %join-pieces (pieces mask &optional keep-empty-p)
   "Joins PIECES, all of one copy of one annotation on the same channels, into
 runs. PIECES are in output order and don't overlap."
-  (let ((runs '()) (run nil))
-    (dolist (p pieces (nreverse runs))
+  (let ((resolved (%handoff-empty-pieces pieces keep-empty-p))
+        (runs '()) (run nil))
+    (dolist (p resolved (nreverse runs))
       (let* ((start (piece-start p)) (length (piece-length p))
              (dir (piece-dir p))
              (cov-start (piece-cov-start p)) (cov-end (piece-cov-end p)))
-        (if (and run
-                 (= start (run-end run))
-                 (destructuring-bind (offset last-length last-dir last-cs last-ce)
-                     (first (run-spans run))
-                   (declare (ignore offset last-length))
-                   (and (= dir last-dir)
-                        (if (plusp dir)
-                            (>= cov-start last-ce)
-                            (<= cov-end last-cs)))))
-            (let* ((last (first (run-spans run)))
-                   (last-offset (first last))
-                   (last-length (second last))
-                   (last-dir (third last))
-                   (last-cs (fourth last))
-                   (last-ce (fifth last)))
-              (if (and (= (* (- cov-end cov-start) last-length)
-                          (* (- last-ce last-cs) length))
-                       (if (plusp dir) (= last-ce cov-start) (= cov-end last-cs)))
-                  (setf (first (run-spans run))
-                        (list last-offset (+ last-length length) last-dir
-                              (min last-cs cov-start) (max last-ce cov-end)))
-                  (push (list (- start (run-start run)) length dir cov-start cov-end)
-                        (run-spans run)))
-              (setf (run-end run) (+ start length))
-              (pushnew (piece-object p) (run-objects run) :test #'eq))
+        (if (zerop length)
             (progn
-              (setf run (make-run :start start :end (+ start length) :mask mask
-                                  :spans (list (list 0 length dir cov-start cov-end))
-                                  :objects (list (piece-object p))
-                                  :first-object (piece-object p)))
-              (push run runs)))))))
+              (setf run nil)
+              (push (make-run :start start :end start :mask mask
+                              :spans (list (list 0 0 dir cov-start cov-end))
+                              :objects (list (piece-object p))
+                              :first-object (piece-object p))
+                    runs))
+            (if (and run
+                     (= start (run-end run))
+                     (destructuring-bind (offset last-length last-dir last-cs last-ce)
+                         (first (run-spans run))
+                       (declare (ignore offset last-length))
+                       (and (= dir last-dir)
+                            (if (plusp dir)
+                                (>= cov-start last-ce)
+                                (<= cov-end last-cs)))))
+                (let* ((last (first (run-spans run)))
+                       (last-offset (first last))
+                       (last-length (second last))
+                       (last-dir (third last))
+                       (last-cs (fourth last))
+                       (last-ce (fifth last)))
+                  (if (and (= (* (- cov-end cov-start) last-length)
+                              (* (- last-ce last-cs) length))
+                           (if (plusp dir) (= last-ce cov-start) (= cov-end last-cs)))
+                      (setf (first (run-spans run))
+                            (list last-offset (+ last-length length) last-dir
+                                  (min last-cs cov-start) (max last-ce cov-end)))
+                      (push (list (- start (run-start run)) length dir cov-start cov-end)
+                            (run-spans run)))
+                  (setf (run-end run) (+ start length))
+                  (pushnew (piece-object p) (run-objects run) :test #'eq))
+                (progn
+                  (setf run (make-run :start start :end (+ start length) :mask mask
+                                      :spans (list (list 0 length dir cov-start cov-end))
+                                      :objects (list (piece-object p))
+                                      :first-object (piece-object p)))
+                  (push run runs))))))))
 
-(defun %runs-of-copy (pieces channels)
+(defun %runs-of-copy (pieces channels &optional keep-empty-p)
   "Joins the PIECES of one copy of one annotation, channel by channel. A run
 that is the same on several channels is one run."
   (let ((pieces (stable-sort pieces #'< :key #'piece-start))
         (mask (piece-mask (first pieces))))
     (if (every (lambda (p) (= mask (piece-mask p))) pieces)
-        (%join-pieces pieces mask)
+        (%join-pieces pieces mask keep-empty-p)
         (let ((groups '()) (runs '()) (same-runs (make-hash-table :test #'equal)))
           ;; Channels that carry the same pieces give the same runs.
           (dotimes (c channels)
@@ -294,7 +372,7 @@ that is the same on several channels is one run."
               (cond (group (setf (car group) (logior (car group) (ash 1 c))))
                     (here (push (cons (ash 1 c) here) groups)))))
           (loop for (group-mask . here) in (nreverse groups)
-                do (dolist (run (%join-pieces here group-mask))
+                do (dolist (run (%join-pieces here group-mask keep-empty-p))
                      (let* ((key (cons (run-start run) (run-spans run)))
                             (same (gethash key same-runs)))
                        (if same
@@ -347,18 +425,21 @@ and the same one for the same arguments."
     (%make-item-index sorted reach)))
 
 (defun %items-in (index in-start in-end)
-  "The items of INDEX that overlap [IN-START, IN-END), in their original order."
+  "The items of INDEX that overlap [IN-START, IN-END) (including zero-length
+loop slivers at positions in [IN-START, IN-END]), in their original order."
   (let* ((items (item-index-items index))
          (reach (item-index-reach index))
          (low 0) (high (length items)))
     ;; Binary search for the first item from which something reaches IN-START.
     (loop while (< low high)
           do (let ((middle (floor (+ low high) 2)))
-               (if (> (aref reach middle) in-start) (setf high middle) (setf low (1+ middle)))))
+               (if (>= (aref reach middle) in-start) (setf high middle) (setf low (1+ middle)))))
     (sort (loop for i from low below (length items)
                 for item = (aref items i)
-                while (< (item-start item) in-end)
-                when (> (item-end item) in-start)
+                while (<= (item-start item) in-end)
+                when (if (= (item-start item) (item-end item))
+                         (<= in-start (item-start item) in-end)
+                         (and (< (item-start item) in-end) (> (item-end item) in-start)))
                   collect item)
           #'< :key #'item-rank)))
 
@@ -408,11 +489,12 @@ of (ID COPY RUN)."
                            (unless (gethash key buckets) (push key order))
                            (push piece (gethash key buckets))))))))))
     (loop for key in (nreverse order)
-          for runs = (%runs-of-copy (nreverse (gethash key buckets)) channels)
-          nconc (loop for (copy run) in (if (eq kind :region)
-                                            (mapcar (lambda (run) (list (cdr key) run)) runs)
-                                            (%spread-runs runs (cdr key) namer))
-                      collect (list (car key) copy run)))))
+          for runs = (%runs-of-copy (nreverse (gethash key buckets)) channels (eq kind :loop))
+          when runs
+            nconc (loop for (copy run) in (if (eq kind :region)
+                                              (mapcar (lambda (run) (list (cdr key) run)) runs)
+                                              (%spread-runs runs (cdr key) namer))
+                        collect (list (car key) copy run)))))
 
 (defun %run-channels (run object-channels channels)
   "The channel list for RUN, or NIL for every channel. Keeps OBJECT-CHANNELS in
@@ -729,13 +811,14 @@ did too or is exact. Time-scaled segments never preserve exactness."
     copy))
 
 (defun %parent-in-place-p (parent map)
-  "True if every frame of PARENT is still at its own position, unscaled."
+  "True if every frame of PARENT is still at its own position, unscaled and
+unreversed (even a 1-frame reverse mirrors its end mark 1 -> 0)."
   (loop for seg in (first map)
           thereis (and (eq parent (pos-segment-source seg))
                        (= 0 (pos-segment-in-start seg) (pos-segment-out-start seg))
                        (= (pos-segment-in-end seg) (sound-frames parent))
                        (= (pos-segment-out-end seg) (sound-frames parent))
-                       (not (%backward-p seg)))))
+                       (not (pos-segment-reversed-p seg)))))
 
 (defun %derive-metadata (parent map tracks none-bits rate)
   "PARENT's metadata after the edit: :LOOPS come from TRACKS, the BWF time

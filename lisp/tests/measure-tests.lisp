@@ -1759,7 +1759,7 @@ output."
   ;; 3b2 Task 4 (S9): a synthdef with delay lines (a delay, or local
   ;; feedback through a line) keeps them after the state, outside the image,
   ;; so STATE-EQUALS-IMAGE-P refuses it with a HARNESS-ERROR naming the
-  ;; synthdef and plan 3b3, rather than answering wrongly. One without
+  ;; synthdef and plan 3b4, rather than answering wrongly. One without
   ;; lines still compares.
   (at::with-scratch-synthdef-cache (cache)
     (unwind-protect
@@ -1782,7 +1782,7 @@ output."
                         (when c
                           (let ((m (princ-to-string c)))
                             (true (and (search (string-downcase (symbol-name name)) m)
-                                       (search "delay lines" m) (search "3b3" m))
+                                       (search "delay lines" m) (search "3b4" m))
                                   "~A" m)))))
                  (am:close-synthdef-library lib))))
            (let ((lib (am:open-synthdef-library (nami:build-synthdef 'sei-plain :block-size 64)

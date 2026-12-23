@@ -960,7 +960,7 @@ state image (compiler-built synthdefs keep it at the start of Shared).
 Signals HARNESS-ERROR, naming the synthdef, when it has delay lines (a delay,
 or local feedback through a line, read from the IR of the registered
 synthdef whose hash the library names): their samples follow the state,
-outside the image, so the comparison would be wrong. Plan 3b3 Task 12
+outside the image, so the comparison would be wrong. Plan 3b4
 covers them.
 
 Examples:

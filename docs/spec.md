@@ -727,7 +727,7 @@ Integer arithmetic wraps on overflow. Division, `mod` or `rem` by a literal zero
 
 **Spec note:** integer division by a computed zero gives 0 silently. `:debug` builds (plan 3e) should report it, since the safe 0 can hide bugs.
 
-**Spec note:** integer SIMD currently uses the same lane count as f64, not twice the lanes for 32-bit types as claimed above. Division, remainder, conversions, shifts, comparisons and min/max run lane by lane through scalar helpers, so they are exact but not vectorised. Native integer vectors, with twice the lanes for 32-bit types, are expected in plan 3b2.
+**Spec note:** integer SIMD currently uses the same lane count as f64, not twice the lanes for 32-bit types as claimed above. Division, remainder, conversions, shifts, comparisons and min/max run lane by lane through scalar helpers, so they are exact but not vectorised. Native integer vectors, with twice the lanes for 32-bit types, are expected in plan 3b4.
 
 **Delay lines** are sized automatically from range analysis (seconds × sample rate × oversampling factor, allocated at init). An unbounded delay time requires `:max`. A delay line holds at most 2^22 samples (32 MB). The compiler checks the maximum at 192 kHz and the oversampling factor, and refuses a `:max` that would exceed it; at higher rates the line is capped and the delay time clamped to fit.
 

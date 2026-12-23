@@ -793,7 +793,7 @@ state image (compiler-built synthdefs keep it at the start of Shared).
 Signals HARNESS-ERROR, naming the synthdef, when it has delay lines (a delay,
 or local feedback through a line, read from the IR of the registered
 synthdef whose hash the library names): their samples follow the state,
-outside the image, so the comparison would be wrong. Plan 3b3 Task 12
+outside the image, so the comparison would be wrong. Plan 3b4
 covers them.
 
 Examples:
@@ -812,8 +812,7 @@ Examples:
                                        (library-block-size lib))))
     (when symbol
       (harness-error "state-equals-image-p: synthdef ~(~S~) has delay lines, which lie outside ~
-                      the initial state image; comparing them is not supported until plan 3b3 ~
-                      Task 12."
+                      the initial state image; comparing them is not supported until plan 3b4."
                      symbol))
     (= 1 (check-status (ah-call "ah_state_equals_image" :pointer pointer :int32)
                        "ah_state_equals_image"))))

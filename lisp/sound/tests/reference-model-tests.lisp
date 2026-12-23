@@ -1,54 +1,79 @@
 (in-package #:nami-sound/tests)
 
-;;;; Slow sample-level reference model for regions, marks, labels, loops and
-;;;; exactness, and the property test that compares it with the real operations.
+;;;; Slow frame-by-frame reference model for regions, marks, labels, loops and
+;;;; exactness, and the property tests that compare it with the real operations.
 ;;;;
-;;;; The model shares no code with src/. Every output sample of every channel
-;;;; holds the list of annotation samples that landed on it, each one a CELL:
-;;;; which annotation, which copy of it, the position inside the annotation, and
-;;;; the direction it plays in. An operation only rearranges cells. Regions are
-;;;; then read off by walking the samples:
-;;;;   - a run goes on while the next sample holds the same annotation and copy,
-;;;;     plays in the same direction, and its position moves on in it;
+;;;; The model is written from the spec's rules and shares nothing with src/.
+;;;;
+;;;; A version is what each channel plays: FRAMES, with a boundary before, between
+;;;; and after them.
+;;;;   - A frame holds a CELL for every annotation copy it plays: the direction, and
+;;;;     the part of the annotation it stands for (its coverage).
+;;;;   - A boundary holds, in the order they play, the cells of the audio that
+;;;;     rounded to no frames there: SLIVERS.
+;;;; An edit places parts of its sources. Output frame U of a part made of source
+;;;; frames [A, B) samples A + (U + 1/2)(B - A)/L, or B - (U + 1/2)(B - A)/L when
+;;;; reversed, and plays the source frame that holds that position. Everything else
+;;;; follows from which frames play what:
+;;;;   - a SPAN is a stretch of frames that plays one copy at one rate without a
+;;;;     gap or a sliver of it in between. Spans that a scaling brings to the same
+;;;;     rate stay separate. A later scaling takes a span as one piece: either some
+;;;;     frames play it, and share its coverage evenly, or none do, and it becomes
+;;;;     a sliver;
+;;;;   - once the whole edit is laid out, slivers are handed off. Listing the spans
+;;;;     and slivers of a copy in playing order, a chain goes on only if the next
+;;;;     starts where the last one ended, and plays on exactly from it. A sliver
+;;;;     gives its coverage to the nearest span in its chain (counting steps), the
+;;;;     earlier of two. If there is none, only loops keep it, for a later edit;
+;;;;   - cutting at a boundary leaves its slivers on both sides. If one edit uses
+;;;;     both sides, the slivers are on the side that comes first in the output;
+;;;;   - a region goes on while the next frame plays the same copy in the same
+;;;;     direction, further on in it;
 ;;;;   - every layer of a mix after the first is a separate copy;
 ;;;;   - regions belong to channels; labels, marks and loops to the whole sound,
 ;;;;     so ones that end up differing between channels are separate copies;
-;;;;   - a loop is there if all of it is there as one unbroken run of one copy. A
-;;;;     cut-off loop isn't, but a later edit can put the missing part back.
+;;;;   - a loop is there if one run of frames of one copy covers all of it.
 
 (defvar *ann-count* 0)
 
 (defstruct ann (id (incf *ann-count*)) kind name length text)
 
 (defstruct cell ann copy dir cov-lo cov-hi
-  inst   ; during an edit, the whole loops of its sources that this came from
-  name)  ; for loops: the same in every version, but not in two loops of one
+  inst    ; during an edit, the whole loops of its sources that this came from
+  name    ; for loops: the same in every version, but not in two loops of one
+  stretch ; which span of which scaling this is part of, or NIL if never scaled
+  origin  ; for slivers, during an edit: which sliver of its sources this is
+  side)   ; and, if a cut went through its boundary, the side it is on: :BEFORE or :AFTER
 
 (defstruct (ref (:constructor %make-ref))
   (frames 0) (channels 1)
   cells      ; [channel][frame] -> list of CELLs
-  points     ; list of (ANN POSITION CHANNELS): marks and zero-length annotations
-  slivers)   ; list of (ANN COPY DIR COV-LO COV-HI POS CHANNELS INST NAME): zero-length loop slivers
+  gaps       ; [channel][boundary, 0 to FRAMES] -> list of sliver CELLs, in playing order
+  points)    ; list of (ANN POSITION CHANNELS): marks and zero-length annotations
+
+(defun ref-lanes (channels size)
+  (coerce (loop repeat channels collect (make-array size :initial-element '())) 'vector))
 
 (defun ref-new (frames &optional (channels 1))
   (%make-ref :frames frames :channels channels
-             :cells (coerce (loop repeat channels
-                                  collect (make-array frames :initial-element '()))
-                            'vector)))
+             :cells (ref-lanes channels frames) :gaps (ref-lanes channels (1+ frames))))
 
 (defun ref-all-channels (m)
   (loop for c below (ref-channels m) collect c))
 
-(defun ref-map-cells (m fn)
-  "Copy of M with (FUNCALL FN CHANNEL FRAME CELLS) in place of every cell list."
-  (%make-ref :frames (ref-frames m) :channels (ref-channels m)
-             :points (ref-points m) :slivers (ref-slivers m)
-             :cells (coerce (loop for c below (ref-channels m)
-                                  for lane = (aref (ref-cells m) c)
-                                  collect (let ((new (make-array (ref-frames m))))
-                                            (dotimes (i (ref-frames m) new)
-                                              (setf (aref new i) (funcall fn c i (aref lane i))))))
-                            'vector)))
+(defun map-lanes (lanes fn)
+  (coerce (loop for lane across lanes
+                for c from 0
+                collect (let ((new (make-array (length lane))))
+                          (dotimes (i (length lane) new)
+                            (setf (aref new i) (funcall fn c i (aref lane i))))))
+          'vector))
+
+(defun ref-map-cells (m fn &optional (gap-fn (lambda (c p cells) (declare (ignore c p)) cells)))
+  "Copy of M with (FUNCALL FN CHANNEL FRAME CELLS) in place of every frame's cells,
+and (FUNCALL GAP-FN CHANNEL BOUNDARY CELLS) in place of every boundary's."
+  (%make-ref :frames (ref-frames m) :channels (ref-channels m) :points (ref-points m)
+             :cells (map-lanes (ref-cells m) fn) :gaps (map-lanes (ref-gaps m) gap-fn)))
 
 (defun ref-add (m kind name a b &key text channels)
   "Attaches a span annotation covering [A, B) (a point when A = B)."
@@ -66,22 +91,48 @@
                                  cells)))))))
 
 (defun ref-remove-name (m kind name)
-  (flet ((hit (ann) (and (eq kind (ann-kind ann)) (equal name (ann-name ann)))))
-    (let ((new (ref-map-cells m (lambda (c i cells)
-                                  (declare (ignore c i))
-                                  (remove-if (lambda (cell) (hit (cell-ann cell))) cells)))))
-      (setf (ref-points new) (remove-if (lambda (p) (hit (car p))) (ref-points m))
-            (ref-slivers new) (remove-if (lambda (s) (hit (car s))) (ref-slivers m)))
+  (labels ((hit (ann) (and (eq kind (ann-kind ann)) (equal name (ann-name ann))))
+           (rest-of (c i cells)
+             (declare (ignore c i))
+             (remove-if (lambda (cell) (hit (cell-ann cell))) cells)))
+    (let ((new (ref-map-cells m #'rest-of #'rest-of)))
+      (setf (ref-points new) (remove-if (lambda (p) (hit (car p))) (ref-points m)))
       new)))
 
-;;; Reading runs off the samples
+;;; How one cell follows another
+
+(defun same-copy-p (x y)
+  (and (eq (cell-ann x) (cell-ann y)) (equal (cell-copy x) (cell-copy y))))
+
+(defun same-sliver-p (x y)
+  "The same audio of the same copy (at one boundary)."
+  (and (same-copy-p x y) (= (cell-dir x) (cell-dir y))
+       (= (cell-cov-lo x) (cell-cov-lo y)) (= (cell-cov-hi x) (cell-cov-hi y))))
+
+(defun same-cell-p (x y)
+  "The same in all but STRETCH, which can differ between channels that play the same."
+  (let ((new (copy-cell x)))
+    (setf (cell-stretch new) (cell-stretch y))
+    (equalp new y)))
 
 (defun ref-continues-p (prev next)
+  "NEXT plays on from PREV, or from further on."
   (and next
        (= (cell-dir prev) (cell-dir next))
        (if (plusp (cell-dir prev))
            (>= (cell-cov-lo next) (cell-cov-hi prev))
            (<= (cell-cov-hi next) (cell-cov-lo prev)))))
+
+(defun ref-touches-p (prev next)
+  "NEXT plays on exactly where PREV stops."
+  (and (= (cell-dir prev) (cell-dir next))
+       (if (plusp (cell-dir prev))
+           (= (cell-cov-lo next) (cell-cov-hi prev))
+           (= (cell-cov-hi next) (cell-cov-lo prev)))))
+
+(defun cell-width (cell) (- (cell-cov-hi cell) (cell-cov-lo cell)))
+
+;;; Reading runs off the frames
 
 (defun ref-channel-runs (m channel kind)
   "Runs of KIND on CHANNEL, each (ANN COPY START END POSITIONS CELLS)."
@@ -89,9 +140,7 @@
         (runs '()))
     (flet ((find-cell (i cell)
              (when (< i (ref-frames m))
-               (let ((same (remove-if-not (lambda (x) (and (eq (cell-ann x) (cell-ann cell))
-                                                           (equal (cell-copy x) (cell-copy cell))))
-                                          (aref lane i))))
+               (let ((same (remove-if-not (lambda (x) (same-copy-p x cell)) (aref lane i))))
                  (assert (null (rest same)) () "Two samples of one copy at frame ~D." i)
                  (first same)))))
       (dotimes (i (ref-frames m) (nreverse runs))
@@ -129,30 +178,325 @@ Each is (ANN START END CHANNELS CELLS), with CHANNELS NIL for every channel."
                         cells))))
 
 (defun ref-whole-loop-p (run)
-  ;; A run holds the whole loop iff its cells (from one channel; REF-RUNS
-  ;; appends all channels' cells with identical positions) cover [0, orig-length)
-  ;; continuously without gaps in source coverage.
-  (let* ((ann (first run))
-         (run-len (- (third run) (second run)))
-         (cells (subseq (fifth run) 0 (min run-len (length (fifth run)))))
-         (len (ann-length ann)))
-    (when (and (plusp run-len) (= (length cells) run-len))
-      (let ((dir (cell-dir (first cells))))
-        (if (plusp dir)
-            (and (= 0 (cell-cov-lo (first cells)))
-                 (= len (cell-cov-hi (car (last cells))))
-                 (loop for (c1 c2) on cells while c2
-                       always (= (cell-cov-hi c1) (cell-cov-lo c2))))
-            (and (= len (cell-cov-hi (first cells)))
-                 (= 0 (cell-cov-lo (car (last cells))))
-                 (loop for (c1 c2) on cells while c2
-                       always (= (cell-cov-lo c1) (cell-cov-hi c2)))))))))
+  "True if RUN plays all of its loop, from one end to the other without a gap."
+  (destructuring-bind (ann start end channels cells) run
+    (declare (ignore channels))
+    ;; CELLS holds one channel's frames after another's, all alike.
+    (let* ((cells (subseq cells 0 (- end start)))
+           (first (first cells))
+           (last (car (last cells))))
+      (and (loop for (prev next) on cells while next always (ref-touches-p prev next))
+           (= 0 (min (cell-cov-lo first) (cell-cov-lo last)))
+           (= (ann-length ann) (max (cell-cov-hi first) (cell-cov-hi last)))))))
 
-;;; Arranging cells
+;;; Laying out an edit
+
+(defstruct (span (:constructor make-span (start end cells)))
+  start end cells)  ; CELLS: one for each frame
+
+(defun span-whole (span)
+  "One cell for all that SPAN plays."
+  (let ((new (copy-cell (first (span-cells span)))))
+    (setf (cell-cov-lo new) (reduce #'min (span-cells span) :key #'cell-cov-lo)
+          (cell-cov-hi new) (reduce #'max (span-cells span) :key #'cell-cov-hi)
+          (cell-inst new) (remove-duplicates (reduce #'append (span-cells span) :key #'cell-inst)
+                                             :test #'eq))
+    new))
+
+(defun ref-spans (m channel a b)
+  "The spans of the frames [A, B) of CHANNEL: each as many frames as play one copy
+at one rate without a gap, or a sliver of it between them. The spans of a scaling
+stay separate."
+  (let ((lane (aref (ref-cells m) channel)) (open '()) (closed '()))
+    (loop for i from a below b
+          do (let ((next '()))
+               (dolist (cell (aref lane i))
+                 (let ((span (find-if (lambda (span)
+                                        (let ((last (first (span-cells span))))
+                                          (and (same-copy-p last cell) (ref-touches-p last cell)
+                                               (= (cell-width last) (cell-width cell))
+                                               (equal (cell-stretch last) (cell-stretch cell))
+                                               (notany (lambda (sliver) (same-copy-p sliver cell))
+                                                       (aref (aref (ref-gaps m) channel) i)))))
+                                      open)))
+                   (cond (span (push cell (span-cells span))
+                               (setf (span-end span) (1+ i) open (remove span open)))
+                         (t (setf span (make-span i (1+ i) (list cell)))))
+                   (push span next)))
+               (setf closed (append open closed) open next)))
+    (setf closed (append open closed))
+    (dolist (span closed (stable-sort closed #'< :key #'span-start))
+      (setf (span-cells span) (reverse (span-cells span))))))
+
+(defun ref-play-order (m channel a b backward)
+  "What the source frames [A, B) of CHANNEL play, first to last: spans, and
+(BOUNDARY . SLIVER) for the slivers from the boundaries A to B."
+  (let ((starting (make-hash-table)) (ending (make-hash-table)) (items '()))
+    (dolist (span (ref-spans m channel a b))
+      (push span (gethash (span-start span) starting))
+      (push span (gethash (span-end span) ending)))
+    (flet ((slivers (p)
+             (loop for cell in (aref (aref (ref-gaps m) channel) p)
+                   for new = (copy-cell cell)
+                   ;; A cut through P leaves its slivers on this side as well.
+                   do (cond ((and (= p a) (plusp a)) (setf (cell-side new) :after))
+                            ((and (= p b) (< b (ref-frames m))) (setf (cell-side new) :before)))
+                   collect (cons p new))))
+      (if backward
+          (loop for p from b downto a
+                do (dolist (item (reverse (slivers p))) (push item items))
+                   (dolist (span (gethash p ending)) (push span items)))
+          (loop for p from a to b
+                do (dolist (item (slivers p)) (push item items))
+                   (dolist (span (gethash p starting)) (push span items)))))
+    (nreverse items)))
+
+(defun ref-played-frames (a b length reversed)
+  "The source frame that each of LENGTH output frames of a part [A, B) plays."
+  (let ((played (make-array length)) (step (/ (- b a) length)))
+    (dotimes (u length played)
+      (setf (aref played u) (floor (if reversed
+                                       (- b (* (+ u 1/2) step))
+                                       (+ a (* (+ u 1/2) step))))))))
+
+(defun ref-place-points (out part-points played at reversed at-end kinds reached-from)
+  "Marks are the starts of frames: the first frame at or after the mark, or the
+end. Reversed, that frame's place counted from the other end, and 0 for the end."
+  (loop for (ann pos from) in part-points
+        for before = (count-if (lambda (f) (< f pos)) played)
+        for length = (length played)
+        for to = (+ at (cond ((not reversed) (if (eql pos at-end) length before))
+                             (t (max 0 (1- (count-if (lambda (f) (>= f pos)) played))))))
+        for reached = (funcall reached-from from)
+        when (and reached (member (ann-kind ann) kinds))
+          do (let ((there (find-if (lambda (p) (and (eq ann (first p)) (= to (second p))))
+                                   (ref-points out))))
+               (if there
+                   (setf (third there) (sort (union reached (third there)) #'<))
+                   (push (list ann to reached) (ref-points out))))))
+
+(defun ref-arrange (frames channels parts)
+  "Builds a model from PARTS, in output order, each a plist: :MODEL, :A and :B (the
+source frames), :OUT-FRAMES (their length in the output, default (- B A)), :AT
+(output frame), :REV, :LAYER (default 0), :ROUTE (function from output channel to
+a list of source channels, or :NONE), :KINDS (kinds that follow). Slivers aren't
+handed off yet: that takes the whole edit."
+  (let ((out (ref-new frames channels))
+        (tag (gensym "MIX")))
+    (dolist (part parts out)
+      (destructuring-bind (&key model (a 0) (b (ref-frames model)) (out-frames (- b a)) (at 0) rev
+                             (layer 0) (route #'list) (kinds '(:region :label :loop :mark)))
+          part
+        (when (and (< a b) (plusp out-frames))
+          (let* ((played (ref-played-frames a b out-frames rev))
+                 ;; Reversed to a single frame, a part reads as it does forward.
+                 (backward (and rev (> out-frames 1)))
+                 (at-end (when (= b (ref-frames model)) b))
+                 (scaling (unless (= out-frames (- b a)) (gensym "SCALING"))))
+            (flet ((boundary (p)
+                     ;; Where source boundary P is in the output: after the frames
+                     ;; that play what comes before it.
+                     (+ at (count-if (if backward (lambda (f) (>= f p)) (lambda (f) (< f p))) played)))
+                   (placed (cell)
+                     (let ((new (copy-cell cell)))
+                       (when backward (setf (cell-dir new) (- (cell-dir cell))))
+                       (when (plusp layer) (setf (cell-copy new) (list tag layer (cell-copy cell))))
+                       new))
+                   (follows-p (cell) (member (ann-kind (cell-ann cell)) kinds)))
+              (ref-place-points out
+                                (remove-if-not (lambda (point) (or (<= a (second point) (1- b))
+                                                                   (eql (second point) at-end)))
+                                               (ref-points model))
+                                played at rev at-end kinds
+                                (lambda (from)
+                                  (loop for c below channels
+                                        for sources = (funcall route c)
+                                        when (and (listp sources) (intersection sources from))
+                                          collect c)))
+              (dotimes (c channels)
+                (let ((sources (funcall route c))
+                      (others '())) ; (BOUNDARY . SLIVER)s placed from other source channels
+                  (dolist (source (if (eq sources :none) '() sources))
+                    (let ((mine '()))
+                      (flet ((place-sliver (p cell)
+                               (unless (find-if (lambda (o) (and (= p (car o)) (same-sliver-p cell (cdr o))))
+                                                others)
+                                 (push (cons p cell) mine)
+                                 (let ((gaps (aref (ref-gaps out) c)))
+                                   (setf (aref gaps p) (append (aref gaps p) (list cell)))))))
+                        (dolist (item (ref-play-order model source a b backward))
+                          (if (consp item)
+                              (when (follows-p (cdr item))
+                                (place-sliver (boundary (car item)) (placed (cdr item))))
+                              (let ((whole (span-whole item)))
+                                (when scaling
+                                  (setf (cell-stretch whole) (list scaling (span-start item))))
+                                (when (follows-p whole)
+                                  (let ((heard (loop for u from 0 for f across played
+                                                     when (and (<= (span-start item) f) (< f (span-end item)))
+                                                       collect (+ at u))))
+                                    (if heard
+                                        (loop for i in heard
+                                              for cell in (ref-share-evenly (placed whole) (length heard))
+                                              do (pushnew cell (aref (aref (ref-cells out) c) i)
+                                                          :test #'same-cell-p))
+                                        (place-sliver (boundary (if backward (span-end item) (span-start item)))
+                                                      (placed whole)))))))))
+                      (setf others (append mine others)))))))))))))
+
+(defun ref-share-evenly (whole count)
+  "COUNT cells, in playing order, that play WHOLE between them."
+  (loop with width = (/ (cell-width whole) count)
+        for k below count
+        collect (let ((new (copy-cell whole)))
+                  (if (plusp (cell-dir whole))
+                      (setf (cell-cov-lo new) (+ (cell-cov-lo whole) (* k width))
+                            (cell-cov-hi new) (+ (cell-cov-lo whole) (* (1+ k) width)))
+                      (setf (cell-cov-lo new) (- (cell-cov-hi whole) (* (1+ k) width))
+                            (cell-cov-hi new) (- (cell-cov-hi whole) (* k width))))
+                  new)))
+
+;;; Handing off slivers, once an edit is laid out
+
+(defun ref-settle-sides (m)
+  "Where an edit used both sides of a cut that had a sliver in it, leaves the
+sliver on the side that comes first in the output."
+  (let ((first-side (make-hash-table :test #'equal))) ; (CHANNEL . ORIGIN) -> :BEFORE or :AFTER
+    (dotimes (c (ref-channels m))
+      (loop for cells across (aref (ref-gaps m) c)
+            do (dolist (cell cells)
+                 (let ((key (cons c (cell-origin cell))))
+                   (when (and (cell-side cell) (not (gethash key first-side)))
+                     (setf (gethash key first-side) (cell-side cell)))))))
+    (ref-map-cells m (lambda (c i cells) (declare (ignore c i)) cells)
+                   (lambda (c p cells)
+                     (declare (ignore p))
+                     (remove-if (lambda (cell)
+                                  (and (cell-side cell)
+                                       (not (eq (cell-side cell)
+                                                (gethash (cons c (cell-origin cell)) first-side)))))
+                                cells)))))
+
+(defun ref-chains (items)
+  "Splits ITEMS, what one copy plays on one channel in playing order, into chains.
+Each is (START END CELL SPAN-OR-NIL); a chain goes on only if the next starts where
+the last one ended, and plays on exactly from it."
+  (let ((chains '()))
+    (dolist (item items (nreverse (mapcar #'reverse chains)))
+      (let ((last (first (first chains))))
+        (if (and last (= (second last) (first item)) (ref-touches-p (third last) (third item)))
+            (push item (first chains))
+            (push (list item) chains))))))
+
+(defun ref-nearest-heard (chain position)
+  "The heard item of CHAIN fewest steps from the one at POSITION, the earlier of two."
+  (let ((nearest nil) (steps nil))
+    (loop for item in chain for i from 0
+          when (and (fourth item) (or (null steps) (< (abs (- i position)) steps)))
+            do (setf nearest item steps (abs (- i position))))
+    nearest))
+
+(defun ref-hand-off (m)
+  "Gives the coverage of every sliver to the nearest heard span in its chain. Of
+the slivers in chains without one, only loops keep theirs."
+  (let ((new (ref-map-cells m (lambda (c i cells) (declare (ignore c i)) cells)
+                            (constantly '()))))
+    (dotimes (c (ref-channels m) new)
+      (let ((items (loop for item in (ref-play-order m c 0 (ref-frames m) nil)
+                         collect (if (consp item)
+                                     (list (car item) (car item) (cdr item) nil)
+                                     (list (span-start item) (span-end item) (span-whole item) item))))
+            (kept '()))
+        (dolist (one (remove-duplicates (mapcar #'third (remove-if #'fourth items))
+                                        :test #'same-copy-p :from-end t))
+          (dolist (chain (ref-chains (remove-if-not (lambda (item) (same-copy-p one (third item))) items)))
+            (let ((given (make-hash-table :test #'eq))) ; heard item -> all that it plays now
+              (loop for item in chain for i from 0
+                    for heard = (or (and (fourth item) item) (ref-nearest-heard chain i))
+                    if heard do (push (third item) (gethash heard given))
+                    else do (push item kept))
+              (loop for heard being the hash-keys of given using (hash-value cells)
+                    when (rest cells)
+                      do (ref-give-coverage new c (fourth heard) (reverse cells))))))
+        (dolist (item items) ; in playing order
+          (when (and (member item kept :test #'eq) (eq :loop (ann-kind (cell-ann (third item)))))
+            (let ((gaps (aref (ref-gaps new) c)))
+              (setf (aref gaps (first item)) (append (aref gaps (first item)) (list (third item)))))))))))
+
+(defun ref-give-coverage (m channel span cells)
+  "Lets the frames of SPAN play all of CELLS, in playing order, between them."
+  (let ((shared (ref-share-evenly (span-whole (make-span 0 0 cells)) (length (span-cells span))))
+        (lane (aref (ref-cells m) channel)))
+    (loop for cell in shared for old in (span-cells span)
+          for i from (span-start span)
+          ;; Each frame is still of the loop it was, but a loop is named after its first part.
+          do (setf (cell-name cell) (cell-name (if (= i (span-start span)) (first cells) old))
+                   (cell-stretch cell) (cell-stretch old)
+                   (aref lane i) (substitute cell old (aref lane i) :test #'eq)))))
+
+;;; Channels
+
+(defun ref-separate-channels (m kinds &key spread)
+  "Gives runs and slivers of KINDS that aren't on the lowest channel their copy
+reaches a copy of their own, so that they can share a channel. With SPREAD, puts
+every one on all channels; the same sliver on several channels is one sliver."
+  (let ((new-copy (make-hash-table :test #'eq))
+        (tag (gensym "CHANNEL"))
+        (groups '())) ; (LOWEST-CHANNEL . CELLS), for each run and each sliver
+    (dolist (kind kinds)
+      (dolist (run (ref-runs m kind))
+        (push (cons (if (fourth run) (reduce #'min (fourth run)) 0) (fifth run)) groups)))
+    (dotimes (p (1+ (ref-frames m)))
+      (let ((here '()))
+        (dotimes (c (ref-channels m))
+          (dolist (cell (aref (aref (ref-gaps m) c) p))
+            (when (member (ann-kind (cell-ann cell)) kinds)
+              (let ((group (find-if (lambda (g) (same-sliver-p cell (second g))) here)))
+                (if group
+                    (push cell (cddr group))
+                    (push (list c cell) here))))))
+        (setf groups (append here groups))))
+    (dolist (group groups)
+      (let ((base (loop for other in groups
+                        when (same-copy-p (second group) (second other)) minimize (first other))))
+        (dolist (cell (rest group))
+          (setf (gethash cell new-copy)
+                (if (= (first group) base) (cell-copy cell) (list tag (first group) (cell-copy cell)))))))
+    (labels ((rename (cell)
+               (let ((new (copy-cell cell)))
+                 (setf (cell-copy new) (gethash cell new-copy (cell-copy cell)))
+                 new))
+             (from-other-channels (lanes c i result same-p)
+               (when spread
+                 (dotimes (other (ref-channels m))
+                   (unless (= other c)
+                     (let ((theirs '()))
+                       (dolist (cell (aref (aref lanes other) i))
+                         (when (member (ann-kind (cell-ann cell)) kinds)
+                           (let ((new (rename cell)))
+                             (unless (member new result :test same-p) (push new theirs)))))
+                       (setf result (append result (nreverse theirs)))))))
+               result))
+      (ref-map-cells m
+                     (lambda (c i cells)
+                       (from-other-channels (ref-cells m) c i (mapcar #'rename cells) #'same-cell-p))
+                     (lambda (c p cells)
+                       (from-other-channels (ref-gaps m) c p (mapcar #'rename cells) #'same-sliver-p))))))
+
+(defun ref-spread (m)
+  "Labels, loops and marks reach every channel once an edit is over."
+  (let ((new (ref-separate-channels m '(:label :loop) :spread t)))
+    (setf (ref-points new)
+          (loop for (ann pos channels) in (ref-points m)
+                collect (list ann pos (if (eq (ann-kind ann) :region) channels (ref-all-channels m)))))
+    new))
+
+;;; Edits, and the loops they lose
 
 (defun ref-tag-loops (m)
   "Marks every loop cell with the loop occurrence it belongs to, so a lost loop
-can be recognised after an edit. Returns (VALUES MODEL OCCURRENCES)."
+can be recognised after an edit, and gives every sliver an identity. Returns
+(VALUES MODEL OCCURRENCES)."
   (let ((occurrences '())
         (owner (make-hash-table :test #'eq)))
     (dolist (run (ref-runs m :loop))
@@ -160,317 +504,25 @@ can be recognised after an edit. Returns (VALUES MODEL OCCURRENCES)."
         (let ((occ (list (second run) (third run) (cell-name (first (fifth run))))))
           (push occ occurrences)
           (dolist (cell (fifth run)) (setf (gethash cell owner) occ)))))
-    (values (ref-map-cells m (lambda (c i cells)
-                               (declare (ignore c i))
-                               (mapcar (lambda (cell)
-                                         (let ((occ (gethash cell owner)))
-                                           (if occ
-                                               (let ((new (copy-cell cell)))
-                                                 (setf (cell-inst new) (list occ))
-                                                 new)
-                                               cell)))
-                                       cells)))
+    (values (ref-map-cells m
+                           (lambda (c i cells)
+                             (declare (ignore c i))
+                             (mapcar (lambda (cell)
+                                       (let ((occ (gethash cell owner)))
+                                         (if occ
+                                             (let ((new (copy-cell cell)))
+                                               (setf (cell-inst new) (list occ))
+                                               new)
+                                             cell)))
+                                     cells))
+                           (lambda (c p cells)
+                             (declare (ignore c p))
+                             (mapcar (lambda (cell)
+                                       (let ((new (copy-cell cell)))
+                                         (setf (cell-origin new) (gensym "SLIVER") (cell-side new) nil)
+                                         new))
+                                     cells)))
             (nreverse occurrences))))
-
-(defun %ref-extract-spans (lane a b kinds)
-  "Splits the cells of LANE in [A, B) into maximal contiguous same-rate,
-touching-coverage spans per (ANN, COPY). Returns a hash-table mapping
-(ANN . COPY) to a list of (S-A S-B DIR COV-LO COV-HI TEMPLATE) in source order."
-  (let ((by-key (make-hash-table :test #'equal)))
-    (loop for k from a below b
-          do (dolist (cell (aref lane k))
-               (when (member (ann-kind (cell-ann cell)) kinds)
-                 (let* ((key (cons (cell-ann cell) (cell-copy cell)))
-                        (dir (cell-dir cell))
-                        (lo (cell-cov-lo cell))
-                        (hi (cell-cov-hi cell))
-                        (w (- hi lo))
-                        (cur (first (gethash key by-key))))
-                   (if (and cur
-                            (= (second cur) k)
-                            (= (third cur) dir)
-                            (= (* (- (fifth cur) (fourth cur)) 1)
-                               (* w (- (second cur) (first cur))))
-                            (if (plusp dir) (= (fifth cur) lo) (= (fourth cur) hi)))
-                       (setf (second cur) (1+ k)
-                             (fourth cur) (min (fourth cur) lo)
-                             (fifth cur) (max (fifth cur) hi))
-                       (push (list k (1+ k) dir lo hi cell) (gethash key by-key)))))))
-    (maphash (lambda (k v) (setf (gethash k by-key) (nreverse v))) by-key)
-    by-key))
-
-(defun %ref-find-point (x-of olen rev pos)
-  "Finds the output frame offset for source position POS by searching X-OF
-frame by frame (no formulas from src/)."
-  (if rev
-      (or (loop for u below olen
-                when (>= (aref x-of u) pos)
-                  maximize u into best
-                finally (return best))
-          0)
-      (or (loop for u below olen
-                when (>= (aref x-of u) pos)
-                  return u)
-          olen)))
-
-(defun %ref-chain-entries (entries)
-  "Groups ENTRIES of one (ANN, COPY) into chains of touching spans.
-Each entry is (US POS-START POS-END DIR COV-LO COV-HI TMPL), where US is the
-sorted list of output frames (NIL for an unheard span at POS-START = POS-END).
-Touching means adjacent/coincident output bounds, same direction, and touching
-coverage."
-  (flet ((pair-touches-p (e1 e2)
-           (destructuring-bind (us1 s1 e1-end d1 lo1 hi1 tmpl1) e1
-             (declare (ignore tmpl1))
-             (destructuring-bind (us2 s2 e2-end d2 lo2 hi2 tmpl2) e2
-               (declare (ignore tmpl2))
-               (and (= d1 d2)
-                    (if (plusp d1) (= hi1 lo2) (= lo1 hi2))
-                    (cond
-                      ((and us1 us2) (= e1-end s2))
-                      ((and us1 (null us2)) (<= s1 s2 e1-end))
-                      ((and (null us1) us2) (<= s2 s1 e2-end))
-                      (t (= s1 s2))))))))
-    ;; Order by coverage progression within each direction, preserving output order.
-    (let ((ordered (stable-sort (copy-list entries) #'< :key #'second))
-          (chains '()))
-      ;; Build chains greedily: attach each entry to an existing chain whose tail
-      ;; touches it, or whose head it precedes; otherwise start a new chain.
-      (dolist (e ordered)
-        (let ((attached nil))
-          (dolist (ch chains)
-            (when (pair-touches-p (car (last ch)) e)
-              (nconc ch (list e))
-              (setf attached t)
-              (return)))
-          (unless attached
-            (loop for cell on chains
-                  when (pair-touches-p e (first (car cell)))
-                    do (setf (car cell) (cons e (car cell))
-                             attached t)
-                       (return)))
-          (unless attached
-            (push (list e) chains))))
-      ;; Merge any two chains whose ends now touch.
-      (loop with changed = t
-            while changed
-            do (setf changed nil)
-               (block merge-pass
-                 (loop for c1 in chains do
-                   (loop for c2 in chains
-                         unless (eq c1 c2)
-                           when (pair-touches-p (car (last c1)) (first c2))
-                             do (nconc c1 c2)
-                                (setf chains (delete c2 chains :test #'eq)
-                                      changed t)
-                                (return-from merge-pass)))))
-      (nreverse chains))))
-
-(defun %ref-handoff-chain (chain)
-  "Given a chain of touching entries (US POS-START POS-END DIR COV-LO COV-HI TMPL),
-gives each unheard span's coverage to the nearest heard span in the chain,
-earlier output first. Returns (VALUES HEARD-ENTRIES UNHEARD-SLIVER)."
-  (let* ((vec (coerce chain 'vector))
-         (len (length vec))
-         (heard-indices (loop for i below len when (first (aref vec i)) collect i)))
-    (if (null heard-indices)
-        ;; Whole chain unheard: collapse into one sliver at the first entry's position.
-        (let* ((e0 (aref vec 0))
-               (lo (reduce #'min chain :key #'fifth))
-               (hi (reduce #'max chain :key #'sixth)))
-          (values nil (list (second e0) (fourth e0) lo hi (seventh e0))))
-        (let ((cov-lo (make-array len))
-              (cov-hi (make-array len)))
-          (dotimes (i len)
-            (setf (aref cov-lo i) (fifth (aref vec i))
-                  (aref cov-hi i) (sixth (aref vec i))))
-          (dotimes (i len)
-            (unless (first (aref vec i))
-              ;; Nearest heard index in the chain; ties go to earlier output first.
-              (let ((best nil) (best-dist most-positive-fixnum) (best-out most-positive-fixnum))
-                (dolist (h heard-indices)
-                  (let ((d (abs (- h i)))
-                        (out-s (second (aref vec h))))
-                    (when (or (< d best-dist)
-                              (and (= d best-dist) (< out-s best-out)))
-                      (setf best h best-dist d best-out out-s))))
-                (setf (aref cov-lo best) (min (aref cov-lo best) (fifth (aref vec i)))
-                      (aref cov-hi best) (max (aref cov-hi best) (sixth (aref vec i)))))))
-          (values (loop for h in heard-indices
-                        for e = (aref vec h)
-                        collect (list (first e) (fourth e) (aref cov-lo h) (aref cov-hi h) (seventh e)))
-                  nil)))))
-
-(defun ref-arrange (frames channels parts)
-  "Builds a model from PARTS, each a plist: :MODEL, :A and :B (the source span),
-:OUT-FRAMES (output span length, default (- B A)), :AT (output frame), :REV,
-:LAYER (default 0), :ROUTE (function from output channel to a list of source
-channels, or :NONE), :KINDS (kinds that follow)."
-  (let ((out (ref-new frames channels))
-        (tag (gensym "MIX"))
-        (layer-entries (make-hash-table :test #'equal)))
-    ;; 1. Collect per-(layer, channel, ann, copy) entries across all parts so
-    ;;    empty-span hand-off crosses segment boundaries too.
-    (dolist (part parts)
-      (destructuring-bind (&key model (a 0) (b (ref-frames model)) out-frames (at 0) rev (layer 0)
-                             (route #'list) (kinds '(:region :label :loop :mark)))
-          part
-        (let* ((in-len (- b a))
-               (olen (or out-frames in-len))
-               (flip (and rev (> olen 1))))
-          (when (and (plusp in-len) (plusp olen))
-            (let ((inv-ratio (/ in-len olen))
-                  (x-of (make-array olen))
-                  (src-of (make-array olen)))
-              ;; Direct x(u) sampling; both forward and reversed use (floor x(u)),
-              ;; so regions mirror like marks at exact 1/2 ties.
-              (dotimes (u olen)
-                (let ((x (if rev
-                             (- b (* (+ u 1/2) inv-ratio))
-                             (+ a (* (+ u 1/2) inv-ratio)))))
-                  (setf (aref x-of u) x
-                        (aref src-of u) (floor x))))
-              (dotimes (c channels)
-                (let ((sources (funcall route c)))
-                  (unless (eq sources :none)
-                    (dolist (sc sources)
-                      ;; Collect cell spans from [a, b).
-                      (let ((by-key (%ref-extract-spans (aref (ref-cells model) sc) a b kinds)))
-                        (maphash
-                         (lambda (key spans)
-                           (dolist (sp spans)
-                             (destructuring-bind (s-a s-b dir cs ce tmpl) sp
-                               (let* ((out-dir (if flip (- dir) dir))
-                                      (us (loop for u below olen
-                                                for src = (aref src-of u)
-                                                when (and (<= s-a src) (< src s-b))
-                                                  collect (+ at u)))
-                                      (out-start (if us
-                                                     (first us)
-                                                     (+ at (if rev
-                                                               (or (loop for u below olen
-                                                                         when (< (aref x-of u) s-b)
-                                                                           return u)
-                                                                   olen)
-                                                               (or (loop for u below olen
-                                                                         when (>= (aref x-of u) s-a)
-                                                                           return u)
-                                                                   olen)))))
-                                      (out-end (if us (1+ (car (last us))) out-start))
-                                      (bucket (list layer c (car key) (cdr key))))
-                                 (push (list us out-start out-end out-dir cs ce tmpl)
-                                       (gethash bucket layer-entries))))))
-                         by-key))
-                      ;; Collect zero-length loop slivers from [a, b].
-                      (dolist (sl (ref-slivers model))
-                        (destructuring-bind (ann copy dir cs ce pos sl-ch inst name) sl
-                          (when (and (member (ann-kind ann) kinds)
-                                     (member sc sl-ch)
-                                     (<= a pos b)
-                                     (or (< pos b) (= pos b (ref-frames model))))
-                            (let* ((out-dir (if flip (- dir) dir))
-                                   (to (if (= pos b (ref-frames model))
-                                           (if rev at (+ at olen))
-                                           (+ at (%ref-find-point x-of olen rev pos))))
-                                   (tmpl (make-cell :ann ann :copy copy :dir dir
-                                                    :cov-lo cs :cov-hi ce :inst inst :name name))
-                                   (bucket (list layer c ann copy)))
-                              (push (list nil to to out-dir cs ce tmpl)
-                                    (gethash bucket layer-entries))))))))))
-              ;; Derive marks by searching x(u) frame by frame (no formulas from src/).
-              (loop for (ann pos from) in (ref-points model)
-                    for to = (cond ((and (<= a pos) (< pos b))
-                                    (+ at (%ref-find-point x-of olen rev pos)))
-                                   ((and (= pos b (ref-frames model)) (< a b))
-                                    (if rev at (+ at olen))))
-                    for reached = (loop for c below channels
-                                        for sources = (funcall route c)
-                                        when (and (listp sources) (intersection sources from))
-                                          collect c)
-                    when (and to reached (member (ann-kind ann) kinds))
-                      do (let ((there (find-if (lambda (p) (and (eq ann (first p)) (= to (second p))))
-                                               (ref-points out))))
-                           (if there
-                               (setf (third there) (sort (union reached (third there)) #'<))
-                               (push (list ann to reached) (ref-points out))))))))))
-    ;; 2. Run the chain hand-off rule per (layer, channel, ann, copy), then spread
-    ;;    coverage evenly across each heard span's output frames.
-    (maphash
-     (lambda (bucket entries)
-       (destructuring-bind (layer c ann copy) bucket
-         (declare (ignore ann copy))
-         (dolist (chain (%ref-chain-entries (nreverse entries)))
-           (multiple-value-bind (heard sliver) (%ref-handoff-chain chain)
-             (dolist (em heard)
-               (destructuring-bind (us out-dir cs ce tmpl) em
-                 (let* ((k (length us))
-                        (w (/ (- ce cs) k)))
-                   (loop for i in us
-                         for idx from 0
-                         for c-lo = (if (plusp out-dir)
-                                        (+ cs (* idx w))
-                                        (- ce (* (1+ idx) w)))
-                         for c-hi = (if (plusp out-dir)
-                                        (+ cs (* (1+ idx) w))
-                                        (- ce (* idx w)))
-                         do (let ((new (copy-cell tmpl)))
-                              (setf (cell-dir new) out-dir
-                                    (cell-cov-lo new) c-lo
-                                    (cell-cov-hi new) c-hi)
-                              (when (plusp layer)
-                                (setf (cell-copy new) (list tag layer (cell-copy tmpl))))
-                              (pushnew new (aref (aref (ref-cells out) c) i)
-                                       :test #'equalp))))))
-             (when (and sliver (eq :loop (ann-kind (cell-ann (fifth sliver)))))
-               (destructuring-bind (pos out-dir cs ce tmpl) sliver
-                 (let ((new-copy (if (plusp layer) (list tag layer (cell-copy tmpl)) (cell-copy tmpl))))
-                   (push (list (cell-ann tmpl) new-copy out-dir cs ce pos (list c)
-                               (cell-inst tmpl) (cell-name tmpl))
-                         (ref-slivers out)))))))))
-     layer-entries)
-    out))
-
-(defun ref-separate-channels (m kinds &key spread)
-  "Gives runs of KINDS that aren't on the lowest channel their annotation reaches
-a copy of their own, so that they can share a channel. With SPREAD, puts every
-such run on all channels."
-  (let ((new-copy (make-hash-table :test #'eq))
-        (tag (gensym "CHANNEL"))
-        (runs (loop for kind in kinds append (ref-runs m kind))))
-    (dolist (run runs)
-      (let ((lowest (if (fourth run) (reduce #'min (fourth run)) 0))
-            (base (loop for other in runs
-                        when (and (eq (first run) (first other))
-                                  (equal (cell-copy (first (fifth run))) (cell-copy (first (fifth other)))))
-                          minimize (if (fourth other) (reduce #'min (fourth other)) 0))))
-        (dolist (cell (fifth run))
-          (setf (gethash cell new-copy)
-                (if (= lowest base) (cell-copy cell) (list tag lowest (cell-copy cell)))))))
-    (flet ((rename (cell)
-             (let ((new (copy-cell cell)))
-               (setf (cell-copy new) (gethash cell new-copy (cell-copy cell)))
-               new)))
-      (ref-map-cells
-       m (lambda (c i cells)
-           (declare (ignore c))
-           (let ((result (mapcar #'rename cells)))
-             (when spread
-               (dotimes (other (ref-channels m))
-                 (dolist (cell (aref (aref (ref-cells m) other) i))
-                   (when (member (ann-kind (cell-ann cell)) kinds)
-                     (pushnew (rename cell) result :test #'equalp)))))
-             result))))))
-
-(defun ref-spread (m)
-  "Labels, loops and marks reach every channel once an edit is over."
-  (let ((new (ref-separate-channels m '(:label :loop) :spread t)))
-    (setf (ref-points new)
-          (loop for (ann pos channels) in (ref-points m)
-                collect (list ann pos (if (eq (ann-kind ann) :region) channels (ref-all-channels m))))
-          (ref-slivers new)
-          (loop for (ann copy dir cs ce pos channels inst name) in (ref-slivers m)
-                collect (list ann copy dir cs ce pos (ref-all-channels m) inst name)))
-    new))
 
 (defun ref-copy-depth (run)
   "How many times RUN was made a separate copy."
@@ -493,18 +545,19 @@ is left. BY-NAME, a loop that several SOURCES have is one loop."
           (dolist (cell (fifth run))
             (setf (gethash cell new-name) name)
             (dolist (occ (cell-inst cell)) (pushnew occ alive :test #'eq))))))
-    (values (ref-map-cells m (lambda (c i cells)
-                               (declare (ignore c i))
-                               (loop for cell in cells
-                                     collect (let ((new (copy-cell cell)))
-                                               (setf (cell-inst new) nil
-                                                     (cell-name new) (gethash cell new-name (cell-name cell)))
-                                               new))))
-            (if by-name
-                (remove-duplicates
-                 (remove-if (lambda (occ) (member (third occ) alive :key #'third)) occurrences)
-                 :key #'third :from-end t)
-                (remove-if (lambda (occ) (member occ alive :test #'eq)) occurrences)))))
+    (flet ((settled (c i cells)
+             (declare (ignore c i))
+             (loop for cell in cells
+                   collect (let ((new (copy-cell cell)))
+                             (setf (cell-inst new) nil (cell-origin new) nil (cell-side new) nil
+                                   (cell-name new) (gethash cell new-name (cell-name cell)))
+                             new))))
+      (values (ref-map-cells m #'settled #'settled)
+              (if by-name
+                  (remove-duplicates
+                   (remove-if (lambda (occ) (member (third occ) alive :key #'third)) occurrences)
+                   :key #'third :from-end t)
+                  (remove-if (lambda (occ) (member occ alive :test #'eq)) occurrences))))))
 
 (defun ref-edit (sources builder &key by-name)
   "One top-level edit. BUILDER gets the tagged SOURCES and returns the new model.
@@ -515,7 +568,9 @@ does, is one edit in which loops count BY-NAME."
       (multiple-value-bind (new occs) (ref-tag-loops m)
         (push new tagged)
         (setf occurrences (append occurrences occs))))
-    (multiple-value-bind (m lost) (ref-settle (apply builder (nreverse tagged)) occurrences by-name)
+    (multiple-value-bind (m lost)
+        (ref-settle (ref-hand-off (ref-settle-sides (apply builder (nreverse tagged))))
+                    occurrences by-name)
       (values (ref-spread m) (loop for (start end) in lost collect (list start end))))))
 
 (defun ref-slice (m a b)
@@ -1046,11 +1101,214 @@ Returns (VALUES MISMATCHES COUNT)."
                       (check kind (ref-view m kind) (sound-view s kind)))))))))))
     (values (nreverse mismatches) steps)))
 
+;;; Chains of small pieces
+;;;
+;;; Sounds of 3 to 24 frames, where pieces round to nothing all the time. Every
+;;; step works on any version made so far, so pieces that were trimmed, scaled and
+;;; reversed separately, and pieces of older versions, are joined in any order.
+;;; A version is written as the edits that make it from the sound S, for example
+;;; (:JOIN (:SCALE (:TRIM S 0 2) 1) (:TRIM S 2 4)), so a mismatch reads as a recipe.
+
+(defstruct (version (:constructor make-version (recipe sound model))) recipe sound model)
+
+(defun random-small-pair (n channels rng)
+  "A sound of N frames with one or two loops, regions, a label and marks, exact at
+16 bits, and its model."
+  (flet ((random-span (lo hi)
+           (let* ((a (+ lo (random (- hi lo) rng))) (b (+ a 1 (random (- hi a) rng)))) (list a b))))
+    (let* ((middle (floor n 2))
+           (loops (case (random 3 rng)
+                    (0 (list (list 0 n)))
+                    (1 (list (random-span 0 n)))
+                    (t (list (random-span 0 middle) (random-span middle n)))))
+           (s (dither-tpdf
+               (make-sound-from-arrays (loop repeat channels collect (code-samples n rng))
+                                       :sample-rate 1000 :format :f64
+                                       :metadata (list :loops (loop for (a b) in loops
+                                                                    collect (list :mode :forward :start a :end b
+                                                                                  :count 0))))
+               :bits 16))
+           (m (ref-new n channels)))
+      (loop for (a b) in loops do (setf m (ref-add m :loop :loop a b)))
+      (flet ((region (name a b &optional channels)
+               (setf s (add-region s name (fr a) (fr b) :channels channels)
+                     m (ref-add m :region name a b :channels channels))))
+        (region :all 0 n)
+        (apply #'region :part (random-span 0 n))
+        (when (> channels 1) (region :right 0 n '(1))))
+      (destructuring-bind (a b) (random-span 0 n)
+        (setf s (add-label s :l (fr a) :end (fr b) :text "l") m (ref-add m :label :l a b :text "l")))
+      (loop for (name at) in (list (list :m (random n rng)) (list :end n))
+            do (setf s (add-mark s name (fr at)) m (ref-add m :mark name at at)))
+      (values s m loops))))
+
+(defun apply-piece-edit (op versions arguments)
+  "Applies the edit OP to the sounds and to the models of VERSIONS. Returns
+(VALUES NEW-VERSION LOST WARNINGS)."
+  (let ((x (version-sound (first versions))) (y (and (rest versions) (version-sound (second versions))))
+        (a (first arguments)) (b (second arguments)) (length (third arguments))
+        (used (remove-duplicates versions)))
+    (multiple-value-bind (s warnings)
+        (collecting-warnings
+          (ecase op
+            (:trim (trim x (fr a) (fr b)))
+            (:cut (cut x (fr a) (fr b)))
+            (:reverse (reverse-sound x))
+            (:repeat (repeat x 2))
+            (:join (join-sounds (mapcar #'version-sound versions)))
+            (:insert (insert x y (fr a)))
+            (:insert-silence (insert x (make-silence (fr b) :channels (sound-channels x)
+                                                            :sample-rate 1000 :format :f64)
+                                     (fr a)))
+            (:overlay (overlay x y :at (fr a)))
+            (:scale (test-scale-sound x a))
+            (:scale-reversed (test-scale-sound x a :reversed-p t))
+            (:reverse-region (reverse-sound x :region (span a b) :crossfade 0))
+            (:reverse-left (reverse-sound x :region (make-selection a b :channels '(0)) :crossfade 0))
+            (:scale-region (apply-to-region x (span a b) (lambda (sub) (test-scale-sound sub length))
+                                            :crossfade 0))
+            (:scale-region-reversed
+             (apply-to-region x (span a b) (lambda (sub) (test-scale-sound sub length :reversed-p t))
+                              :crossfade 0))
+            (:replace-region (apply-to-region x (span a b) (constantly y) :crossfade 0))))
+      (multiple-value-bind (m lost)
+          ;; A version used twice is one source, and so has each of its loops once.
+          (ref-edit (mapcar #'version-model used)
+                    (lambda (&rest models
+                             &aux (all (loop for version in versions
+                                             collect (nth (position version used) models)))
+                               (x (first all)) (y (second all)))
+                      (flet ((replaced (fn) (ref-replace x a b (funcall fn (ref-slice x a b)))))
+                        (ecase op
+                          (:trim (ref-slice x a b))
+                          (:cut (ref-replace x a b (ref-new 0 (ref-channels x))))
+                          (:reverse (ref-reverse x))
+                          (:repeat (ref-concat x x))
+                          (:join (apply #'ref-concat all))
+                          (:insert (ref-replace x a a y))
+                          (:insert-silence (ref-replace x a a (ref-new b (ref-channels x))))
+                          (:overlay (ref-stack (list (cons 0 x) (cons a y))))
+                          (:scale (ref-scale x a))
+                          (:scale-reversed (ref-scale x a :rev t))
+                          (:reverse-region (replaced #'ref-reverse))
+                          (:reverse-left
+                           (ref-replace-on-channels x a b (ref-reverse (ref-slice x a b)) '(0)))
+                          (:scale-region (replaced (lambda (sub) (ref-scale sub length))))
+                          (:scale-region-reversed (replaced (lambda (sub) (ref-scale sub length :rev t))))
+                          (:replace-region (ref-replace x a b y)))))
+                    :by-name (member op '(:reverse-region :reverse-left :scale-region
+                                          :scale-region-reversed :replace-region)))
+        (values (make-version (list* op (append (mapcar #'version-recipe versions) arguments)) s m)
+                lost warnings)))))
+
+(defun recipe-exactness (recipe)
+  ":KEPT if the edits of RECIPE all keep sample values, :LOST if its result plays
+a scaled span, or NIL if that depends."
+  (if (atom recipe)
+      :kept
+      (destructuring-bind (op . rest) recipe
+        (let ((sources (mapcar #'recipe-exactness (remove-if #'integerp rest))))
+          (cond ((member op '(:scale :scale-reversed :scale-region :scale-region-reversed)) :lost)
+                ((eq op :overlay) nil)
+                ((every (lambda (x) (eq x :kept)) sources) :kept)
+                ((and (member op '(:reverse :repeat :join :insert :insert-silence)) (member :lost sources))
+                 :lost))))))
+
+(defun version-mismatches (version lost warnings)
+  "Where the sound of VERSION differs from its model: (WHAT EXPECTED GOT) for each."
+  (let ((s (version-sound version)) (m (version-model version)) (mismatches '()))
+    (flet ((check (what expected got)
+             (unless (equal expected got) (push (list what :expected expected :got got) mismatches))))
+      (check :frames (ref-frames m) (sound-frames s))
+      (check :warnings (sort-rows (mapcar (lambda (l) (apply #'loop-warning l)) lost)) (sort-rows warnings))
+      (dolist (kind '(:region :label :mark :loop))
+        (check kind (ref-view m kind) (sound-view s kind)))
+      (let ((exactness (recipe-exactness (version-recipe version))))
+        (when exactness
+          (check :exactness (if (eq exactness :kept) 16 nil) (nami-sound::sound-exact-pcm-bits s)))))
+    (nreverse mismatches)))
+
+(defun random-piece-edit (versions rng)
+  "One random edit of any of VERSIONS (the newest is the likeliest). Returns (OP
+SOURCES ARGUMENTS), or NIL if the one chosen doesn't fit."
+  (labels ((pick () (if (zerop (random 2 rng)) (first versions) (nth (random (length versions) rng) versions)))
+           (frames (version) (sound-frames (version-sound version)))
+           (new-length () (if (zerop (random 3 rng)) (1+ (random 3 rng)) (1+ (random 24 rng)))))
+    (let* ((x (pick)) (y (pick)) (n (frames x))
+           (a (random n rng)) (b (+ a 1 (random (- n a) rng))))
+      (flet ((edit (op sources &rest arguments)
+               (when (<= (reduce #'+ sources :key #'frames) 48) (list op sources arguments))))
+        (case (random 24 rng)
+          ((0 1 2) (edit :trim (list x) a b))
+          (3 (when (< (- b a) n) (edit :cut (list x) a b)))
+          ((4 5 6 7) (edit :scale (list x) (new-length)))
+          ((8 9) (edit :scale-reversed (list x) (new-length)))
+          ((10 11) (edit :reverse (list x)))
+          ((12 13 14 15) (edit :join (list x y)))
+          (16 (edit :join (list x y (pick))))
+          (17 (edit :insert (list x y) a))
+          (18 (edit :insert-silence (list x) a (1+ (random 3 rng))))
+          (19 (edit :scale-region (list x) a b (new-length)))
+          (20 (edit :scale-region-reversed (list x) a b (new-length)))
+          (21 (edit :reverse-region (list x) a b))
+          (22 (edit :replace-region (list x y) a b))
+          (23 (case (random 3 rng)
+                (0 (edit :repeat (list x)))
+                (1 (edit :overlay (list x y) a))
+                (2 (when (> (sound-channels (version-sound x)) 1) (edit :reverse-left (list x) a b))))))))))
+
+(defun run-piece-chains (trials seed)
+  "Runs TRIALS random chains of small pieces, each up to its first mismatch.
+Returns (VALUES MISMATCHES STATISTICS), with the number of times each edit ran."
+  (let ((rng (sb-ext:seed-random-state seed)) (mismatches '()) (stats (make-hash-table)))
+    (dotimes (trial trials (values (nreverse mismatches) stats))
+      (let ((n (+ 3 (random 22 rng))) (channels (if (zerop (random 4 rng)) 2 1)))
+        (multiple-value-bind (s m loops) (random-small-pair n channels rng)
+          (let ((versions (list (make-version 's s m))))
+            (loop repeat (+ 4 (random 9 rng))
+                  for edit = (random-piece-edit versions rng)
+                  when edit
+                    do (multiple-value-bind (new lost warnings) (apply #'apply-piece-edit edit)
+                         (incf (gethash (first edit) stats 0))
+                         (when lost (incf (gethash :lost-loops stats 0)))
+                         (when (ref-view (version-model new) :loop) (incf (gethash :kept-loops stats 0)))
+                         (when (loop for lane across (ref-gaps (version-model new))
+                                       thereis (some #'identity lane))
+                           (incf (gethash :slivers stats 0)))
+                         (let ((wrong (version-mismatches new lost warnings)))
+                           (when wrong
+                             (push (list :seed seed :trial trial :frames n :channels channels :loops loops
+                                         :recipe (version-recipe new) :mismatches wrong)
+                                   mismatches)
+                             (return)))
+                         (push new versions)))))))))
+
 (define-test scale-heavy-reference-model-tests
   :parent nami-sound/tests
   ;; Scale-heavy chains (scale, region-scale, cut, reverse, split-scale-rejoin)
-  ;; across multiple seeds match the independent model with 0 mismatches.
+  ;; across multiple seeds match the reference model exactly.
   (dolist (seed '(20261225 20261226 20261227))
     (multiple-value-bind (mismatches steps) (run-scale-heavy-chains 150 seed)
       (is equal '() (subseq mismatches 0 (min 3 (length mismatches))))
-      (true (> steps 400)))))
+      (true (> steps 400))))
+  ;; Joins of separately scaled and reversed pieces, sounds of 3 to 24 frames, and
+  ;; pieces of older versions.
+  (let ((mismatches (run-piece-chains 2000 20261228)))
+    (is equal '() (subseq mismatches 0 (min 3 (length mismatches))))))
+
+(define-test equal-rate-spans-stay-separate-tests
+  :parent nami-sound/tests
+  ;; Loop [0, 3) of 3, [1, 2) -> 2, then all of it -> 2: the first output frame plays
+  ;; [1, 2) at the rate at which the second plays [2, 3), but they are separate spans,
+  ;; so the first gets all of the sliver [0, 1) and goes on into [2, 3) of the original.
+  (let* ((s (make-sound-from-arrays (make-array 3 :initial-element 0.0d0)
+                                    :sample-rate 1000 :format :f64
+                                    :metadata '(:loops ((:mode :forward :start 0 :end 3 :count 0)))))
+         (original (make-version 's s (ref-add (ref-new 3) :loop :loop 0 3))))
+    (flet ((edit (op versions &rest arguments)
+             (values (apply-piece-edit op versions arguments))))
+      (let* ((scaled (edit :scale (list (edit :scale-region (list original) 1 2 2)) 2))
+             (joined (edit :join (list (edit :trim (list scaled) 0 1)
+                                       (edit :trim (list original) 2 3)))))
+        (is equal '((0 2)) (ref-view (version-model joined) :loop))
+        (is equal '((0 2)) (loop-spans (version-sound joined)))))))

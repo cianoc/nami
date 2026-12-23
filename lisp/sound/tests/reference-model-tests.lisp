@@ -28,7 +28,8 @@
 ;;;;   - cutting at a boundary leaves its slivers on both sides. If one edit uses
 ;;;;     both sides, the slivers are on the side that comes first in the output;
 ;;;;   - all that a region function does is one edit, however many steps it has and
-;;;;     whatever region functions they have: its steps hand off nothing;
+;;;;     whatever region functions they have: its steps hand off nothing. A version
+;;;;     kept from inside one is as if the edit had stopped there;
 ;;;;   - a region goes on while the next frame plays the same copy in the same
 ;;;;     direction, further on in it;
 ;;;;   - every layer of a mix after the first is a separate copy;
@@ -595,6 +596,10 @@ does, is one edit in which loops count BY-NAME."
                     occurrences by-name)
       (values (ref-spread m) (loop for (start end) in lost collect (list start end))))))
 
+(defun ref-stopped-at (m)
+  "What M, made by a step inside an edit, is as a version of its own."
+  (ref-spread (values (ref-settle (ref-hand-off (ref-settle-sides m)) '() t))))
+
 (defun ref-slice (m a b)
   (ref-arrange (- b a) (ref-channels m) (list (list :model m :a a :b b))))
 
@@ -1131,7 +1136,9 @@ Returns (VALUES MISMATCHES COUNT)."
 ;;; A version is written as the edits that make it from the sound S, for example
 ;;; (:JOIN (:SCALE (:TRIM S 0 2) 1) (:TRIM S 2 4)), so a mismatch reads as a recipe.
 
-(defstruct (version (:constructor make-version (recipe sound model))) recipe sound model)
+(defstruct (version (:constructor make-version (recipe sound model &optional inside)))
+  recipe sound model
+  inside) ; other versions its edit made, or that undo gets back to: (WHAT SOUND MODEL)s
 
 (defun random-small-pair (n channels rng)
   "A sound of N frames with one or two loops, regions, a label and marks, exact at
@@ -1164,14 +1171,34 @@ Returns (VALUES MISMATCHES COUNT)."
             do (setf s (add-mark s name (fr at)) m (ref-add m :mark name at at)))
       (values s m loops))))
 
-(defun run-steps (piece steps apply)
-  "What a region function of several STEPS makes of PIECE. Each step is (OP SOURCES
-ARGUMENTS), as APPLY takes them, with SOURCES numbers: 0 is PIECE, 1 what the first
-step made, and so on. The last step makes the result."
+(defvar *made* nil
+  "NIL, or a list whose rest has a (VERSION . PARENT) for everything made inside the
+region functions of an edit, newest first.")
+
+(defun note-made (version parent)
+  (when *made* (push (cons version parent) (rest *made*))))
+
+(defun parent-made (version)
+  (cdr (assoc version (rest *made*) :test #'eq)))
+
+(defun run-steps (piece steps apply &optional whole)
+  "What a region function of several STEPS makes of PIECE, a part of WHOLE, or all
+there is if that's NIL. Each step is (OP SOURCES ARGUMENTS), as APPLY takes them,
+with SOURCES numbers: 0 is PIECE, 1 what the first step made, and so on. The last
+step makes the result."
   (let ((made (list piece)))
+    (when whole (note-made piece whole))
     (loop for (op sources arguments) in steps
-          do (push (funcall apply op (loop for k in sources collect (nth k (reverse made))) arguments) made))
+          for from = (loop for k in sources collect (nth k (reverse made)))
+          for new = (funcall apply op from arguments)
+          do (note-made new (if (whole-sound-function-p op arguments) (parent-made new) (first from)))
+             (push new made))
     (first made)))
+
+(defun whole-sound-function-p (op arguments)
+  "True for a region function on no region. Its result is what its last step made, so
+undo gets back to what that step was applied to."
+  (and (eq op :edit-region) (null (first arguments))))
 
 (defun piece-sound (op sounds arguments)
   "Applies the edit OP to SOUNDS."
@@ -1201,9 +1228,10 @@ step made, and so on. The last step makes the result."
          (apply-to-region x (span a b) (lambda (sub) (test-scale-sound sub length :reversed-p t))
                           :crossfade 0))
         (:replace-region (apply-to-region x (span a b) (constantly y) :crossfade 0))
-        ;; Here LENGTH is a list of channels, or NIL for all.
-        (:edit-region (apply-to-region x (make-selection a b :channels length)
-                                       (lambda (sub) (run-steps sub steps #'piece-sound))
+        ;; Here LENGTH is a list of channels, or NIL for all. Without A and B, the
+        ;; region function gets the whole sound.
+        (:edit-region (apply-to-region x (when a (make-selection a b :channels length))
+                                       (lambda (sub) (run-steps sub steps #'piece-sound (when a x)))
                                        :crossfade 0))))))
 
 (defun piece-model (op models arguments)
@@ -1234,10 +1262,12 @@ step made, and so on. The last step makes the result."
           (:scale-region-reversed (replaced (lambda (sub) (ref-scale sub length :rev t))))
           (:replace-region (ref-replace x a b y))
           (:edit-region
-           (let ((middle (run-steps (ref-slice x a b) steps #'piece-model)))
-             (if length
-                 (ref-replace-on-channels x a b middle length)
-                 (ref-replace x a b middle)))))))))
+           (if (null a)
+               (run-steps x steps #'piece-model)
+               (let ((middle (run-steps (ref-slice x a b) steps #'piece-model x)))
+                 (if length
+                     (ref-replace-on-channels x a b middle length)
+                     (ref-replace x a b middle))))))))))
 
 (defun piece-frames (op frames arguments)
   "How long the result of the edit OP is, for sources as long as FRAMES."
@@ -1255,24 +1285,45 @@ step made, and so on. The last step makes the result."
         ((:scale :scale-reversed) a)
         ((:scale-region :scale-region-reversed) (+ (- x (- b a)) length))
         (:replace-region (+ (- x (- b a)) y))
-        (:edit-region (+ (- x (- b a)) (run-steps (- b a) steps #'piece-frames)))))))
+        (:edit-region (if a
+                          (+ (- x (- b a)) (run-steps (- b a) steps #'piece-frames))
+                          (run-steps x steps #'piece-frames)))))))
+
+(defun versions-inside (op versions arguments sound sounds-made models-made)
+  "The other versions to compare after the edit OP made SOUND: all that its region
+functions made, and what undo gets back to from each of those and from SOUND."
+  (when (eq op :edit-region)
+    (assert (= (length sounds-made) (length models-made)))
+    (append
+     (list (list :undo-result (undo sound)
+                 (if (whole-sound-function-p op arguments)
+                     (ref-stopped-at (cdr (first models-made)))
+                     (version-model (first versions)))))
+     (loop for (s) in (reverse sounds-made)
+           for (m . parent) in (reverse models-made)
+           for k from 0
+           collect (list (list :made k) s (ref-stopped-at m))
+           collect (list (list :undo-made k) (undo s) (ref-stopped-at parent))))))
 
 (defun apply-piece-edit (op versions arguments)
   "Applies the edit OP to the sounds and to the models of VERSIONS. Returns
 (VALUES NEW-VERSION LOST WARNINGS)."
-  (let ((used (remove-duplicates versions)))
+  (let ((used (remove-duplicates versions)) (sounds-made (list :sounds)) (models-made (list :models)))
     (multiple-value-bind (s warnings)
-        (collecting-warnings (piece-sound op (mapcar #'version-sound versions) arguments))
+        (collecting-warnings (let ((*made* sounds-made))
+                               (piece-sound op (mapcar #'version-sound versions) arguments)))
       (multiple-value-bind (m lost)
           ;; A version used twice is one source, and so has each of its loops once.
           (ref-edit (mapcar #'version-model used)
                     (lambda (&rest models)
-                      (piece-model op (loop for version in versions
-                                            collect (nth (position version used) models))
-                                   arguments))
+                      (let ((*made* models-made))
+                        (piece-model op (loop for version in versions
+                                              collect (nth (position version used) models))
+                                     arguments)))
                     :by-name (member op '(:reverse-region :reverse-left :scale-region
                                           :scale-region-reversed :replace-region :edit-region)))
-        (values (make-version (list* op (append (mapcar #'version-recipe versions) arguments)) s m)
+        (values (make-version (list* op (append (mapcar #'version-recipe versions) arguments)) s m
+                              (versions-inside op versions arguments s (rest sounds-made) (rest models-made)))
                 lost warnings)))))
 
 (defun steps-keep-samples-p (steps)
@@ -1299,7 +1350,8 @@ a scaled span, or NIL if that depends."
                  :lost))))))
 
 (defun version-mismatches (version lost warnings)
-  "Where the sound of VERSION differs from its model: (WHAT EXPECTED GOT) for each."
+  "Where the sound of VERSION, or one made on the way to it, differs from its model:
+(WHAT EXPECTED GOT) for each."
   (let ((s (version-sound version)) (m (version-model version)) (mismatches '()))
     (flet ((check (what expected got)
              (unless (equal expected got) (push (list what :expected expected :got got) mismatches))))
@@ -1307,6 +1359,10 @@ a scaled span, or NIL if that depends."
       (check :warnings (sort-rows (mapcar (lambda (l) (apply #'loop-warning l)) lost)) (sort-rows warnings))
       (dolist (kind '(:region :label :mark :loop))
         (check kind (ref-view m kind) (sound-view s kind)))
+      (loop for (what sound model) in (version-inside version)
+            do (check (list what :frames) (ref-frames model) (sound-frames sound))
+               (dolist (kind '(:region :label :mark :loop))
+                 (check (list what kind) (ref-view model kind) (sound-view sound kind))))
       (let ((exactness (recipe-exactness (version-recipe version))))
         (when exactness
           (check :exactness (if (eq exactness :kept) 16 nil) (nami-sound::sound-exact-pcm-bits s)))))
@@ -1345,8 +1401,11 @@ of several steps can be nested; from 1, a third of the edits are one."
                 (2 (when (> channels 1) (edit :reverse-left (list x) a b)))))
           (t (when (<= n 48) ; or no step would fit
                (let ((only (when (and (> channels 1) (plusp (random 3 rng))) (list (random 2 rng)))))
-                 (edit :edit-region (list x) a b only
-                       (random-steps (- b a) channels rng (1- region-functions) only))))))))))
+                 (if (zerop (random 4 rng))
+                     (edit :edit-region (list x) nil nil nil
+                           (random-steps n channels rng (1- region-functions) nil))
+                     (edit :edit-region (list x) a b only
+                           (random-steps (- b a) channels rng (1- region-functions) only)))))))))))
 
 (defun random-steps (length channels rng region-functions same-length)
   "Two to four random steps for a region function that gets LENGTH frames. With
@@ -1373,6 +1432,7 @@ SAME-LENGTH, one more scales a result of any other length back to LENGTH."
         do (when (member op '(:swap :blend)) (incf (gethash :channels-in-region-function stats 0)))
            (when (eq op :edit-region)
              (incf (gethash :nested-region-functions stats 0))
+             (unless (first arguments) (incf (gethash :nested-on-whole-sound stats 0)))
              (when (third arguments) (incf (gethash :nested-on-one-channel stats 0)))
              (count-region-functions (fourth arguments) stats))))
 
@@ -1398,6 +1458,8 @@ them, half of the sounds are stereo instead of a quarter."
                              (note op)
                              (when (eq op :edit-region)
                                (when (third arguments) (note :region-function-on-one-channel))
+                               (unless (first arguments) (note :region-function-on-whole-sound))
+                               (incf (gethash :versions-inside stats 0) (length (version-inside new)))
                                (count-region-functions (fourth arguments) stats))
                              (when lost (note :lost-loops))
                              (when (ref-view (version-model new) :loop) (note :kept-loops))
@@ -1424,7 +1486,8 @@ them, half of the sounds are stereo instead of a quarter."
   ;; pieces of older versions.
   (let ((mismatches (run-piece-chains 2000 20261228)))
     (is equal '() (subseq mismatches 0 (min 3 (length mismatches)))))
-  ;; Region functions of several steps, nested, and limited to a channel.
+  ;; Region functions of several steps, nested, and limited to a channel, with the
+  ;; versions made inside them and those that undo gets back to.
   (let ((mismatches (run-piece-chains 2000 20261229 :region-functions 2)))
     (is equal '() (subseq mismatches 0 (min 3 (length mismatches))))))
 

@@ -14,6 +14,16 @@ the rest) and returns its library path."
   (or *test-sine-built*
       (setf *test-sine-built* (engine:build-synthdef 'nami-test-sine :block-size 64))))
 
+(engine:defsynth nami-test-noise ((amp 1/4))
+  (out 0 (* amp (white-noise))))
+
+(defvar *test-noise-built* nil)
+
+(defun build-test-noise ()
+  "Builds the noise test synth once per process and returns its library path."
+  (or *test-noise-built*
+      (setf *test-noise-built* (engine:build-synthdef 'nami-test-noise :block-size 64))))
+
 (defun call-capturing-notifications (function &key (chain t))
   "Calls FUNCTION with the engine's notification hook chained to a recorder
 (unless CHAIN is nil: then the previous hook, which prints, is not called),

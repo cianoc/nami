@@ -66,40 +66,26 @@ beats that have already gone by. Never signals."
                        :detail ":timeline must be a TIMELINE, TIMELINE-SNAPSHOT, or NIL")))
 
 (defvar *session-seed* 0
-  "Fallback session random seed when no engine server is booted or the engine
-client does not yet provide NAMI:SERVER-SEED (engine plan 3b2).")
-
-(defvar *warned-missing-server-seed* nil
-  "Non-nil once we have warned that the booted engine lacks NAMI:SERVER-SEED / NAMI:SET-RANDOM-SEED.")
-
-(defun maybe-warn-missing-server-seed ()
-  (unless *warned-missing-server-seed*
-    (setf *warned-missing-server-seed* t)
-    (warn "Engine server is booted, but NAMI:SERVER-SEED / NAMI:SET-RANDOM-SEED are unavailable (arriving in engine plan 3b2); falling back to Lisp *session-seed*.")))
+  "Session random seed used when no engine server is booted.")
 
 (defun session-seed ()
   "Returns the current session random seed, an (unsigned-byte 64).
-When an engine server is booted and NAMI:SERVER-SEED is available, reads the
-server's global seed; otherwise returns the Lisp session seed (default 0).
+When an engine server is booted, returns the server's global seed via
+NAMI:SERVER-SEED; otherwise returns the Lisp session seed (default 0).
 
 Examples:
   (let ((engine:*server* nil) (nami-play::*session-seed* 0))
     (session-seed))
   => 0"
-  (let ((server engine:*server*)
-        (sym (find-symbol "SERVER-SEED" "NAMI")))
-    (cond
-      ((and server sym (fboundp sym))
-       (funcall sym :server server))
-      (server
-       (maybe-warn-missing-server-seed)
-       *session-seed*)
-      (t *session-seed*))))
+  (let ((server engine:*server*))
+    (if server
+        (engine:server-seed :server server)
+        *session-seed*)))
 
 (defun new-session-seed ()
   "Draws a fresh 64-bit random seed from (MAKE-RANDOM-STATE T), sets it as the
-session seed (and on the engine server via NAMI:SET-RANDOM-SEED when booted and
-available), logs \"session seed: N\", and returns N.
+session seed (and on the engine server via NAMI:SET-RANDOM-SEED when booted),
+logs \"session seed: N\", and returns N.
 
 Examples:
   (let ((engine:*server* nil) (nami-play::*session-seed* 0))
@@ -107,14 +93,10 @@ Examples:
       (not (null (search \"session seed:\" n)))))
   => T"
   (let ((n (random (ash 1 64) (make-random-state t)))
-        (server engine:*server*)
-        (sym (find-symbol "SET-RANDOM-SEED" "NAMI")))
+        (server engine:*server*))
     (setf *session-seed* n)
-    (cond
-      ((and server sym (fboundp sym))
-       (funcall sym n :server server))
-      (server
-       (maybe-warn-missing-server-seed)))
+    (when server
+      (engine:set-random-seed n :server server))
     (format t "~&session seed: ~D~%" n)
     n))
 

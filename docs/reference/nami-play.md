@@ -226,8 +226,8 @@ Examples:
 `nil`
 
 Draws a fresh 64-bit random seed from (MAKE-RANDOM-STATE T), sets it as the
-session seed (and on the engine server via NAMI:SET-RANDOM-SEED when booted and
-available), logs "session seed: N", and returns N.
+session seed (and on the engine server via NAMI:SET-RANDOM-SEED when booted),
+logs "session seed: N", and returns N.
 
 Examples:
 
@@ -493,8 +493,9 @@ ends and any ringing. BEATS, BPM and TAIL are exact rationals (a float signals
 TIME-NOT-RATIONAL, before the engine starts); BEATS and BPM are positive and
 TAIL not negative. A missing or non-positive BEATS, a negative TAIL, an invalid
 TIMELINE, or passing both :TIMELINE and :BPM signals PLAY-ERROR, and a
-non-positive BPM signals PATTERN-ERROR. SEED is the integer seed of the
-pattern's random choices (defaulting to (SESSION-SEED)), SALT an integer player
+non-positive BPM signals PATTERN-ERROR. SEED is the (unsigned-byte 64) seed of
+the pattern's random choices and the offline engine (defaulting to
+(SESSION-SEED)), SALT an integer player
 salt (default 0) mixed independently into every random function's own salt,
 SAMPLE-RATE the file's rate in Hz and FORMAT the engine's sample format, :F32
 or :F64.
@@ -567,8 +568,8 @@ Examples:
 `nil`
 
 Returns the current session random seed, an (unsigned-byte 64).
-When an engine server is booted and NAMI:SERVER-SEED is available, reads the
-server's global seed; otherwise returns the Lisp session seed (default 0).
+When an engine server is booted, returns the server's global seed via
+NAMI:SERVER-SEED; otherwise returns the Lisp session seed (default 0).
 
 Examples:
 

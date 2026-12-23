@@ -274,9 +274,9 @@ You can also pass `:at` directly to `play-pattern` with a beat number or
 
 `play-pattern` and `render-pattern` default `:seed` to `(session-seed)` (and
 `:salt` to `0`), so random patterns are reproducible within a session and
-independent across players given distinct `:salt` values. Currently
-`session-seed` uses a Lisp-side seed; when engine plan 3b2 adds `server-seed`,
-`session-seed` will read it directly from the engine server.
+independent across players given distinct `:salt` values. `session-seed` reads
+the server's seed via `server-seed` when an engine server is booted, and
+`*session-seed*` otherwise.
 
 ## Clean up
 

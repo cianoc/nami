@@ -192,6 +192,59 @@ note's end (half a beat after its onset) to the next onset."
                  (false (equalp (first (wav-data (read-wav p1))) (first (wav-data (read-wav p3)))))))))
       (setf nami-play::*session-seed* old-seed))))
 
+(define-test session-seed-with-null-server
+  :parent nami-play/engine-tests
+  (let ((old-seed nami-play::*session-seed*))
+    (unwind-protect
+         (nami-play::call-with-null-engine
+          (lambda (server)
+            (declare (ignore server))
+            (is = 12345 (nami-play:session-seed))
+            (is = 12345 (nami:server-seed))
+            (let* ((out (make-string-output-stream))
+                   (n (let ((*standard-output* out))
+                        (nami-play:new-session-seed))))
+              (true (typep n '(unsigned-byte 64)))
+              (is = n (nami-play:session-seed))
+              (is = n (nami:server-seed))
+              (true (search (format nil "session seed: ~D" n)
+                            (get-output-stream-string out)))))
+          :seed 12345)
+      (setf nami-play::*session-seed* old-seed))))
+
+(define-test render-pattern-uses-session-seed
+  :parent nami-play/engine-tests
+  (nami-play::build-test-noise)
+  (let ((old-seed nami-play::*session-seed*))
+    (unwind-protect
+         (with-temp-wav (p1)
+           (with-temp-wav (p2)
+             (with-temp-wav (p3)
+               (with-temp-wav (p4)
+                 (let ((pat (nami-patterns:per-cycle
+                             (nami-patterns:fields :instrument 'nami-play::nami-test-noise
+                                                   :amp 1/4))))
+                   (setf nami-play::*session-seed* 42)
+                   (nami-play:render-pattern pat p1 :beats 1 :tail 0)
+                   (setf nami-play::*session-seed* 99)
+                   (nami-play:render-pattern pat p2 :beats 1 :tail 0)
+                   (nami-play::call-with-null-engine
+                    (lambda (server)
+                      (declare (ignore server))
+                      (nami-play:render-pattern pat p3 :beats 1 :tail 0)
+                      ;; Explicit :seed wins over the session seed.
+                      (nami-play:render-pattern pat p4 :beats 1 :tail 0 :seed 99))
+                    :seed 42)
+                   (let ((s1 (first (wav-data (read-wav p1))))
+                         (s2 (first (wav-data (read-wav p2))))
+                         (s3 (first (wav-data (read-wav p3))))
+                         (s4 (first (wav-data (read-wav p4)))))
+                     (false (equalp s1 s2))
+                     (is equalp s1 s3)
+                     (is equalp s4 s2)
+                     (false (equalp s4 s1))))))))
+      (setf nami-play::*session-seed* old-seed))))
+
 (define-test live-on-null-driver
   :parent nami-play/engine-tests
   (nami-play::build-test-sine)

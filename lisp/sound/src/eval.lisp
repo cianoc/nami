@@ -128,8 +128,9 @@ is then called piecewise as (FUNCALL OP-FN IN-CHANNELS START END ANALYSIS)."
     (notify-change :created s :detail operation)
     s))
 
-;;; Region propagation hook; implemented in Task 5 (regions.lisp).
+;;; Region and metadata propagation hooks; implemented in regions.lisp.
 (defvar *%propagate-regions-fn* nil)
+(defvar *%propagate-metadata-fn* nil)
 
 (defun %remap-exact-pcm-bits (position-map)
   "Returns the tightest exact PCM bit depth preserved across all non-nil
@@ -148,28 +149,34 @@ sources in POSITION-MAP, or NIL if any source is not exact PCM."
                          &key (rate (sound-rate parent))
                               (channels (sound-channels parent))
                               (format (sound-format parent))
-                              (metadata (sound-metadata parent))
+                              (metadata nil metadata-supplied-p)
                               (regions nil regions-supplied-p)
                               (marks nil marks-supplied-p)
                               (labels nil labels-supplied-p))
   "Creates a lazy :REMAP sound derived from PARENT using POSITION-MAP (a list
 of POS-SEGMENT structs covering [0, OUT-FRAMES)). When regions/marks/labels
 are not explicitly supplied and Task 5's propagation hook is installed, they
-are automatically propagated through POSITION-MAP."
+are automatically propagated through POSITION-MAP. File metadata (:LOOPS and
+:BWF :TIME-REFERENCE) is also propagated through POSITION-MAP."
   (multiple-value-bind (prop-regions prop-marks prop-labels)
       (if (and *%propagate-regions-fn*
                (not (and regions-supplied-p marks-supplied-p labels-supplied-p)))
           (funcall *%propagate-regions-fn* parent position-map)
           (values (sound-regions parent) (sound-marks parent) (sound-labels parent)))
-    (let ((s (%make-sound :frames out-frames :rate rate :channels channels :format format
-                          :parent parent :operation operation
-                          :metadata (copy-plist metadata)
-                          :regions (copy-list (if regions-supplied-p regions prop-regions))
-                          :marks (copy-list (if marks-supplied-p marks prop-marks))
-                          :labels (copy-list (if labels-supplied-p labels prop-labels))
-                          :exact-pcm-bits (%remap-exact-pcm-bits position-map)
-                          :op-kind :remap
-                          :position-map position-map)))
+    (let* ((eff-meta (cond
+                       (metadata-supplied-p (copy-plist metadata))
+                       (*%propagate-metadata-fn*
+                        (funcall *%propagate-metadata-fn* parent position-map))
+                       (t (copy-plist (sound-metadata parent)))))
+           (s (%make-sound :frames out-frames :rate rate :channels channels :format format
+                           :parent parent :operation operation
+                           :metadata eff-meta
+                           :regions (copy-list (if regions-supplied-p regions prop-regions))
+                           :marks (copy-list (if marks-supplied-p marks prop-marks))
+                           :labels (copy-list (if labels-supplied-p labels prop-labels))
+                           :exact-pcm-bits (%remap-exact-pcm-bits position-map)
+                           :op-kind :remap
+                           :position-map position-map)))
       (notify-change :created s :detail operation)
       s)))
 

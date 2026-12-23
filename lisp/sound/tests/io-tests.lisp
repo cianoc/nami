@@ -1,12 +1,13 @@
 (in-package #:nami-sound/tests)
 
-;;;; Tests for Task 4 + PR #25 review fixes (B2, B3, B4, N3, N5, N12):
-;;;; - Exact PCM integer code round-trips (SFC_SET_NORM_DOUBLE = SF_FALSE)
-;;;; - Written-and-reread 16-bit TPDF dither measured quality (-96.33 +/- 0.25 dBFS, <= 2.5 dB)
-;;;; - ECASE on :dither, :pcm32 dithering, exactness tracking through remaps
-;;;; - BWF bext, cue markers (marks & regions), and smpl loops round-trip
+;;;; Tests for Task 4 + PR #25 review fixes:
+;;;; - Exact PCM integer code round-trips (:pcm8/:pcm16/:pcm24/:pcm32, SFC_SET_NORM_DOUBLE = SF_FALSE)
+;;;; - In-memory AND written-and-reread 16-bit TPDF dither measured quality (-96.33 +/- 0.25 dBFS, <= 2.5 dB)
+;;;; - Version-based dither opt-out (dither s :method :none), :pcm32 dithering, exactness rules
+;;;; - BWF bext (with current date/time default & time-ref shift on edits), WAV cue+ltxt+labl+note
+;;;;   for marks/regions/labels (keywords & strings), smpl loops following edits, FLAC & >100 cue warnings
 ;;;; - Lazy seeking counting actual decoded frames (*file-frames-read*)
-;;;; - File mtime/size change detection
+;;;; - Nanosecond mtime & size change detection (including same-size rewrite)
 
 (defun make-temp-audio-path (name ext)
   (merge-pathnames (format nil "nami-sound-test-~A-~D-~D.~A"
@@ -79,20 +80,22 @@ libsndfile directly so read-sound can be tested on Ogg and MP3 without external 
 
 (define-test io-exact-pcm-code-roundtrip-tests
   :parent nami-sound/tests
-  ;; B2: With SFC_SET_NORM_DOUBLE disabled, exact integer codes k / 2^(bits-1)
-  ;; round-trip bit-for-bit across :pcm16, :pcm24, and :pcm32 (no 0x7FFF scaling shift!).
-  (dolist (spec '((:pcm16 32768.0d0 (-32768 -20000 -1 0 1 20000 32767))
-                  (:pcm24 8388608.0d0 (-8388608 -1234567 -1 0 1 1234567 8388607))
-                  (:pcm32 2147483648.0d0 (-2147483648 -123456789 -1 0 1 123456789 2147483647))))
-    (destructuring-bind (depth scale codes) spec
+  ;; B2 + R2: With SFC_SET_NORM_DOUBLE disabled, exact integer codes k / 2^(bits-1)
+  ;; round-trip bit-for-bit across :pcm8, :pcm16, :pcm24, and :pcm32.
+  (dolist (spec '((:pcm8  8  128.0d0        (-128 -100 -1 0 1 100 127))
+                  (:pcm16 16 32768.0d0      (-32768 -20000 -1 0 1 20000 32767))
+                  (:pcm24 24 8388608.0d0    (-8388608 -1234567 -1 0 1 1234567 8388607))
+                  (:pcm32 32 2147483648.0d0 (-2147483648 -123456789 -1 0 1 123456789 2147483647))))
+    (destructuring-bind (depth bits scale codes) spec
       (let* ((p (make-temp-audio-path (format nil "exact-~A" depth) "wav"))
              (arr (map '(simple-array double-float (*))
                        (lambda (k) (/ (float k 1.0d0) scale))
                        codes))
-             (s (make-sound-from-arrays arr :sample-rate 48000 :format :f64)))
+             (s (dither (make-sound-from-arrays arr :sample-rate 48000 :format :f64)
+                        :method :none :bits bits)))
         (unwind-protect
              (progn
-               (write-sound s p :format :wav :bit-depth depth :dither :none)
+               (write-sound s p :format :wav :bit-depth depth)
                (let* ((reloaded (read-sound p :format :f64))
                       (got (aref (sound-samples reloaded) 0))
                       (got-codes (loop for i below (length got)
@@ -102,8 +105,14 @@ libsndfile directly so read-sound can be tested on Ogg and MP3 without external 
 
 (define-test io-bwf-cues-and-smpl-roundtrip-tests
   :parent nami-sound/tests
-  ;; B4: BWF bext, cue markers (marks + regions), and smpl loops round-trip!
+  ;; B4 + R3 + N2 + N3 + N4 + N5:
+  ;; BWF bext (explicit & default current date/time), WAV cue+ltxt+labl+note
+  ;; for marks/regions/labels (keywords & strings, distinct text), smpl loops,
+  ;; FLAC warning on dropped annotations, and >100 cue truncation warning.
   (let* ((p (make-temp-audio-path "bwf-full" "bwf"))
+         (p-def (make-temp-audio-path "bwf-defdate" "bwf"))
+         (p-flac (make-temp-audio-path "flac-warn" "flac"))
+         (p-many (make-temp-audio-path "many-cues" "wav"))
          (bwf-in '(:description "Studio master"
                    :originator "Nami"
                    :originator-reference "REF001"
@@ -116,8 +125,19 @@ libsndfile directly so read-sound can be tested on Ogg and MP3 without external 
          (base (make-sound-from-arrays (make-array 1024 :element-type 'double-float :initial-element 0.0d0)
                                        :sample-rate 48000 :format :f64
                                        :metadata (list :title "BWF Test" :bwf bwf-in :loops loops-in)))
-         (s (add-region (add-mark base "downbeat" (engine:samples 64) :text "downbeat")
-                        "verse" (engine:samples 128) (engine:samples 512))))
+         (s (add-label
+             (add-label
+              (add-region
+               (add-region
+                (add-mark
+                 (add-mark
+                  (add-mark base :hit (engine:samples 32) :text "kick")
+                  :bare (engine:samples 48))
+                 "downbeat" (engine:samples 64) :text "beat 1")
+                :verse (engine:samples 128) (engine:samples 512) :text "Verse 1")
+               "chorus" (engine:samples 512) (engine:samples 768))
+              :phrase (engine:samples 200) :end (engine:samples 400) :text "legato")
+             "cue-note" (engine:samples 300) :text "breath")))
     (unwind-protect
          (progn
            (write-sound s p :format :bwf :bit-depth :pcm24)
@@ -135,19 +155,103 @@ libsndfile directly so read-sound can be tested on Ogg and MP3 without external 
              (is string= "2026-12-22" (getf bwf-out :origination-date))
              (is string= "16:45:00" (getf bwf-out :origination-time))
              (is = 48000 (getf bwf-out :time-reference))
-             ;; Cue marks and regions
-             (is = 1 (length (sound-marks loaded)))
-             (is = 64 (mark-position (first (sound-marks loaded))))
-             (is string= "downbeat" (mark-name (first (sound-marks loaded))))
-             (is = 1 (length (sound-regions loaded)))
-             (is string= "verse" (region-name (first (sound-regions loaded))))
-             (is = 128 (region-start (first (sound-regions loaded))))
-             (is = 512 (region-end (first (sound-regions loaded))))
+             ;; Marks: keyword with distinct text, bare keyword, string with text
+             (is = 3 (length (sound-marks loaded)))
+             (let ((m0 (first (sound-marks loaded)))
+                   (m1 (second (sound-marks loaded)))
+                   (m2 (third (sound-marks loaded))))
+               (is eq :hit (mark-name m0))
+               (is = 32 (mark-position m0))
+               (is string= "kick" (mark-text m0))
+               (is eq :bare (mark-name m1))
+               (is = 48 (mark-position m1))
+               (is eq nil (mark-text m1))
+               (is string= "downbeat" (mark-name m2))
+               (is = 64 (mark-position m2))
+               (is string= "beat 1" (mark-text m2)))
+             ;; Regions: keyword :verse resolves via resolve-region & keeps text; string "chorus" stays string
+             (is = 2 (length (sound-regions loaded)))
+             (let ((r0 (first (sound-regions loaded)))
+                   (r1 (second (sound-regions loaded))))
+               (is eq :verse (region-name r0))
+               (is = 128 (region-start r0))
+               (is = 512 (region-end r0))
+               (is string= "Verse 1" (region-text r0))
+               (multiple-value-bind (rs re) (resolve-region loaded :verse)
+                 (is = 128 rs)
+                 (is = 512 re))
+               (is string= "chorus" (region-name r1))
+               (is = 512 (region-start r1))
+               (is = 768 (region-end r1))
+               (is eq nil (region-text r1)))
+             ;; Labels: span keyword label and point string label
+             (is = 2 (length (sound-labels loaded)))
+             (let ((l0 (first (sound-labels loaded)))
+                   (l1 (second (sound-labels loaded))))
+               (is eq :phrase (label-name l0))
+               (is = 200 (label-start l0))
+               (is = 400 (label-end l0))
+               (is string= "legato" (label-text l0))
+               (is string= "cue-note" (label-name l1))
+               (is = 300 (label-start l1))
+               (is = 300 (label-end l1))
+               (is string= "breath" (label-text l1)))
              ;; smpl loops
              (is = 1 (length loops-out))
              (is eq :forward (getf (first loops-out) :mode))
              (is = 100 (getf (first loops-out) :start))
-             (is = 800 (getf (first loops-out) :end))))
+             (is = 800 (getf (first loops-out) :end)))
+           ;; N4: default bext origination-date matches current decoded year-month-day
+           (multiple-value-bind (sec min hr day mon yr) (get-decoded-time)
+             (declare (ignore sec min hr))
+             (let ((today (format nil "~4,'0D-~2,'0D-~2,'0D" yr mon day)))
+               (write-sound (make-silence 0.01d0 :sample-rate 48000 :channels 1)
+                            p-def :format :bwf :bit-depth :pcm24)
+               (let ((bwf-def (getf (getf (read-file-info p-def) :metadata) :bwf)))
+                 (is string= today (getf bwf-def :origination-date)))))
+           ;; N3: writing FLAC with marks/regions warns that annotations are dropped
+           (let ((flac-warned nil))
+             (handler-bind ((warning (lambda (w) (setf flac-warned t) (muffle-warning w))))
+               (write-sound s p-flac :format :flac :bit-depth :pcm24))
+             (true flac-warned "Expected warning when writing FLAC with marks/regions/labels"))
+           ;; N2: writing >100 cue entries warns and truncates to 100
+           (let ((many (make-silence 0.05d0 :sample-rate 48000 :channels 1))
+                 (trunc-warned nil))
+             (dotimes (i 105)
+               (setf many (add-mark many (format nil "m-~D" i) (engine:samples (* i 10)))))
+             (handler-bind ((warning (lambda (w) (setf trunc-warned t) (muffle-warning w))))
+               (write-sound many p-many :format :wav :bit-depth :pcm16))
+             (true trunc-warned "Expected warning when writing >100 cue entries")
+             (is = 100 (length (sound-marks (read-sound p-many :format :f64))))))
+      (dolist (f (list p p-def p-flac p-many))
+        (when (probe-file f) (delete-file f))))))
+
+(define-test io-loops-and-bext-follow-edits-tests
+  :parent nami-sound/tests
+  ;; R4: smpl loops map through position-map, dropped loops warn, and
+  ;; bext :time-reference shifts by the new start frame.
+  (let* ((p (make-temp-audio-path "r4-trimmed" "bwf"))
+         (bwf-in '(:description "Edit-tracked" :time-reference 48000))
+         (loops-in '((:mode :forward :start 100 :end 300 :count 0)
+                     (:mode :forward :start 600 :end 900 :count 0)))
+         (s (make-sound-from-arrays (make-array 1000 :element-type 'double-float :initial-element 0.0d0)
+                                    :sample-rate 48000 :format :f64
+                                    :metadata (list :bwf bwf-in :loops loops-in)))
+         (drop-warned nil))
+    (unwind-protect
+         (let ((trimmed
+                 (handler-bind ((warning (lambda (w) (setf drop-warned t) (muffle-warning w))))
+                   (trim s (engine:samples 50) (engine:samples 400)))))
+           (true drop-warned "Expected warning when loop [600, 900) is dropped by trim")
+           (write-sound trimmed p :format :bwf :bit-depth :pcm24)
+           (let* ((loaded (read-sound p :format :f64))
+                  (meta (sound-metadata loaded))
+                  (bwf-out (getf meta :bwf))
+                  (loops-out (getf meta :loops)))
+             (is = 48050 (getf bwf-out :time-reference))
+             (is = 1 (length loops-out))
+             (is = 50 (getf (first loops-out) :start))
+             (is = 250 (getf (first loops-out) :end))))
       (when (probe-file p) (delete-file p)))))
 
 (define-test io-dither-rules-and-exactness-tests
@@ -158,40 +262,77 @@ libsndfile directly so read-sound can be tested on Ogg and MP3 without external 
          (p1 (make-temp-audio-path "exact-p1" "wav"))
          (p2 (make-temp-audio-path "exact-p2" "wav"))
          (p3 (make-temp-audio-path "exact-p3" "wav"))
+         (p24 (make-temp-audio-path "exact-p24" "wav"))
+         (p24-to-16 (make-temp-audio-path "exact-p24-16" "wav"))
+         (p-paste (make-temp-audio-path "exact-paste" "wav"))
+         (p-merge (make-temp-audio-path "exact-merge" "wav"))
+         (p-d1 (make-temp-audio-path "dither-eq-1" "wav"))
+         (p-d2 (make-temp-audio-path "dither-eq-2" "wav"))
+         (p-opt (make-temp-audio-path "dither-optout" "wav"))
          (p32a (make-temp-audio-path "pcm32-tpdf" "wav"))
          (p32b (make-temp-audio-path "pcm32-none" "wav")))
     (unwind-protect
          (progn
-           ;; B3: typo in :dither signals type-error (ecase)
-           (fail (write-sound s p1 :bit-depth :pcm16 :dither :tdpf) type-error)
+           ;; R5: write-sound no longer takes :dither; dither uses ecase on :method
+           (fail (apply #'write-sound s p1 '(:bit-depth :pcm16 :dither :none)) program-error)
            (fail (dither s :method :tdpf) type-error)
-           ;; B3: (dither s :method :none) records :dither :none in version metadata
-           (let ((no-d (dither s :method :none)))
-             (is eq :none (getf (sound-metadata no-d) :dither)))
-           ;; B3: :pcm32 IS dithered by default (differs from :dither :none on fractional f64)
+           ;; R5: (dither s :method :none :bits 16) records :dither :none in metadata & history
+           ;; and write-sound honours it without dithering!
+           (let ((no-d (dither s :method :none :bits 16)))
+             (is eq :none (getf (sound-metadata no-d) :dither))
+             (is eq :none (getf (rest (sound-operation no-d)) :method))
+             (write-sound no-d p-opt :bit-depth :pcm16)
+             (is = 0.0d0 (getf (compare-sounds no-d (read-sound p-opt :format :f64)) :max-abs-diff)))
+           ;; B3: :pcm32 IS dithered by default (differs from (dither frac :method :none :bits 32))
            (let* ((frac (make-sound-from-arrays (make-array 256 :element-type 'double-float :initial-element 0.1d0)
                                                 :sample-rate 48000 :format :f64)))
-             (write-sound frac p32a :bit-depth :pcm32 :dither :tpdf)
-             (write-sound frac p32b :bit-depth :pcm32 :dither :none)
+             (write-sound frac p32a :bit-depth :pcm32)
+             (write-sound (dither frac :method :none :bits 32) p32b :bit-depth :pcm32)
              (let ((cmp (compare-sounds (read-sound p32a :format :f64) (read-sound p32b :format :f64))))
                (true (> (getf cmp :max-abs-diff) 0.0d0)
-                     "Expected :pcm32 :tpdf to differ from :dither :none")))
-           ;; B3 + N12: Exactness tracking through version history!
-           ;; Write a 16-bit PCM file, read it back -> exact-pcm-bits = 16.
-           (write-sound s p1 :bit-depth :pcm16 :dither :none)
+                     "Expected :pcm32 default TPDF to differ from (dither :method :none :bits 32)")))
+           ;; B3 + N12: Exactness tracking through version history
+           (write-sound (dither s :method :none :bits 16) p1 :bit-depth :pcm16)
            (let* ((r16 (read-sound p1 :format :f64))
-                  ;; Trimming/reversing preserves exactness at 16 bits -> re-write skips dither!
                   (trimmed (reverse-sound (trim r16 (engine:samples 100) (engine:samples 500))))
-                  ;; Applying gain destroys exactness -> re-write DOES dither!
-                  (gained (gain trimmed 0.0d0)))
-             (write-sound trimmed p2 :bit-depth :pcm16 :dither :tpdf)
-             (let ((cmp-exact (compare-sounds trimmed (read-sound p2 :format :f64))))
-               (is = 0.0d0 (getf cmp-exact :max-abs-diff)))
-             (write-sound gained p3 :bit-depth :pcm16 :dither :tpdf)
-             (let ((cmp-dithered (compare-sounds gained (read-sound p3 :format :f64))))
-               (true (> (getf cmp-dithered :max-abs-diff) 0.0d0)
-                     "Expected gained (non-exact) version to be dithered on 16-bit write"))))
-      (dolist (f (list p1 p2 p3 p32a p32b))
+                  (gained (gain trimmed 0.0d0))
+                  (flt (make-sound-from-arrays (make-array 400 :element-type 'double-float
+                                                           :initial-element (/ 100.0d0 32768.0d0))
+                                               :sample-rate 48000 :format :f64)))
+             ;; Trimmed/reversed 16-bit PCM stays exact -> write skips dither
+             (write-sound trimmed p2 :bit-depth :pcm16)
+             (is = 0.0d0 (getf (compare-sounds trimmed (read-sound p2 :format :f64)) :max-abs-diff))
+             ;; Gained version is not exact -> write dithers
+             (write-sound gained p3 :bit-depth :pcm16)
+             (true (> (getf (compare-sounds gained (read-sound p3 :format :f64)) :max-abs-diff) 0.0d0))
+             ;; R7 (M12): 16-bit file pasted with a float sound MUST be dithered
+             (let ((pasted (paste trimmed (trim flt (engine:samples 0) (engine:samples 100)) (engine:samples 50))))
+               (write-sound pasted p-paste :bit-depth :pcm16)
+               (true (> (getf (compare-sounds pasted (read-sound p-paste :format :f64)) :max-abs-diff) 0.0d0)
+                     "Expected 16-bit file pasted with float sound to be dithered"))
+             ;; R7 (M13): 16-bit file merged with a float sound MUST be dithered (every, not some)
+             (let ((merged (merge-channels (list trimmed flt))))
+               (write-sound merged p-merge :bit-depth :pcm16)
+               (true (> (getf (compare-sounds merged (read-sound p-merge :format :f64)) :max-abs-diff) 0.0d0)
+                     "Expected 16-bit file merged with float sound to be dithered")))
+           ;; R7 (M11): 24-bit-exact version written at 16 bits MUST be dithered
+           (write-sound (dither s :method :none :bits 24) p24 :bit-depth :pcm24)
+           (let ((r24 (read-sound p24 :format :f64)))
+             (write-sound r24 p24-to-16 :bit-depth :pcm16)
+             (true (> (getf (compare-sounds r24 (read-sound p24-to-16 :format :f64)) :max-abs-diff) 0.0d0)
+                   "Expected 24-bit-exact version written at 16 bits to be dithered"))
+           ;; R7 (M15): (write-sound (dither-tpdf s :bits 16) ...) equals write-sound's own TPDF output
+           (let ((sig (make-sound-from-arrays
+                       (let ((a (make-array 512 :element-type 'double-float)))
+                         (dotimes (i 512 a)
+                           (setf (aref a i) (* 0.01d0 (sin (/ (* 2.0d0 pi 997.0d0 i) 48000.0d0))))))
+                       :sample-rate 48000 :format :f64)))
+             (write-sound (dither-tpdf sig :bits 16 :seed 20261220) p-d1 :bit-depth :pcm16 :seed 20261220)
+             (write-sound sig p-d2 :bit-depth :pcm16 :seed 20261220)
+             (is = 0.0d0 (getf (compare-sounds (read-sound p-d1 :format :f64)
+                                               (read-sound p-d2 :format :f64))
+                               :max-abs-diff))))
+      (dolist (f (list p1 p2 p3 p24 p24-to-16 p-paste p-merge p-d1 p-d2 p-opt p32a p32b))
         (when (probe-file f) (delete-file f))))))
 
 (define-test io-ogg-and-mp3-read-tests
@@ -233,7 +374,14 @@ libsndfile directly so read-sound can be tested on Ogg and MP3 without external 
              (true (< (abs (- (aref (aref tail 0) 0) (/ 19900.0d0 n))) 1d-12))
              (true (<= nami-sound::*file-frames-read* 512)
                    "Expected <= 512 frames read from disk, got ~D" nami-sound::*file-frames-read*)
-             ;; N5: Changing the file on disk (size/mtime) after read-sound signals sound-io-error
+             ;; N1 (M29): Same-size immediate rewrite (same second, different nanosecond mtime)
+             ;; MUST still be detected and signal sound-io-error!
+             (let ((arr2 (make-array n :element-type 'double-float :initial-element 0.25d0)))
+               (sleep 0.02)
+               (write-sound (make-sound-from-arrays arr2 :format :f64) p :bit-depth :f64)
+               (clear-cache)
+               (fail (sound-samples s :start (engine:samples 0) :end (engine:samples 10)) sound-io-error))
+             ;; N5: Different-size change also signals sound-io-error
              (write-sound (make-sound-from-arrays (make-array 100 :element-type 'double-float :initial-element 0.0d0)
                                                   :format :f64)
                           p :bit-depth :f64)
@@ -275,12 +423,66 @@ libsndfile directly so read-sound can be tested on Ogg and MP3 without external 
            (chunked (let ((*chunk-frames* 73)) (clear-cache) (sound-samples d))))
       (is equalp (aref whole 0) (aref chunked 0)))))
 
+(defun %measure-tpdf-16bit-quality (sig d sr freq nfft nseg)
+  "Returns (VALUES NOISE-DBFS MAX-HARMONIC-EXCESS-DB) for a 16-bit TPDF-dithered
+signal D compared against reference sine SIG."
+  (let* ((total (* nfft nseg))
+         (sum-sq 0.0d0))
+    (dotimes (i total)
+      (let ((e (- (aref d i) (aref sig i))))
+        (incf sum-sq (* e e))))
+    (let ((noise-dbfs (* 20.0d0 (log (sqrt (/ sum-sq total)) 10.0d0)))
+          (win (make-array nfft :element-type 'double-float))
+          (win-pow 0.0d0))
+      (dotimes (k nfft)
+        (let ((w (* 0.5d0 (- 1.0d0 (cos (/ (* 2.0d0 pi k) nfft))))))
+          (setf (aref win k) w)
+          (incf win-pow (* w w))))
+      (flet ((avg-bin-db (target-hz)
+               (let ((p-sum 0.0d0)
+                     (omega (/ (* 2.0d0 pi target-hz) sr)))
+                 (dotimes (seg nseg)
+                   (let ((off (* seg nfft)) (re 0.0d0) (im 0.0d0))
+                     (dotimes (k nfft)
+                       (let ((x (* (aref d (+ off k)) (aref win k)))
+                             (ang (* omega k)))
+                         (incf re (* x (cos ang)))
+                         (decf im (* x (sin ang)))))
+                     (incf p-sum (+ (* re re) (* im im)))))
+                 (* 10.0d0 (log (/ p-sum (* nseg win-pow)) 10.0d0)))))
+        (let* ((ref-freqs '(1311.0d0 2450.0d0 3510.0d0 4620.0d0 5730.0d0 6840.0d0 7950.0d0 9110.0d0))
+               (floor-vals (mapcar #'avg-bin-db ref-freqs))
+               (floor-db (/ (reduce #'+ floor-vals) (length floor-vals)))
+               (max-excess (loop for h from 2 to 10
+                                 maximize (- (avg-bin-db (* h freq)) floor-db))))
+          (values noise-dbfs max-excess))))))
+
+(define-test dither-tpdf-in-memory-measured-quality-tests
+  :parent nami-sound/tests
+  ;; R7 (M28): Approved measured assertions on in-memory DITHER-TPDF alongside written-file test.
+  (let* ((sr 48000)
+         (freq 997.0d0)
+         (amp (* (sqrt 2.0d0) (expt 10.0d0 (/ -60.0d0 20.0d0))))
+         (nfft 8192)
+         (nseg 64)
+         (total (* nfft nseg))
+         (sig (make-array total :element-type 'double-float)))
+    (dotimes (i total)
+      (setf (aref sig i) (* amp (sin (/ (* 2.0d0 pi freq i) sr)))))
+    (let* ((s (make-sound-from-arrays sig :sample-rate sr :format :f64))
+           (d (aref (sound-samples (dither-tpdf s :bits 16 :seed 20261220)) 0)))
+      (multiple-value-bind (noise-dbfs max-excess)
+          (%measure-tpdf-16bit-quality sig d sr freq nfft nseg)
+        (true (<= (abs (- noise-dbfs -96.33d0)) 0.25d0)
+              "In-memory 16-bit TPDF wideband error RMS ~,3F dBFS outside -96.33 +/- 0.25 dBFS"
+              noise-dbfs)
+        (true (<= max-excess 2.5d0)
+              "In-memory 16-bit TPDF max harmonic excess ~,3F dB exceeded 2.5 dB"
+              max-excess)))))
+
 (define-test dither-tpdf-written-file-measured-quality-tests
   :parent nami-sound/tests
   ;; B2 + B3: Approved measured assertions run on a WRITTEN-AND-REREAD 16-bit WAV file!
-  ;; -60 dBFS (RMS relative to 1.0) 997 Hz sine at 48 kHz, 64x8192 Hann averaged
-  ;; spectrum, seed 20261220. Fails immediately if write-sound skips dither or if
-  ;; libsndfile re-quantises the written codes.
   (let* ((sr 48000)
          (freq 997.0d0)
          (amp (* (sqrt 2.0d0) (expt 10.0d0 (/ -60.0d0 20.0d0))))
@@ -293,42 +495,15 @@ libsndfile directly so read-sound can be tested on Ogg and MP3 without external 
       (setf (aref sig i) (* amp (sin (/ (* 2.0d0 pi freq i) sr)))))
     (unwind-protect
          (let ((s (make-sound-from-arrays sig :sample-rate sr :format :f64)))
-           (write-sound s p :format :wav :bit-depth :pcm16 :dither :tpdf :seed 20261220)
+           (write-sound s p :format :wav :bit-depth :pcm16 :seed 20261220)
            (let* ((reloaded (read-sound p :format :f64))
-                  (d (aref (sound-samples reloaded) 0))
-                  (sum-sq 0.0d0))
-             (dotimes (i total)
-               (let ((e (- (aref d i) (aref sig i))))
-                 (incf sum-sq (* e e))))
-             (let ((noise-dbfs (* 20.0d0 (log (sqrt (/ sum-sq total)) 10.0d0))))
+                  (d (aref (sound-samples reloaded) 0)))
+             (multiple-value-bind (noise-dbfs max-excess)
+                 (%measure-tpdf-16bit-quality sig d sr freq nfft nseg)
                (true (<= (abs (- noise-dbfs -96.33d0)) 0.25d0)
                      "Written 16-bit TPDF wideband error RMS ~,3F dBFS outside -96.33 +/- 0.25 dBFS"
-                     noise-dbfs))
-             ;; Averaged Hann-windowed spectrum at harmonics 2f..10f vs inharmonic noise floor
-             (let ((win (make-array nfft :element-type 'double-float))
-                   (win-pow 0.0d0))
-               (dotimes (k nfft)
-                 (let ((w (* 0.5d0 (- 1.0d0 (cos (/ (* 2.0d0 pi k) nfft))))))
-                   (setf (aref win k) w)
-                   (incf win-pow (* w w))))
-               (flet ((avg-bin-db (target-hz)
-                        (let ((p-sum 0.0d0)
-                              (omega (/ (* 2.0d0 pi target-hz) sr)))
-                          (dotimes (seg nseg)
-                            (let ((off (* seg nfft)) (re 0.0d0) (im 0.0d0))
-                              (dotimes (k nfft)
-                                (let ((x (* (aref d (+ off k)) (aref win k)))
-                                      (ang (* omega k)))
-                                  (incf re (* x (cos ang)))
-                                  (decf im (* x (sin ang)))))
-                              (incf p-sum (+ (* re re) (* im im)))))
-                          (* 10.0d0 (log (/ p-sum (* nseg win-pow)) 10.0d0)))))
-                 (let* ((ref-freqs '(1311.0d0 2450.0d0 3510.0d0 4620.0d0 5730.0d0 6840.0d0 7950.0d0 9110.0d0))
-                        (floor-vals (mapcar #'avg-bin-db ref-freqs))
-                        (floor-db (/ (reduce #'+ floor-vals) (length floor-vals)))
-                        (max-excess (loop for h from 2 to 10
-                                          maximize (- (avg-bin-db (* h freq)) floor-db))))
-                   (true (<= max-excess 2.5d0)
-                         "Written 16-bit TPDF max harmonic excess ~,3F dB exceeded 2.5 dB"
-                         max-excess))))))
+                     noise-dbfs)
+               (true (<= max-excess 2.5d0)
+                     "Written 16-bit TPDF max harmonic excess ~,3F dB exceeded 2.5 dB"
+                     max-excess))))
       (when (probe-file p) (delete-file p)))))

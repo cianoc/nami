@@ -1,7 +1,7 @@
 (in-package #:nami-sound/tests)
 
 ;;;; Tests for Task 9: auditioning via stubbed afplay on macOS and
-;;;; condition + write-wav-file restart on non-macOS. Never plays audio.
+;;;; condition + write-wav restart on non-macOS. Never plays audio.
 
 (define-test audition-stub-and-restart-tests
   :parent nami-sound/tests

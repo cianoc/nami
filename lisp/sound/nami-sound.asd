@@ -5,7 +5,7 @@
   :description "Nami sound: offline audio editing, envelopes, analysis, and mastering."
   :version "0.1.0"
   :license "GPL-3.0-or-later"
-  :depends-on ("nami-engine" "nami-engine/measure" "cffi" "bordeaux-threads" "uiop")
+  :depends-on ("nami-engine" "nami-engine/measure" "cffi" "bordeaux-threads" "uiop" "sb-posix")
   :pathname "src/"
   :serial t
   :components ((:file "package")

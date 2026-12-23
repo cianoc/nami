@@ -294,7 +294,9 @@ Examples:
 
 Applies dithering to SOUND for target bit depth BITS (default 16).
 METHOD must be :TPDF (default; :NOISE-SHAPED arrives in S1b) or :NONE
-(explicitly requests no dithering and records :DITHER :NONE in SOUND-METADATA).
+(explicitly opts out of dithering for BITS-bit writes and records :DITHER :NONE
+in the version history and SOUND-METADATA). Both :TPDF and :NONE mark the
+returned version as exact at BITS so WRITE-SOUND will not dither it again.
 
 Examples:
 
@@ -2028,20 +2030,23 @@ Examples:
 
 ### write-sound
 
-`(sound path &key format bit-depth (dither :tpdf) (seed 20261220) metadata (report-clipping t))`
+`(sound path &key format bit-depth (seed 20261220) metadata (report-clipping t))`
 
 Writes SOUND to PATH (WAV, BWF, RF64, AIFF, or FLAC) via libsndfile and
 returns PATH. FORMAT defaults from PATH's extension; BIT-DEPTH defaults to
 :F32 for WAV/RF64 and :PCM24 for FLAC/BWF/AIFF.
 
-DITHER must be :TPDF (default) or :NONE (checked with ECASE). On integer PCM
-outputs (:PCM8, :PCM16, :PCM24, :PCM32), TPDF dither is applied automatically
-unless SOUND is already known to be exact at or below the target bit depth
-(e.g. a 16-bit PCM file only trimmed or remapped). Integer PCM outputs disable
-libsndfile's double normalisation (SFC_SET_NORM_DOUBLE) and write exact integer
-code values. Writes BWF bext chunks, cue markers (marks and regions), and smpl
-loops when present. Signals CLIPPING-WARNING if any sample exceeds [-1.0, 1.0]
-when REPORT-CLIPPING is true.
+Writing at an integer PCM depth (:PCM8, :PCM16, :PCM24, :PCM32) applies TPDF
+dither unless SOUND is already exact at or below that depth (which includes a
+version produced by DITHER or DITHER-TPDF, or a PCM file only trimmed/remapped).
+To truncate deliberately, pass (DITHER s :METHOD :NONE :BITS n); that choice is
+recorded in the version history. Integer PCM outputs disable libsndfile's double
+normalisation (SFC_SET_NORM_DOUBLE) and write exact signed integer code values.
+On WAV/BWF, writes BWF bext chunks, cue markers (marks, WAV regions via
+cue+ltxt, labels, names/text via LIST/adtl labl/note), and smpl loops; warns if
+a non-WAV format drops annotations or if >100 cue entries are truncated.
+Signals CLIPPING-WARNING if any sample exceeds [-1.0, 1.0] when
+REPORT-CLIPPING is true.
 
 Examples:
 

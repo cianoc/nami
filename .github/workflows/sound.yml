@@ -3,9 +3,9 @@ name: sound
 on:
   push:
     branches: [main, 'sound-*']
-    paths: ['lisp/sound/**', 'lisp/patterns/**', 'lisp/patterns/ci-setup.sh', 'lisp/nami-engine.asd', 'lisp/src/**', 'lisp/measure/**', 'lisp/tools/**', 'engine/**', 'harness/**', 'client/**', 'Makefile', 'tools/odin-version', 'tools/sbcl-version', 'docs/guides/sound.md', 'docs/reference/nami-sound.md', '.github/workflows/sound.yml']
+    paths: ['lisp/sound/**', 'lisp/patterns/**', 'lisp/nami-engine.asd', 'lisp/src/**', 'lisp/measure/**', 'lisp/tools/**', 'engine/**', 'harness/**', 'client/**', 'Makefile', 'tools/odin-version', 'tools/sbcl-version', 'docs/guides/sound.md', 'docs/reference/nami-sound.md', '.github/workflows/sound.yml']
   pull_request:
-    paths: ['lisp/sound/**', 'lisp/patterns/**', 'lisp/patterns/ci-setup.sh', 'lisp/nami-engine.asd', 'lisp/src/**', 'lisp/measure/**', 'lisp/tools/**', 'engine/**', 'harness/**', 'client/**', 'Makefile', 'tools/odin-version', 'tools/sbcl-version', 'docs/guides/sound.md', 'docs/reference/nami-sound.md', '.github/workflows/sound.yml']
+    paths: ['lisp/sound/**', 'lisp/patterns/**', 'lisp/nami-engine.asd', 'lisp/src/**', 'lisp/measure/**', 'lisp/tools/**', 'engine/**', 'harness/**', 'client/**', 'Makefile', 'tools/odin-version', 'tools/sbcl-version', 'docs/guides/sound.md', 'docs/reference/nami-sound.md', '.github/workflows/sound.yml']
 
 jobs:
   test:

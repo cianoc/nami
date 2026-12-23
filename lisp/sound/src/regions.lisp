@@ -3,6 +3,14 @@
 ;;;; Selections, regions, marks, labels, Audacity label I/O, silence regions,
 ;;;; file-marker import, and position-map-driven annotation tracking.
 
+;;; Unique annotation identity generator (preserved across position-map propagation)
+(defvar *annotation-id-lock* (bt2:make-lock :name "nami-sound annotation-id"))
+(defvar *next-annotation-id* 0)
+
+(defun %next-annotation-id ()
+  (bt2:with-lock-held (*annotation-id-lock*)
+    (incf *next-annotation-id*)))
+
 ;;; Immutable annotation structs
 
 (defstruct (selection (:constructor %make-selection)
@@ -63,6 +71,7 @@ Examples:
 (let ((r (make-region :verse 0 48000 :text \"Verse 1\")))
   (list (region-name r) (region-start r) (region-end r)))
 => (:VERSE 0 48000)"
+  (id 0 :type integer :read-only t)
   (name nil :read-only t)
   (start 0 :type (integer 0) :read-only t)
   (end 0 :type (integer 0) :read-only t)
@@ -116,7 +125,8 @@ Examples:
     (error 'invalid-region
            :region-spec (list name start end)
            :message (format nil "Region ~S [~S, ~S) must satisfy 0 <= start <= end." name start end)))
-  (%make-region :name name :start start :end end :channels (copy-list channels) :text text))
+  (%make-region :id (%next-annotation-id)
+                :name name :start start :end end :channels (copy-list channels) :text text))
 
 (defstruct (mark (:constructor %make-mark)
                  (:predicate mark-p))
@@ -126,6 +136,7 @@ Examples:
 (let ((m (make-mark :hit 1200 :text \"snare\")))
   (list (mark-name m) (mark-position m)))
 => (:HIT 1200)"
+  (id 0 :type integer :read-only t)
   (name nil :read-only t)
   (position 0 :type (integer 0) :read-only t)
   (text nil :read-only t))
@@ -165,7 +176,7 @@ Examples:
     (error 'invalid-region
            :region-spec (list name position)
            :message (format nil "Mark ~S position ~S must be a non-negative integer." name position)))
-  (%make-mark :name name :position position :text text))
+  (%make-mark :id (%next-annotation-id) :name name :position position :text text))
 
 (defstruct (label (:constructor %make-label)
                   (:predicate label-p)
@@ -177,6 +188,7 @@ Examples:
 (let ((l (make-label :note 100 :end 200 :text \"A4\")))
   (list (label-name l) (label-start l) (label-end l) (label-text l)))
 => (:NOTE 100 200 \"A4\")"
+  (id 0 :type integer :read-only t)
   (name nil :read-only t)
   (start 0 :type (integer 0) :read-only t)
   (end 0 :type (integer 0) :read-only t)
@@ -223,7 +235,7 @@ Examples:
     (error 'invalid-region
            :region-spec (list name start end)
            :message (format nil "Label ~S [~S, ~S) must satisfy 0 <= start <= end." name start end)))
-  (%make-label :name name :start start :end end :text (or text "")))
+  (%make-label :id (%next-annotation-id) :name name :start start :end end :text (or text "")))
 
 ;;; Resolving region specs against a sound
 
@@ -707,10 +719,93 @@ Returns a sorted list of output frame positions."
                    pts))))))
     (sort (remove-duplicates pts) #'<)))
 
+(defun %join-adjacent-regions (tagged-regs)
+  "Joins adjacent region pieces that share the same annotation identity across
+different source segments (e.g., splice edges of APPLY-TO-REGION), without
+merging separate loop iterations from the same source."
+  (let ((sorted (stable-sort (copy-list tagged-regs) #'< :key (lambda (x) (region-start (cdr x)))))
+        (merged '()))
+    (dolist (item sorted (mapcar #'cdr (nreverse merged)))
+      (let* ((src (car item))
+             (r (cdr item))
+             (prev (first merged)))
+        (if (and prev
+                 (not (eq (car prev) src))
+                 (plusp (region-id r))
+                 (= (region-id (cdr prev)) (region-id r))
+                 (= (region-end (cdr prev)) (region-start r))
+                 (equal (region-name (cdr prev)) (region-name r))
+                 (equal (region-channels (cdr prev)) (region-channels r))
+                 (equal (region-text (cdr prev)) (region-text r)))
+            (setf (first merged)
+                  (cons src
+                        (%make-region :id (region-id r)
+                                      :name (region-name r)
+                                      :start (region-start (cdr prev))
+                                      :end (region-end r)
+                                      :channels (region-channels r)
+                                      :text (region-text r))))
+            (push item merged))))))
+
+(defun %dedup-boundary-marks (tagged-marks)
+  "Sorts marks by position and drops exact boundary duplicates that share the
+same annotation identity across different source segments."
+  (let ((sorted (stable-sort (copy-list tagged-marks) #'< :key (lambda (x) (mark-position (cdr x)))))
+        (out '()))
+    (dolist (item sorted (mapcar #'cdr (nreverse out)))
+      (let* ((src (car item))
+             (m (cdr item))
+             (prev (first out)))
+        (unless (and prev
+                     (not (eq (car prev) src))
+                     (plusp (mark-id m))
+                     (= (mark-id (cdr prev)) (mark-id m))
+                     (= (mark-position (cdr prev)) (mark-position m)))
+          (push item out))))))
+
+(defun %join-adjacent-labels (tagged-labels)
+  "Joins adjacent label span pieces (and deduplicates point labels) sharing the
+same annotation identity across different source segments."
+  (let ((sorted (stable-sort (copy-list tagged-labels) #'< :key (lambda (x) (label-start (cdr x)))))
+        (merged '()))
+    (dolist (item sorted (mapcar #'cdr (nreverse merged)))
+      (let* ((src (car item))
+             (l (cdr item))
+             (prev (first merged)))
+        (cond
+          ((and prev
+                (not (eq (car prev) src))
+                (plusp (label-id l))
+                (= (label-id (cdr prev)) (label-id l))
+                (= (label-start (cdr prev)) (label-end (cdr prev)))
+                (= (label-start l) (label-end l))
+                (= (label-start (cdr prev)) (label-start l)))
+           ;; Duplicate point label at splice edge
+           nil)
+          ((and prev
+                (not (eq (car prev) src))
+                (plusp (label-id l))
+                (= (label-id (cdr prev)) (label-id l))
+                (< (label-start (cdr prev)) (label-end (cdr prev)))
+                (< (label-start l) (label-end l))
+                (= (label-end (cdr prev)) (label-start l))
+                (equal (label-name (cdr prev)) (label-name l))
+                (equal (label-text (cdr prev)) (label-text l)))
+           (setf (first merged)
+                 (cons src
+                       (%make-label :id (label-id l)
+                                    :name (label-name l)
+                                    :start (label-start (cdr prev))
+                                    :end (label-end l)
+                                    :text (label-text l)))))
+          (t
+           (push item merged)))))))
+
 (defun propagate-annotations (parent position-map)
   "Propagates regions, marks, and labels from every distinct source SOUND
-referenced in POSITION-MAP through POSITION-MAP.
-Returns (VALUES NEW-REGIONS NEW-MARKS NEW-LABELS)."
+referenced in POSITION-MAP through POSITION-MAP, preserving annotation
+identities and joining adjacent pieces of the same annotation across splice
+edges. Returns (VALUES NEW-REGIONS NEW-MARKS NEW-LABELS)."
   (declare (ignore parent))
   (let ((sources '()))
     (dolist (seg position-map)
@@ -726,33 +821,95 @@ Returns (VALUES NEW-REGIONS NEW-MARKS NEW-LABELS)."
         (dolist (r (sound-regions src))
           (if (= (region-start r) (region-end r))
               (dolist (p (%map-point-through-segments src (region-start r) position-map))
-                (push (make-region (region-name r) p p
-                                   :channels (region-channels r)
-                                   :text (region-text r))
+                (push (cons src (%make-region :id (region-id r)
+                                              :name (region-name r)
+                                              :start p :end p
+                                              :channels (region-channels r)
+                                              :text (region-text r)))
                       out-regs))
               (dolist (span (%map-span-through-segments src (region-start r) (region-end r) position-map))
-                (push (make-region (region-name r) (car span) (cdr span)
-                                   :channels (region-channels r)
-                                   :text (region-text r))
+                (push (cons src (%make-region :id (region-id r)
+                                              :name (region-name r)
+                                              :start (car span) :end (cdr span)
+                                              :channels (region-channels r)
+                                              :text (region-text r)))
                       out-regs))))
         ;; Marks
         (dolist (m (sound-marks src))
           (dolist (p (%map-point-through-segments src (mark-position m) position-map))
-            (push (make-mark (mark-name m) p :text (mark-text m)) out-marks)))
+            (push (cons src (%make-mark :id (mark-id m)
+                                        :name (mark-name m)
+                                        :position p
+                                        :text (mark-text m)))
+                  out-marks)))
         ;; Labels
         (dolist (l (sound-labels src))
           (if (= (label-start l) (label-end l))
               (dolist (p (%map-point-through-segments src (label-start l) position-map))
-                (push (make-label (label-name l) p :end p :text (label-text l)) out-labels))
+                (push (cons src (%make-label :id (label-id l)
+                                             :name (label-name l)
+                                             :start p :end p
+                                             :text (label-text l)))
+                      out-labels))
               (dolist (span (%map-span-through-segments src (label-start l) (label-end l) position-map))
-                (push (make-label (label-name l) (car span) :end (cdr span) :text (label-text l))
+                (push (cons src (%make-label :id (label-id l)
+                                             :name (label-name l)
+                                             :start (car span) :end (cdr span)
+                                             :text (label-text l)))
                       out-labels)))))
-      (values (stable-sort (nreverse out-regs) #'< :key #'region-start)
-              (stable-sort (nreverse out-marks) #'< :key #'mark-position)
-              (stable-sort (nreverse out-labels) #'< :key #'label-start)))))
+      (values (%join-adjacent-regions (nreverse out-regs))
+              (%dedup-boundary-marks (nreverse out-marks))
+              (%join-adjacent-labels (nreverse out-labels))))))
 
-;;; Install the position-map propagation hook in eval.lisp (single source of truth!)
-(setf *%propagate-regions-fn* #'propagate-annotations)
+(defun propagate-metadata (parent position-map)
+  "Propagates position-sensitive file metadata (:LOOPS and :BWF :TIME-REFERENCE)
+from PARENT through POSITION-MAP. Loops are mapped through POSITION-MAP like
+spans; any loop that does not survive the edit is dropped with a warning.
+BWF :TIME-REFERENCE is shifted by the new start frame relative to PARENT."
+  (let ((meta (copy-plist (sound-metadata parent))))
+    ;; 1. Map smpl :LOOPS through position-map
+    (let ((loops (getf meta :loops)))
+      (when loops
+        (let ((new-loops '()))
+          (dolist (lp loops)
+            (let* ((st (or (getf lp :start) 0))
+                   (en (or (getf lp :end) st))
+                   (spans (if (< st en)
+                              (%map-span-through-segments parent st en position-map)
+                              (mapcar (lambda (p) (cons p p))
+                                      (%map-point-through-segments parent st position-map)))))
+              (if spans
+                  (dolist (sp spans)
+                    (push (list :mode (or (getf lp :mode) :forward)
+                                :start (car sp)
+                                :end (cdr sp)
+                                :count (or (getf lp :count) 0))
+                          new-loops))
+                  (warn "Loop [~D, ~D) did not survive edit and was dropped." st en))))
+          (setf new-loops (nreverse new-loops))
+          (if new-loops
+              (setf (getf meta :loops) new-loops)
+              (remf meta :loops)))))
+    ;; 2. Shift BWF :TIME-REFERENCE by the new start offset into PARENT
+    (let ((bwf (getf meta :bwf)))
+      (when (and bwf (integerp (getf bwf :time-reference)))
+        (let ((first-seg (find-if (lambda (seg)
+                                    (and (eq (pos-segment-source seg) parent)
+                                         (not (pos-segment-reversed-p seg))))
+                                  position-map)))
+          (when first-seg
+            (let* ((old-tref (getf bwf :time-reference))
+                   (shift (- (pos-segment-in-start first-seg)
+                             (pos-segment-out-start first-seg)))
+                   (new-tref (max 0 (+ old-tref shift)))
+                   (new-bwf (copy-plist bwf)))
+              (setf (getf new-bwf :time-reference) new-tref
+                    (getf meta :bwf) new-bwf))))))
+    meta))
+
+;;; Install the position-map propagation hooks in eval.lisp (single source of truth!)
+(setf *%propagate-regions-fn* #'propagate-annotations
+      *%propagate-metadata-fn* #'propagate-metadata)
 
 ;;; Position-map composition (single source of truth for region-scoped splicing)
 
@@ -804,17 +961,22 @@ OUTER-SEG's source), returning a list of composed POS-SEGMENTs sorted by out-sta
                               :reversed-p (pos-segment-reversed-p seg)))
           segs))
 
-(defun %sound-depends-on-p (sound target)
-  "Returns T if SOUND is TARGET or transitively references TARGET via parent or position-map."
+(defun %sound-depends-on-p (sound target &optional (visited (make-hash-table :test #'eq)))
+  "Returns T if SOUND is TARGET or transitively references TARGET via parent or
+position-map. Memoises visited nodes so shared DAGs run in O(V+E) time."
   (cond
     ((null sound) nil)
     ((eq sound target) t)
-    ((sound-position-map sound)
-     (some (lambda (seg) (%sound-depends-on-p (pos-segment-source seg) target))
-           (sound-position-map sound)))
-    ((sound-parent sound)
-     (%sound-depends-on-p (sound-parent sound) target))
-    (t nil)))
+    ((gethash sound visited) nil)
+    (t
+     (setf (gethash sound visited) t)
+     (cond
+       ((sound-position-map sound)
+        (some (lambda (seg) (%sound-depends-on-p (pos-segment-source seg) target visited))
+              (sound-position-map sound)))
+       ((sound-parent sound)
+        (%sound-depends-on-p (sound-parent sound) target visited))
+       (t nil)))))
 
 (defun sound->position-map (sound &key stop-at)
   "Derives the effective position map of SOUND back to STOP-AT (or root sounds).

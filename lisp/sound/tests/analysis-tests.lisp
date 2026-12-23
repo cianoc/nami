@@ -1,7 +1,7 @@
 (in-package #:nami-sound/tests)
 
 ;;;; Tests for Task 8: stat and peak-overview (no harness required).
-;;;; Harness-backed onset-detect tests live in engine-tests.lisp.
+;;;; Harness-backed detect-onsets tests live in engine-tests.lisp.
 
 (define-test stat-and-peak-overview-tests
   :parent nami-sound/tests

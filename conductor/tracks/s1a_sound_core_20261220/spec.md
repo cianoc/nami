@@ -50,7 +50,7 @@ Approved by Cian on 2026-12-20. **Medium tier** (written plan, direct implementa
 - Large file roots read on demand through `libsndfile` seeking (never load whole file eagerly).
 - Read/write metadata and markers (BWF, AIFF, `cue`/`smpl` chunks where supported).
 - Format and bit-depth selection on write (`:pcm16`, `:pcm24`, `:f32`, `:f64`, etc.).
-- Mandatory TPDF dither on any bit-depth reduction (never silent truncation); report clipping on write.
+- Writing at a lower bit depth applies TPDF dither unless the version is already exact at that depth, which includes a version produced by `dither`. To truncate deliberately, use `(dither s :method :none)`; the choice is recorded in the version history. Report clipping on write.
 - Measured-number check (measure first, propose final bounds to Cian before adding): 16-bit TPDF dither on a -60 dBFS (RMS relative to `1.0`) 997 Hz sine — no harmonic of 997 Hz rises above the noise floor in a long averaged spectrum, and wideband noise RMS is near theoretical `-96.3 dBFS`.
 
 ## 6. Selections, Regions, Marks & Labels

@@ -82,13 +82,16 @@ Examples:
 (defun dither (sound &key (method :tpdf) (bits 16) (seed 20261220))
   "Applies dithering to SOUND for target bit depth BITS (default 16).
 METHOD must be :TPDF (default; :NOISE-SHAPED arrives in S1b) or :NONE
-(explicitly requests no dithering and records :DITHER :NONE in SOUND-METADATA).
+(explicitly opts out of dithering for BITS-bit writes and records :DITHER :NONE
+in the version history and SOUND-METADATA). Both :TPDF and :NONE mark the
+returned version as exact at BITS so WRITE-SOUND will not dither it again.
 
 Examples:
 (let ((s (make-sound-from-arrays #(0.0d0 0.5d0) :format :f64)))
   (sound-frames (dither s :method :tpdf :bits 16)))
 => 2"
   (check-type sound sound)
+  (%quantise-step bits)
   (ecase method
     (:tpdf (dither-tpdf sound :bits bits :seed seed))
     (:none
@@ -101,4 +104,4 @@ Examples:
           (declare (ignore start end))
           in)
         :metadata meta
-        :exact-pcm-bits (sound-exact-pcm-bits sound))))))
+        :exact-pcm-bits bits)))))

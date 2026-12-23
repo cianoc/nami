@@ -1,7 +1,7 @@
 (in-package #:nami-sound/engine-tests)
 
-;;; Harness and offline-render integration tests (onset-detect, apply-synth,
-;;; render-sound) are added in Tasks 8 and 9.
+;;; Harness and offline-render integration tests (detect-onsets, apply-synth,
+;;; render-sound).
 
 (define-test harness-available-smoke
   :parent nami-sound/engine-tests

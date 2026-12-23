@@ -43,6 +43,10 @@ Examples:
     "sf_get_string"
     "sf_set_string"
     "sf_set_chunk"
+    "sf_get_chunk_iterator"
+    "sf_next_chunk_iterator"
+    "sf_get_chunk_size"
+    "sf_get_chunk_data"
     "sf_format_check")
   "C symbols looked up in libsndfile.")
 

@@ -77,13 +77,16 @@ Examples:
                (xf-left (if (> r-start 0) (min xf (- orig-len r-start)) 0))
                (xf-right (if (> tail-len 0) (min xf r-end) 0))
                (target-ch (or r-channels (loop for c below nch collect c)))
-               ;; Derive regions/marks/labels solely by composing position maps
-               (mid-segs (shift-position-map (sound->position-map processed :stop-at sound) r-start))
+               ;; Map prefix/tail through SOUND and middle through PROCESSED so
+               ;; annotations added or removed by FN survive, and same-identity
+               ;; pieces join cleanly across splice edges in PROPAGATE-ANNOTATIONS.
                (splice-segs (append
                              (when (> r-start 0)
                                (list (make-pos-segment :out-start 0 :out-end r-start
                                                        :source sound :in-start 0 :in-end r-start)))
-                             mid-segs
+                             (when (> proc-len 0)
+                               (list (make-pos-segment :out-start r-start :out-end (+ r-start proc-len)
+                                                       :source processed :in-start 0 :in-end proc-len)))
                              (when (> tail-len 0)
                                (list (make-pos-segment :out-start (+ r-start proc-len) :out-end out-len
                                                        :source sound :in-start r-end :in-end orig-len))))))
@@ -165,6 +168,7 @@ Examples:
                  out))
              :pull-parent-p nil
              :position-map splice-segs
+             :metadata (propagate-metadata sound splice-segs)
              :frames out-len
              :regions new-regs
              :marks new-marks

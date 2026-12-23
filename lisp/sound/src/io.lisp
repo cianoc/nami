@@ -2,12 +2,14 @@
 
 ;;;; Audio file I/O via libsndfile (CFFI).
 ;;;; - Read/write WAV, BWF (with bext chunk), RF64, AIFF, FLAC; read Ogg and MP3.
-;;;; - Cue markers (regions & marks) and smpl instrument loops read/written.
-;;;; - Integer PCM (:PCM16, :PCM24, :PCM32) disables libsndfile's double
+;;;; - Cue markers (marks, WAV regions via cue+ltxt, labels, names/text via
+;;;;   LIST/adtl labl/note) and smpl instrument loops read/written on WAV/BWF;
+;;;;   non-WAV formats warn when annotations cannot be persisted.
+;;;; - Integer PCM (:PCM8, :PCM16, :PCM24, :PCM32) disables libsndfile's double
 ;;;;   normalisation (SFC_SET_NORM_DOUBLE = SF_FALSE) and writes/reads exact
 ;;;;   signed integer code values, so TPDF dither is never re-quantised.
 ;;;; - Large files are read lazily on demand via sf_seek + sf_readf_double,
-;;;;   verifying mtime and file size on each read.
+;;;;   verifying nanosecond mtime and file size on each read.
 
 ;;; libsndfile string & command constants (from sndfile.h)
 (defconstant +sf-str-title+       #x01)
@@ -144,6 +146,22 @@
   (cffi:foreign-funcall-pointer (sf-sym "sf_set_chunk") ()
                                 :pointer handle :pointer chunk-info-ptr :int))
 
+(defun %sf-get-chunk-iterator (handle chunk-info-ptr)
+  (cffi:foreign-funcall-pointer (sf-sym "sf_get_chunk_iterator") ()
+                                :pointer handle :pointer chunk-info-ptr :pointer))
+
+(defun %sf-next-chunk-iterator (iter)
+  (cffi:foreign-funcall-pointer (sf-sym "sf_next_chunk_iterator") ()
+                                :pointer iter :pointer))
+
+(defun %sf-get-chunk-size (iter chunk-info-ptr)
+  (cffi:foreign-funcall-pointer (sf-sym "sf_get_chunk_size") ()
+                                :pointer iter :pointer chunk-info-ptr :int))
+
+(defun %sf-get-chunk-data (iter chunk-info-ptr)
+  (cffi:foreign-funcall-pointer (sf-sym "sf_get_chunk_data") ()
+                                :pointer iter :pointer chunk-info-ptr :int))
+
 (defun %sf-command (handle cmd data datasize)
   (cffi:foreign-funcall-pointer (sf-sym "sf_command") ()
                                 :pointer handle :int cmd :pointer data :int datasize :int))
@@ -238,8 +256,9 @@
     (t nil)))
 
 (defun %unnormalised-pcm-scale (bits)
-  "Exact power-of-two scale 2^(bits-1) for signed integer PCM codes (16, 24, 32)."
+  "Exact power-of-two scale 2^(bits-1) for signed integer PCM codes (8, 16, 24, 32)."
   (case bits
+    (8  128.0d0)
     (16 32768.0d0)
     (24 8388608.0d0)
     (32 2147483648.0d0)
@@ -280,18 +299,103 @@
     (:alternating +sf-loop-alternating+)
     (t +sf-loop-none+)))
 
-(defun %parse-cue-region-name (name)
-  "If NAME has the format \"region:<rname>:<end>\", returns (VALUES RNAME END-INT), else NIL."
-  (when (and (stringp name) (>= (length name) 9) (string= "region:" name :end2 7))
-    (let ((last-colon (position #\: name :from-end t)))
-      (when (and last-colon (> last-colon 7))
-        (let ((rname (subseq name 7 last-colon))
-              (end-val (ignore-errors (parse-integer name :start (1+ last-colon)))))
-          (when (and (plusp (length rname)) (integerp end-val) (>= end-val 0))
-            (values rname end-val)))))))
+(defun %encode-annotation-name (name)
+  "Encodes annotation NAME (keyword or string) as a UTF-8 string so its type
+round-trips losslessly through WAV labl chunks: keywords encode as \":NAME\";
+strings starting with \":\" or \"\\:\" escape with a leading backslash; all other
+strings encode verbatim."
+  (cond
+    ((keywordp name) (concatenate 'string ":" (symbol-name name)))
+    ((stringp name)
+     (if (and (plusp (length name))
+              (or (char= (char name 0) #\:)
+                  (and (>= (length name) 2)
+                       (char= (char name 0) #\\)
+                       (char= (char name 1) #\:))))
+         (concatenate 'string "\\" name)
+         name))
+    ((symbolp name) (symbol-name name))
+    (t (princ-to-string name))))
+
+(defun %decode-annotation-name (str)
+  "Decodes an annotation name encoded by %ENCODE-ANNOTATION-NAME back to a
+keyword or string."
+  (cond
+    ((or (null str) (zerop (length str))) nil)
+    ((and (> (length str) 1) (char= (char str 0) #\:))
+     (intern (subseq str 1) :keyword))
+    ((and (>= (length str) 2) (char= (char str 0) #\\) (char= (char str 1) #\:))
+     (subseq str 1))
+    (t str)))
+
+(defun %read-u32-le (ptr offset)
+  (logior (cffi:mem-aref ptr :uint8 offset)
+          (ash (cffi:mem-aref ptr :uint8 (+ offset 1)) 8)
+          (ash (cffi:mem-aref ptr :uint8 (+ offset 2)) 16)
+          (ash (cffi:mem-aref ptr :uint8 (+ offset 3)) 24)))
+
+(defun %read-fourcc (ptr offset)
+  (coerce (list (code-char (cffi:mem-aref ptr :uint8 offset))
+                (code-char (cffi:mem-aref ptr :uint8 (+ offset 1)))
+                (code-char (cffi:mem-aref ptr :uint8 (+ offset 2)))
+                (code-char (cffi:mem-aref ptr :uint8 (+ offset 3))))
+          'string))
+
+(defun %read-adtl-chunks (handle)
+  "Reads any RIFF LIST/adtl chunk(s) from HANDLE via sf_get_chunk_iterator and
+returns (VALUES LABLS NOTES LTXTS) hash tables keyed by 1-based cue point ID."
+  (let ((labls (make-hash-table :test 'eql))
+        (notes (make-hash-table :test 'eql))
+        (ltxts (make-hash-table :test 'eql)))
+    (cffi:with-foreign-object (q '(:struct sf-chunk-info))
+      (%zero-foreign q (cffi:foreign-type-size '(:struct sf-chunk-info)))
+      (%write-fixed-c-string (cffi:foreign-slot-pointer q '(:struct sf-chunk-info) 'id) 4 "LIST")
+      (setf (cffi:foreign-slot-value q '(:struct sf-chunk-info) 'id-size) 4)
+      (let ((it (%sf-get-chunk-iterator handle q)))
+        (loop while (and it (not (cffi:null-pointer-p it)))
+              do (cffi:with-foreign-object (ci '(:struct sf-chunk-info))
+                   (%zero-foreign ci (cffi:foreign-type-size '(:struct sf-chunk-info)))
+                   (when (zerop (%sf-get-chunk-size it ci))
+                     (let ((len (cffi:foreign-slot-value ci '(:struct sf-chunk-info) 'datalen)))
+                       (when (>= len 4)
+                         (let ((buf (cffi:foreign-alloc :uint8 :count len)))
+                           (unwind-protect
+                                (progn
+                                  (setf (cffi:foreign-slot-value ci '(:struct sf-chunk-info) 'data) buf)
+                                  (when (and (zerop (%sf-get-chunk-data it ci))
+                                             (string= "adtl" (%read-fourcc buf 0)))
+                                    (let ((off 4))
+                                      (loop while (<= (+ off 8) len)
+                                            do (let* ((sub-id (%read-fourcc buf off))
+                                                      (sub-len (%read-u32-le buf (+ off 4)))
+                                                      (body (+ off 8)))
+                                                 (when (<= (+ body sub-len) len)
+                                                   (cond
+                                                     ((and (string= sub-id "labl") (>= sub-len 4))
+                                                      (let ((cid (%read-u32-le buf body))
+                                                            (txt (%read-fixed-c-string
+                                                                  (cffi:inc-pointer buf (+ body 4))
+                                                                  (- sub-len 4))))
+                                                        (setf (gethash cid labls) txt)))
+                                                     ((and (string= sub-id "note") (>= sub-len 4))
+                                                      (let ((cid (%read-u32-le buf body))
+                                                            (txt (%read-fixed-c-string
+                                                                  (cffi:inc-pointer buf (+ body 4))
+                                                                  (- sub-len 4))))
+                                                        (setf (gethash cid notes) txt)))
+                                                     ((and (string= sub-id "ltxt") (>= sub-len 12))
+                                                      (let ((cid (%read-u32-le buf body))
+                                                            (slen (%read-u32-le buf (+ body 4)))
+                                                            (purpose (%read-fourcc buf (+ body 8))))
+                                                        (setf (gethash cid ltxts) (cons purpose slen))))))
+                                                 (setf off (+ body sub-len (if (oddp sub-len) 1 0))))))))
+                             (cffi:foreign-free buf)))))))
+                 (setf it (%sf-next-chunk-iterator it)))))
+    (values labls notes ltxts)))
 
 (defun %read-file-metadata (handle)
-  "Reads string tags, BWF broadcast info (bext), cue markers, and smpl loops from HANDLE."
+  "Reads string tags, BWF broadcast info (bext), cue markers (with LIST/adtl
+labl/note/ltxt), and smpl loops from HANDLE."
   (let ((meta '()))
     ;; 1. String tags
     (dolist (pair +sf-string-tags+)
@@ -315,26 +419,36 @@
                             :version (cffi:foreign-slot-value bext '(:struct sf-broadcast-info) 'version)
                             :coding-history (%read-fixed-c-string (cffi:foreign-slot-pointer bext '(:struct sf-broadcast-info) 'coding-history) ch-sz))))
             (setf (getf meta :bwf) bwf)))))
-    ;; 3. Cue markers
+    ;; 3. Cue markers + RIFF LIST/adtl (labl, note, ltxt)
     (cffi:with-foreign-object (count-ptr :uint32)
       (setf (cffi:mem-ref count-ptr :uint32) 0)
       (when (and (not (zerop (%sf-command handle +sfc-get-cue-count+ count-ptr 4)))
                  (plusp (cffi:mem-ref count-ptr :uint32)))
-        (cffi:with-foreign-object (cues '(:struct sf-cues-small))
-          (let ((sz (cffi:foreign-type-size '(:struct sf-cues-small))))
-            (%zero-foreign cues sz)
-            (when (not (zerop (%sf-command handle +sfc-get-cue+ cues sz)))
-              (let* ((n (min 100 (cffi:foreign-slot-value cues '(:struct sf-cues-small) 'cue-count)))
-                     (pts-ptr (cffi:foreign-slot-pointer cues '(:struct sf-cues-small) 'cue-points))
-                     (markers '()))
-                (dotimes (i n)
-                  (let* ((pt (cffi:mem-aptr pts-ptr '(:struct sf-cue-point) i))
-                         (pos (cffi:foreign-slot-value pt '(:struct sf-cue-point) 'sample-offset))
-                         (name-ptr (cffi:foreign-slot-pointer pt '(:struct sf-cue-point) 'name))
-                         (name (%read-fixed-c-string name-ptr 256)))
-                    (push (list :position pos :name name) markers)))
-                (when markers
-                  (setf (getf meta :markers) (nreverse markers)))))))))
+        (multiple-value-bind (labls notes ltxts) (%read-adtl-chunks handle)
+          (cffi:with-foreign-object (cues '(:struct sf-cues-small))
+            (let ((sz (cffi:foreign-type-size '(:struct sf-cues-small))))
+              (%zero-foreign cues sz)
+              (when (not (zerop (%sf-command handle +sfc-get-cue+ cues sz)))
+                (let* ((n (min 100 (cffi:foreign-slot-value cues '(:struct sf-cues-small) 'cue-count)))
+                       (pts-ptr (cffi:foreign-slot-pointer cues '(:struct sf-cues-small) 'cue-points))
+                       (markers '()))
+                  (dotimes (i n)
+                    (let* ((pt (cffi:mem-aptr pts-ptr '(:struct sf-cue-point) i))
+                           (cid (cffi:foreign-slot-value pt '(:struct sf-cue-point) 'indx))
+                           (pos (cffi:foreign-slot-value pt '(:struct sf-cue-point) 'sample-offset))
+                           (sf-name (%read-fixed-c-string (cffi:foreign-slot-pointer pt '(:struct sf-cue-point) 'name) 256))
+                           (raw-name (or (gethash cid labls) sf-name))
+                           (note (gethash cid notes))
+                           (ltxt (gethash cid ltxts))
+                           (entry (list :position pos :name raw-name)))
+                      (when note
+                        (setf (getf entry :text) note))
+                      (when ltxt
+                        (setf (getf entry :purpose) (car ltxt)
+                              (getf entry :length) (cdr ltxt)))
+                      (push entry markers)))
+                  (when markers
+                    (setf (getf meta :markers) (nreverse markers))))))))))
     ;; 4. smpl instrument loops
     (cffi:with-foreign-object (inst '(:struct sf-instrument))
       (let ((sz (cffi:foreign-type-size '(:struct sf-instrument))))
@@ -354,39 +468,46 @@
                 (setf (getf meta :loops) (nreverse loops))))))))
     meta))
 
-(defun %write-bext-info (handle bwf-plist)
-  (cffi:with-foreign-object (bext '(:struct sf-broadcast-info))
-    (let ((sz (cffi:foreign-type-size '(:struct sf-broadcast-info))))
-      (%zero-foreign bext sz)
-      (%write-fixed-c-string (cffi:foreign-slot-pointer bext '(:struct sf-broadcast-info) 'description)
-                             256 (or (getf bwf-plist :description) ""))
-      (%write-fixed-c-string (cffi:foreign-slot-pointer bext '(:struct sf-broadcast-info) 'originator)
-                             32 (or (getf bwf-plist :originator) "nami-sound"))
-      (%write-fixed-c-string (cffi:foreign-slot-pointer bext '(:struct sf-broadcast-info) 'originator-reference)
-                             32 (or (getf bwf-plist :originator-reference) ""))
-      (%write-fixed-c-string (cffi:foreign-slot-pointer bext '(:struct sf-broadcast-info) 'origination-date)
-                             10 (or (getf bwf-plist :origination-date) "2026-01-01"))
-      (%write-fixed-c-string (cffi:foreign-slot-pointer bext '(:struct sf-broadcast-info) 'origination-time)
-                             8 (or (getf bwf-plist :origination-time) "00:00:00"))
-      (let ((tref (or (getf bwf-plist :time-reference) 0)))
-        (setf (cffi:foreign-slot-value bext '(:struct sf-broadcast-info) 'time-reference-low)
-              (logand tref #xFFFFFFFF)
-              (cffi:foreign-slot-value bext '(:struct sf-broadcast-info) 'time-reference-high)
-              (logand (ash tref -32) #xFFFFFFFF)))
-      (setf (cffi:foreign-slot-value bext '(:struct sf-broadcast-info) 'version)
-            (or (getf bwf-plist :version) 1))
-      (let ((hist (or (getf bwf-plist :coding-history) "")))
-        (%write-fixed-c-string (cffi:foreign-slot-pointer bext '(:struct sf-broadcast-info) 'coding-history)
-                               255 hist)
-        (setf (cffi:foreign-slot-value bext '(:struct sf-broadcast-info) 'coding-history-size)
-              (min 255 (length (sb-ext:string-to-octets hist :external-format :utf-8)))))
-      (%sf-command handle +sfc-set-broadcast-info+ bext sz))))
+(defun %current-bext-date-and-time ()
+  "Returns (VALUES \"YYYY-MM-DD\" \"HH:MM:SS\") for the current local time."
+  (multiple-value-bind (sec min hr day mon yr) (get-decoded-time)
+    (values (format nil "~4,'0D-~2,'0D-~2,'0D" yr mon day)
+            (format nil "~2,'0D:~2,'0D:~2,'0D" hr min sec))))
 
-(defun %build-adtl-labl-bytes (entries)
-  "Builds the payload of a RIFF LIST/adtl chunk containing labl subchunks for
-ENTRIES (list of (pos . name) pairs, 1-indexed). Each labl payload is padded
-to a 4-byte boundary so the enclosing LIST chunk has a 4-byte-aligned datalen
-as required by libsndfile's sf_set_chunk."
+(defun %write-bext-info (handle bwf-plist)
+  (multiple-value-bind (def-date def-time) (%current-bext-date-and-time)
+    (cffi:with-foreign-object (bext '(:struct sf-broadcast-info))
+      (let ((sz (cffi:foreign-type-size '(:struct sf-broadcast-info))))
+        (%zero-foreign bext sz)
+        (%write-fixed-c-string (cffi:foreign-slot-pointer bext '(:struct sf-broadcast-info) 'description)
+                               256 (or (getf bwf-plist :description) ""))
+        (%write-fixed-c-string (cffi:foreign-slot-pointer bext '(:struct sf-broadcast-info) 'originator)
+                               32 (or (getf bwf-plist :originator) "nami-sound"))
+        (%write-fixed-c-string (cffi:foreign-slot-pointer bext '(:struct sf-broadcast-info) 'originator-reference)
+                               32 (or (getf bwf-plist :originator-reference) ""))
+        (%write-fixed-c-string (cffi:foreign-slot-pointer bext '(:struct sf-broadcast-info) 'origination-date)
+                               10 (or (getf bwf-plist :origination-date) def-date))
+        (%write-fixed-c-string (cffi:foreign-slot-pointer bext '(:struct sf-broadcast-info) 'origination-time)
+                               8 (or (getf bwf-plist :origination-time) def-time))
+        (let ((tref (or (getf bwf-plist :time-reference) 0)))
+          (setf (cffi:foreign-slot-value bext '(:struct sf-broadcast-info) 'time-reference-low)
+                (logand tref #xFFFFFFFF)
+                (cffi:foreign-slot-value bext '(:struct sf-broadcast-info) 'time-reference-high)
+                (logand (ash tref -32) #xFFFFFFFF)))
+        (setf (cffi:foreign-slot-value bext '(:struct sf-broadcast-info) 'version)
+              (or (getf bwf-plist :version) 1))
+        (let ((hist (or (getf bwf-plist :coding-history) "")))
+          (%write-fixed-c-string (cffi:foreign-slot-pointer bext '(:struct sf-broadcast-info) 'coding-history)
+                                 255 hist)
+          (setf (cffi:foreign-slot-value bext '(:struct sf-broadcast-info) 'coding-history-size)
+                (min 255 (length (sb-ext:string-to-octets hist :external-format :utf-8)))))
+        (%sf-command handle +sfc-set-broadcast-info+ bext sz)))))
+
+(defun %build-adtl-bytes (entries)
+  "Builds the payload of a RIFF LIST/adtl chunk containing labl, note, and ltxt
+subchunks for ENTRIES. Each entry is a plist (:POS :NAME :TEXT :PURPOSE :LENGTH).
+Every subchunk payload is padded to a 4-byte boundary so the enclosing LIST
+chunk has a 4-byte-aligned datalen as required by libsndfile's sf_set_chunk."
   (let ((bytes (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
     (flet ((push-u8 (b) (vector-push-extend (logand b #xFF) bytes))
            (push-u32-le (v)
@@ -396,44 +517,85 @@ as required by libsndfile's sf_set_chunk."
              (vector-push-extend (logand (ash v -24) #xFF) bytes))
            (push-ascii (s)
              (loop for ch across s do (vector-push-extend (char-code ch) bytes))))
-      (push-ascii "adtl")
-      (loop for (nil . name) in entries
-            for i from 1
-            do (when (and (stringp name) (plusp (length name)))
-                 (let* ((octets (sb-ext:string-to-octets name :external-format :utf-8))
-                        (raw-len (+ 4 (length octets) 1)) ; indx(4) + utf8 + NUL
+      (flet ((push-text-subchunk (fourcc cid str)
+               (when (and (stringp str) (plusp (length str)))
+                 (let* ((octets (sb-ext:string-to-octets str :external-format :utf-8))
+                        (raw-len (+ 4 (length octets) 1))
                         (padded-len (* 4 (ceiling raw-len 4)))
                         (pad-nuls (- padded-len (+ 4 (length octets)))))
-                   (push-ascii "labl")
+                   (push-ascii fourcc)
                    (push-u32-le padded-len)
-                   (push-u32-le i)
+                   (push-u32-le cid)
                    (loop for b across octets do (push-u8 b))
                    (dotimes (k pad-nuls) (push-u8 0))))))
+        (push-ascii "adtl")
+        (loop for entry in entries
+              for i from 1
+              do (let ((name (getf entry :name))
+                       (text (getf entry :text))
+                       (purpose (getf entry :purpose))
+                       (slen (getf entry :length)))
+                   (push-text-subchunk "labl" i name)
+                   (push-text-subchunk "note" i text)
+                   (when purpose
+                     ;; Standard RIFF ltxt subchunk (20-byte body, 4-byte aligned):
+                     ;; dwCuePointID(4) dwSampleLength(4) dwPurposeID(4) country/lang/dialect/cp(8)
+                     (push-ascii "ltxt")
+                     (push-u32-le 20)
+                     (push-u32-le i)
+                     (push-u32-le (or slen 0))
+                     (push-ascii purpose)
+                     (push-u32-le 0)
+                     (push-u32-le 0))))))
     bytes))
 
 (defun %write-cues (handle sound container)
-  "Writes cue markers (marks and regions) via SFC_SET_CUE and, for WAV/BWF,
-writes cue labels via sf_set_chunk (RIFF LIST/adtl/labl). Returns a foreign
-pointer that must be freed with CFFI:FOREIGN-FREE after sf_close, or NIL."
+  "Writes marks, regions, and labels via SFC_SET_CUE and, for WAV/BWF, attaches
+a standard RIFF LIST/adtl chunk (labl, note, and ltxt for regions/labels).
+Warns if the container format cannot persist cue markers or if there are more
+than 100 cue entries. Returns a foreign pointer to free after sf_close, or NIL."
   (let ((entries '()))
     (dolist (m (sound-marks sound))
-      (push (cons (mark-position m) (or (mark-text m) (princ-to-string (mark-name m)))) entries))
+      (push (list :pos (mark-position m)
+                  :name (%encode-annotation-name (mark-name m))
+                  :text (mark-text m)
+                  :purpose nil
+                  :length nil)
+            entries))
     (dolist (r (sound-regions sound))
-      (push (cons (region-start r)
-                  (format nil "region:~A:~D" (region-name r) (region-end r)))
+      (push (list :pos (region-start r)
+                  :name (%encode-annotation-name (region-name r))
+                  :text (region-text r)
+                  :purpose "rgn "
+                  :length (- (region-end r) (region-start r)))
+            entries))
+    (dolist (l (sound-labels sound))
+      (push (list :pos (label-start l)
+                  :name (%encode-annotation-name (label-name l))
+                  :text (let ((tx (label-text l))) (when (and (stringp tx) (plusp (length tx))) tx))
+                  :purpose "lbl "
+                  :length (- (label-end l) (label-start l)))
             entries))
     (when entries
       (setf entries (nreverse entries))
+      (unless (member container '(:wav :bwf))
+        (warn "~A format does not persist cue markers/regions/labels via libsndfile; ~D annotation(s) dropped."
+              container (length entries))
+        (return-from %write-cues nil))
       (when (> (length entries) 100)
+        (warn "Sound has ~D cue entries (marks/regions/labels); libsndfile's SF_CUES limit is 100, truncating to the first 100."
+              (length entries))
         (setf entries (subseq entries 0 100)))
       (cffi:with-foreign-object (cues '(:struct sf-cues-small))
         (let ((sz (cffi:foreign-type-size '(:struct sf-cues-small)))
               (pts-ptr (cffi:foreign-slot-pointer cues '(:struct sf-cues-small) 'cue-points)))
           (%zero-foreign cues sz)
           (setf (cffi:foreign-slot-value cues '(:struct sf-cues-small) 'cue-count) (length entries))
-          (loop for (pos . name) in entries
+          (loop for entry in entries
                 for i from 0
-                do (let ((pt (cffi:mem-aptr pts-ptr '(:struct sf-cue-point) i)))
+                do (let ((pt (cffi:mem-aptr pts-ptr '(:struct sf-cue-point) i))
+                         (pos (getf entry :pos))
+                         (name (getf entry :name)))
                      (setf (cffi:foreign-slot-value pt '(:struct sf-cue-point) 'indx) (1+ i)
                            (cffi:foreign-slot-value pt '(:struct sf-cue-point) 'position) pos
                            (cffi:foreign-slot-value pt '(:struct sf-cue-point) 'fcc-chunk) #x61746164
@@ -443,24 +605,20 @@ pointer that must be freed with CFFI:FOREIGN-FREE after sf_close, or NIL."
                      (%write-fixed-c-string (cffi:foreign-slot-pointer pt '(:struct sf-cue-point) 'name)
                                             255 name)))
           (%sf-command handle +sfc-set-cue+ cues sz)))
-      ;; For WAV/BWF, libsndfile's SFC_SET_CUE writes the RIFF 'cue ' chunk but
-      ;; omits cue names; attach a standard RIFF LIST/adtl/labl chunk so names
-      ;; and region bounds round-trip through libsndfile's SFC_GET_CUE.
-      (when (member container '(:wav :bwf))
-        (let* ((payload (%build-adtl-labl-bytes entries))
-               (nbytes (length payload)))
-          (when (> nbytes 4)
-            (let ((data-ptr (cffi:foreign-alloc :uint8 :count nbytes)))
-              (dotimes (i nbytes)
-                (setf (cffi:mem-aref data-ptr :uint8 i) (aref payload i)))
-              (cffi:with-foreign-object (ci '(:struct sf-chunk-info))
-                (%zero-foreign ci (cffi:foreign-type-size '(:struct sf-chunk-info)))
-                (%write-fixed-c-string (cffi:foreign-slot-pointer ci '(:struct sf-chunk-info) 'id) 4 "LIST")
-                (setf (cffi:foreign-slot-value ci '(:struct sf-chunk-info) 'id-size) 4
-                      (cffi:foreign-slot-value ci '(:struct sf-chunk-info) 'datalen) nbytes
-                      (cffi:foreign-slot-value ci '(:struct sf-chunk-info) 'data) data-ptr)
-                (%sf-set-chunk handle ci))
-              data-ptr)))))))
+      (let* ((payload (%build-adtl-bytes entries))
+             (nbytes (length payload)))
+        (when (> nbytes 4)
+          (let ((data-ptr (cffi:foreign-alloc :uint8 :count nbytes)))
+            (dotimes (i nbytes)
+              (setf (cffi:mem-aref data-ptr :uint8 i) (aref payload i)))
+            (cffi:with-foreign-object (ci '(:struct sf-chunk-info))
+              (%zero-foreign ci (cffi:foreign-type-size '(:struct sf-chunk-info)))
+              (%write-fixed-c-string (cffi:foreign-slot-pointer ci '(:struct sf-chunk-info) 'id) 4 "LIST")
+              (setf (cffi:foreign-slot-value ci '(:struct sf-chunk-info) 'id-size) 4
+                    (cffi:foreign-slot-value ci '(:struct sf-chunk-info) 'datalen) nbytes
+                    (cffi:foreign-slot-value ci '(:struct sf-chunk-info) 'data) data-ptr)
+              (%sf-set-chunk handle ci))
+            data-ptr))))))
 
 (defun %write-instrument-loops (handle loops)
   (when loops
@@ -488,15 +646,25 @@ pointer that must be freed with CFFI:FOREIGN-FREE after sf_close, or NIL."
                            (or (getf lp-spec :count) 0))))
           (%sf-command handle +sfc-set-instrument+ inst sz))))))
 
-;;; File stat helper (mtime + byte size)
+;;; File stat helper (nanosecond mtime + byte size via POSIX stat)
 
 (defun %file-stat (native)
-  (unless (probe-file native)
-    (error 'sound-io-error :path native :message "Audio file no longer exists on disk."))
-  (let ((mtime (file-write-date native))
-        (size (with-open-file (s native :element-type '(unsigned-byte 8))
-                (file-length s))))
-    (values mtime size)))
+  "Returns (VALUES MTIME-NS BYTE-SIZE) for NATIVE with nanosecond mtime
+resolution, or signals SOUND-IO-ERROR if the file does not exist."
+  (sb-alien:with-alien ((buf sb-posix::alien-stat))
+    (let* ((ptr (sb-alien:addr buf))
+           (rc (sb-alien:alien-funcall
+                (sb-alien:extern-alien "stat" (function sb-alien:int sb-alien:c-string (* sb-posix::alien-stat)))
+                native ptr)))
+      (unless (zerop rc)
+        (error 'sound-io-error :path native :message "Audio file no longer exists on disk."))
+      (let* ((sap (sb-alien:alien-sap buf))
+             (off sb-posix::offset-of-alien-stat-mtime)
+             (sec (sb-sys:sap-ref-64 sap off))
+             ;; struct timespec { time_t tv_sec; long tv_nsec; } on 64-bit POSIX
+             (nsec (sb-sys:sap-ref-64 sap (+ off 8))))
+        (values (+ (* sec 1000000000) nsec)
+                (sb-posix::alien-stat-size ptr))))))
 
 (defun read-file-info (path)
   "Inspects the header of audio file PATH via libsndfile without decoding its
@@ -597,22 +765,31 @@ vector of NCH double-float arrays. Uses SFC_SET_NORM_DOUBLE = SF_FALSE for
           (%sf-close handle))))))
 
 (defun %annotations-from-file-markers (markers total-frames)
-  "Parses cue MARKERS into (VALUES REGIONS MARKS)."
+  "Parses cue MARKERS (with optional :PURPOSE, :LENGTH, :TEXT from LIST/adtl)
+into (VALUES REGIONS MARKS LABELS)."
   (let ((regs '())
-        (marks '()))
+        (marks '())
+        (labels '()))
     (loop for idx from 0
           for entry in markers
           for pos = (getf entry :position)
           for raw-name = (getf entry :name)
+          for note = (getf entry :text)
+          for purpose = (getf entry :purpose)
+          for slen = (getf entry :length)
           when (and (integerp pos) (<= 0 pos total-frames))
-            do (multiple-value-bind (rname rend) (%parse-cue-region-name raw-name)
-                 (if (and rname (<= pos rend total-frames))
-                     (push (make-region rname pos rend) regs)
-                     (let ((mname (if (and raw-name (plusp (length raw-name)))
-                                      raw-name
-                                      (format nil "marker-~D" idx))))
-                       (push (make-mark mname pos :text mname) marks)))))
-    (values (nreverse regs) (nreverse marks))))
+            do (let ((decoded-name (or (%decode-annotation-name raw-name)
+                                       (format nil "marker-~D" idx))))
+                 (cond
+                   ((and (stringp purpose) (string= purpose "rgn ")
+                         (integerp slen) (<= (+ pos slen) total-frames))
+                    (push (make-region decoded-name pos (+ pos slen) :text note) regs))
+                   ((and (stringp purpose) (string= purpose "lbl ")
+                         (integerp slen) (<= (+ pos slen) total-frames))
+                    (push (make-label decoded-name pos :end (+ pos slen) :text (or note "")) labels))
+                   (t
+                    (push (make-mark decoded-name pos :text note) marks)))))
+    (values (nreverse regs) (nreverse marks) (nreverse labels))))
 
 (defun read-sound (path &key (format :f32))
   "Opens audio file PATH (WAV, BWF, RF64, AIFF, FLAC, Ogg, or MP3) and returns
@@ -650,7 +827,7 @@ Examples:
              (reader-fn (lambda (start end)
                           (bt2:with-lock-held (reader-lock)
                             (%read-file-range native nch start end exact-bits mtime size)))))
-        (multiple-value-bind (file-regs file-marks)
+        (multiple-value-bind (file-regs file-marks file-labels)
             (%annotations-from-file-markers (getf file-meta :markers) frames)
           (let ((s (%make-sound :frames frames
                                 :rate sr
@@ -661,6 +838,7 @@ Examples:
                                 :metadata meta
                                 :regions file-regs
                                 :marks file-marks
+                                :labels file-labels
                                 :exact-pcm-bits exact-bits
                                 :op-kind :root
                                 :source (list :file reader-fn native))))
@@ -672,20 +850,23 @@ Examples:
 
 ;;; Writing audio files with exact PCM code values, BWF/cue/smpl, and dither rules
 
-(defun write-sound (sound path &key format bit-depth (dither :tpdf) (seed 20261220)
+(defun write-sound (sound path &key format bit-depth (seed 20261220)
                                  metadata (report-clipping t))
   "Writes SOUND to PATH (WAV, BWF, RF64, AIFF, or FLAC) via libsndfile and
 returns PATH. FORMAT defaults from PATH's extension; BIT-DEPTH defaults to
 :F32 for WAV/RF64 and :PCM24 for FLAC/BWF/AIFF.
 
-DITHER must be :TPDF (default) or :NONE (checked with ECASE). On integer PCM
-outputs (:PCM8, :PCM16, :PCM24, :PCM32), TPDF dither is applied automatically
-unless SOUND is already known to be exact at or below the target bit depth
-(e.g. a 16-bit PCM file only trimmed or remapped). Integer PCM outputs disable
-libsndfile's double normalisation (SFC_SET_NORM_DOUBLE) and write exact integer
-code values. Writes BWF bext chunks, cue markers (marks and regions), and smpl
-loops when present. Signals CLIPPING-WARNING if any sample exceeds [-1.0, 1.0]
-when REPORT-CLIPPING is true.
+Writing at an integer PCM depth (:PCM8, :PCM16, :PCM24, :PCM32) applies TPDF
+dither unless SOUND is already exact at or below that depth (which includes a
+version produced by DITHER or DITHER-TPDF, or a PCM file only trimmed/remapped).
+To truncate deliberately, pass (DITHER s :METHOD :NONE :BITS n); that choice is
+recorded in the version history. Integer PCM outputs disable libsndfile's double
+normalisation (SFC_SET_NORM_DOUBLE) and write exact signed integer code values.
+On WAV/BWF, writes BWF bext chunks, cue markers (marks, WAV regions via
+cue+ltxt, labels, names/text via LIST/adtl labl/note), and smpl loops; warns if
+a non-WAV format drops annotations or if >100 cue entries are truncated.
+Signals CLIPPING-WARNING if any sample exceeds [-1.0, 1.0] when
+REPORT-CLIPPING is true.
 
 Examples:
 (let* ((tmp (merge-pathnames \"nami-sound-doc-write.wav\" (uiop:temporary-directory)))
@@ -697,7 +878,6 @@ Examples:
     (when (probe-file tmp) (delete-file tmp))))
 => T"
   (check-type sound sound)
-  (ecase dither (:tpdf) (:none))
   (load-sndfile-library)
   (let* ((native (uiop:native-namestring (merge-pathnames path)))
          (container (%infer-container-format native format))
@@ -709,7 +889,7 @@ Examples:
              (pcm-scale (%unnormalised-pcm-scale pcm-bits))
              (exact-bits (sound-exact-pcm-bits sound))
              (exact-ok (and pcm-bits exact-bits (<= exact-bits pcm-bits)))
-             (apply-dither (and pcm-bits (eq dither :tpdf) (not exact-ok)))
+             (apply-dither (and pcm-bits (not exact-ok)))
              (merged-meta (append metadata (sound-metadata sound)))
              (clip-count 0)
              (clip-peak 0.0d0)
@@ -764,7 +944,7 @@ Examples:
                                 ;; Interleave and write
                                 (cffi:with-foreign-object (buf :double (* n nch))
                                   (cond
-                                    ;; Exact integer code write for 16/24/32-bit PCM (SFC_SET_NORM_DOUBLE = SF_FALSE)
+                                    ;; Exact integer code write for 8/16/24/32-bit PCM (SFC_SET_NORM_DOUBLE = SF_FALSE)
                                     (pcm-scale
                                      (dotimes (i n)
                                        (let ((base (* i nch))
@@ -777,17 +957,6 @@ Examples:
                                                                 scaled))
                                                   (code (max min-code (min max-code (float (round dithered) 1.0d0)))))
                                              (setf (cffi:mem-aref buf :double (+ base c)) code))))))
-                                    ;; 8-bit PCM (uses normalised double path with TPDF)
-                                    (pcm-bits
-                                     (when apply-dither
-                                       (dotimes (c nch)
-                                         (setf (aref ch-vec c)
-                                               (%apply-tpdf-channel (aref ch-vec c) pcm-bits c start seed))))
-                                     (dotimes (i n)
-                                       (let ((base (* i nch)))
-                                         (dotimes (c nch)
-                                           (let ((x (max -1.0d0 (min 1.0d0 (aref (aref ch-vec c) i)))))
-                                             (setf (cffi:mem-aref buf :double (+ base c)) x))))))
                                     ;; Float/double formats (:f32, :f64)
                                     (t
                                      (dotimes (i n)

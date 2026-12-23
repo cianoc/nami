@@ -39,7 +39,7 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
 ## Anti-goals (failure even if it works)
 
 - **An edit that loses the original,** or any earlier version still held.
-- **Silent loss of precision:** reducing bit depth without dither, clipping without reporting it, or resampling with a low-quality algorithm without saying so.
+- **Silent loss of precision:** Writing at a lower bit depth applies TPDF dither unless the version is already exact at that depth, which includes a version produced by `dither`. To truncate deliberately, use `(dither s :method :none)`; the choice is recorded in the version history. Clipping is reported on write, and resampling never uses a low-quality algorithm without saying so.
 - **A REPL that freezes during a long render** with no way to see progress or cancel.
 - **Recomputing everything for a small change:** editing the last second of a ten-minute file must not re-render ten minutes.
 
@@ -130,7 +130,7 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
 - **I/O:**
   - read and write WAV, BWF, RF64, AIFF and FLAC; read Ogg and MP3;
   - metadata and markers;
-  - bit depth and format chosen on write, with dither on any reduction.
+  - bit depth and format chosen on write. Writing at a lower bit depth applies TPDF dither unless the version is already exact at that depth, which includes a version produced by `dither`. To truncate deliberately, use `(dither s :method :none)`; the choice is recorded in the version history.
 - **Editing:**
   - trim, cut, copy, paste and insert;
   - splice and join, with crossfades;

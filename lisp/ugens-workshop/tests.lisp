@@ -397,13 +397,13 @@ UGEN's output channels and its input's, both summed exactly."
             maximize (float (/ (abs (- (exact-energy y i) ex)) ex) 1d0))))
 
 (define-test matrix-ugens-energy
-  ;; Printed, not bounded: Cian approves a limit first (plan 3b2, M3).
+  ;; The limit is M3 of plan 3b2, approved by Cian: measured at most 1.4e-15.
   (loop for (ugen width) in *matrices*
         for errors = (loop for kind in '(:noise :scaled :alike) collect (energy-error ugen width kind))
         do (format t "~&~(~A~), ~D channel~:P: relative energy error ~{~,2E (noise), ~,2E (scaled noise), ~,2E (channels alike)~}~%"
                    ugen width errors)
            (dolist (e errors)
-             (true (finite-p e) "~A, ~D channels" ugen width))))
+             (true (and (finite-p e) (<= e 1d-14)) "~A, ~D channels: ~A" ugen width e))))
 
 (defun tpt-h (hz cutoff sample-rate)
   "The exact response at HZ of the bilinear one-pole lowpass at CUTOFF."
@@ -464,7 +464,9 @@ UGEN's output channels and its input's, both summed exactly."
       (true (>= gain 3) "~A Hz: ~A dB" hz gain))))
 
 (define-test adaa-1-swept-aliasing
-  ;; Printed, not bounded: Cian approves a limit first (plan 3b2, M2). A sine
+  ;; The limit is M2 of plan 3b2, approved by Cian: measured 7.34 dB less than
+  ;; tanh at the default sweep and level 4, with tanh 57 dB and ADAA-1 50 dB
+  ;; above ADAA-1's floor. A sine
   ;; of level 1/100 makes almost no harmonics, so what ADAA-1 reads there is
   ;; its floor, set by its half-sample delay and its rolloff (tanh reads
   ;; -114 dB there).
@@ -475,7 +477,7 @@ UGEN's output channels and its input's, both summed exactly."
             tanh adaa (- tanh adaa) floor)
     (dolist (x (list floor tanh adaa))
       (true (finite-p x)))
-    (true (< adaa tanh))))
+    (true (>= (- tanh adaa) 6.8d0) "~A dB less than tanh" (- tanh adaa))))
 
 (define-test filter-sweep-tracking
   ;; Measured at most 8.6 cents (tpt-1pole) and 12.0 cents (lpf).

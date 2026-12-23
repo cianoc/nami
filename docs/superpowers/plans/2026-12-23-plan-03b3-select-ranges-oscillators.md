@@ -6,7 +6,7 @@
 
 **Tier:** Full (Opus implementers, a fresh agent per task, per-task reviews where marked, a whole-branch review at the end).
 
-**Status:** proposed to Cian 2026-12-23. Nothing is implemented. Q1–Q9, S1–S11 and M1–M7 wait for approval.
+**Status:** approved by Cian 2026-12-23: the split, the 12 tasks and their reviews, the recommendations of Q1–Q6 and Q9, S1–S8, S10 and S11, and M1–M7 as targets (the final numbers are still proposed before they are added). **Still open: S9, and with it Q7 and Q8 (which kernel).** Task 10 doesn't start until Cian has ruled on them from the peak table below.
 
 **Architecture:**
 - **Compiler front end** (`graph.lisp`, `defugen.lisp`, new `conditions.lisp`): `select` takes over today's `:if` IR op, so emitted code doesn't change. `if` and its relatives choose a branch while the form compiles and add no IR. A ugen's templates are cached by input widths and literal values.
@@ -35,7 +35,7 @@ The whole scope is about 18 tasks. This plan (**3b3**) has 12. The rest becomes 
 - **Q5. NaN sent to a clamped parameter.** Ignored: the parameter keeps its value.
 - **Q6. The lowest supported sample rate,** for worst-case analysis: 8 kHz. (Bluetooth headsets run at 16 kHz.) The engine still boots at any rate.
 - **Q7. The oscillators' kernel:** 32 points, minimum phase. Flat to about 16 kHz, −1 dB at about 17.75 kHz (48 kHz rate); `saw` costs about 29 ns a sample and `pulse` 50, against 7 for the naive ones (M-series Mac). A 48-point kernel is flat to about 19 kHz at 39 ns, but its sweep reading stops at −86 dB, so −90 couldn't be shown on a sweep.
-- **Q8. Peaks.** A zero-latency edge rings on one side, so `saw` and `pulse` peak at about 1.4 at most pitches (3 dB above naive) and never above 2.4. A symmetric kernel peaks at about 1.2 but adds 16 samples of latency. Recommended: zero latency (D7), with the peak documented.
+- **Q8. Peaks.** Zero latency, with higher peaks, or a symmetric kernel, with 16 samples of latency. See "Peak against pitch". Open.
 - **Q9. The small leftovers from 3b2's review** (Task 3, Step 5). Include them.
 
 ## Measurements behind the plan (macOS arm64, 2026-12-23; prototypes, not in the repo)
@@ -65,13 +65,32 @@ The whole scope is about 18 tasks. This plan (**3b3**) has 12. The rest becomes 
 
 The 3b plan's own design (cutoff at Nyquist) reached only −29 to −47 dB at fixed pitches, so its kernel is replaced (Task 10).
 
+**Peak against pitch** (asked for by Cian, 2026-12-23): the highest absolute value of a held note at 48 kHz, for the zero-latency (minimum-phase) kernel / the symmetric one. Computed edge by edge and again as a Fourier series, agreeing within 0.002; 13 of the zero-latency points also match the compiled prototypes. Naive is 1.0 everywhere. Both kernels have the same spectrum, so above 8 kHz, where the saw and square keep only one or two harmonics, they converge.
+
+| Hz | saw | width 1/2 | 0.25 | 0.1 | 0.05 | 0.03 | 0.01 |
+|---|---|---|---|---|---|---|---|
+| 20 | 1.43 / 1.17 | 1.43 / 1.17 | 1.43 / 1.17 | 1.43 / 1.17 | 1.43 / 1.17 | 1.43 / 1.17 | 1.43 / 1.17 |
+| 55 | 1.42 / 1.17 | 1.43 / 1.17 | 1.43 / 1.17 | 1.43 / 1.17 | 1.43 / 1.17 | 1.43 / 1.17 | 1.43 / 1.18 |
+| 110 | 1.42 / 1.17 | 1.43 / 1.17 | 1.43 / 1.17 | 1.43 / 1.17 | 1.43 / 1.17 | 1.43 / 1.17 | **1.56** / 1.18 |
+| 220 | 1.41 / 1.16 | 1.43 / 1.17 | 1.43 / 1.17 | 1.43 / 1.17 | 1.43 / 1.18 | 1.48 / 1.18 | **1.55** / 1.32 |
+| 440 | 1.40 / 1.15 | 1.43 / 1.17 | 1.43 / 1.17 | 1.43 / 1.18 | 1.43 / 1.19 | 1.41 / 1.19 | **1.61** / 1.26 |
+| 880 | 1.36 / 1.13 | 1.43 / 1.17 | 1.43 / 1.17 | 1.43 / 1.19 | 1.34 / 1.33 | **1.68** / 1.23 | 1.36 / 1.17 |
+| 1760 | 1.30 / 1.09 | 1.43 / 1.17 | **1.50** / 1.18 | 1.34 / 1.33 | **1.67** / 1.26 | **1.51** / 1.23 | 1.19 / 1.09 |
+| 3520 | 1.18 / 1.00 | **1.51** / 1.18 | 1.41 / 1.21 | **1.67** / 1.26 | 1.44 / 1.20 | 1.28 / 1.13 | 1.09 / 1.05 |
+| 5000 | 1.03 / 0.93 | 1.47 / 1.20 | 1.44 / 1.34 | **1.53** / 1.23 | 1.30 / 1.14 | 1.18 / 1.09 | 1.06 / 1.03 |
+| 7040 | 0.89 / 0.83 | 1.25 / 1.22 | **1.57** / 1.26 | 1.34 / 1.20 | 1.18 / 1.11 | 1.11 / 1.07 | 1.04 / 1.02 |
+| 10000 | 0.73 / 0.67 | 1.27 / 1.27 | **1.60** / 1.17 | 1.32 / 1.08 | 1.16 / 1.04 | 1.10 / 1.03 | 1.03 / 1.01 |
+| 15000 | 0.64 / 0.64 | 1.27 / 1.27 | 1.40 / 1.40 | 1.19 / 1.19 | 1.10 / 1.10 | 1.06 / 1.06 | 1.02 / 1.02 |
+
+Between those rows (500 pitches), zero latency exceeds 1.5 for a `saw` never; for a `pulse` of width 1/2 only above 3.4 kHz; 0.25 above 1.7 kHz; 0.1 above 680 Hz; 0.05 above 340 Hz; 0.03 above 200 Hz; 0.01 above 69 Hz, in bands. What decides it is the pulse's length in samples: a lone pulse 0.8 to 2.3, 3.8 to 4.8 or about 7 samples long exceeds 1.5, at most 1.69. The highest value found is 1.88, for width 0.25 at 8.9 kHz. The symmetric kernel never exceeds 1.35 below 5 kHz, nor 1.44 at any pitch.
+
 **Test time.** CI run 51446169746: `make test` takes 7 min 47 s, of which `measure-tests` 191 s and `contract-tests` 174 s. Causes found by profiling:
 - `repository-root` asks ASDF, and so the file system, on every harness call: about two thirds of the CPU samples in `contract-multichannel-sample-rate`. With its value cached, four contract tests went from 24.4 s to 11.0 s.
 - `int-state` fills an `eql` hash table with 131071 doubles, which collide: 19 s, against 0.01 s with integer keys.
 - `random-contracts` runs again seven whole contract tests that the contract suite has just run (13 s on CI).
 - One `odin build` per test synthdef: 542 builds and 145 s of 324 s in `measure-tests` (three suites running at once).
 
-## Spec changes (wording for approval; each lands with its task's code)
+## Spec changes (S1–S8, S10 and S11 approved 2026-12-23; each lands with its task's code)
 
 - **S1 (Task 5), replacing the paragraph "`if` is a function…":**
   > **`select`** chooses per sample: `(select c a b)` is a where c is not 0 (NaN included), otherwise b. Both are computed on every sample, as with SuperCollider's `Select` and Faust's `select2` (which takes its two values in the opposite order), so stateful ugens in either keep advancing whichever is selected, and `select` vectorises like any other operator. `(select-nth i a b ...)` chooses among two or more values by index: i is truncated to an integer and clamped to the values given (NaN is 0), and every value is computed.
@@ -88,8 +107,8 @@ The 3b plan's own design (cutoff at Nyquist) reached only −29 to −47 dB at f
   > **Clamping.** A parameter with a range is clamped to it where its value enters the synth, at the start and at every change, before `:convert`. Inside the synth it is therefore always within its range, and range analysis relies on that. The default is clamped too. NaN is ignored: the parameter keeps the value it had (its default, at the start). `:clamp nil`, on the parameter or its type, passes values as sent; the range is then metadata, and still sizes delay lines and loops, which clamp their own times and counts. A `:bool` or an `:enum` is always clamped to its values. The elements of an array have no range and are not clamped.
 - **S7 (Task 8), appended to the Spec note on `Param_Desc`:** "The range it holds is the widest over the supported sample rates."
 - **S8 (Task 4), in "Contract tests for every ugen":** "measured latency equals declared latency" becomes "measured latency from each audio input equals declared latency"; and appended: "The :reference comparison runs with array inputs of 0, 1, max − 1 and max elements, and the reference receives a vector of the current elements."
-- **S9 (Task 10), a new paragraph after S2:**
-  > **Oscillators.** `saw` and `pulse` are band-limited: aliasing at least 90 dB below the signal, a spectrum flat to 15 kHz at a 48 kHz sample rate, and no latency. Their edges ring, so they peak at about 1.4 at most pitches and never above 2.4. `lf-saw` and `lf-pulse` are the naive shapes, exactly −1 to 1, for modulation.
+- **S9 (Task 10), a new paragraph after S2. Waiting for Cian's ruling on Q8.** The wording first proposed ("they peak at about 1.4 at most pitches and never above 2.4") was wrong for narrow pulses. For the zero-latency kernel it would be:
+  > **Oscillators.** `saw` and `pulse` are band-limited: aliasing at least 90 dB below the signal, a spectrum flat to 15 kHz at a 48 kHz sample rate, and no latency. Their edges ring, so a held `saw` peaks at up to 1.43, and a held `pulse` at about 1.43, rising to 1.7 where the pulse (or the gap between pulses) is only a few samples long, and to 1.9 above 5 kHz. `lf-saw` and `lf-pulse` are the naive shapes, exactly −1 to 1, for modulation.
 - **S10 (Task 10), the test example:**
   > `(deftest-ugen saw-aliasing (assert-db (sweep-alias-energy '(saw) :from 400 :to 10000 :order 5 :frame 2048 :hop 1024) -90 :at-most t))`
 - **S11 (Task 1), the Spec note on integer SIMD:** "expected in plan 3b2" becomes "expected in plan 3b4".
@@ -122,7 +141,7 @@ M5 replaces the 3b plan's "within 0.01 of the naive one", which the lag alone br
 - **Measured assertions:** M1–M7 only, each proposed again with its measurement before it is added.
 - **Spec changes:** S1–S11 only, approved first, in the same commit as their code.
 - **Documentation:** every exported symbol has a docstring with an example; `make docs`, and `make check-docs` passes, in the same commit.
-- **Workshop:** Cian asked for the migration of `lisp/ugens-workshop/` (Task 5) and the `define-ugen-family` change (Task 7). No other task edits it, except Task 12's `IDEAS.md`. Tasks 5–10 run `lisp/ugens-workshop/test.sh`; other breakage is reported, not fixed.
+- **Workshop:** Cian asked for the migration of `lisp/ugens-workshop/` (Task 5) and the `define-ugen-family` change (Task 7). Task 10 moves its modulation uses of `saw` and `pulse` to `lf-saw` and `lf-pulse`, also at Cian's request. No other task edits it, except Task 12's `IDEAS.md`. Tasks 5–10 run `lisp/ugens-workshop/test.sh`; other breakage is reported, not fixed.
 - **Client track:** `lisp/patterns/` and `lisp/sound/` are off limits. Neither has a per-sample `if` or calls `saw` in a synth (checked 2026-12-23).
 - **Files:** stage by explicit path; never `.acousma-tabspaces-session.el`, `driver.dylib`, `nvim.log`, `odin-issue-draft.md` or `docs/superpowers/specs/report.pdf`.
 - **Platforms:** macOS arm64, then Linux arm64 (nami-linux, `tools/linux-check.sh` from a fresh clone), then CI. Run targeted tests while working and `make test` once before each commit. Checks on a real audio device are Cian's.
@@ -298,7 +317,9 @@ Per-task review: **yes** (changes output bits; real-time code).
 
 ### Task 10: Band-limited `saw` and `pulse`
 
-Per-task review: **yes**.
+Per-task review: **yes**. **Waits for Cian's ruling on S9;** the text below assumes the zero-latency kernel.
+
+**This changes the output of every existing synth that uses `saw` or `pulse`** (Cian, 2026-12-23), so every use is listed and decided on, and `*compiler-version*` is bumped, so that no cached library keeps the old sound.
 
 **Files:** Create `lisp/src/compiler/ugen-library-blep.lisp`, `tools/blep-coefficients.lisp`. Modify `ugen-library.lisp` (today's `saw` and `pulse` renamed `lf-saw` and `lf-pulse`), `lisp/measure/measurements.lisp` (docstring), `docs/spec.md` (S9, S10), and the tests, docstrings, guides and READMEs that need the naive bits (switched to `lf-saw`, `lf-pulse`). Test: `measure-tests.lisp`, `contract-tests.lisp`.
 
@@ -308,8 +329,9 @@ Per-task review: **yes**.
 - **`saw`,** at each sample, with dt = freq / sr and the phase as in `lf-saw`: the output is 2 · phase − 1 + queue[0] + c_0, then the queue moves up one place and takes c_1 … c_31. Here c_k = 2w · r_k(d) − 2dt · m_k; w is 1 when the phase wrapped on the way to this sample; d = phase / dt is the time since the wrap, in samples; m_k is r_k's mean. The second term is the ramp's own lag: without it the output has an offset that follows the frequency and reads as aliasing, and a constant offset in its place makes the start peak at 3.4.
 - **`pulse`** uses the same queue with an edge up at each wrap and an edge down where the phase passes `width`, d = (phase − width) / dt (plus 1 / dt when it passed before a wrap in the same sample), clamped to [0, 1]. The level itself is phase < width at this sample, as in `lf-pulse`. An edge caused by a jump in `width` lands on the sample, and the first sample is never an edge (in the prototype it was one at width 0, which then rang to −1.38).
 
+- [ ] **Step 0: List every use** of `saw` and `pulse` in a synth or ugen body: library, workshop, guides, READMEs, docstrings, spec examples and tests, by file:line, each marked "audio: stays, output changes" or "modulation, or a test of the naive bits: moves to `lf-saw`/`lf-pulse`", with the reason. The list goes in the report and in the PR description. `lisp/patterns/` and `lisp/sound/` are searched too but not edited; any use there goes in the note for the client track.
 - [ ] **Step 1: Write failing tests.** `lf-names`: `lf-saw` and `lf-pulse` equal the old goldens bit for bit. `blep-coefficients-current`: the script gives the checked-in coefficients (exactly on macOS; if another platform's libm differs, report the difference before choosing a tolerance). `sweep-floor` (M3), whose clean saw is built from harmonics in the test. `saw-pulse-alias-sweep` (M1), `saw-pulse-alias-fixed` (M2), `saw-spectrum` (M4), `saw-shape` (M5): each prints its reading first. `pulse-edges` (Review Focus 4). `pulse-flat`: from 32 samples after an edge to the next, `pulse` at 100.3 Hz is exactly 1 or −1.
-- [ ] **Step 2: Run.** Expected: FAIL. **Step 3: Implement.** The contract tests pass, the bit-exact reference included.
+- [ ] **Step 2: Run.** Expected: FAIL. **Step 3: Implement,** move Step 0's modulation uses, and bump `*compiler-version*`. The contract tests pass, the bit-exact reference included.
 - [ ] **Step 4: Measure** M1–M5 on macOS and Linux arm64, and the cost and SIMD gain at 1 and 4 channels. **Propose the final numbers to Cian and wait.** Then add the approved assertions, S9 and S10. `sweep-alias-energy`'s docstring gains the settings table; its defaults stay, since 3b2's approved assertions use them.
 - [ ] **Step 5: Mutation checks:** cutoff at Nyquist, degree 4, and no lag term must each fail M1.
 - [ ] **Step 6: Run** `make test`, the workshop's tests and `make check-docs`. Expected: PASS. **Commit** `feat: band-limited saw and pulse; the naive ones are lf-saw and lf-pulse`.
@@ -337,7 +359,7 @@ The 3b plan's Task 16, with its signatures and definitions unchanged.
 - [ ] `lisp/ugens-workshop/IDEAS.md`: "`if` evaluates both branches" becomes `select`; the draft's `:mode` keyword can now be a literal input; `define-ugen-family` is optional.
 - [ ] Whole-branch review on Opus; fix findings.
 - [ ] macOS `make test`, `make check-docs` and the workshop's tests; the Linux check on nami-linux from a fresh clone; push; green CI, with its time against today's 8–10 minutes.
-- [ ] PR description: what was done, what moved to 3b4, S1–S11, and the client-track note below. Report to Cian and stop.
+- [ ] PR description: what was done, what moved to 3b4, S1–S11, and the client-track note below. It states plainly that band-limited `saw` and `pulse` change the output of every existing synth that uses them, and gives Task 10's list of uses. Report to Cian and stop.
 
 ## Listening checks (Cian)
 
@@ -387,4 +409,4 @@ Listen for: a buzz of small clicks, 20 a second, in the first; the same wobble i
 
 ## Note for the client track (Gemini), to send when 3b3 merges
 
-> Engine plan 3b3 has merged. (1) A parameter with a range is now clamped to it inside the synth, so a pattern that sends a `freq` below 20 Hz plays 20 Hz; declare `:clamp nil` where that isn't wanted. (2) `synthdef-param-info` has two new keys, `:clamp` and `:range-form`; `:range` is still two doubles. (3) In `defsynth`, `if` now chooses at compile time and `select` per sample. (4) `saw` and `pulse` are band-limited and peak at about 1.4; the old ones are `lf-saw` and `lf-pulse`. Nothing in `lisp/patterns/` or `lisp/sound/` used the old forms on 2026-12-23; please check any synths added since.
+> Engine plan 3b3 has merged. (1) A parameter with a range is now clamped to it inside the synth, so a pattern that sends a `freq` below 20 Hz plays 20 Hz; declare `:clamp nil` where that isn't wanted. (2) `synthdef-param-info` has two new keys, `:clamp` and `:range-form`; `:range` is still two doubles. (3) In `defsynth`, `if` now chooses at compile time and `select` per sample. (4) `saw` and `pulse` are band-limited, so every synth that uses them sounds different, and they peak above 1 (figures from S9 as approved); the old ones are `lf-saw` and `lf-pulse`. Nothing in `lisp/patterns/` or `lisp/sound/` used the old forms on 2026-12-23; please check any synths added since.

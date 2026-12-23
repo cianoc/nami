@@ -537,12 +537,26 @@ runtime LOOP's count is one channel (spec, \"Arrays and loops\")."
                                     (symbol-name (input-name input)) (symbol-name (ugen-name ugen))
                                     (graph-width graph arg) (symbol-name (ugen-name ugen)))))))))
 
-(defun call-width-error (graph value form message)
-  "COMPILE-WIDTH-ERROR for FORM, a ugen call that the width of VALUE makes
+(defun note-ugen-used (name)
+  "Adds the ugen NAME (a string), and those it uses, to *UGENS-USED*, for a
+call that is not inlined. Each one's own uses are followed, not only
+NAME's, which a propagation may not have brought up to date yet
+(PROPAGATE-CHANGE compiles the dependents again in no particular order)."
+  (unless (member name *ugens-used* :test #'string=)
+    (push name *ugens-used*)
+    (let ((ugen (gethash name *ugens*)))
+      (when ugen
+        (mapc #'note-ugen-used (ugen-uses ugen))))))
+
+(defun call-width-error (graph ugen value form message)
+  "COMPILE-WIDTH-ERROR for FORM, a call of UGEN that the width of VALUE makes
 wrong, with the error MESSAGE. While checking a body, the 0 that stands for
 the call's value is a node of its own whose width may change
-(*NARROW-ARGS*), as the call at another width may have several channels."
+(*NARROW-ARGS*), as the call at another width may have several channels; and
+the call is recorded as a use of UGEN, so that redefining UGEN compiles the
+body again (propagate.lisp)."
   (compile-width-error graph value form "~A" message)
+  (note-ugen-used (symbol-name (ugen-name ugen)))
   (let ((placeholder (add-node graph :const (list 0d0) :intern nil)))
     (push placeholder *narrow-args*)
     placeholder))
@@ -555,7 +569,7 @@ CALL-WIDTH-ERROR)."
   (let ((declared (input-width input))
         (width (graph-width graph value)))
     (when (and declared (/= width declared))
-      (call-width-error graph value form
+      (call-width-error graph ugen value form
                         (format nil "Input ~A of ~A is declared :width ~D: every call must give it ~
                                      exactly ~:*~D channel~:P, and this one gives it ~D."
                                 (symbol-name (input-name input)) (symbol-name (ugen-name ugen))
@@ -581,8 +595,8 @@ another call on the same values must not share this one."
                ;; an :expand nil input of the ugen being compiled, it is a
                ;; width error of that ugen too.
                (return-from inline-ugen
-                 (call-width-error graph (loop for a in flat for e in expands
-                                               unless e collect a)
+                 (call-width-error graph ugen (loop for a in flat for e in expands
+                                                    unless e collect a)
                                    form (princ-to-string e))))
              (synth-compile-error (e)
                (if (string= (synth-compile-error-kind e) "ugen")
@@ -899,10 +913,14 @@ compiled for its width at each call (a body that needs it wider than one
 channel is checked there, not at definition). In the body, (length x) of
 such an input X is its number of channels, an i64 constant (F64 converts
 it, as integer division truncates); of an input that expands it is 1, as
-each channel is an instance of its own. An :EXPAND NIL input may declare
+each channel is an instance of its own. A LOOP over (length x) needs no
+:MAX, but is a runtime loop, not one of constant count, with a runtime
+loop's limits: no random ugen, delay line or other runtime loop in its body,
+for example. CHAN takes a literal index, so not (length x). An :EXPAND NIL input may declare
 :WIDTH n, a positive integer: every call must give it exactly n channels,
 else a compile error names the input and both widths, and the body is
-compiled at that width at definition. An input declared :TYPE
+compiled at that width at definition. With N above 1 every call must give
+the input, as its DEFAULT, one number, is one channel. An input declared :TYPE
 (array :max n) takes an array whole (see DEFSYNTH, Arrays): in the body it
 is an array of N f64 elements and its current length, padded with zeros
 past the array given; it has no range, default or expansion, and any

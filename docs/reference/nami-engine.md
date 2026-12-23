@@ -1646,10 +1646,14 @@ compiled for its width at each call (a body that needs it wider than one
 channel is checked there, not at definition). In the body, (length x) of
 such an input X is its number of channels, an i64 constant (F64 converts
 it, as integer division truncates); of an input that expands it is 1, as
-each channel is an instance of its own. An :EXPAND NIL input may declare
+each channel is an instance of its own. A LOOP over (length x) needs no
+:MAX, but is a runtime loop, not one of constant count, with a runtime
+loop's limits: no random ugen, delay line or other runtime loop in its body,
+for example. CHAN takes a literal index, so not (length x). An :EXPAND NIL input may declare
 :WIDTH n, a positive integer: every call must give it exactly n channels,
 else a compile error names the input and both widths, and the body is
-compiled at that width at definition. An input declared :TYPE
+compiled at that width at definition. With N above 1 every call must give
+the input, as its DEFAULT, one number, is one channel. An input declared :TYPE
 (array :max n) takes an array whole (see DEFSYNTH, Arrays): in the body it
 is an array of N f64 elements and its current length, padded with zeros
 past the array given; it has no range, default or expansion, and any

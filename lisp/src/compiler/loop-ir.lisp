@@ -61,12 +61,13 @@ array parameter's :param-elt (an element) and :param-len (its length)."
   (member op '(:pack :chan)))
 
 (defun node-inputs (node)
-  "The node ids NODE (id op . operands) reads: its operands but literals. A
+  "The node ids NODE (id op . operands) reads: its operands but literals (a
+ugen template's :arg, compiled through IR-LOOP-MEMBERS too, has only those). A
 runtime loop (LOOP-RUN-OP-P) reads what its body reads from outside the
 loop (LOOP-OUTER-READS); a :loop-final node reads its loop."
   (destructuring-bind (op &rest operands) (rest node)
     (case op
-      ((:const :param :param-elt :param-len :input :sample-rate :fb-var :lfb-var :rng-seed) '())
+      ((:arg :const :param :param-elt :param-len :input :sample-rate :fb-var :lfb-var :rng-seed) '())
       (:chan (list (first operands)))
       (:out (rest operands))
       ((:loop-reduce :loop-collect :loop-do) (loop-outer-reads node))

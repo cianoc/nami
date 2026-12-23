@@ -1955,6 +1955,57 @@ through conversions to f64; NIL when it is not a constant."
                 (lambda () (eval '(nami:defugen len-chan ((x :expand nil)) (chan x (length x))))))))
         (true (and c (search "literal" (princ-to-string c))) "~A" c)))))
 
+(define-test loop-below-length
+  ;; A LOOP over (length x) at several widths, its body reading X or not,
+  ;; against sums worked out by hand (X's channels are 10, 20, ..., so n
+  ;; channels sum to 5 n (n + 1), and the i below n to n (n - 1) / 2).
+  (with-scratch-ugens (ll-index ll-chan ll-mix ll-beside ll-do ll-from ll-four ll-fixed ll-count)
+    (with-scratch-synthdef-cache (cache)
+      (eval '(nami:defugen ll-index ((x :expand nil)) (loop for i below (length x) sum i)))
+      (eval '(nami:defugen ll-chan ((x :expand nil))
+              (loop for i below (length x) sum (* (+ i 1) (chan x 0)))))
+      (eval '(nami:defugen ll-mix ((x :expand nil) (g :default 2))
+              (* g (loop for i below (length x) sum (* i (mix x))))))
+      (eval '(nami:defugen ll-beside ((x :expand nil))
+              (+ (mix x) (loop for i below (length x) sum i))))
+      (eval '(nami:defugen ll-do ((x :expand nil))
+              (state (z 0))
+              (setf z 0)
+              (loop for i below (length x) do (setf z (+ z (* i (mix x)))))
+              z))
+      (eval '(nami:defugen ll-from ((x :expand nil))
+              (loop for i from 1 to (length x) maximize (* i (chan x 0)))))
+      ;; A count that is not a length: the widths alone made these fail.
+      (eval '(nami:defugen ll-count ((x :expand nil) n)
+              (+ (mix x) (loop for i below n :max 8 sum i))))
+      (flet ((value (ugen width &rest more)
+               (define-internal 'll-synth
+                   `(out 0 (,ugen (list ,@(loop for k from 1 to width collect (* 10 k))) ,@more)))
+               (remove-duplicates (render-mono 'll-synth 128))))
+        (loop for (n indices sum) in '((1 0 10) (2 1 30) (3 3 60) (4 6 100) (8 28 360))
+              do (loop for (ugen want . more) in `((ll-index ,indices)
+                                                   (ll-chan ,(* 10 (+ indices n)))
+                                                   (ll-mix ,(* 2 indices sum))
+                                                   (ll-beside ,(+ sum indices))
+                                                   (ll-do ,(* indices sum))
+                                                   (ll-from ,(* 10 n))
+                                                   (ll-count ,(+ sum 6) 4))
+                       do (is equal (list (float want 1d0))
+                              (handler-case (apply #'value ugen n more)
+                                (error (e) (princ-to-string e)))
+                              "~A at width ~D" ugen n)))
+        ;; Declared :width: compiled at 4 when defined.
+        (is eq 'll-four
+            (handler-case (eval '(nami:defugen ll-four ((x :expand nil :width 4))
+                                  (loop for i below (length x) sum (* i (chan x 3)))))
+              (error (e) (princ-to-string e))))
+        (is equal '(240d0) (handler-case (value 'll-four 4) (error (e) (princ-to-string e))))
+        (is eq 'll-fixed
+            (handler-case (eval '(nami:defugen ll-fixed ((x :expand nil :width 4))
+                                  (loop for i below (length x) sum i)))
+              (error (e) (princ-to-string e))))
+        (is equal '(6d0) (handler-case (value 'll-fixed 4) (error (e) (princ-to-string e))))))))
+
 (define-test length-errors
   (flet ((message (body)
            (let ((c (compile-error-of (lambda () (define-internal 'len-bad `(out 0 ,body))))))
@@ -2056,7 +2107,22 @@ through conversions to f64; NIL when it is not a constant."
     (eval '(nami:defugen len-inner ((x :expand nil :width 3)) (length (list (chan x 0) (chan x 1)))))
     (define-internal 'len-after '(out 0 (len-outer (list 1 2 3))))
     (is equal '(2 :i64) (output-constant (nami:synthdef-ir 'len-after)))
-    (true (compile-error-of (lambda () (define-internal 'len-after '(out 0 (len-outer (list 1 2)))))))))
+    (true (compile-error-of (lambda () (define-internal 'len-after '(out 0 (len-outer (list 1 2)))))))
+    ;; Now LEN-INNER declares a :width before the change (see also
+    ;; WIDTH-CHECKED-CALL-IS-A-DEPENDENCY): LEN-OUTER, defined while it did,
+    ;; is compiled again for a new body and for a new width.
+    (remhash 'len-after nami::*synthdefs*)
+    (eval '(nami:defugen len-outer ((y :expand nil)) (len-inner y)))
+    (define-internal 'len-again '(out 0 (len-outer (list 1 2 3))))
+    (remhash 'len-again nami::*synthdefs*)
+    (eval '(nami:defugen len-inner ((x :expand nil :width 3)) (length x)))
+    (define-internal 'len-again '(out 0 (len-outer (list 1 2 3))))
+    (is equal '(3 :i64) (output-constant (nami:synthdef-ir 'len-again)))
+    (remhash 'len-again nami::*synthdefs*)
+    (eval '(nami:defugen len-inner ((x :expand nil :width 4)) (length x)))
+    (define-internal 'len-again '(out 0 (len-outer (list 1 2 3 4))))
+    (is equal '(4 :i64) (output-constant (nami:synthdef-ir 'len-again)))
+    (true (compile-error-of (lambda () (define-internal 'len-again '(out 0 (len-outer (list 1 2 3)))))))))
 
 (define-test width-needs-expand-nil
   (with-scratch-ugens (bad-width)
@@ -2188,6 +2254,54 @@ through conversions to f64; NIL when it is not a constant."
   "INNER, 0.5 x, and OUTER, which calls it: INNER(x) + 1."
   (eval '(nami:defugen inner ((x)) (* 0.5d0 x)))
   (eval '(nami:defugen outer ((x)) (+ (inner x) 1d0))))
+
+(define-test width-checked-call-is-a-dependency
+  ;; A call that waits for its ugen's calls to give it enough channels is
+  ;; still a use of the ugen it calls: redefining that one reaches the
+  ;; caller, the caller's callers and their synthdefs.
+  (with-propagation-scratch (:ugens (wd-leaf wd-in wd-mid wd-atop wd-pick wd-picks)
+                             :synthdefs (wd-synth wd-pick-synth))
+    (with-scratch-synthdef-cache (cache)
+      (flet ((uses (name) (nami::ugen-uses (nami::find-ugen name)))
+             (value (name) (remove-duplicates (render-mono name 128))))
+        (eval '(nami:defugen wd-in ((x :expand nil :width 4)) (* 10 (length x))))
+        (eval '(nami:defugen wd-mid ((y :expand nil)) (wd-in y)))
+        (eval '(nami:defugen wd-atop ((y :expand nil)) (+ 1 (wd-mid y))))
+        (is equal '("WD-IN") (uses 'wd-mid))
+        (is equal '("WD-IN" "WD-MID") (uses 'wd-atop))
+        (define-internal 'wd-synth '(out 0 (wd-atop (list 1 2 3 4))))
+        (is equal '(41d0) (value 'wd-synth))
+        ;; A width the synthdef's call does not give: refused, nothing changed.
+        (let ((e (handler-case
+                     (progn (eval '(nami:defugen wd-in ((x :expand nil :width 3)) (* 5 (length x)))) nil)
+                   (nami:ugen-propagation-error (e) e))))
+          (true e "wd-in at :width 3 was accepted")
+          (when e
+            (is equal '((:synthdef wd-synth))
+                (mapcar (lambda (f) (list (getf f :kind) (getf f :name)))
+                        (nami:ugen-propagation-error-failures e)))
+            (true (search ":width 3" (princ-to-string e)) "~A" e)))
+        (is equal '(41d0) (value 'wd-synth))
+        ;; A new body.
+        (eval '(nami:defugen wd-in ((x :expand nil :width 4)) (* 77 (length x))))
+        (is equal '(309d0) (value 'wd-synth))
+        ;; The changed ugen calls one it did not before: its callers use that
+        ;; one too, in whatever order they were compiled again.
+        (eval '(nami:defugen wd-leaf (x) (* 2 x)))
+        (eval '(nami:defugen wd-in ((x :expand nil :width 4)) (wd-leaf (length x))))
+        (is equal '(9d0) (value 'wd-synth))
+        (is equal '("WD-IN" "WD-LEAF" "WD-MID") (uses 'wd-atop))
+        (eval '(nami:defugen wd-leaf (x) (* 3 x)))
+        (is equal '(13d0) (value 'wd-synth))
+        ;; The same for an input that declares no :width, too narrow for its
+        ;; ugen's body.
+        (eval '(nami:defugen wd-pick ((x :expand nil)) (chan x 2)))
+        (eval '(nami:defugen wd-picks ((y :expand nil)) (wd-pick y)))
+        (is equal '("WD-PICK") (uses 'wd-picks))
+        (define-internal 'wd-pick-synth '(out 0 (wd-picks (list 1 2 3))))
+        (is equal '(3d0) (value 'wd-pick-synth))
+        (eval '(nami:defugen wd-pick ((x :expand nil)) (* 100 (chan x 1))))
+        (is equal '(200d0) (value 'wd-pick-synth))))))
 
 (defun built-names (thunk)
   "Calls THUNK; returns the synthdef names built meanwhile (each library

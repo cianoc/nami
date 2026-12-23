@@ -517,8 +517,7 @@ that is the same on several channels is one run."
                      (let* ((key (list (run-start run)
                                        (if defer-p
                                            (run-spans run)
-                                           (%run-span-key (run-spans run)))
-                                       (when defer-p (run-origins run))))
+                                           (%run-span-key (run-spans run)))))
                             (same (and (not (and defer-p (= (run-start run) (run-end run))))
                                        (gethash key same-runs))))
                        (if same
@@ -635,12 +634,33 @@ that were on different channels must stay apart: only the lowest keeps its COPY.
 
 (defun %spread-runs (runs copy namer)
   "Labels and loops have no channels, so RUNS of one COPY that ended up on
-different channels all reach every channel, as separate copies. Returns a list
-of (COPY RUN)."
-  (let ((lowest (reduce #'min runs :key (lambda (run) (%lowest-channel (run-mask run))))))
-    (loop for run in runs
-          for channel = (%lowest-channel (run-mask run))
-          collect (list (if (= channel lowest) copy (funcall namer :channel channel copy)) run))))
+different channels all reach every channel, as separate copies. Runs that play
+the same audio (ignoring STRETCH) merge into one run so mid-edit channel merges
+don't double labels or loops. Returns a list of (COPY RUN)."
+  (let ((seen (make-hash-table :test #'equal))
+        (counts (make-hash-table :test #'equal))
+        (unique '()))
+    (dolist (run runs)
+      (let* ((start (run-start run))
+             (end (run-end run))
+             (spans (%coalesce-spans (reverse (run-spans run)) (- end start)))
+             (base-key (list start end spans))
+             (k (if (= start end)
+                    (prog1 (gethash (cons (run-mask run) base-key) counts 0)
+                      (incf (gethash (cons (run-mask run) base-key) counts 0)))
+                    0))
+             (key (cons k base-key))
+             (same (gethash key seen)))
+        (if same
+            (setf (run-mask same) (logior (run-mask same) (run-mask run))
+                  (run-objects same) (union (run-objects same) (run-objects run) :test #'eq)
+                  (run-origins same) (union (run-origins same) (run-origins run) :test #'eq))
+            (push (setf (gethash key seen) run) unique))))
+    (setf unique (nreverse unique))
+    (let ((lowest (reduce #'min unique :key (lambda (run) (%lowest-channel (run-mask run))))))
+      (loop for run in unique
+            for channel = (%lowest-channel (run-mask run))
+            collect (list (if (= channel lowest) copy (funcall namer :channel channel copy)) run)))))
 
 (defun %same-side-p (s1 s2)
   "False if some cut put slivers with side lists S1 and S2 on different sides."
@@ -697,7 +717,7 @@ sliver on the side that comes first in the output (per channel, per cut)."
               (let ((oid (car (piece-origin p)))
                     (side (piece-side p)))
                 (if (every (lambda (other) (%same-side-p side other)) (gethash oid kept))
-                    (push side (gethash oid kept))
+                    (pushnew side (gethash oid kept) :test #'equal)
                     (setf (piece-mask p) (logandc2 (piece-mask p) (ash 1 c)))))))))
       (dolist (key order)
         (setf (gethash key buckets)
@@ -717,8 +737,10 @@ of (ID COPY RUN)."
                (when (and (pos-segment-source seg) (%segment-carries seg kind channels))
                  (let ((seg-entries '())
                        ;; Deduplicate equivalent runs/slivers folded from different
-                       ;; source channels onto the same output channel (e.g. blend).
-                       (folded-seen (make-hash-table :test #'equal)))
+                       ;; source channels onto the same output channel (matching the
+                       ;; k-th occurrence of an equal sliver per channel).
+                       (folded-seen (make-hash-table :test #'equal))
+                       (folded-counts (make-hash-table :test #'equal)))
                    (dolist (item (%items-in (gethash (pos-segment-source seg) items)
                                             (pos-segment-in-start seg) (pos-segment-in-end seg)))
                      (let ((mask (if (item-channels item)
@@ -726,8 +748,11 @@ of (ID COPY RUN)."
                                      (%segment-carries seg kind channels))))
                        (unless (zerop mask)
                          (let* ((key (cons (item-id item) (%item-copy-in item seg index namer)))
-                                (fkey (cons key (%item-equiv-key item)))
-                                (ich (item-channels item)))
+                                (base-fkey (cons key (%item-equiv-key item)))
+                                (ich (item-channels item))
+                                (k (prog1 (gethash (cons ich base-fkey) folded-counts 0)
+                                     (incf (gethash (cons ich base-fkey) folded-counts 0))))
+                                (fkey (cons k base-fkey)))
                            (dolist (prev (gethash fkey folded-seen))
                              (unless (equal (car prev) ich)
                                (setf mask (logandc2 mask (cdr prev)))))

@@ -95,11 +95,12 @@ values are unchanged."
 
 ;;; Following spans of audio (regions, labels and loops)
 
-(defstruct (item (:constructor make-item (object id copy start end spans &optional channels)))
+(defstruct (item (:constructor make-item (object id copy start end spans
+                                                 &optional channels origin side)))
   "A region, label or loop of a source sound, reduced to what edits need. RANK
 is its place among them. SHARED-P is true if another item with the same ID and
 COPY is on a lower channel."
-  object id copy start end spans channels rank shared-p)
+  object id copy start end spans channels origin side rank shared-p)
 
 (defstruct (item-index (:constructor %make-item-index (items reach)))
   "ITEMS is a vector ordered by start. REACH holds, for each, the furthest end of
@@ -109,13 +110,14 @@ it and those before it, so that a segment can go straight to the items it meets.
 (defstruct piece
   "The part of one item span that one segment carries to the output. MASK has a
 bit for each output channel it's on."
-  start length dir cov-start cov-end mask object)
+  start length dir cov-start cov-end mask object objects stretch origin side
+  src-pos src-heard-p)
 
 (defstruct run
   "Pieces joined into one region, label or loop of the output. SPANS are as in
 annotations.lisp, but in reverse order until the run is finished. OBJECTS are
 what it's made of, in no order; FIRST-OBJECT is where its first part is from."
-  start end spans mask objects first-object)
+  start end spans mask objects first-object origin side)
 
 (defun %full-mask (channels) (1- (ash 1 channels)))
 
@@ -165,7 +167,8 @@ span (D2 CS2 CE2) in the same direction."
 (defun %item-pieces (item seg mask)
   "The pieces of ITEM that SEG carries (including zero-length pieces when a
 span rounds to 0 output frames, so %JOIN-PIECES can hand their coverage off
-across segment boundaries).
+across segment boundaries). Pieces are returned in forward source playing order;
+%FOLLOW-SPANS reverses a backward segment's pieces before sorting by output.
 Note: exact rational coverage endpoints can grow denominators across long
 chains of coprime region stretches; this is accepted for now."
   (let* ((in-start (pos-segment-in-start seg))
@@ -176,28 +179,36 @@ chains of coprime region stretches; this is accepted for now."
          (out-len (- out-end out-start)))
     (when (and (plusp in-len) (plusp out-len))
       (let* ((ratio (/ out-len in-len))
+             (scaled-p (/= in-len out-len))
              (backward (%backward-p seg))
              (item-len (- (item-end item) (item-start item))))
         (if (zerop item-len)
-            ;; Zero-length loop sliver at (item-start item): carry it forward to
-            ;; its mapped boundary position (rounded like a region edge, keeping
-            ;; the segment-ownership rule).
+            ;; Zero-length sliver at (item-start item): carry it forward to its
+            ;; mapped boundary position. A cut through POS leaves the sliver on
+            ;; both sides (:AFTER at IN-START > 0, :BEFORE at IN-END < frames)
+            ;; so %SETTLE-SLIVER-SIDES can keep the earlier output's side.
             (let ((pos (item-start item)))
-              (when (or (and (<= in-start pos) (< pos in-end))
-                        (= pos in-end (sound-frames (pos-segment-source seg))))
-                (let ((to (+ out-start
-                             (if backward
-                                 (floor (+ (* (- in-end pos) ratio) 1/2))
-                                 (ceiling (- (* (- pos in-start) ratio) 1/2))))))
+              (when (<= in-start pos in-end)
+                (let* ((to (+ out-start
+                              (if backward
+                                  (floor (+ (* (- in-end pos) ratio) 1/2))
+                                  (ceiling (- (* (- pos in-start) ratio) 1/2)))))
+                       (side (cond ((and (= pos in-start) (plusp in-start)) :after)
+                                   ((and (= pos in-end)
+                                         (< in-end (sound-frames (pos-segment-source seg))))
+                                    :before)
+                                   (t (item-side item))))
+                       (origin (or (item-origin item) (item-object item))))
                   (loop for (nil nil dir cov-start cov-end) in (item-spans item)
                         collect (make-piece :start to :length 0
                                             :dir (if backward (- dir) dir)
                                             :cov-start cov-start :cov-end cov-end
-                                            :mask mask :object (item-object item))))))
-            (let* ((raw-spans (or (item-spans item)
-                                  (list (list 0 item-len 1 0 item-len))))
-                   (ordered (if backward (reverse raw-spans) raw-spans)))
-              (loop for (offset length dir cov-start cov-end) in ordered
+                                            :mask mask :object (item-object item)
+                                            :origin origin :side side
+                                            :src-pos pos :src-heard-p nil)))))
+            (let ((raw-spans (or (item-spans item)
+                                 (list (list 0 item-len 1 0 item-len)))))
+              (loop for (offset length dir cov-start cov-end stretch) in raw-spans
                     for span-start = (+ (item-start item) offset)
                     for a = (max span-start in-start)
                     for b = (min (+ span-start length) in-end)
@@ -226,7 +237,18 @@ chains of coprime region stretches; this is accepted for now."
                                             :cov-start sub-cs
                                             :cov-end sub-ce
                                             :mask mask
-                                            :object (item-object item))))))))))
+                                            :object (item-object item)
+                                            :stretch (if scaled-p (cons seg span-start) stretch)
+                                            :src-pos a
+                                            :src-heard-p t)))))))))
+
+(defun %piece-src-before-p (a b)
+  "Orders pieces within one segment in forward source playing order: ascending
+SRC-POS, with source slivers before heard spans starting at the same position."
+  (or (< (piece-src-pos a) (piece-src-pos b))
+      (and (= (piece-src-pos a) (piece-src-pos b))
+           (not (piece-src-heard-p a))
+           (piece-src-heard-p b))))
 
 (defun %piece-before-p (a b)
   "Orders pieces by start ascending, with zero-length pieces before non-empty
@@ -244,24 +266,20 @@ direction, touching source coverage, and meeting output boundary e1 = s2)."
        (= (+ (piece-start p1) (piece-length p1)) (piece-start p2))))
 
 (defun %handoff-empty-pieces (pieces keep-empty-p)
-  "Resolves zero-length pieces in PIECES by grouping touching pieces into chains
-(append-only, earliest output chain first when two copies compete for one sliver)
+  "Resolves zero-length pieces in PIECES by splitting PIECES (in playing order)
+into contiguous touching chains (an untouching piece breaks the current chain)
 and handing each empty piece's coverage to the nearest heard piece in its chain
-(earlier output first). Chains with no heard pieces are kept as a single
-zero-length piece when KEEP-EMPTY-P is true, or dropped otherwise."
+(earlier output on ties). Chains with no heard pieces keep their slivers
+individually when KEEP-EMPTY-P is true, or drop them otherwise."
   (if (every (lambda (p) (plusp (piece-length p))) pieces)
       pieces
       (let ((chains '()))
         (dolist (p pieces)
-          (let ((attached nil))
-            ;; Chains are stored in output order so earlier output wins ties.
-            (dolist (ch chains)
-              (when (%pieces-touch-in-chain-p (car (last ch)) p)
-                (nconc ch (list p))
-                (setf attached t)
-                (return)))
-            (unless attached
-              (setf chains (nconc chains (list (list p)))))))
+          (let ((last (first (first chains))))
+            (if (and last (%pieces-touch-in-chain-p last p))
+                (push p (first chains))
+                (push (list p) chains))))
+        (setf chains (nreverse (mapcar #'nreverse chains)))
         (let ((result '()))
           (dolist (ch chains)
             (let* ((vec (coerce ch 'vector))
@@ -271,54 +289,57 @@ zero-length piece when KEEP-EMPTY-P is true, or dropped otherwise."
                                       collect i)))
               (cond
                 (heard-idx
-                 (let ((cs (make-array len))
-                       (ce (make-array len)))
+                 (let ((groups (make-array len :initial-element nil)))
                    (dotimes (i len)
-                     (setf (aref cs i) (piece-cov-start (aref vec i))
-                           (aref ce i) (piece-cov-end (aref vec i))))
-                   (dotimes (i len)
-                     (when (zerop (piece-length (aref vec i)))
-                       (let ((best nil) (best-d most-positive-fixnum) (best-s most-positive-fixnum))
-                         (dolist (h heard-idx)
-                           (let ((d (abs (- h i)))
-                                 (s (piece-start (aref vec h))))
-                             (when (or (< d best-d)
-                                       (and (= d best-d) (< s best-s)))
-                               (setf best h best-d d best-s s))))
-                         (setf (aref cs best) (min (aref cs best) (piece-cov-start (aref vec i)))
-                               (aref ce best) (max (aref ce best) (piece-cov-end (aref vec i)))))))
+                     (let ((target (if (plusp (piece-length (aref vec i)))
+                                       i
+                                       (let ((best nil) (best-d most-positive-fixnum))
+                                         (dolist (h heard-idx best)
+                                           (let ((d (abs (- h i))))
+                                             (when (< d best-d)
+                                               (setf best h best-d d))))))))
+                       (push (aref vec i) (aref groups target))))
                    (dolist (h heard-idx)
-                     (let ((p (copy-piece (aref vec h))))
-                       (setf (piece-cov-start p) (aref cs h)
-                             (piece-cov-end p) (aref ce h))
+                     (let* ((members (nreverse (aref groups h)))
+                            (p (copy-piece (aref vec h))))
+                       (setf (piece-cov-start p) (reduce #'min members :key #'piece-cov-start)
+                             (piece-cov-end p) (reduce #'max members :key #'piece-cov-end)
+                             (piece-object p) (piece-object (first members))
+                             (piece-objects p) (remove-duplicates (mapcar #'piece-object members) :test #'eq))
                        (push p result)))))
                 (keep-empty-p
-                 (let ((p (copy-piece (aref vec 0))))
-                   (setf (piece-cov-start p) (reduce #'min ch :key #'piece-cov-start)
-                         (piece-cov-end p) (reduce #'max ch :key #'piece-cov-end))
-                   (push p result))))))
+                 (dolist (p ch)
+                   (push (copy-piece p) result))))))
           (stable-sort (nreverse result) #'%piece-before-p)))))
 
-(defun %join-pieces (pieces mask &optional keep-empty-p)
+(defun %join-pieces (pieces mask &optional keep-empty-p defer-p)
   "Joins PIECES, all of one copy of one annotation on the same channels, into
 runs. PIECES are in output order and don't overlap."
-  (let ((resolved (%handoff-empty-pieces pieces keep-empty-p))
-        (runs '()) (run nil))
+  (let ((resolved (if defer-p
+                      pieces
+                      (%handoff-empty-pieces pieces keep-empty-p)))
+        (runs '()) (run nil) (saw-sliver-p nil))
     (dolist (p resolved (nreverse runs))
       (let* ((start (piece-start p)) (length (piece-length p))
              (dir (piece-dir p))
-             (cov-start (piece-cov-start p)) (cov-end (piece-cov-end p)))
+             (cov-start (piece-cov-start p)) (cov-end (piece-cov-end p))
+             (stretch (piece-stretch p))
+             (p-objs (or (piece-objects p) (list (piece-object p)))))
         (if (zerop length)
-            (push (make-run :start start :end start :mask mask
-                            :spans (list (list 0 0 dir cov-start cov-end))
-                            :objects (list (piece-object p))
-                            :first-object (piece-object p))
-                  runs)
+            (progn
+              (setf saw-sliver-p t)
+              (push (make-run :start start :end start :mask mask
+                              :spans (list (list 0 0 dir cov-start cov-end))
+                              :objects p-objs
+                              :first-object (piece-object p)
+                              :origin (piece-origin p)
+                              :side (piece-side p))
+                    runs))
             (if (and run
                      (= start (run-end run))
-                     (destructuring-bind (offset last-length last-dir last-cs last-ce)
+                     (destructuring-bind (offset last-length last-dir last-cs last-ce &optional last-stretch)
                          (first (run-spans run))
-                       (declare (ignore offset last-length))
+                       (declare (ignore offset last-length last-stretch))
                        (and (= dir last-dir)
                             (if (plusp dir)
                                 (>= cov-start last-ce)
@@ -328,31 +349,48 @@ runs. PIECES are in output order and don't overlap."
                        (last-length (second last))
                        (last-dir (third last))
                        (last-cs (fourth last))
-                       (last-ce (fifth last)))
-                  (if (and (= (* (- cov-end cov-start) last-length)
+                       (last-ce (fifth last))
+                       (last-stretch (sixth last)))
+                  (if (and (not saw-sliver-p)
+                           (= (* (- cov-end cov-start) last-length)
                               (* (- last-ce last-cs) length))
-                           (if (plusp dir) (= last-ce cov-start) (= cov-end last-cs)))
+                           (if (plusp dir) (= last-ce cov-start) (= cov-end last-cs))
+                           (equal last-stretch stretch))
                       (setf (first (run-spans run))
-                            (list last-offset (+ last-length length) last-dir
-                                  (min last-cs cov-start) (max last-ce cov-end)))
-                      (push (list (- start (run-start run)) length dir cov-start cov-end)
+                            (if last-stretch
+                                (list last-offset (+ last-length length) last-dir
+                                      (min last-cs cov-start) (max last-ce cov-end) last-stretch)
+                                (list last-offset (+ last-length length) last-dir
+                                      (min last-cs cov-start) (max last-ce cov-end))))
+                      (push (if stretch
+                                (list (- start (run-start run)) length dir cov-start cov-end stretch)
+                                (list (- start (run-start run)) length dir cov-start cov-end))
                             (run-spans run)))
-                  (setf (run-end run) (+ start length))
-                  (pushnew (piece-object p) (run-objects run) :test #'eq))
+                  (setf saw-sliver-p nil
+                        (run-end run) (+ start length))
+                  (dolist (obj p-objs)
+                    (pushnew obj (run-objects run) :test #'eq)))
                 (progn
-                  (setf run (make-run :start start :end (+ start length) :mask mask
-                                      :spans (list (list 0 length dir cov-start cov-end))
-                                      :objects (list (piece-object p))
+                  (setf saw-sliver-p nil
+                        run (make-run :start start :end (+ start length) :mask mask
+                                      :spans (list (if stretch
+                                                       (list 0 length dir cov-start cov-end stretch)
+                                                       (list 0 length dir cov-start cov-end)))
+                                      :objects (copy-list p-objs)
                                       :first-object (piece-object p)))
                   (push run runs))))))))
 
-(defun %runs-of-copy (pieces channels &optional keep-empty-p)
+(defun %run-span-key (spans)
+  "Span comparison key for merging identical runs across channels (ignoring STRETCH)."
+  (mapcar (lambda (s) (list (first s) (second s) (third s) (fourth s) (fifth s))) spans))
+
+(defun %runs-of-copy (pieces channels &optional keep-empty-p defer-p)
   "Joins the PIECES of one copy of one annotation, channel by channel. A run
 that is the same on several channels is one run."
   (let ((pieces (stable-sort pieces #'%piece-before-p))
         (mask (piece-mask (first pieces))))
     (if (every (lambda (p) (= mask (piece-mask p))) pieces)
-        (%join-pieces pieces mask keep-empty-p)
+        (%join-pieces pieces mask keep-empty-p defer-p)
         (let ((groups '()) (runs '()) (same-runs (make-hash-table :test #'equal)))
           ;; Channels that carry the same pieces give the same runs.
           (dotimes (c channels)
@@ -361,8 +399,10 @@ that is the same on several channels is one run."
               (cond (group (setf (car group) (logior (car group) (ash 1 c))))
                     (here (push (cons (ash 1 c) here) groups)))))
           (loop for (group-mask . here) in (nreverse groups)
-                do (dolist (run (%join-pieces here group-mask keep-empty-p))
-                     (let* ((key (cons (run-start run) (run-spans run)))
+                do (dolist (run (%join-pieces here group-mask keep-empty-p defer-p))
+                     (let* ((key (list (run-start run) (%run-span-key (run-spans run))
+                                       (when (and defer-p (= (run-start run) (run-end run)))
+                                         (cons (run-origin run) (run-side run)))))
                             (same (gethash key same-runs)))
                        (if same
                            (setf (run-mask same) (logior (run-mask same) (run-mask run))
@@ -455,7 +495,31 @@ of (COPY RUN)."
           for channel = (%lowest-channel (run-mask run))
           collect (list (if (= channel lowest) copy (funcall namer :channel channel copy)) run))))
 
-(defun %follow-spans (map channels kind items-of namer)
+(defun %settle-sliver-sides (buckets order channels)
+  "Where an edit used both sides of a cut that had a sliver in it, leaves the
+sliver on the side that comes first in the output (per channel)."
+  (let ((all-slivers '()))
+    (dolist (key order)
+      (dolist (p (gethash key buckets))
+        (when (and (zerop (piece-length p)) (piece-side p))
+          (push p all-slivers))))
+    (when all-slivers
+      (setf all-slivers (stable-sort (nreverse all-slivers) #'< :key #'piece-start))
+      (dotimes (c channels)
+        (let ((first-side (make-hash-table :test #'eq)))
+          (dolist (p all-slivers)
+            (when (logbitp c (piece-mask p))
+              (let* ((origin (piece-origin p))
+                     (seen (gethash origin first-side)))
+                (cond ((null seen)
+                       (setf (gethash origin first-side) (piece-side p)))
+                      ((not (eq seen (piece-side p)))
+                       (setf (piece-mask p) (logandc2 (piece-mask p) (ash 1 c))))))))))
+      (dolist (key order)
+        (setf (gethash key buckets)
+              (delete-if (lambda (p) (zerop (piece-mask p))) (gethash key buckets)))))))
+
+(defun %follow-spans (map channels kind items-of namer &optional defer-p)
   "Follows items through MAP. ITEMS-OF returns a source's items. Returns a list
 of (ID COPY RUN)."
   (let ((buckets (make-hash-table :test #'equal))
@@ -465,20 +529,33 @@ of (ID COPY RUN)."
       (setf (gethash source items) (%index-items (funcall items-of source))))
     (loop for layer in map
           for index from 0
-          do (dolist (seg layer)
+          do (dolist (seg (stable-sort (copy-list layer) #'< :key #'pos-segment-out-start))
                (when (and (pos-segment-source seg) (%segment-carries seg kind channels))
-                 (dolist (item (%items-in (gethash (pos-segment-source seg) items)
-                                          (pos-segment-in-start seg) (pos-segment-in-end seg)))
-                   (let ((mask (if (item-channels item)
-                                   (%output-mask seg (item-channels item) channels)
-                                   (%segment-carries seg kind channels))))
-                     (unless (zerop mask)
-                       (dolist (piece (%item-pieces item seg mask))
+                 (let ((seg-entries '()))
+                   (dolist (item (%items-in (gethash (pos-segment-source seg) items)
+                                            (pos-segment-in-start seg) (pos-segment-in-end seg)))
+                     (let ((mask (if (item-channels item)
+                                     (%output-mask seg (item-channels item) channels)
+                                     (%segment-carries seg kind channels))))
+                       (unless (zerop mask)
                          (let ((key (cons (item-id item) (%item-copy-in item seg index namer))))
-                           (unless (gethash key buckets) (push key order))
-                           (push piece (gethash key buckets))))))))))
-    (loop for key in (nreverse order)
-          for runs = (%runs-of-copy (nreverse (gethash key buckets)) channels (eq kind :loop))
+                           (dolist (piece (%item-pieces item seg mask))
+                             (push (cons key piece) seg-entries))))))
+                   (setf seg-entries (stable-sort (nreverse seg-entries) #'%piece-src-before-p :key #'cdr))
+                   (when (%backward-p seg)
+                     (setf seg-entries (nreverse seg-entries)))
+                   (dolist (entry seg-entries)
+                     (let ((key (car entry)) (piece (cdr entry)))
+                       (unless (gethash key buckets) (push key order))
+                       (push piece (gethash key buckets))))))))
+    (setf order (nreverse order))
+    (dolist (key order)
+      (setf (gethash key buckets) (nreverse (gethash key buckets))))
+    (unless defer-p
+      (%settle-sliver-sides buckets order channels))
+    (loop for key in order
+          for copy-pieces = (gethash key buckets)
+          for runs = (and copy-pieces (%runs-of-copy copy-pieces channels (eq kind :loop) defer-p))
           when runs
             nconc (loop for (copy run) in (if (eq kind :region)
                                               (mapcar (lambda (run) (list (cdr key) run)) runs)
@@ -537,63 +614,120 @@ repeats of an annotation at one position."
 
 ;;; What each kind of annotation becomes
 
-(defun %derive-regions (map channels namer)
-  (stable-sort
-   (append
+(defstruct pending-loops
+  "What the steps of one edit did to loops and deferred slivers. ORIGINS maps
+each loop track made by a step to the loops, from before the edit, that it's
+made of. LOST has the loops of which some step left no whole one.
+REGION-SLIVERS, LABEL-SLIVERS and SLIVER-META hold unsettled slivers until the
+outermost %AS-ONE-EDIT finishes. CREATED records sounds produced during the edit."
+  (origins (make-hash-table :test #'eq))
+  (lost (make-hash-table :test #'eq))
+  (region-slivers (make-hash-table :test #'eq))
+  (label-slivers (make-hash-table :test #'eq))
+  (sliver-meta (make-hash-table :test #'eq))
+  (created (make-hash-table :test #'eq)))
+
+(defvar *pending-loops* nil
+  "The PENDING-LOOPS of the edit that's under way, or NIL outside one.")
+
+(defvar *defer-handoff* nil
+  "True while intermediate steps of %AS-ONE-EDIT defer sliver hand-off and side-settling.")
+
+(defun %sliver-origin (obj)
+  (when *pending-loops*
+    (car (gethash obj (pending-loops-sliver-meta *pending-loops*)))))
+
+(defun %sliver-side (obj)
+  (when *pending-loops*
+    (cdr (gethash obj (pending-loops-sliver-meta *pending-loops*)))))
+
+(defun %record-sliver-meta (obj run)
+  (when (and *pending-loops* (= (run-start run) (run-end run)))
+    (setf (gethash obj (pending-loops-sliver-meta *pending-loops*))
+          (cons (run-origin run) (run-side run))))
+  obj)
+
+(defun %derive-regions (map channels namer &optional defer-p)
+  "Returns (VALUES REGIONS PENDING-SLIVERS)."
+  (let ((heard '())
+        (slivers '()))
     (loop for (id copy run)
             in (%follow-spans map channels :region
                               (lambda (source)
-                                (loop for r in (sound-regions source)
-                                      when (< (region-start r) (region-end r))
-                                        collect (make-item r (region-id r) (region-copy r)
-                                                           (region-start r) (region-end r)
-                                                           (region-spans r) (region-channels r))))
-                              namer)
-          for r = (first (run-objects run))
-          collect (%make-region :id id :copy copy :name (region-name r) :text (region-text r)
-                                :channels (%run-channels run (region-channels r) channels)
-                                :start (run-start run) :end (run-end run)
-                                :spans (reverse (run-spans run))))
-    (loop for (r position mask)
-            in (%follow-points map channels :region
-                               (lambda (source)
+                                (append
                                  (loop for r in (sound-regions source)
-                                       when (= (region-start r) (region-end r))
-                                         collect (list r (region-id r) (region-start r)
-                                                       (region-channels r)))))
-          collect (%make-region :id (region-id r) :copy (region-copy r)
-                                :name (region-name r) :text (region-text r)
-                                :channels (%run-channels (make-run :mask mask) (region-channels r)
-                                                         channels)
-                                :start position :end position)))
-   #'< :key #'region-start))
+                                       when (< (region-start r) (region-end r))
+                                         collect (make-item r (region-id r) (region-copy r)
+                                                            (region-start r) (region-end r)
+                                                            (region-spans r) (region-channels r)))
+                                 (when *pending-loops*
+                                   (loop for r in (gethash source (pending-loops-region-slivers *pending-loops*))
+                                         collect (make-item r (region-id r) (region-copy r)
+                                                            (region-start r) (region-end r)
+                                                            (region-spans r) (region-channels r)
+                                                            (%sliver-origin r) (%sliver-side r))))))
+                              namer defer-p)
+          for r = (first (run-objects run))
+          for made = (%make-region :id id :copy copy :name (region-name r) :text (region-text r)
+                                   :channels (%run-channels run (region-channels r) channels)
+                                   :start (run-start run) :end (run-end run)
+                                   :spans (reverse (run-spans run)))
+          do (if (= (run-start run) (run-end run))
+                 (push (%record-sliver-meta made run) slivers)
+                 (push made heard)))
+    (let ((points (loop for (r position mask)
+                          in (%follow-points map channels :region
+                                             (lambda (source)
+                                               (loop for r in (sound-regions source)
+                                                     when (= (region-start r) (region-end r))
+                                                       collect (list r (region-id r) (region-start r)
+                                                                     (region-channels r)))))
+                        collect (%make-region :id (region-id r) :copy (region-copy r)
+                                              :name (region-name r) :text (region-text r)
+                                              :channels (%run-channels (make-run :mask mask) (region-channels r)
+                                                                       channels)
+                                              :start position :end position))))
+      (values (stable-sort (nconc (nreverse heard) points) #'< :key #'region-start)
+              (nreverse slivers)))))
 
-(defun %derive-labels (map channels namer)
-  (stable-sort
-   (append
+(defun %derive-labels (map channels namer &optional defer-p)
+  "Returns (VALUES LABELS PENDING-SLIVERS)."
+  (let ((heard '())
+        (slivers '()))
     (loop for (id copy run)
             in (%follow-spans map channels :label
                               (lambda (source)
-                                (loop for l in (sound-labels source)
-                                      when (< (label-start l) (label-end l))
-                                        collect (make-item l (label-id l) (label-copy l)
-                                                           (label-start l) (label-end l)
-                                                           (label-spans l))))
-                              namer)
-          for l = (first (run-objects run))
-          collect (%make-label :id id :copy copy :name (label-name l) :text (label-text l)
-                               :start (run-start run) :end (run-end run)
-                               :spans (reverse (run-spans run))))
-    (loop for (l position)
-            in (%follow-points map channels :label
-                               (lambda (source)
+                                (append
                                  (loop for l in (sound-labels source)
-                                       when (= (label-start l) (label-end l))
-                                         collect (list l (label-id l) (label-start l) nil))))
-          collect (%make-label :id (label-id l) :copy (label-copy l)
-                               :name (label-name l) :text (label-text l)
-                               :start position :end position)))
-   #'< :key #'label-start))
+                                       when (< (label-start l) (label-end l))
+                                         collect (make-item l (label-id l) (label-copy l)
+                                                            (label-start l) (label-end l)
+                                                            (label-spans l)))
+                                 (when *pending-loops*
+                                   (loop for l in (gethash source (pending-loops-label-slivers *pending-loops*))
+                                         collect (make-item l (label-id l) (label-copy l)
+                                                            (label-start l) (label-end l)
+                                                            (label-spans l) nil
+                                                            (%sliver-origin l) (%sliver-side l))))))
+                              namer defer-p)
+          for l = (first (run-objects run))
+          for made = (%make-label :id id :copy copy :name (label-name l) :text (label-text l)
+                                  :start (run-start run) :end (run-end run)
+                                  :spans (reverse (run-spans run)))
+          do (if (= (run-start run) (run-end run))
+                 (push (%record-sliver-meta made run) slivers)
+                 (push made heard)))
+    (let ((points (loop for (l position)
+                          in (%follow-points map channels :label
+                                             (lambda (source)
+                                               (loop for l in (sound-labels source)
+                                                     when (= (label-start l) (label-end l))
+                                                       collect (list l (label-id l) (label-start l) nil))))
+                        collect (%make-label :id (label-id l) :copy (label-copy l)
+                                             :name (label-name l) :text (label-text l)
+                                             :start position :end position))))
+      (values (stable-sort (nconc (nreverse heard) points) #'< :key #'label-start)
+              (nreverse slivers)))))
 
 (defun %derive-marks (map channels)
   (loop for (m position)
@@ -603,16 +737,6 @@ repeats of an annotation at one position."
                                      collect (list m (mark-id m) (mark-position m) nil))))
         collect (%make-mark :id (mark-id m) :name (mark-name m) :text (mark-text m)
                             :position position)))
-
-(defstruct pending-loops
-  "What the steps of one edit did to loops. ORIGINS maps each loop track made by
-a step to the loops, from before the edit, that it's made of. LOST has the
-loops of which some step left no whole one."
-  (origins (make-hash-table :test #'eq))
-  (lost (make-hash-table :test #'eq)))
-
-(defvar *pending-loops* nil
-  "The PENDING-LOOPS of the edit that's under way, or NIL outside one.")
 
 (defun %loop-origins (track)
   "The whole loops from before the current edit that TRACK is made of. Outside
@@ -633,15 +757,53 @@ an edit of several steps, that's TRACK itself if it's whole."
   (warn "Loop [~D, ~D) did not survive edit and was dropped."
         (loop-track-start track) (loop-track-end track)))
 
+(defun %settle-sound-after-edit (sound)
+  "Finalizes deferred slivers on SOUND at the end of an outermost %AS-ONE-EDIT,
+returning a new immutable SOUND with settled regions, labels, loops and metadata."
+  (if (or (zerop (sound-frames sound))
+          (not (gethash sound (pending-loops-created *pending-loops*))))
+      sound
+      (let* ((*defer-handoff* nil)
+             (map (identity-map sound :kept t))
+             (channels (sound-channels sound))
+             (namer (%make-copy-namer))
+             (tracks (%derive-loops sound map channels namer nil))
+             (regions (%derive-regions map channels namer nil))
+             (labels (%derive-labels map channels namer nil))
+             (meta (copy-plist (sound-metadata sound)))
+             (loops (loop for tr in tracks
+                          when (%whole-loop-p tr)
+                            collect (list :mode (loop-track-mode tr) :start (loop-track-start tr)
+                                          :end (loop-track-end tr) :count (loop-track-count tr)))))
+        (if loops (setf (getf meta :loops) loops) (remf meta :loops))
+        (%make-sound :frames (sound-frames sound) :rate (sound-rate sound)
+                     :channels channels :format (sound-format sound)
+                     :parent (sound-parent sound) :operation (sound-operation sound)
+                     :metadata meta :loop-tracks tracks
+                     :regions (copy-list regions) :marks (copy-list (sound-marks sound))
+                     :labels (copy-list labels)
+                     :exact-pcm-bits (sound-exact-pcm-bits sound)
+                     :dither-none-bits (sound-dither-none-bits sound)
+                     :snapshot-name (sound-snapshot-name sound)
+                     :op-kind (sound-op-kind sound) :op-fn (sound-op-fn sound)
+                     :analysis-fn (sound-analysis-fn sound)
+                     :pull-parent-p (sound-pull-parent-p sound)
+                     :segment-map (sound-segment-map sound)
+                     :source (sound-source sound)))))
+
 (defun %call-as-one-edit (parent thunk)
   "Calls THUNK, which edits PARENT in several steps, and returns its result. The
-steps don't warn about loops. Each loop of PARENT, and each that some step lost,
-gives one warning if it isn't whole in the result, whichever versions of it the
-steps used."
+steps don't warn about loops and defer sliver hand-off until the whole edit
+finishes. Each loop of PARENT, and each that some step lost, gives one warning
+if it isn't whole in the result, whichever versions of it the steps used."
   (if *pending-loops*
       (funcall thunk)                   ; part of a larger edit
       (let* ((*pending-loops* (make-pending-loops))
-             (result (funcall thunk))
+             (*defer-handoff* t)
+             (raw-result (funcall thunk))
+             (result (if (soundp raw-result)
+                         (%settle-sound-after-edit raw-result)
+                         raw-result))
              (kept (make-hash-table))
              ;; The result may not be made from PARENT at all, so PARENT's loops
              ;; count even if no step lost them.
@@ -665,7 +827,7 @@ steps used."
 (defmacro %as-one-edit ((parent) &body body)
   `(%call-as-one-edit ,parent (lambda () ,@body)))
 
-(defun %derive-loops (parent map channels namer)
+(defun %derive-loops (parent map channels namer &optional defer-p)
   "Returns the loop tracks for the output, whole and cut off, and reports each
 loop that is lost: with a warning, or to the edit that this is a step of."
   (let ((runs (stable-sort
@@ -674,8 +836,9 @@ loop that is lost: with a warning, or to the edit that this is a step of."
                                 (loop for tr in (sound-loop-tracks source)
                                       collect (make-item tr (loop-track-id tr) (loop-track-copy tr)
                                                          (loop-track-start tr) (loop-track-end tr)
-                                                         (loop-track-spans tr))))
-                              namer)
+                                                         (loop-track-spans tr) nil
+                                                         (%sliver-origin tr) (%sliver-side tr))))
+                              namer defer-p)
                #'< :key (lambda (entry) (run-start (third entry)))))
         (names (make-hash-table))
         (kept (make-hash-table :test #'eq)))
@@ -695,13 +858,15 @@ loop that is lost: with a warning, or to the edit that this is a step of."
                    (setf (gethash name names) t)
                    (dolist (tr objects)
                      (dolist (origin (%loop-origins tr)) (setf (gethash origin kept) t))))
-              collect (%note-origins
-                       (make-loop-track :id id :copy copy :mode (loop-track-mode first)
-                                        :count (loop-track-count first)
-                                        :length (loop-track-length first)
-                                        :start (run-start run) :end (run-end run)
-                                        :spans spans :name name)
-                       objects))
+              collect (%record-sliver-meta
+                       (%note-origins
+                        (make-loop-track :id id :copy copy :mode (loop-track-mode first)
+                                         :count (loop-track-count first)
+                                         :length (loop-track-length first)
+                                         :start (run-start run) :end (run-end run)
+                                         :spans spans :name name)
+                        objects)
+                       run))
       (dolist (source (adjoin parent (%map-sources map)))
         (dolist (tr (sound-loop-tracks source))
           (when (%whole-loop-p tr)
@@ -872,6 +1037,7 @@ and labels; only DITHER passes EXACT-BITS or NONE-BITS."
                           (every #'null map)))
          (untouched (or (and empty-kept (= rate (sound-rate parent)))
                         (%untouched-p parent map rate)))
+         (defer-p (and *defer-handoff* (not (null *pending-loops*))))
          (namer (%make-copy-namer)))
     (multiple-value-bind (map-exact-bits map-none-bits) (%derive-exactness map)
       (let* ((none-bits (or none-bits (unless exact-bits map-none-bits)))
@@ -879,25 +1045,55 @@ and labels; only DITHER passes EXACT-BITS or NONE-BITS."
                          ;; Each version has its own, so that a later edit can
                          ;; tell which version's loop it lost.
                          (loop for tr in (sound-loop-tracks parent)
-                               collect (%note-origins (copy-loop-track tr) (list tr)))
-                         (%derive-loops parent map channels namer)))
+                               for cp = (%note-origins (copy-loop-track tr) (list tr))
+                               do (when (and *pending-loops* (= (loop-track-start tr) (loop-track-end tr)))
+                                    (let ((meta (gethash tr (pending-loops-sliver-meta *pending-loops*))))
+                                      (when meta
+                                        (setf (gethash cp (pending-loops-sliver-meta *pending-loops*)) meta))))
+                               collect cp)
+                         (%derive-loops parent map channels namer defer-p)))
              (metadata (if untouched
                            (let ((meta (%strip-dither-meta (sound-metadata parent))))
                              (when none-bits (setf (getf meta :dither) :none))
                              meta)
-                           (%derive-metadata parent map tracks none-bits rate))))
+                           (%derive-metadata parent map tracks none-bits rate)))
+             (reg-slivers nil)
+             (lbl-slivers nil))
         (destructuring-bind (regions marks labels)
-            (cond (annotations annotations)
+            (cond (annotations
+                   (when *pending-loops*
+                     (let ((rs (gethash parent (pending-loops-region-slivers *pending-loops*)))
+                           (ls (gethash parent (pending-loops-label-slivers *pending-loops*))))
+                       (setf reg-slivers (if (and (consp operation) (eq (first operation) :remove-region))
+                                             (remove (second operation) rs :key #'region-name :test #'equal)
+                                             rs)
+                             lbl-slivers (if (and (consp operation) (eq (first operation) :remove-label))
+                                             (remove (second operation) ls :key #'label-name :test #'equal)
+                                             ls))))
+                   annotations)
                   ((or untouched empty-kept)
+                   (when *pending-loops*
+                     (setf reg-slivers (gethash parent (pending-loops-region-slivers *pending-loops*))
+                           lbl-slivers (gethash parent (pending-loops-label-slivers *pending-loops*))))
                    (list (sound-regions parent) (sound-marks parent) (sound-labels parent)))
-                  (t (list (%derive-regions map channels namer) (%derive-marks map channels)
-                           (%derive-labels map channels namer))))
-          (%make-sound :frames frames :rate rate :channels channels :format format
-                       :parent parent :operation operation
-                       :metadata metadata :loop-tracks tracks
-                       :regions (copy-list regions) :marks (copy-list marks) :labels (copy-list labels)
-                       :exact-pcm-bits (or exact-bits map-exact-bits)
-                       :dither-none-bits none-bits
-                       :snapshot-name snapshot-name
-                       :op-kind op-kind :op-fn op-fn :analysis-fn analysis-fn
-                       :pull-parent-p pull-parent-p :segment-map map))))))
+                  (t
+                   (multiple-value-bind (regs rsl) (%derive-regions map channels namer defer-p)
+                     (multiple-value-bind (lbls lsl) (%derive-labels map channels namer defer-p)
+                       (setf reg-slivers rsl lbl-slivers lsl)
+                       (list regs (%derive-marks map channels) lbls)))))
+          (let ((sound (%make-sound :frames frames :rate rate :channels channels :format format
+                                    :parent parent :operation operation
+                                    :metadata metadata :loop-tracks tracks
+                                    :regions (copy-list regions) :marks (copy-list marks) :labels (copy-list labels)
+                                    :exact-pcm-bits (or exact-bits map-exact-bits)
+                                    :dither-none-bits none-bits
+                                    :snapshot-name snapshot-name
+                                    :op-kind op-kind :op-fn op-fn :analysis-fn analysis-fn
+                                    :pull-parent-p pull-parent-p :segment-map map)))
+            (when *pending-loops*
+              (setf (gethash sound (pending-loops-created *pending-loops*)) t)
+              (when reg-slivers
+                (setf (gethash sound (pending-loops-region-slivers *pending-loops*)) reg-slivers))
+              (when lbl-slivers
+                (setf (gethash sound (pending-loops-label-slivers *pending-loops*)) lbl-slivers)))
+            sound))))))

@@ -903,6 +903,85 @@ SRC/stretch ops exist."
                                       (muffling (trim s (fr 5) (fr 10)))))))
     (is equal '((0 7)) (loop-spans rejoined))))
 
+(define-test sliver-chain-and-handoff-regression-tests
+  :parent nami-sound/tests
+  (flet ((scale-reg (s a b out &key reversed-p)
+           (muffling
+            (apply-to-region s (span a b)
+                             (lambda (sub) (test-scale-sound sub out :reversed-p reversed-p))
+                             :crossfade 0)))
+         (ins-sil (s n at)
+           (muffling (insert s (silent-sound n) (fr at)))))
+    ;; A. An untouching sliver breaks the chain (cannot skip over it to an earlier chain).
+    ;; A1. 1 frame: S -> 3, insert S at 1, -> 1: no loop.
+    (let* ((s (looped-sound 1 '(0 1)))
+           (s1 (test-scale-sound s 3))
+           (s2 (muffling (insert s1 s (fr 1))))
+           (s3 (muffling (test-scale-sound s2 1))))
+      (is equal '() (loop-spans s3)))
+    ;; A2. 2 frames: insert S into S at 1, insert that into S at 1, [0, 3) -> 1: loop (1 2).
+    (let* ((s (looped-sound 2 '(0 2)))
+           (s1 (muffling (insert s s (fr 1))))
+           (s2 (muffling (insert s s1 (fr 1))))
+           (s3 (scale-reg s2 0 3 1)))
+      (is equal '((1 2)) (loop-spans s3)))
+    ;; A3. 3 frames: [1, 3) -> 1, insert that into S at 1, [0, 4) -> 2 reversed: loop (1 2).
+    (let* ((s (looped-sound 3 '(0 3)))
+           (s1 (scale-reg s 1 3 1))
+           (s2 (muffling (insert s s1 (fr 1))))
+           (s3 (scale-reg s2 0 4 2 :reversed-p t)))
+      (is equal '((1 2)) (loop-spans s3)))
+
+    ;; B. Everything a region function does is one edit: hand off slivers after the whole edit.
+    ;; B1. 2 frames: insert S into S at 1, [2, 4) -> 1: regions (0 1), (1 2), (2 3).
+    (let* ((s (add-region (looped-sound 2 '(0 2)) :r (fr 0) (fr 2)))
+           (s1 (muffling (insert s s (fr 1))))
+           (s2 (scale-reg s1 2 4 1)))
+      (is equal '((:r 0 1) (:r 1 2) (:r 2 3)) (region-spans s2)))
+    ;; B2. 2 frames: join S + S, [1, 3) -> 1, cut [1, 2): regions (0 1), (1 2).
+    (let* ((s (add-region (looped-sound 2 '(0 2)) :r (fr 0) (fr 2)))
+           (s1 (join-sounds (list s s)))
+           (s2 (scale-reg s1 1 3 1))
+           (s3 (muffling (cut s2 (fr 1) (fr 2)))))
+      (is equal '((:r 0 1) (:r 1 2)) (region-spans s3)))
+    ;; B3. 2 frames: [0, 1) -> 2, [1, 3) -> 1, keep [0, 1), join [1, 2) of S: loop (0 2).
+    (let* ((s (looped-sound 2 '(0 2)))
+           (s1 (scale-reg s 0 1 2))
+           (s2 (scale-reg s1 1 3 1))
+           (s3 (join-sounds (list (muffling (trim s2 (fr 0) (fr 1)))
+                                  (muffling (trim s (fr 1) (fr 2)))))))
+      (is equal '((0 2)) (loop-spans s3)))
+    ;; B4 (A and B together). 3 frames: insert S into S at 1, cut [2, 3), [1, 5) -> 1: loop (0 2).
+    (let* ((s (looped-sound 3 '(0 3)))
+           (s1 (muffling (insert s s (fr 1))))
+           (s2 (muffling (cut s1 (fr 2) (fr 3))))
+           (s3 (scale-reg s2 1 5 1)))
+      (is equal '((0 2)) (loop-spans s3)))
+
+    ;; C. A cut containing a sliver: the earlier output keeps it.
+    ;; C1. 3 frames, loop [1, 3): insert 1 silent at 2, -> 3, insert 1 silent at 1, -> 2: no loop.
+    (let* ((s (looped-sound 3 '(1 3)))
+           (s1 (ins-sil s 1 2))
+           (s2 (test-scale-sound s1 3))
+           (s3 (ins-sil s2 1 1))
+           (s4 (test-scale-sound s3 2)))
+      (is equal '() (loop-spans s4)))
+    ;; C2. 4 frames, loop [0, 3): insert 2 silent at 2, -> 3, insert 1 silent at 2, -> 3: loop (0 1).
+    (let* ((s (looped-sound 4 '(0 3)))
+           (s1 (ins-sil s 2 2))
+           (s2 (test-scale-sound s1 3))
+           (s3 (ins-sil s2 1 2))
+           (s4 (test-scale-sound s3 3)))
+      (is equal '((0 1)) (loop-spans s4)))
+
+    ;; D. Reversed: slivers at one boundary in the right order.
+    ;; D1. 4 frames: [2, 3) -> 8, insert 1 silent at 1, -> 2 reversed: loop (0 2).
+    (let* ((s (looped-sound 4 '(0 4)))
+           (s1 (scale-reg s 2 3 8))
+           (s2 (ins-sil s1 1 1))
+           (s3 (test-scale-sound s2 2 :reversed-p t)))
+      (is equal '((0 2)) (loop-spans s3)))))
+
 (define-test reversed-marks-mirror-tests
   :parent nami-sound/tests
   ;; Reversed marks use the true mirror of forward scaling: scale-then-reverse

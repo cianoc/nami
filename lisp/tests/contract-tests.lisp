@@ -481,7 +481,37 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                       (list (sin-osc (chan freq 0)) (sin-osc (chan freq 1)) (sin-osc (* 1.1d0 (chan freq 2)))))
                     (off-mono (in (freq :range (20 20000) :default 1000 :units "Hz"))
                       :characteristic (:cutoff freq)
-                      (list (lpf in freq 0.707d0) (lpf in (* 1.1d0 freq) 0.707d0))))
+                      (list (lpf in freq 0.707d0) (lpf in (* 1.1d0 freq) 0.707d0)))
+                    ;; Lower cutoffs: the wrong path has the least energy.
+                    (low-in ((x :expand nil :width 3) (freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:cutoff freq)
+                      (+ (lpf (chan x 0) freq 0.707d0) (lpf (chan x 1) freq 0.707d0)
+                         (lpf (chan x 2) (* 0.9d0 freq) 0.707d0)))
+                    (low-mono (in (freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:cutoff freq)
+                      (list (lpf in freq 0.707d0) (lpf in (* 0.9d0 freq) 0.707d0)))
+                    ;; An octave off on one path, weaker than the right ones
+                    ;; into the same output and from the same input.
+                    (weak-path ((x :expand nil :width 2) (freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:cutoff freq)
+                      (list (+ (lpf (chan x 0) freq 0.707d0) (* 0.5d0 (lpf (chan x 1) (* 2 freq) 0.707d0)))
+                            (* 2d0 (lpf (chan x 1) freq 0.707d0))))
+                    ;; The same 160 dB down: weak, but a path.
+                    (faint-path ((x :expand nil :width 2) (freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:cutoff freq)
+                      (list (+ (lpf (chan x 0) freq 0.707d0) (* 1d-8 (lpf (chan x 1) (* 2 freq) 0.707d0)))
+                            (lpf (chan x 1) freq 0.707d0)))
+                    ;; Two inputs and one output: the second is measured too.
+                    (off-second (a b (freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:cutoff freq)
+                      (+ (lpf a freq 0.707d0) (* 0.5d0 (lpf b (* 2 freq) 0.707d0))))
+                    ;; Channels that cancel but for rounding: a note.
+                    (residue ((x :expand nil :width 2) (freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:cutoff freq)
+                      (list (+ (lpf (chan x 0) freq 0.707d0) (* 1d-15 (chan x 1))) (lpf (chan x 1) freq 0.707d0)))
+                    (unreached (in (freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:cutoff freq)
+                      (list (lpf in freq 0.707d0) (* 0d0 in))))
     (multiple-value-bind (failed passed) (run-generated-contract 'bank)
       (is equal '() failed)
       (dotimes (c 3)
@@ -489,10 +519,139 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
     (loop for (ugen . parts) in '((off-out "input channel 2, output channel 2:")
                                   (off-in "input channel 2, output channel 0:")
                                   (off-osc "output channel 2:")
-                                  (off-mono "output channel 1:"))
+                                  (off-mono "output channel 1:")
+                                  (low-in "input channel 2, output channel 0:")
+                                  (low-mono "output channel 1:")
+                                  (weak-path "input channel 1, output channel 0:" "cutoff frequency")
+                                  (faint-path "input channel 1, output channel 0:" "cutoff frequency")
+                                  (off-second "input channel 1, at " "cutoff frequency"))
           do (let ((failed (run-generated-contract ugen)))
                (apply #'check-only-fails failed 4 "(error " parts)
-               (is = 3 (length failed) "~A: ~S" ugen failed)))))
+               (is = 3 (length failed) "~A: ~S" ugen failed)))
+    (multiple-value-bind (failed passed) (run-generated-contract 'residue)
+      (is equal '() failed)
+      (is = 3 (length (with-text passed "contract 4 (" "input channel 1, output channel 0:" "not measured"))))
+    (is = 3 (length (with-text (run-generated-contract 'unreached)
+                      "contract 4 (" "output channel 1:" "no input channel reaches the output")))))
+
+(define-test contract-non-finite-output
+  ;; NaN or infinite output fails checks 1 and 4 by channel, and does not end
+  ;; the test: the later checks still run.
+  (with-test-ugens ((nan-last (in) (list in in (/ (- in in) (- in in))))
+                    (nan-only (in) (/ (- in in) (- in in)))
+                    (inf-only (in) (fb (y) (+ in (* 2 y))))
+                    (nan-bank (in (freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:cutoff freq)
+                      (list (lpf in freq 0.707d0) (/ (- in in) (- in in))))
+                    (nan-osc ((freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:fundamental freq)
+                      (/ (- freq freq) (- freq freq)))
+                    ;; Finite, but its energy is not.
+                    (huge-bank (in (freq :range (20 20000) :default 1000 :units "Hz"))
+                      :characteristic (:cutoff freq)
+                      (* 1d200 (lpf in freq 0.707d0))))
+    (flet ((later-checks-ran (passed)
+             (dolist (check '(3 5 6))
+               (true (with-text passed (format nil "contract ~D (" check)) "check ~D did not run" check))))
+      (multiple-value-bind (failed passed) (run-generated-contract 'nan-last)
+        (let ((latency (with-text failed "contract 1 (")))
+          (is = 1 (length latency))
+          (true (with-text latency "output channel 2:" "input channel 0" "non-finite output at sample 0 (NaN)")))
+        (dotimes (c 2)
+          (is = 1 (length (with-text passed "contract 1 (" (format nil "output channel ~D:" c)))))
+        (is = 32 (length (with-text failed "contract 2 (" "output channel 2:")))
+        (is = 33 (length failed))
+        (later-checks-ran passed))
+      (dolist (ugen '(nan-only inf-only))
+        (multiple-value-bind (failed passed) (run-generated-contract ugen)
+          (is = 1 (length (with-text failed "contract 1 (" "non-finite output at sample ")) "~A: ~S" ugen failed)
+          (is = 32 (length (with-text failed "contract 2 (")))
+          (later-checks-ran passed)))
+      (multiple-value-bind (failed passed) (run-generated-contract 'nan-bank)
+        (is = 3 (length (with-text failed "contract 4 (" "output channel 1:" "non-finite output at sample 0 (NaN)")))
+        (is = 3 (length (with-text passed "contract 4 (" "output channel 0:" "cutoff frequency")))
+        (later-checks-ran passed))
+      (dolist (ugen '(nan-osc huge-bank))
+        (multiple-value-bind (failed passed) (run-generated-contract ugen)
+          (is = 3 (length (with-text failed "contract 4 (")) "~A: ~S" ugen failed)
+          (later-checks-ran passed))))))
+
+(define-test contract-distinct-channels
+  ;; Faults that show only while the channels of an input, or of a parameter,
+  ;; have values of their own.
+  (with-test-ugens ((loud-diff ((x :expand nil :width 2)) (+ (chan x 0) (* 1d8 (- (chan x 1) (chan x 0)))))
+                    (block-diff ((x :expand nil :width 2) (g :range (0 1) :default 0 :expand nil :width 2))
+                      (+ (chan x 0)
+                         (local-feedback (y :block) (+ (- (chan g 1) (chan g 0)) (* 0.5d0 y))))))
+    (is = 32 (length (with-text (run-generated-contract 'loud-diff) "contract 2 (" "peak |y| = ")))
+    (with-function (nami-engine/measure::block-size-check-skip-reason (original &rest args)
+                     (declare (ignore args)) nil)
+      (check-only-fails (run-generated-contract 'block-diff) 3 "first differ at sample"))))
+
+(defun read-after (prefix string)
+  "The Lisp object printed right after PREFIX in STRING, its floats doubles."
+  (let ((*read-default-float-format* 'double-float)
+        (*read-eval* nil))
+    (read-from-string string t nil :start (+ (search prefix string) (length prefix)))))
+
+(define-test contract-messages-reproduce
+  ;; The seeds, parameters and moves in a check 5 message give, on the width-1
+  ;; wrapper, the output the check compared: shared parameters and several
+  ;; audio channels included.
+  (with-test-ugens ((shared (a (x :expand nil :width 2) (h :range (0 1) :default 0) (g :range (0 9) :default 1 :expand nil :width 2))
+                      (list (+ (* a (chan g 0)) (chan x 0) h) (+ (* a (chan g 1)) (* h (chan x 1))))))
+    (let ((runs '()))
+      (multiple-value-bind (failed passed)
+          (with-function (nami-engine/measure::run-outputs (original lib frames &rest args)
+                           (let ((outs (apply original lib frames args)))
+                             (when (and (= frames 8192) (= (length outs) 2)) (push outs runs))
+                             outs))
+            (run-generated-contract 'shared))
+        (is equal '() failed)
+        (let ((messages (with-text passed "contract 5 (" "output channel 1:" "width 3,"))
+              (lib (open-synthdef-library (nth-value 1 (nami:ugen-test-synthdef 'shared :block-size 64))
+                                          :sample-rate 48000 :block-size 64)))
+          (is = 3 (length messages))
+          (unwind-protect
+               (loop for d in messages
+                     for lane = (read-after "lane " (remove #\, d))
+                     for seeds = (let ((start (+ (search "(seeds " d) 7)))
+                                   (read-from-string
+                                    (format nil "(~A)" (subseq d start (search " by input channel" d)))))
+                     for params = (read-after "params " d)
+                     for moved = (read-after "moved at sample 1000 to " d)
+                     for outs = (run-synthdef lib :frames 8192 :args params
+                                                  :events (loop for (k v) on moved by #'cddr collect (list 1000 k v))
+                                                  :inputs (loop for s in seeds collect (white-noise 8192 :seed s)))
+                     do (is equal (list (+ 1 lane) 5 9) seeds)
+                        (is equal '(:h :g/0 :g/1) (loop for (k) on moved by #'cddr collect k))
+                        (false (loop for (k v) on moved by #'cddr thereis (= v (getf params k))) "~A" d)
+                        (true (member outs runs :test #'equalp) "not a run of the check: ~A" d))
+            (close-synthdef-library lib)))
+        ;; Checks 2, 3 and 6 give theirs.
+        (dolist (check '(2 3 6))
+          (true (with-text passed (format nil "contract ~D (" check) "white-noise (seeds 1 2 3 by input channel)")
+                "check ~D" check))))))
+
+(define-test contract-array-input
+  ;; An array input is a parameter, neither an audio input nor channels: the
+  ;; contract runs with its default, the empty array, and says so.
+  (with-test-ugens ((table ((a :type (array :max 4)) (g :range (0 1) :default 1)) (* g (mix (channels a))))
+                    (table-in (in (a :type (array :max 4)) (g :range (0 1) :default 1))
+                      (* in g (+ 1 (mix (channels a))))))
+    (is equal '(nil 1) (nami::ugen-input-channels (nami::find-ugen 'table)))
+    (dolist (ugen '(table table-in))
+      (multiple-value-bind (failed passed skips printed) (run-generated-contract ugen)
+        (is equal '() failed)
+        (let ((text (format nil "contract ~(~A~): array input a: run with its default, the empty array" ugen)))
+          (is = 1 (length (with-text passed text)))
+          (true (search text printed)))
+        (false (search "fallback" printed))
+        (is eq (eq ugen 'table) (and (with-text skips "contract 1 (" "no audio input") t))
+        ;; One output and no wide input: not multichannel.
+        (false (with-text passed "channel"))
+        (dolist (check '(2 3 5 6))
+          (true (with-text passed (format nil "contract ~D (" check)) "~A: check ~D" ugen check))))))
 
 (defun call-with-emitter-mutant (mutate fn)
   "Calls FN with every SIMD arithmetic expression passed through MUTATE, a
@@ -573,11 +732,11 @@ expression that returns an expression; in a synthdef cache of its own."
 
 (define-test contract-multichannel-random
   ;; A random ugen with several output channels: SIMD vs scalar on all W x k,
-  ;; and no lane-vs-width-1 comparison.
+  ;; and no lane-vs-width-1 comparison, so the width-1 build is compared too.
   (with-test-ugens ((noise-pair (in) (list (* in (white-noise)) (white-noise))))
     (multiple-value-bind (failed passed skips) (run-generated-contract 'noise-pair)
       (is equal '() failed)
-      (is = (* 2 (+ 2 3 4)) (length (with-text passed "contract 5 (" "SIMD and scalar are bit-identical"
+      (is = (* 2 (+ 1 2 3 4)) (length (with-text passed "contract 5 (" "SIMD and scalar are bit-identical"
                                       "not compared with a width-1 run")))
       (is = 1 (length (with-text skips "contract 5 (" "draws random numbers"))))))
 

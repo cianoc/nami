@@ -1265,11 +1265,14 @@ channels wide, each input channel has noise of its own, and:
   earliest onset of each output channel, and the earliest each input channel
   causes, must be the declared latency; a later one on a single path is a
   note, and so is an input channel that reaches no output;
-- a :cutoff or :center frequency is measured from each input channel to the
-  output channel it reaches most strongly, and to each output channel from
-  the input channel that reaches it most strongly, so all output channels
-  must have the :characteristic;
-- with no input that expands, (5) compares SIMD and scalar at width 1.
+- a :cutoff or :center frequency is measured from every input channel to
+  every output channel it reaches, so every path must have the
+  :characteristic. A response 240 dB below the strongest is a note;
+- with no input that expands, or random numbers, (5) also compares SIMD and
+  scalar at width 1.
+
+An array input is left at its default, the empty array, and the test prints a
+note that says so.
 
 Examples:
 

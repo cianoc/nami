@@ -52,9 +52,10 @@ is one channel wide, else NAME/CHANNEL for CHANNEL of its CHANNELS."
 
 (defun ugen-input-channels (ugen &optional input-widths)
   "The channels each input of the UGEN object has in one lane of its test
-wrapper, in declaration order: 1 for an input that expands, an array input's
-:max, and for one declared :expand nil its :width, else its width in the plist
-INPUT-WIDTHS (input name, matched by name, to width), else 1. Signals an error
+wrapper, in declaration order: 1 for an input that expands, NIL for an array
+input (it takes an array, not channels), and for one declared :expand nil its
+:width, else its width in the plist INPUT-WIDTHS (input name, matched by name,
+to width), else 1. Signals an error
 when INPUT-WIDTHS is malformed, names something other than an :expand nil
 input of UGEN, or differs from a declared :width."
   (let ((name (symbol-name (ugen-name ugen)))
@@ -81,17 +82,19 @@ input of UGEN, or differs from a declared :width."
                            (symbol-name key) name width (input-width input))))
              (push input seen))
     (loop for input in (ugen-inputs ugen)
-          collect (or (input-array-max input)
-                      (input-width input)
-                      (loop for (key width) on input-widths by #'cddr
-                            when (string= (symbol-name key) (symbol-name (input-name input)))
-                              return width)
-                      1))))
+          collect (unless (input-array-max input)
+                    (or (input-width input)
+                        (loop for (key width) on input-widths by #'cddr
+                              when (string= (symbol-name key) (symbol-name (input-name input)))
+                                return width)
+                        1)))))
 
 (defun ugen-output-channels (ugen &optional input-widths)
   "The number of output channels of the UGEN object in one lane of its test
 wrapper, its inputs as wide as UGEN-INPUT-CHANNELS gives for INPUT-WIDTHS."
-  (let ((template (ugen-template ugen (ugen-input-channels ugen input-widths))))
+  (let ((template (ugen-template ugen (loop for input in (ugen-inputs ugen)
+                                            for channels in (ugen-input-channels ugen input-widths)
+                                            collect (or channels (input-array-max input))))))
     (aref (template-widths template) (template-output template))))
 
 (defun ugen-test-synthdef (ugen-name &key (block-size 64) (width 1) (simd *simd*)

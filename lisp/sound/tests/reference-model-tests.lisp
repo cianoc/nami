@@ -33,8 +33,14 @@
 ;;;;   - a region goes on while the next frame plays the same copy in the same
 ;;;;     direction, further on in it;
 ;;;;   - every layer of a mix after the first is a separate copy;
-;;;;   - regions belong to channels; labels, marks and loops to the whole sound,
-;;;;     so ones that end up differing between channels are separate copies;
+;;;;   - regions belong to channels; labels, marks and loops to the whole sound.
+;;;;     Merging channels puts every label, mark and loop on all of them at once,
+;;;;     also in the middle of an edit, with separate copies where the channels
+;;;;     differ. So a region function that splits, edits and merges channels gives
+;;;;     what its steps would as separate edits;
+;;;;   - the same frame or sliver of a copy on several channels is one when they are
+;;;;     merged or mixed. Of slivers alike at one boundary, the first on one channel
+;;;;     is the first on another, the second the second, and so on;
 ;;;;   - a loop is there if one run of frames of one copy covers all of it.
 
 (defvar *ann-count* 0)
@@ -108,16 +114,22 @@ and (FUNCALL GAP-FN CHANNEL BOUNDARY CELLS) in place of every boundary's."
 (defun same-copy-p (x y)
   (and (eq (cell-ann x) (cell-ann y)) (equal (cell-copy x) (cell-copy y))))
 
-(defun same-sliver-p (x y)
-  "The same audio of the same copy (at one boundary)."
+(defun same-audio-p (x y)
+  "The same audio of the same copy (at one frame or boundary)."
   (and (same-copy-p x y) (= (cell-dir x) (cell-dir y))
        (= (cell-cov-lo x) (cell-cov-lo y)) (= (cell-cov-hi x) (cell-cov-hi y))))
 
-(defun same-cell-p (x y)
-  "The same in all but STRETCH, which can differ between channels that play the same."
-  (let ((new (copy-cell x)))
-    (setf (cell-stretch new) (cell-stretch y))
-    (equalp new y)))
+(defun ref-add-cells (cells more)
+  "CELLS, and those of MORE, which another channel plays at the same place, that CELLS
+doesn't have. Of several alike, the first of MORE is the first of CELLS, and so on.
+What both have is one, whatever loops of the sources it came from: it's named as in
+CELLS, and comes from all of them."
+  (let ((left (copy-list cells)) (new '()))
+    (dolist (cell more (append cells (nreverse new)))
+      (let ((same (find-if (lambda (x) (same-audio-p x cell)) left)))
+        (cond (same (setf left (remove same left :test #'eq)
+                          (cell-inst same) (union (cell-inst same) (cell-inst cell) :test #'eq)))
+              (t (push cell new)))))))
 
 (defun ref-continues-p (prev next)
   "NEXT plays on from PREV, or from further on."
@@ -326,15 +338,12 @@ handed off yet: that takes the whole edit."
                                           collect c)))
               (dotimes (c channels)
                 (let ((sources (funcall route c))
-                      (others '())) ; (BOUNDARY . SLIVER)s placed from other source channels
+                      (lane (aref (ref-cells out) c))
+                      (gaps (aref (ref-gaps out) c))
+                      (mixed (make-hash-table))) ; boundary -> slivers placed from the source channels so far
                   (dolist (source (if (eq sources :none) '() sources))
-                    (let ((mine '()))
-                      (flet ((place-sliver (p cell)
-                               (unless (find-if (lambda (o) (and (= p (car o)) (same-sliver-p cell (cdr o))))
-                                                others)
-                                 (push (cons p cell) mine)
-                                 (let ((gaps (aref (ref-gaps out) c)))
-                                   (setf (aref gaps p) (append (aref gaps p) (list cell)))))))
+                    (let ((mine (make-hash-table))) ; the same, from this one, last to first
+                      (flet ((place-sliver (p cell) (push cell (gethash p mine))))
                         (dolist (item (ref-play-order model source a b backward))
                           (if (consp item)
                               (when (follows-p (cdr item))
@@ -349,11 +358,14 @@ handed off yet: that takes the whole edit."
                                     (if heard
                                         (loop for i in heard
                                               for cell in (ref-share-evenly (placed whole) (length heard))
-                                              do (pushnew cell (aref (aref (ref-cells out) c) i)
-                                                          :test #'same-cell-p))
+                                              do (setf (aref lane i) (ref-add-cells (aref lane i) (list cell))))
                                         (place-sliver (boundary (if backward (span-end item) (span-start item)))
                                                       (placed whole)))))))))
-                      (setf others (append mine others)))))))))))))
+                      (loop for p being the hash-keys of mine using (hash-value slivers)
+                            do (setf (gethash p mixed)
+                                     (ref-add-cells (gethash p mixed) (reverse slivers))))))
+                  (loop for p being the hash-keys of mixed using (hash-value slivers)
+                        do (setf (aref gaps p) (append (aref gaps p) slivers))))))))))))
 
 (defun ref-name-slivers (m)
   "Gives the slivers of M that have no origin yet, all of them fresh, one each. The
@@ -364,8 +376,8 @@ come to differ when they are mixed or swapped in part of an edit. Returns M."
       (dotimes (c (ref-channels m))
         (let ((here '()))
           (dolist (cell (remove-if #'cell-origin (aref (aref (ref-gaps m) c) p)))
-            (let* ((before (count-if (lambda (x) (same-sliver-p x cell)) here))
-                   (other (find-if (lambda (n) (and (= before (cdr n)) (same-sliver-p (car n) cell))) named)))
+            (let* ((before (count-if (lambda (x) (same-audio-p x cell)) here))
+                   (other (find-if (lambda (n) (and (= before (cdr n)) (same-audio-p (car n) cell))) named)))
               (setf (cell-origin cell)
                     (if other (cell-origin (car other)) (cons (gensym "SLIVER") (cell-dir cell))))
               (unless other (push (cons cell before) named))
@@ -464,7 +476,8 @@ the slivers in chains without one, only loops keep theirs."
 (defun ref-separate-channels (m kinds &key spread)
   "Gives runs and slivers of KINDS that aren't on the lowest channel their copy
 reaches a copy of their own, so that they can share a channel. With SPREAD, puts
-every one on all channels; the same sliver on several channels is one sliver."
+every one on all channels. The same sliver on several channels is one sliver; of
+several alike at one boundary, the first on one channel is the first on another."
   (let ((new-copy (make-hash-table :test #'eq))
         (tag (gensym "CHANNEL"))
         (groups '())) ; (LOWEST-CHANNEL . CELLS), for each run and each sliver
@@ -474,12 +487,13 @@ every one on all channels; the same sliver on several channels is one sliver."
     (dotimes (p (1+ (ref-frames m)))
       (let ((here '()))
         (dotimes (c (ref-channels m))
-          (dolist (cell (aref (aref (ref-gaps m) c) p))
-            (when (member (ann-kind (cell-ann cell)) kinds)
-              (let ((group (find-if (lambda (g) (same-sliver-p cell (second g))) here)))
-                (if group
-                    (push cell (cddr group))
-                    (push (list c cell) here))))))
+          (let ((open here)) ; those that no sliver of this channel is in yet, first to last
+            (dolist (cell (aref (aref (ref-gaps m) c) p))
+              (when (member (ann-kind (cell-ann cell)) kinds)
+                (let ((group (find-if (lambda (g) (same-audio-p cell (second g))) open)))
+                  (cond (group (push cell (cddr group))
+                               (setf open (remove group open :test #'eq)))
+                        (t (setf here (append here (list (list c cell)))))))))))
         (setf groups (append here groups))))
     (dolist (group groups)
       (let ((base (loop for other in groups
@@ -487,29 +501,25 @@ every one on all channels; the same sliver on several channels is one sliver."
         (dolist (cell (rest group))
           (setf (gethash cell new-copy)
                 (if (= (first group) base) (cell-copy cell) (list tag (first group) (cell-copy cell)))))))
-    (labels ((rename (cell)
-               (let ((new (copy-cell cell)))
-                 (setf (cell-copy new) (gethash cell new-copy (cell-copy cell)))
-                 new))
-             (from-other-channels (lanes c i result same-p)
-               (when spread
-                 (dotimes (other (ref-channels m))
-                   (unless (= other c)
-                     (let ((theirs '()))
-                       (dolist (cell (aref (aref lanes other) i))
-                         (when (member (ann-kind (cell-ann cell)) kinds)
-                           (let ((new (rename cell)))
-                             (unless (member new result :test same-p) (push new theirs)))))
-                       (setf result (append result (nreverse theirs)))))))
-               result))
+    (labels ((spreads-p (cell) (and spread (member (ann-kind (cell-ann cell)) kinds)))
+             (renamed (cells)
+               (loop for cell in cells
+                     collect (let ((new (copy-cell cell)))
+                               (setf (cell-copy new) (gethash cell new-copy (cell-copy cell)))
+                               new)))
+             (separated (lanes c i)
+               (append (renamed (remove-if #'spreads-p (aref (aref lanes c) i)))
+                       (let ((all '()))
+                         (dotimes (from (ref-channels m) all)
+                           (setf all (ref-add-cells
+                                      all (renamed (remove-if-not #'spreads-p (aref (aref lanes from) i))))))))))
       (ref-map-cells m
-                     (lambda (c i cells)
-                       (from-other-channels (ref-cells m) c i (mapcar #'rename cells) #'same-cell-p))
-                     (lambda (c p cells)
-                       (from-other-channels (ref-gaps m) c p (mapcar #'rename cells) #'same-sliver-p))))))
+                     (lambda (c i cells) (declare (ignore cells)) (separated (ref-cells m) c i))
+                     (lambda (c p cells) (declare (ignore cells)) (separated (ref-gaps m) c p))))))
 
 (defun ref-spread (m)
-  "Labels, loops and marks reach every channel once an edit is over."
+  "Labels, loops and marks are the whole sound's, so they reach every channel. That
+happens when channels are merged, also in the middle of an edit."
   (let ((new (ref-separate-channels m '(:label :loop) :spread t)))
     (setf (ref-points new)
           (loop for (ann pos channels) in (ref-points m)
@@ -638,6 +648,16 @@ Marks, labels and loops have no channels, so they follow MIDDLE."
                      (list :model m :a a :b b :at a :kinds '(:region)
                            :route (lambda (c) (if (member c channels) :none (list c))))
                      (list :model m :a b :at b))))
+
+(defun ref-merge (models)
+  "MODELS side by side, the channels of each after those of the one before."
+  (let ((parts '()) (total 0))
+    (dolist (m models)
+      (let ((first total) (count (ref-channels m)))
+        (push (list :model m :route (lambda (c) (if (< -1 (- c first) count) (list (- c first)) :none)))
+              parts)
+        (incf total count)))
+    (ref-spread (ref-arrange (ref-frames (first models)) total (nreverse parts)))))
 
 ;;; Comparable views of both sides
 
@@ -1220,6 +1240,8 @@ undo gets back to what that step was applied to."
         (:scale-reversed (test-scale-sound x a :reversed-p t))
         (:swap (remix x '((0 1) (1 0))))
         (:blend (remix x '((0.8d0 0.2d0) (0.2d0 0.8d0))))
+        (:split (nth a (split-channels x)))
+        (:merge (merge-channels sounds))
         (:reverse-region (reverse-sound x :region (span a b) :crossfade 0))
         (:reverse-left (reverse-sound x :region (make-selection a b :channels '(0)) :crossfade 0))
         (:scale-region (apply-to-region x (span a b) (lambda (sub) (test-scale-sound sub length))
@@ -1252,10 +1274,12 @@ undo gets back to what that step was applied to."
           (:scale (ref-scale x a))
           (:scale-reversed (ref-scale x a :rev t))
           (:swap (ref-arrange (ref-frames x) 2 (list (list :model x :route (lambda (c) (list (- 1 c)))))))
-          ;; Within an edit, labels and loops can differ between channels too.
+          ;; Labels and loops are the same on both channels, also within an edit.
           (:blend (ref-arrange (ref-frames x) 2
-                               (list (list :model (ref-separate-channels x '(:region :label :loop))
+                               (list (list :model (ref-separate-channels x '(:region))
                                            :route (constantly '(0 1))))))
+          (:split (ref-arrange (ref-frames x) 1 (list (list :model x :route (constantly (list a))))))
+          (:merge (ref-merge models))
           (:reverse-region (replaced #'ref-reverse))
           (:reverse-left (ref-replace-on-channels x a b (ref-reverse (ref-slice x a b)) '(0)))
           (:scale-region (replaced (lambda (sub) (ref-scale sub length))))
@@ -1277,7 +1301,7 @@ undo gets back to what that step was applied to."
       (ecase op
         (:trim (- b a))
         (:cut (- x (- b a)))
-        ((:reverse :swap :blend :reverse-region :reverse-left) x)
+        ((:reverse :swap :blend :split :merge :reverse-region :reverse-left) x)
         (:repeat (* 2 x))
         ((:join :insert) (reduce #'+ frames))
         (:insert-silence (+ x b))
@@ -1368,19 +1392,32 @@ a scaled span, or NIL if that depends."
           (check :exactness (if (eq exactness :kept) 16 nil) (nami-sound::sound-exact-pcm-bits s)))))
     (nreverse mismatches)))
 
-(defun random-piece-edit (frames channels rng &key (region-functions 0))
-  "One random edit of any of the versions as long as FRAMES, oldest first (the newest
-is the likeliest). Returns (OP SOURCES ARGUMENTS), with SOURCES numbers into FRAMES,
-or NIL if the one chosen doesn't fit. REGION-FUNCTIONS is how deep region functions
-of several steps can be nested; from 1, a third of the edits are one."
-  (labels ((pick ()
-             (let ((count (length frames)))
-               (- count 1 (if (zerop (random 2 rng)) 0 (random count rng)))))
+(defun piece-channels (op channels)
+  "How many channels the result of the edit OP has, for sources that have CHANNELS."
+  (case op
+    (:split 1)
+    (:merge (reduce #'+ channels))
+    (t (first channels))))
+
+(defun random-piece-edit (sizes rng &key (region-functions 0) on)
+  "One random edit of any of the versions of SIZES, a (FRAMES . CHANNELS) for each,
+oldest first (the newest is the likeliest), or of version number ON. Returns (OP
+SOURCES ARGUMENTS), with SOURCES numbers into SIZES, or NIL if the one chosen
+doesn't fit. Versions edited together have equally many channels. REGION-FUNCTIONS
+is how deep region functions of several steps can be nested; from 1, a third of the
+edits are one."
+  (labels ((pick (from)
+             (let ((count (length from)))
+               (nth (- count 1 (if (zerop (random 2 rng)) 0 (random count rng))) from)))
            (new-length () (if (zerop (random 3 rng)) (1+ (random 3 rng)) (1+ (random 24 rng)))))
-    (let* ((x (pick)) (y (pick)) (n (nth x frames))
+    (let* ((x (or on (pick (loop for k below (length sizes) collect k))))
+           (n (car (nth x sizes)))
+           (channels (cdr (nth x sizes)))
+           (alike (loop for size in sizes for k from 0 when (= channels (cdr size)) collect k))
+           (y (pick alike))
            (a (random n rng)) (b (+ a 1 (random (- n a) rng))))
       (flet ((edit (op sources &rest arguments)
-               (when (<= (loop for k in sources sum (nth k frames)) 48) (list op sources arguments))))
+               (when (<= (loop for k in sources sum (car (nth k sizes))) 48) (list op sources arguments))))
         (case (random (if (plusp region-functions) 36 24) rng)
           ((0 1 2) (edit :trim (list x) a b))
           (3 (when (< (- b a) n) (edit :cut (list x) a b)))
@@ -1388,7 +1425,7 @@ of several steps can be nested; from 1, a third of the edits are one."
           ((8 9) (edit :scale-reversed (list x) (new-length)))
           ((10 11) (edit :reverse (list x)))
           ((12 13 14 15) (edit :join (list x y)))
-          (16 (edit :join (list x y (pick))))
+          (16 (edit :join (list x y (pick alike))))
           (17 (edit :insert (list x y) a))
           (18 (edit :insert-silence (list x) a (1+ (random 3 rng))))
           (19 (edit :scale-region (list x) a b (new-length)))
@@ -1408,28 +1445,55 @@ of several steps can be nested; from 1, a third of the edits are one."
                            (random-steps (- b a) channels rng (1- region-functions) only)))))))))))
 
 (defun random-steps (length channels rng region-functions same-length)
-  "Two to four random steps for a region function that gets LENGTH frames. With
-SAME-LENGTH, one more scales a result of any other length back to LENGTH."
-  (let ((frames (list length)) (steps '()))
-    (loop with count = (+ 2 (random 3 rng))
-          while (< (length steps) count)
-          do (let ((step (if (and (> channels 1) (zerop (random 8 rng)))
-                             (list (if (zerop (random 2 rng)) :swap :blend) (list (1- (length frames))) '())
-                             (random-piece-edit frames channels rng :region-functions region-functions))))
-               (when step
-                 (destructuring-bind (op sources arguments) step
-                   (setf steps (append steps (list step))
-                         frames (append frames
-                                        (list (piece-frames op (loop for k in sources collect (nth k frames))
-                                                            arguments))))))))
-    (if (and same-length (/= length (first (last frames))))
-        (append steps (list (list :scale (list (length steps)) (list length))))
-        steps)))
+  "Two or more random steps for a region function that gets LENGTH frames on
+CHANNELS channels. In one of six places, instead of an edit, single channels are
+split off, edited apart and merged. The last steps give the result CHANNELS channels
+again and, with SAME-LENGTH, LENGTH frames."
+  (let ((sizes (list (cons length channels))) (steps '()))
+    (labels ((size (k) (nth k sizes))
+             (newest () (1- (length sizes)))
+             (add (op sources arguments)
+               (setf steps (append steps (list (list op sources arguments)))
+                     sizes (append sizes
+                                   (list (cons (piece-frames op (loop for k in sources collect (car (size k)))
+                                                             arguments)
+                                               (piece-channels op (loop for k in sources collect (cdr (size k))))))))
+               (newest))
+             (add-random (&optional on)
+               (let ((step (random-piece-edit sizes rng :region-functions region-functions :on on)))
+                 (when step (apply #'add step))))
+             (one-channel (from)
+               "One channel of version FROM, or of any one in a third of the cases, after up to two edits."
+               (let* ((from (if (zerop (random 3 rng)) (random (length sizes) rng) from))
+                      (part (add :split (list from) (list (random (cdr (size from)) rng)))))
+                 (loop repeat (random 3 rng) do (setf part (or (add-random part) part)))
+                 part))
+             (merge-parts (from)
+               (let* ((left (one-channel from)) (right (one-channel from))
+                      (n (car (size left))))
+                 (cond ((and (< n (car (size right))) (zerop (random 2 rng)))
+                        (setf right (add :trim (list right) (list 0 n))))
+                       ((/= n (car (size right)))
+                        (setf right (add :scale (list right) (list n)))))
+                 (add :merge (list left right) '()))))
+      (loop with count = (+ 2 (random 3 rng))
+            while (< (length steps) count)
+            do (cond ((and (= 2 (cdr (size (newest)))) (zerop (random 8 rng)))
+                      (add (if (zerop (random 2 rng)) :swap :blend) (list (newest)) '()))
+                     ((zerop (random 6 rng)) (merge-parts (newest)))
+                     (t (add-random))))
+      (let ((has (cdr (size (newest)))))
+        (cond ((< has channels) (add :merge (list (newest) (newest)) '()))
+              ((> has channels) (add :split (list (newest)) (list (random has rng))))))
+      (when (and same-length (/= length (car (size (newest)))))
+        (add :scale (list (newest)) (list length))))
+    steps))
 
 (defun count-region-functions (steps stats)
   "Counts in STATS what the STEPS of a region function reach."
   (loop for (op nil arguments) in steps
         do (when (member op '(:swap :blend)) (incf (gethash :channels-in-region-function stats 0)))
+           (when (eq op :merge) (incf (gethash :merges-in-region-function stats 0)))
            (when (eq op :edit-region)
              (incf (gethash :nested-region-functions stats 0))
              (unless (first arguments) (incf (gethash :nested-on-whole-sound stats 0)))
@@ -1449,8 +1513,9 @@ them, half of the sounds are stereo instead of a quarter."
           (multiple-value-bind (s m loops) (random-small-pair n channels rng)
             (let ((versions (list (make-version 's s m)))) ; oldest first
               (loop repeat (+ 4 (random 9 rng))
-                    for edit = (random-piece-edit (loop for v in versions collect (sound-frames (version-sound v)))
-                                                  channels rng :region-functions region-functions)
+                    for edit = (random-piece-edit (loop for v in versions
+                                                        collect (cons (sound-frames (version-sound v)) channels))
+                                                  rng :region-functions region-functions)
                     when edit
                       do (destructuring-bind (op sources arguments) edit
                            (multiple-value-bind (new lost warnings)
@@ -1523,3 +1588,43 @@ them, half of the sounds are stereo instead of a quarter."
     (is equal '((:all 0 2 nil nil)) (sound-view (version-sound edited) :region))
     (false (loop for lane across (ref-cells (version-model edited))
                    thereis (loop for cells across lane thereis (some #'cell-stretch cells))))))
+
+(define-test merges-inside-region-functions-tests
+  :parent nami-sound/tests
+  ;; What a region function on all of the sound, or on [A, B), does with channels.
+  (flet ((edited (frames loop-start loop-end a b steps)
+           (let* ((s (make-sound-from-arrays
+                      (loop repeat 2 collect (make-array frames :initial-element 0.0d0))
+                      :sample-rate 1000 :format :f64
+                      :metadata (list :loops (list (list :mode :forward :start loop-start :end loop-end :count 0)))))
+                  (original (make-version 's s (ref-add (ref-new frames 2) :loop :loop loop-start loop-end))))
+             (values (apply-piece-edit :edit-region (list original) (list a b nil steps))))))
+    ;; Loop [1, 3) of 3; on [0, 2), channel 0 is reversed, then merged with channel 1. The
+    ;; parts of the loop differ between the channels at the merge, so channel 1's is a copy
+    ;; of its own, which frame 2 doesn't go on from. As separate edits, the loop is lost too.
+    (let ((v (edited 3 1 3 0 2 '((:split (0) (0)) (:split (0) (1)) (:reverse (1) ()) (:merge (3 2) ())))))
+      (is equal '() (ref-view (version-model v) :loop))
+      (is equal '() (loop-spans (version-sound v))))
+    ;; Loop [0, 6) of 6; on channel 1, [5, 6) is joined to itself and scaled back to 1, so
+    ;; there's a sliver of it before frame 5. Scaled to 2, that channel has two like it in
+    ;; one place, the other channel one. Dropping both would leave a gap in the loop.
+    (let ((v (edited 6 0 6 nil nil '((:edit-region (0) (5 6 (1) ((:join (0 0) ()) (:scale (1) (1)))))
+                                     (:trim (1) (3 5)) (:scale (1) (2)) (:merge (2 3) ())))))
+      (is equal '((0 2)) (ref-view (version-model v) :loop))
+      (is equal '((0 2)) (loop-spans (version-sound v))))))
+
+(define-test pieces-of-two-loops-merge-tests
+  :parent nami-sound/tests
+  ;; A loop [0, 3) played twice is two loops, with names of their own. Where a merge puts
+  ;; frames 0 and 1 of both side by side, they are one part of a loop, not two samples of
+  ;; one copy at a frame.
+  (let* ((s (make-sound-from-arrays (make-array 3 :initial-element 0.0d0)
+                                    :sample-rate 1000 :format :f64
+                                    :metadata '(:loops ((:mode :forward :start 0 :end 3 :count 0)))))
+         (original (make-version 's s (ref-add (ref-new 3) :loop :loop 0 3)))
+         (twice (apply-piece-edit :repeat (list original) '()))
+         (merged (apply-piece-edit :edit-region (list twice)
+                                   '(nil nil nil ((:trim (0) (0 2)) (:trim (0) (3 5)) (:merge (1 2) ()))))))
+    (is equal '((0 3) (3 6)) (ref-view (version-model twice) :loop))
+    (is equal '((0 2 nil)) (mapcar (lambda (run) (subseq run 1 4)) (ref-runs (version-model merged) :loop)))
+    (is equal '() (loop-spans (version-sound merged)))))

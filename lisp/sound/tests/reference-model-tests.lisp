@@ -41,7 +41,9 @@
 ;;;;   - the same frame or sliver of a copy on several channels is one when they are
 ;;;;     merged or mixed. Of slivers alike at one boundary, the first on one channel
 ;;;;     is the first on another, the second the second, and so on;
-;;;;   - a loop is there if one run of frames of one copy covers all of it.
+;;;;   - a loop is there if one run of frames of one copy covers all of it. Of two
+;;;;     copies of a loop that start at one frame, the lower channel's keeps its
+;;;;     identity, so a warning is about the other.
 
 (defvar *ann-count* 0)
 
@@ -567,7 +569,7 @@ is left. BY-NAME, a loop that several SOURCES have is one loop."
         (used '())
         (alive '()))
     ;; The first whole one keeps the name. Of two at one place, that's the original,
-    ;; not a copy mixed in with it.
+    ;; not a copy mixed in with it: after a merge, the lower channel's.
     (dolist (run (stable-sort (stable-sort (ref-runs m :loop) #'< :key #'ref-copy-depth)
                               #'< :key #'second))
       (when (ref-whole-loop-p run)
@@ -1628,3 +1630,95 @@ them, half of the sounds are stereo instead of a quarter."
     (is equal '((0 3) (3 6)) (ref-view (version-model twice) :loop))
     (is equal '((0 2 nil)) (mapcar (lambda (run) (subseq run 1 4)) (ref-runs (version-model merged) :loop)))
     (is equal '() (loop-spans (version-sound merged)))))
+
+;;; Known mismatches
+;;;
+;;; Chains on which the model and the sound code differ, and which of them is wrong is
+;;; still open. The S1b review decides, and the refactor after S1b fixes them. Until
+;;; then they are expected to fail, so they count as skipped, not as passed or failed.
+
+(defparameter *known-mismatches*
+  '((:cut-put-back-before-a-merge
+     ;; Perhaps the model's fault: a step cuts through a sliver and puts it back. The two
+     ;; halves are still there at the merge, where the second counts as one more sliver.
+     :frames 4 :annotation (:label 0 3)
+     :recipe (:edit-region s 1 3 nil
+              ((:edit-region (0) (0 2 (0) ((:join (0 0) ()) (:split (1) (0)) (:insert (2 2) (0))
+                                           (:merge (3 3) ()) (:scale (4) (2)))))
+               (:edit-region (1) (0 2 (0) ((:scale-reversed (0) (2)) (:split (1) (0))
+                                           (:reverse-region (2) (0 1)) (:merge (2 3) ()))))
+               (:edit-region (2) (0 1 (1) ((:scale-region-reversed (0) (0 1 2)) (:scale (1) (1)))))))
+     :model ((0 2) (2 3)) :code ((0 1) (1 2) (2 3)))
+    (:label-with-slivers-of-one-cut-on-both-channels
+     ;; No cause known. At the merge, both channels have slivers from both sides of one
+     ;; cut. The two agree if sides are settled for each copy, but then others don't.
+     :frames 3 :annotation (:label 0 3)
+     :recipe (:edit-region s 1 2 (1)
+              ((:join (0 0) ())
+               (:edit-region (1) (1 2 (1) ((:repeat (0) ()) (:scale (1) (1)))))
+               (:edit-region (2) (1 2 nil ((:join (0 0) ()))))
+               (:split (3) (0))
+               (:scale-region-reversed (4) (1 3 3))
+               (:edit-region (5) (1 4 nil ((:reverse (0) ()) (:cut (1) (1 3)))))
+               (:reverse (4) ()) (:join (7 4) ()) (:scale (8) (2)) (:merge (6 9) ()) (:scale (10) (1))))
+     :model ((0 1) (1 2) (2 3)) :code ((0 1) (1 3)))
+    (:region-scaled-then-channels-mixed
+     ;; No cause known. It isn't the region split at the edge of a mix, a fault in the
+     ;; code: dropping the unmatched slivers at the mix doesn't explain this one.
+     :frames 8 :annotation (:region 0 8)
+     :recipe (:edit-region (:edit-region s 4 6 (1) ((:join (0 0) ()) (:scale (1) (2)))) nil nil nil
+              ((:edit-region (0) (0 5 nil ((:split (0) (1)) (:merge (1 1) ()))))
+               (:edit-region (1) (nil nil nil ((:scale-region (0) (0 7 1)) (:blend (1) ()))))))
+     :model ((0 1) (1 2)) :code ((0 2)))
+    (:loop-in-pieces-merged-then-reversed
+     ;; No cause known. The model has no whole loop left, the code has one.
+     :frames 3 :annotation (:loop 0 2)
+     :recipe (:edit-region s nil nil nil
+              ((:edit-region (0) (1 3 (0) ((:join (0 0) ()) (:scale (1) (2)))))
+               (:edit-region (1) (1 2 nil ((:scale (0) (2)) (:split (1) (0)) (:trim (2) (1 2))
+                                           (:scale (2) (1)) (:merge (3 4) ()))))
+               (:reverse (2) ())))
+     :model () :code ((2 3))))
+  "(NAME :FRAMES :ANNOTATION :RECIPE :MODEL :CODE) for each: stereo sound S of FRAMES
+with one annotation (KIND START END), the edits, and where each side has it after them.")
+
+(defun version-from-recipe (recipe original)
+  "Makes the version that RECIPE describes from ORIGINAL, its S."
+  (if (eq recipe 's)
+      original
+      (let ((sources (loop for x in (rest recipe)
+                           while (or (eq x 's) (and (consp x) (keywordp (first x)))) collect x)))
+        (values (apply-piece-edit (first recipe)
+                                  (loop for source in sources collect (version-from-recipe source original))
+                                  (nthcdr (1+ (length sources)) recipe))))))
+
+(defun known-mismatch-spans (frames annotation recipe)
+  "Returns (VALUES MODEL-SPANS CODE-SPANS), each a list of (START END)."
+  (destructuring-bind (kind start end) annotation
+    (let ((s (make-sound-from-arrays (loop repeat 2 collect (make-array frames :initial-element 0.0d0))
+                                     :sample-rate 1000 :format :f64
+                                     :metadata (when (eq kind :loop)
+                                                 (list :loops (list (list :mode :forward :start start
+                                                                          :end end :count 0)))))))
+      (ecase kind
+        (:label (setf s (add-label s :known (fr start) :end (fr end))))
+        (:region (setf s (add-region s :known (fr start) (fr end))))
+        (:loop))
+      (let ((version (version-from-recipe
+                      recipe (make-version 's s (ref-add (ref-new frames 2) kind :known start end)))))
+        (flet ((spans (rows)
+                 (if (eq kind :loop) rows (loop for row in rows collect (subseq row 1 3)))))
+          (values (spans (ref-view (version-model version) kind))
+                  (spans (sound-view (version-sound version) kind))))))))
+
+(define-test known-mismatch-tests
+  :parent nami-sound/tests
+  (loop for (name . case) in *known-mismatches*
+        do (destructuring-bind (&key frames annotation recipe model code) case
+             (multiple-value-bind (model-now code-now) (known-mismatch-spans frames annotation recipe)
+               (unless (and (equal model model-now) (equal code code-now))
+                 (let ((*print-pretty* nil))
+                   (format t "~&Known mismatch ~(~A~) has changed: the model has ~S, the code ~S~:[~; (they agree: make it a normal test)~].~%"
+                           name model-now code-now (equal model-now code-now))))
+               (skip ("Known mismatch ~(~A~)" name)
+                 (is equal model-now code-now))))))

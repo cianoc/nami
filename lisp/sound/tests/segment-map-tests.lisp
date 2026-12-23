@@ -982,6 +982,158 @@ SRC/stretch ops exist."
            (s3 (test-scale-sound s2 2 :reversed-p t)))
       (is equal '((0 2)) (loop-spans s3)))))
 
+(define-test region-edit-settling-and-stereo-sliver-tests
+  :parent nami-sound/tests
+  ;; B1: every version made inside apply-to-region is settled when made, while
+  ;; later steps of the same edit still see its unsettled form.
+  (let* ((s (looped-sound 10 '(0 10)))
+         (saved nil)
+         (wb-runs 0)
+         (hook-sounds '())
+         (hook (lambda (event sound &key detail)
+                 (declare (ignore event detail))
+                 (push sound hook-sounds)))
+         (path (make-temp-audio-path "b1-loop" "wav")))
+    (add-change-hook hook)
+    (unwind-protect
+         (let ((result
+                 (apply-to-region
+                  s nil
+                  (lambda (x)
+                    (let* ((pre (apply-to-region x (span 1 10)
+                                                 (lambda (sub) (test-scale-sound sub 18))
+                                                 :crossfade 0))
+                           (c5 (nami-sound::make-whole-buffer-sound
+                                pre '(:test-scale-counted 5)
+                                (nami-sound::scaled-map pre 5)
+                                (lambda (parent cancel-check)
+                                  (declare (ignore parent cancel-check))
+                                  (incf wb-runs)
+                                  (nami-sound::allocate-f64-channels 1 5))
+                                :frames 5)))
+                      (setf saved c5)
+                      (gain c5 -3.0d0))))))
+           (is equal '((0 5)) (loop-spans result))
+           (is equal '((0 5)) (loop-spans (undo result)))
+           (is equal '((0 5)) (loop-spans saved))
+           (write-sound result path :bit-depth :pcm16)
+           (is equal '((0 5)) (loop-spans (read-sound path :format :f64)))
+           ;; Change hooks received the exact returned version (not an unsettled copy).
+           (true (member result hook-sounds :test #'eq))
+           ;; Evaluating both saved and result runs the whole-buffer op only once.
+           (sound-samples saved)
+           (sound-samples result)
+           (is = 1 wb-runs))
+      (remove-change-hook hook)
+      (when (probe-file path) (delete-file path))))
+
+  ;; B2: stretch tag is dropped once an edit settles, so stereo channels playing
+  ;; the same audio keep one all-channel region and (gain v -1 :region :all) works.
+  (let* ((s (add-region (silent-sound 10 :channels 2) :all (fr 0) (fr 10)))
+         (parts (split-channels s))
+         (ch0 (apply-to-region (first parts) (span 0 5)
+                               (lambda (x) (test-scale-sound (test-scale-sound x 10) 5))
+                               :crossfade 0))
+         (v (merge-channels (list ch0 (second parts)))))
+    (is equal '((:all 0 10 nil)) (region-rows v))
+    (true (soundp (gain v -1.0d0 :region :all :crossfade 0))))
+
+  ;; B3: while deferring, don't merge zero-length runs across channels (6-frame
+  ;; stereo chain where channel 1 keeps its own sliver order -> (2 4) and (4 6)).
+  (let* ((s (add-region (silent-sound 6 :channels 2) :r (fr 2) (fr 6)))
+         (s-parts (split-channels s))
+         (s-l (first s-parts))
+         (s-r (second s-parts))
+         (out (apply-to-region
+               s (span 4 6)
+               (lambda (sub)
+                 (let* ((parts (split-channels sub))
+                        (l (first parts))
+                        (r (second parts))
+                        (l6 (test-scale-sound l 6))
+                        (r6 (test-scale-sound r 6))
+                        ;; Two non-touching slivers in opposite order on ch 0 vs ch 1.
+                        (c0 (join-sounds (list (trim s-l (fr 2) (fr 3)) (trim l (fr 0) (fr 1)) l6)))
+                        (c1 (join-sounds (list (trim r (fr 0) (fr 1)) (trim s-r (fr 2) (fr 3)) r6))))
+                   (test-scale-sound (merge-channels (list c0 c1)) 2)))
+               :crossfade 0))
+         (ch1-regions (loop for r in (sound-regions out)
+                            when (or (null (region-channels r)) (member 1 (region-channels r)))
+                              collect (list (region-start r) (region-end r)))))
+    (is equal '((2 4) (4 6)) ch1-regions))
+
+  ;; Silent loop loss: repeat a 7-frame loop 3 times; on [1, 15), join the piece
+  ;; to itself and trim to [14, 27). Loop [14, 21) must warn when lost.
+  (let* ((s (looped-sound 7 '(0 7)))
+         (r (repeat s 3)))
+    (multiple-value-bind (out warnings)
+        (collecting-warnings
+          (apply-to-region r (span 1 15)
+                           (lambda (sub) (trim (join-sounds (list sub sub)) (fr 14) (fr 27)))
+                           :crossfade 0))
+      (is equal '((0 7) (7 14)) (loop-spans out))
+      (is equal (list (loop-warning 14 21)) warnings))))
+
+(define-test sliver-mutation-coverage-tests
+  :parent nami-sound/tests
+  (flet ((scale-reg (s a b out &key reversed-p)
+           (muffling
+            (apply-to-region s (span a b)
+                             (lambda (sub) (test-scale-sound sub out :reversed-p reversed-p))
+                             :crossfade 0))))
+    ;; 1. Label slivers carried between steps of a region edit.
+    (let* ((s (add-label (silent-sound 2) :l (fr 0) :end (fr 2) :text "x"))
+           (s1 (insert s s (fr 1)))
+           (s2 (scale-reg s1 2 4 1)))
+      (is equal '((:l 0 1) (:l 1 2) (:l 2 3)) (label-spans s2)))
+
+    ;; 2. Region slivers kept through a no-op step such as snapshot.
+    (let* ((s (add-region (silent-sound 2) :r (fr 0) (fr 2)))
+           (s1 (insert s s (fr 1)))
+           (s2 (apply-to-region s1 (span 2 4)
+                                (lambda (sub) (snapshot (test-scale-sound sub 1) :mid))
+                                :crossfade 0)))
+      (is equal '((:r 0 1) (:r 1 2) (:r 2 3)) (region-spans s2)))
+
+    ;; 3. A sliver splitting a span: untouching sliver at boundary 2 prevents
+    ;;    same-rate [0, 2) and [2, 4) from merging into one span.
+    (let* ((s (looped-sound 4 '(0 4)))
+           (b0 (muffling (join-sounds (list (muffling (trim s (fr 3) (fr 4)))
+                                            (test-scale-sound (muffling (trim s (fr 2) (fr 4))) 3)))))
+           (b (muffling (test-scale-sound b0 2)))
+           (x (muffling (join-sounds (list (muffling (trim s (fr 0) (fr 2))) b))))
+           (c1 (muffling (test-scale-sound x 1))))
+      (is equal '() (loop-spans c1)))
+
+    ;; 4. Slivers ordered before heard spans at the same source position.
+    ;;    Inside apply-to-region: step 1 creates a deferred sliver [2, 3) at boundary 3
+    ;;    between heard [0, 3) (cov [0, 2)) and heard [3, 4) (cov [3, 4)); step 2 scales
+    ;;    4 -> 1 so both the sliver and [3, 4) land at output boundary 1.
+    (let* ((s (looped-sound 4 '(0 4)))
+           (s1 (scale-reg s 0 2 3))
+           (s2 (scale-reg s1 4 5 2))
+           (out (apply-to-region
+                 s2 nil
+                 (lambda (x)
+                   ;; x is 6 frames: [0, 3) cov [0, 2), [3, 4) cov [2, 3), [4, 6) cov [3, 4).
+                   ;; Scaling [3, 6) -> 1 makes [3, 4) a deferred sliver at 3 and [4, 6) heard [3, 4).
+                   (let ((y (apply-to-region x (span 3 6)
+                                             (lambda (sub) (test-scale-sound sub 1))
+                                             :crossfade 0)))
+                     ;; y is 4 frames: [0, 3) cov [0, 2), sliver@3 cov [2, 3), [3, 4) cov [3, 4).
+                     (test-scale-sound y 1)))
+                 :crossfade 0)))
+      (is equal '((0 1)) (loop-spans out)))
+
+    ;; 5. Stretch tag keeps equal-rate spans from a scaling separate until
+    ;;    sliver hand-off (fails if stretch tag is removed entirely).
+    (let* ((s (looped-sound 3 '(0 3)))
+           (s1 (scale-reg s 1 2 2))
+           (scaled (apply-to-region s1 nil (lambda (x) (test-scale-sound x 2)) :crossfade 0))
+           (joined (join-sounds (list (muffling (trim scaled (fr 0) (fr 1)))
+                                      (muffling (trim s (fr 2) (fr 3)))))))
+      (is equal '((0 2)) (loop-spans joined)))))
+
 (define-test reversed-marks-mirror-tests
   :parent nami-sound/tests
   ;; Reversed marks use the true mirror of forward scaling: scale-then-reverse

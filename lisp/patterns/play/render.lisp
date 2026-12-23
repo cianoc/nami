@@ -47,8 +47,9 @@ ends and any ringing. BEATS, BPM and TAIL are exact rationals (a float signals
 TIME-NOT-RATIONAL, before the engine starts); BEATS and BPM are positive and
 TAIL not negative. A missing or non-positive BEATS, a negative TAIL, an invalid
 TIMELINE, or passing both :TIMELINE and :BPM signals PLAY-ERROR, and a
-non-positive BPM signals PATTERN-ERROR. SEED is the integer seed of the
-pattern's random choices (defaulting to (SESSION-SEED)), SALT an integer player
+non-positive BPM signals PATTERN-ERROR. SEED is the (unsigned-byte 64) seed of
+the pattern's random choices and the offline engine (defaulting to
+(SESSION-SEED)), SALT an integer player
 salt (default 0) mixed independently into every random function's own salt,
 SAMPLE-RATE the file's rate in Hz and FORMAT the engine's sample format, :F32
 or :F64.
@@ -121,7 +122,8 @@ Examples:
            (lambda ()
              (render-pattern-to-backend pattern beats snap context transport
                                         (make-engine-backend engine:*server*)))
-           path :duration duration :sample-rate sample-rate :format format)
+           path :duration duration :sample-rate sample-rate :format format
+                :seed seed)
           path)
       (abort ()
         :report "Abandon the render; no file is written."

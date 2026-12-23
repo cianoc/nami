@@ -189,17 +189,20 @@ checks, each at 48 kHz and block size 64 unless it says otherwise:
    without SIMD, and each channel is bit-identical to a one-channel run with
    its parameters.
 6. Determinism: two runs are bit-identical.
-7. Reference: over 8192 samples of white noise, with every parameter at its
-   default and then moved at sample 1000, the compiled output and the
-   `:reference` are bit-identical. There is no tolerance. Only the sign of
-   a zero is not compared, since a bus turns −0.0 into 0.0. Skipped without
-   a `:reference`.
+7. Reference: over 8192 samples of white noise, with every parameter at
+   its default and then moved at sample 1000, no two to the same value,
+   the compiled output and the `:reference` are bit-identical. There is no
+   tolerance. Only the sign of a zero is not compared, since a bus turns
+   −0.0 into 0.0. A note says so when an output channel is silent, or
+   constant from sample 1000 on, as the comparison then shows little.
+   Skipped without a `:reference`.
 8. Output range: with check 2's noise and 32 sets of parameters, each run
    moving to the next set at sample 48040, every sample is within the
    `:output-range`. Skipped without an `:output-range`.
 
-Every check covers every output channel. An input declared `:expand nil`
-gets the channels its `:width` declares, or those you give it with
+Every audio input has noise of its own, and every check covers every
+output channel. An input declared `:expand nil` gets the channels its
+`:width` declares, or those you give it with
 `:input-widths ((my-ugen :x 8))`. With neither it runs at one channel, and
 the test prints a note that says so.
 
@@ -236,9 +239,11 @@ reference 0.024131269591606448d0 (#x3F98B5DE16D3DFF2)
 
 When this happens, either the reference or the body is wrong, or they
 compute the same thing in different orders; write the reference in the
-body's order. One other difference is possible: compiled code flushes subnormal numbers (below
-about 2.2e-308) to zero, as the engine does, and Lisp does not. The message
-says so when one of the two values is subnormal.
+body's order. One other difference is possible: compiled code flushes
+subnormal numbers (below about 2.2e-308) to zero, as the engine does, and
+Lisp does not. A state that decays that far can differ from its reference.
+The check still fails then, but its message says that the compiled code
+matches the reference when it runs without flushing.
 
 What only your ugen should do goes in a test of your own, written with
 `measure:deftest-ugen`. `measure:ugen-output` runs the wrapper in the

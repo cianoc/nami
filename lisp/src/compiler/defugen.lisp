@@ -980,7 +980,8 @@ computing the same equations in the same order as the body. An :EXPAND NIL
 input of W channels, W above 1, is a list of W values there, and an array
 input the vector the body sees, padded with zeros to its :max elements. The
 closure returns a number, or a list of K numbers for K output channels. The
-contract tests compare it with the compiled output bit for bit.
+contract tests compare it with the compiled output bit for bit, but for the
+sign of a zero: the output is read from a bus, which turns -0.0 into 0.0.
 
 OUTPUT-RANGE, (lo hi), declares that every output sample lies in [lo, hi]
 when every input is finite. Range analysis (SYNTHDEF-VALUE-RANGE,

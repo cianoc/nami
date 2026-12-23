@@ -1240,35 +1240,38 @@ Examples:
 
 `(&key (ugens :all) (seed 1) input-widths)`
 
-Defines a Parachute test contract/<ugen> in the current package for each
-of UGENS (a list of names, or :ALL for every ugen registered when the form is
-expanded), running its contract checks in order: (1) latency, (2) bounded
-and finite output, (3) block-size independence, (4) sample-rate
-independence of the characteristic frequency, (5) SIMD vs scalar (the
-wrapper at widths 2, 3 (one pad lane) and 4, each lane with its own parameters and noise,
-built with :simd t and :simd nil: bit-equal, and each lane bit-equal to a
-width-1 run with its parameters, unless the ugen draws random numbers: each
-channel then has a stream of its own), (6) determinism, (7) the :reference
-(see DEFUGEN): over 8192 samples of white noise, with default parameters, all
-moved at sample 1000, the compiled output has the bits of the reference's; no
-tolerance, and a NaN or infinity on either side fails (only the sign of a zero
-is not compared: a bus turns -0.0 into 0.0), (8) the :output-range:
-with each of check 2's parameter draws, moved late in the run to the next
-draw, every sample is within it, and a NaN is not. A check is
+Defines a Parachute test contract/<ugen> in the current package for each of
+UGENS (a list of names, or :ALL for every ugen registered when the form is
+expanded), running its contract checks in order: (1) latency, (2) bounded and
+finite output, (3) block-size independence, (4) sample-rate independence of
+the characteristic frequency, (5) SIMD vs scalar (the wrapper at widths 2, 3
+(one pad lane) and 4, each lane with its own parameters and noise, built with
+:simd t and :simd nil: bit-equal, and each lane bit-equal to a width-1 run
+with its parameters, unless the ugen draws random numbers: each channel then
+has a stream of its own), (6) determinism, (7) the :reference (see DEFUGEN):
+over 8192 samples of white noise, with default parameters, all moved at sample
+1000, no two to the same value, the compiled output has the bits of the
+reference's; no tolerance, and a NaN or infinity on either side fails (only
+the sign of a zero is not compared: a bus turns -0.0 into 0.0); a note says so
+when an output channel is silent, or constant from sample 1000 on, (8) the
+:output-range: with each of check 2's parameter draws, moved late in the run
+to the next draw, every sample is within it, and a NaN is not. A check is
 skipped, with a reason, for a ugen that declares nothing for it to check.
-Parameters are drawn with SEED. Each
-failure's message names the check, the ugen, the input signal, the
-parameters and the seed. UGENS is not evaluated. Returns the number of tests
-defined.
+Parameters are drawn with SEED. Each failure's message names the check, the
+ugen, the input signal, the parameters and the seed. UGENS is not evaluated.
+Returns the number of tests defined.
 
 An input declared :expand nil gets the channels its :width declares.
 INPUT-WIDTHS, not evaluated, gives a width to those that declare none: a list
 of (ugen-name :input width ...). An input with neither runs at one channel,
 and the test prints a note that says so.
 
+Every audio channel has noise of its own, seeded SEED, SEED + 1 and so on (in
+(5) the lanes too, by other seeds, which the message gives).
+
 Every check covers every output channel, and names the channel when the ugen
 has several. For a ugen with several output channels or an input several
-channels wide, each input channel has noise of its own, and:
+channels wide:
 - latency is measured with an impulse into each input channel in turn. The
   earliest onset of each output channel, and the earliest each input channel
   causes, must be the declared latency; a later one on a single path is a

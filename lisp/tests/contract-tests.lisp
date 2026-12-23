@@ -264,6 +264,35 @@ its own, and runs it as RUN-WITH-SKIPS does. INPUT-WIDTHS is a plist."
       (remove-all-tests-in-package package)
       (delete-package package))))
 
+(defun run-checks (ugen checks &optional input-widths)
+  "Runs only CHECKS, the names of check functions of the contracts, on UGEN,
+with seed 1; returns what RUN-GENERATED-CONTRACT does. It builds only the
+wrappers those checks use."
+  (let ((package (make-package (format nil "NAMI-ENGINE/CONTRACT-TESTS/~A" (gensym "CHECKS")) :use '())))
+    (unwind-protect
+         (let ((test (intern "CHECKS" package)))
+           (let ((*package* package))
+             (eval `(define-test ,test
+                      (let ((*sample-rate* 48000) (*block-size* 64))
+                        ,@(loop for check in checks collect `(,check ',ugen 1 ',input-widths))))))
+           (run-with-skips (find-test test package)))
+      (remove-all-tests-in-package package)
+      (delete-package package))))
+
+(defun run-check-7 (ugen &optional input-widths)
+  (run-checks ugen '(nami-engine/measure::check-reference) input-widths))
+
+(defun check-4 (ugen seed input-widths)
+  "CHECK-SAMPLE-RATE, which takes no seed, with the arguments of the others."
+  (declare (ignore seed))
+  (nami-engine/measure::check-sample-rate ugen input-widths))
+
+(defun run-check-4 (ugen)
+  (run-checks ugen '(check-4)))
+
+(defun run-check-8 (ugen &optional input-widths)
+  (run-checks ugen '(nami-engine/measure::check-output-range) input-widths))
+
 (defmacro with-test-ugens ((&rest definitions) &body body)
   "Runs BODY with the ugens DEFINITIONS (DEFUGEN's arguments) defined."
   `(unwind-protect
@@ -544,8 +573,8 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                (is = (if (eq ugen 'off-osc) 0 3)
                    (length (with-text failed "every path from an input to an output must have the :characteristic" "must omit it"))
                    "~A: ~S" ugen failed)))
-    (is = 3 (length (with-text (run-generated-contract 'dry-path) "contract 4 (" "output channel 1:" "must omit it")))
-    (let ((failed (run-generated-contract 'off-one)))
+    (is = 3 (length (with-text (run-check-4 'dry-path) "contract 4 (" "output channel 1:" "must omit it")))
+    (let ((failed (run-check-4 'off-one)))
       (is = 3 (length failed))
       (false (with-text failed "every path")))
     (multiple-value-bind (failed passed) (run-generated-contract 'residue)
@@ -553,7 +582,7 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
       (is = 3 (length (with-text passed "contract 4 (" "input channel 1, output channel 0:" "not measured"))))
     (is = 3 (length (with-text (run-generated-contract 'unreached)
                       "contract 4 (" "output channel 1:" "no input channel reaches the output;")))
-    (is = 3 (length (with-text (run-generated-contract 'under-floor)
+    (is = 3 (length (with-text (run-check-4 'under-floor)
                       "contract 4 (" "output channel 1:" "no input channel reaches the output above the floor;")))))
 
 (define-test contract-non-finite-output
@@ -713,7 +742,7 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
         (is = 1 (length (with-text passed "contract 7 (" "bit-identical on 8192 samples"))))))
   ;; A failure gives forms that return the elements.
   (with-test-ugens ((loud-table (in (a :type (array :max 5)) (b :type (array :max 3))) (* 1d9 in (+ (aref a 0) (aref b 0)))))
-    (let ((failed (run-generated-contract 'loud-table)))
+    (let ((failed (run-checks 'loud-table '(nami-engine/measure::check-bounded))))
       (check-only-fails failed 2 "; array input a: (nami-engine/measure::contract-array 5 0)"
                         "; array input b: (nami-engine/measure::contract-array 3 1)")
       (is equalp (nami-engine/measure::contract-array 3 1) (eval (read-after "array input b: " (first failed)))))))
@@ -778,12 +807,13 @@ which SAMPLES, a function, returns true."
       (with-function (nami-engine/measure::reference-input-readers (original ugen widths noise event-at)
                        (declare (ignore event-at))
                        (funcall original ugen widths noise at))
-        (check-only-fails (run-generated-contract 'gain) 7
+        (check-only-fails (run-check-7 'gain) 7
                           (format nil "first differ at sample ~D:" (min at 1000)))))))
 
 (define-test reference-faults-found
   ;; One ulp, in one channel only: the last, a middle one; and only after the
-  ;; parameters move, or only on the last sample.
+  ;; parameters move, or only on the last sample. No other check sees it: the
+  ;; whole contract of one of them shows that.
   (with-test-ugens ((four-last (in) :reference (faulty-reference (lambda (x) (loop for g from 1 to 4 collect (* g (first x)))) 3 (constantly t))
                       (list in (* 2 in) (* 3 in) (* 4 in)))
                     (four-middle (in) :reference (faulty-reference (lambda (x) (loop for g from 1 to 4 collect (* g (first x)))) 1 (constantly t))
@@ -800,7 +830,7 @@ which SAMPLES, a function, returns true."
                       (* in (+ (chan g 0) (chan g 1) (chan g 2)))))
     (loop for (ugen channel sample) in '((four-last "output channel 3:" 0) (four-middle "output channel 1:" 0)
                                          (four-end "output channel 2:" 8191) (moved "" 1000) (moved-wide "" 1000))
-          do (let ((failed (run-generated-contract ugen)))
+          do (let ((failed (if (eq ugen 'four-end) (run-generated-contract ugen) (run-check-7 ugen))))
                (check-only-fails failed 7 channel (format nil "first differ at sample ~D:" sample))
                (is = 1 (length failed) "~A: ~S" ugen failed)
                (true (every #'reads-back-p failed) "~A: ~S" ugen failed)))))
@@ -821,7 +851,7 @@ which SAMPLES, a function, returns true."
                                          (list (+ (* x0 g0) (* x1 g2) (* in h)) (+ (* one g1) (- any0 any1) (aref a 2))))))
                         (list (+ (* (chan x 0) (chan g 0)) (* (chan x 1) (chan g 2)) (* in h))
                               (+ (* one (chan g 1)) (- (chan any 0) (chan any 1)) (aref a 2)))))
-      (multiple-value-bind (failed passed) (run-generated-contract 'shapes '(:any 2))
+      (multiple-value-bind (failed passed) (run-check-7 'shapes '(:any 2))
         (is equal '() failed)
         (is = 2 (length (with-text passed "contract 7 (" "white-noise (seeds 1 2 3 4 5 6 by input channel)"
                           "bit-identical on 8192 samples"))))
@@ -860,7 +890,7 @@ which SAMPLES, a function, returns true."
                     ;; -0.0 where IN is negative, until G moves off 0.
                     (closed (in (g :range (0 1) :default 0)) :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (* (second x) (first x))))
                       (* g in)))
-    (flet ((check-7 (ugen) (with-text (run-generated-contract ugen) "contract 7 (")))
+    (progn
       (loop for (ugen count . parts)
               in '((nan-both 1 "non-finite output at sample 0: compiled NaN (#x" "reference NaN (#x")
                    (nan-ref 1 "non-finite output at sample 70: compiled " "reference NaN (#x")
@@ -873,21 +903,153 @@ which SAMPLES, a function, returns true."
                    (integers 0) (one-list 0)
                    ;; OUT adds to a silent bus: -0.0 comes out as 0.0.
                    (minus-zero 0) (closed 0))
-            do (let ((failed (check-7 ugen)))
+            do (let ((failed (run-check-7 ugen)))
                  (is = count (length failed) "~A: ~S" ugen failed)
                  (is = count (length (apply #'with-text failed parts)) "~A: ~S" ugen failed)))
-      ;; Check 8 still ran, and Lisp's traps are back.
-      (true (with-text (nth-value 2 (run-generated-contract 'signals)) "contract 8 (" "no :output-range"))
+      ;; In a whole contract, check 8 still ran, and Lisp's traps are back.
+      (multiple-value-bind (failed passed skips) (run-generated-contract 'signals)
+        (declare (ignore passed))
+        (check-only-fails failed 7 "the reference failed at sample 70: no more")
+        (true (with-text skips "contract 8 (" "no :output-range")))
       (true (nami-engine/measure-tests::lisp-traps-division-by-zero-p)))))
 
 (define-test reference-subnormal
   ;; Compiled code flushes subnormal numbers to zero, as in the engine; Lisp
-  ;; does not. The two differ, so the check fails, and says why.
-  (with-test-ugens ((tiny (in) :reference (lambda (sr) (declare (ignore sr))
-                                            (lambda (x) (if (> (first x) 0.5d0) (first x) (* 1d-300 (* 1d-10 (first x))))))
-                      (if (> in 0.5d0) in (* 1d-300 (* 1d-10 in)))))
-    (check-only-fails (run-generated-contract 'tiny) 7 "first differ at sample 0: compiled 0.0d0"
-                      "flushes subnormal numbers to zero")))
+  ;; does not. The two differ, so the check fails; it says why only when the
+  ;; compiled code run without flushing matches the reference.
+  (with-test-ugens (;; Right, and decays into the subnormal numbers.
+                    (decays ((r :range (0 1) :default 0.9d0))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (let ((z 1d0)) (lambda (x) (prog1 z (setf z (* z (first x)))))))
+                      (state (z 1))
+                      (let ((y z)) (setf z (* z r)) y))
+                    ;; Only the state is subnormal, never the output.
+                    (small-state ((r :range (0 1) :default 0.9d0))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (let ((z 1d-290) (n 0))
+                                     (lambda (x)
+                                       (prog1 (if (< n 500) (+ 1 (* 1d300 z)) 1)
+                                         (incf n)
+                                         (setf z (* z (first x)))))))
+                      (state (z 1d-290) (n 0))
+                      (let ((y (if (< n 500) (+ 1 (* 1d300 z)) 1)))
+                        (setf n (+ n 1))
+                        (setf z (* z r))
+                        y))
+                    ;; Wrong; that the reference is subnormal is not why.
+                    (wrong (in) :reference (lambda (sr) (declare (ignore sr)) (constantly 1d-310)) in)
+                    ;; Right but for one ulp at the last sample.
+                    (nearly ((r :range (0 1) :default 0.9d0))
+                      :reference (faulty-reference (let ((z 1d0)) (lambda (x) (prog1 z (setf z (* z (first x)))))) 0 (lambda (i) (= i 8191)))
+                      (state (z 1))
+                      (let ((y z)) (setf z (* z r)) y))
+                    ;; One channel right, one wrong: each says its own.
+                    (half ((r :range (0 1) :default 0.9d0))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (let ((z 1d0)) (lambda (x) (prog1 (list 1d-310 z) (setf z (* z (first x)))))))
+                      (state (z 1))
+                      (let ((y z)) (setf z (* z r)) (list 1 y))))
+    (let ((why "the compiled code matches the reference when run without flushing subnormal numbers to zero"))
+      (let ((d (first (run-check-7 'decays))))
+        (true (search why d))
+        (true (search "compiled 0.0d0" d))
+        (true (reads-back-p d)))
+      (let* ((d (first (run-check-7 'small-state))) (values (subseq d (search " at sample " d :from-end t))))
+        (true (search why d) "~A" d)
+        (is = 1 (read-after ": compiled " values))
+        (true (< 1 (read-after ", reference " values))))
+      (dolist (ugen '(wrong nearly))
+        (let ((failed (run-check-7 ugen)))
+          (is = 1 (length failed))
+          (false (with-text failed why) "~A" failed)))
+      (let ((failed (run-check-7 'half)))
+        (is = 2 (length failed))
+        (is = 1 (length (with-text failed "output channel 1:" why)))
+        (is = 1 (length (with-text failed why)))))))
+
+(define-test reference-distinct-inputs
+  ;; Two mono inputs have noise of their own, in every check that uses noise:
+  ;; their difference is not silent, and one read for the other shows.
+  (with-test-ugens ((diff (a b) :output-range (-1 1) :reference (lambda (sr) (declare (ignore sr)) (constantly 0d0))
+                      (* 3 (- a b)))
+                    (takes-a (a b) :reference (lambda (sr) (declare (ignore sr)) #'second) (+ a (* 0 b)))
+                    (loud-mono (a b (g :range (0 1) :default 0)) (+ a (* 1d8 (- b a)))))
+    (let ((failed (run-generated-contract 'diff)))
+      (is = 1 (length (with-text failed "contract 7 (" "white-noise (seeds 1 2 by input channel)" "first differ at sample 0")))
+      (is = 32 (length (with-text failed "contract 8 (" "white-noise (seeds 1 2 by input channel)")))
+      (is = 33 (length failed)))
+    (check-only-fails (run-check-7 'takes-a) 7 "first differ at sample 0")
+    (multiple-value-bind (failed passed) (run-generated-contract 'loud-mono)
+      (is = 32 (length (with-text failed "contract 2 (" "input white-noise (seeds 1 2 by input channel), params")))
+      (is = 14 (length (with-text passed "contract 2 (" "parameter :g = " ", white-noise (seeds 1 2 by input channel): ")))
+      (dolist (check '(3 6))
+        (is = 1 (length (with-text passed (format nil "contract ~D (" check) "white-noise (seeds 1 2 by input channel)"))))
+      (is = 1 (length (with-text passed "contract 5 (" "width 3, lane 1," "white-noise (seeds 2 6 by input channel)"))))))
+
+(define-test reference-distinct-moves
+  ;; Parameters alike in range and default move to values of their own in check
+  ;; 7, so that one read for another shows.
+  (with-test-ugens ((follower (in (atk :range (0 1) :default 0.1d0) (rel :range (0 1) :default 0.1d0))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (let ((z 0d0))
+                                     (lambda (x) (destructuring-bind (i a r) x
+                                                   (setf z (+ z (* (if (> i z) r a) (- i z))))))))
+                      (state (z 0))
+                      (setf z (+ z (* (if (> in z) atk rel) (- in z))))
+                      z)
+                    (three-12 (in (a :range (0 1) :default 0) (b :range (0 1) :default 0) (c :range (0 1) :default 0))
+                      :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (destructuring-bind (i a b c) x (+ i (* 2 b) (* 3 a) (* 5 c)))))
+                      (+ in (* 2 a) (* 3 b) (* 5 c)))
+                    (three-23 (in (a :range (0 1) :default 0) (b :range (0 1) :default 0) (c :range (0 1) :default 0))
+                      :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (destructuring-bind (i a b c) x (+ i (* 2 a) (* 3 c) (* 5 b)))))
+                      (+ in (* 2 a) (* 3 b) (* 5 c)))
+                    (three-13 (in (a :range (0 1) :default 0) (b :range (0 1) :default 0) (c :range (0 1) :default 0))
+                      :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (destructuring-bind (i a b c) x (+ i (* 2 c) (* 3 b) (* 5 a)))))
+                      (+ in (* 2 a) (* 3 b) (* 5 c)))
+                    (many (in (p :range (0 1) :default 1/2 :expand nil :width 9) (q :range (0 1) :default 3/8 :expand nil :width 9)
+                              (one :range (2 2) :default 2) (two :range (2 2) :default 2))
+                      (+ in (mix p) (mix q) one two)))
+    (dolist (ugen '(follower three-12 three-23 three-13))
+      (let ((failed (run-check-7 ugen)))
+        (check-only-fails failed 7 "first differ at sample 1000:")
+        (is = 1 (length failed))))
+    ;; The message gives the values used.
+    (true (with-text (run-check-7 'three-12) "moved at sample 1000 to (:a 0.25 :b 0.5 :c 0.75)"))
+    ;; Any number of them: distinct, in the range, and not the default.
+    (let ((moves (nami-engine/measure::distinct-event-params 'many nil)))
+      (is = 20 (length moves))
+      (is = 18 (length (remove-duplicates (subseq (mapcar #'second moves) 0 18))))
+      (true (every (lambda (m) (<= 0 (second m) 1)) (subseq moves 0 18)))
+      (false (find 0.5d0 (subseq moves 0 9) :key #'second))
+      (false (find 0.375d0 (subseq moves 9 18) :key #'second))
+      ;; A range of one value leaves nothing to choose.
+      (is equal '(2d0 2d0) (mapcar #'second (subseq moves 18))))
+    ;; Checks 3 and 6 keep the moves they had.
+    (is equal '((:a 0.25d0) (:b 0.25d0) (:c 0.25d0)) (nami-engine/measure::event-params 'three-12 nil))
+    (multiple-value-bind (failed passed) (run-checks 'three-12 '(nami-engine/measure::check-block-size))
+      (is equal '() failed)
+      (true (with-text passed "contract 3 (" "to (:a 0.25 :b 0.25 :c 0.25)")))))
+
+(define-test reference-says-little
+  ;; A pass on an output that is silent, or constant once the parameters have
+  ;; moved, is noted, by channel; one that varies to the end is not.
+  (with-test-ugens ((quiet-pair (in (g :range (0 1) :default 0.1d0))
+                      :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (list (first x) 0 (second x))))
+                      (list in (* 0 in) g))
+                    ;; The last sample is the only other one.
+                    (last-moves (in) :reference (lambda (sr) (declare (ignore sr)) (let ((i -1)) (lambda (x) (declare (ignore x)) (if (= (incf i) 8191) 2 1))))
+                      (state (n 0))
+                      (let ((y (if (= n 8191) 2d0 1d0))) (setf n (+ n 1)) (+ y (* 0 in)))))
+    (multiple-value-bind (failed passed skips printed) (run-check-7 'quiet-pair)
+      (declare (ignore skips))
+      (is equal '() failed)
+      (is = 3 (length (with-text passed "bit-identical on 8192 samples")))
+      (is = 5 (length passed))
+      (dolist (text '("contract 7 (reference) quiet-pair: output channel 1: the compared output is 0.0 at every sample"
+                      "contract 7 (reference) quiet-pair: output channel 2: the compared output is 0.25d0 at every sample from sample 1000 on"))
+        (is = 1 (length (with-text passed text)))
+        (true (search text printed))))
+    (is = 1 (length (nth-value 1 (run-check-7 'last-moves))))))
 
 ;;; Check 8: every output sample is in the :output-range.
 
@@ -897,7 +1059,11 @@ which SAMPLES, a function, returns true."
                       (if (> g 0.5d0) 1.0000001d0 (* 0.5d0 in)))
                     (under (in) :output-range (-1/2 2) in)
                     (nan-out (in) :output-range (-1 1) (/ (- in in) (- in in)))
-                    (inf-out (in) :output-range (-1 1) (/ 1d0 (- in in))))
+                    (inf-out (in) :output-range (-1 1) (/ 1d0 (- in in)))
+                    ;; One ulp out, on either side; and just on the bounds.
+                    (ulp-over (in) :output-range (-1 1) (+ 1.0000000000000002d0 (* 0 in)))
+                    (ulp-under (in) :output-range (-1 1) (- -1.0000000000000002d0 (* 0 in)))
+                    (at-bounds (in) :output-range (-1 1) (if (> in 0) 1d0 -1d0)))
     (multiple-value-bind (failed passed) (run-generated-contract 'over)
       (check-only-fails failed 8 "white-noise (seed 1)" "params (:g " "moved at sample 48040 to (:g " "seed 1:"
                         " is 1.0000001d0, not in the :output-range (-1.0d0 1.0d0)")
@@ -909,12 +1075,15 @@ which SAMPLES, a function, returns true."
       (true (with-text failed ": sample 0 is"))
       (true (with-text failed ": sample 48040 is"))
       (true (< (length failed) 32)))
-    (let* ((failed (run-generated-contract 'under))
+    (dolist (run '((ulp-over ": sample 0 is 1.0000000000000002d0, not in") (ulp-under ": sample 0 is -1.0000000000000002d0, not in")))
+      (is = 32 (length (with-text (run-check-8 (first run)) "contract 8 (" (second run)))))
+    (is = 32 (length (with-text (nth-value 1 (run-check-8 'at-bounds)) "every sample is in the :output-range")))
+    (let* ((failed (run-check-8 'under))
            (noise (white-noise 8192 :seed 1))
            (i (position-if (lambda (x) (< x -0.5d0)) noise)))
       (check-only-fails failed 8 (format nil "sample ~D is ~S, not in the :output-range (-0.5d0 2.0d0)" i (aref noise i))))
     (loop for (ugen text) in '((nan-out ": sample 0 is NaN, not in") (inf-out ": sample 0 is +inf, not in"))
-          do (is = 32 (length (with-text (run-generated-contract ugen) "contract 8 (" text))))))
+          do (is = 32 (length (with-text (run-check-8 ugen) "contract 8 (" text))))))
 
 (define-test output-range-faults-found
   ;; Outside in one channel only, the last or a middle one; and only on the
@@ -935,7 +1104,7 @@ which SAMPLES, a function, returns true."
     (loop for (ugen . parts) in '((wide-last "output channel 3: ") (wide-middle "output channel 1: ")
                                   (at-the-end "output channel 1: " ": sample 56231 is 1.5d0")
                                   (on-a-move ": sample 48040 is 1.5d0"))
-          do (let ((failed (run-generated-contract ugen)))
+          do (let ((failed (if (eq ugen 'at-the-end) (run-generated-contract ugen) (run-check-8 ugen))))
                (apply #'check-only-fails failed 8 parts)
                (is = 32 (length failed) "~A: ~S" ugen failed)))))
 
@@ -950,7 +1119,7 @@ which SAMPLES, a function, returns true."
                                       (list (+ (* a g0) x0) (+ (* h g1) x1))))
                                   1 (lambda (i) (>= i 3000)))
                       (list (+ (* a (chan g 0)) (chan x 0)) (+ (* h (chan g 1)) (chan x 1)))))
-    (let ((failed (run-generated-contract 'shown))
+    (let ((failed (run-checks 'shown '(nami-engine/measure::check-reference nami-engine/measure::check-output-range)))
           (lib (open-synthdef-library (nth-value 1 (nami:ugen-test-synthdef 'shown :block-size 64))
                                       :sample-rate 48000 :block-size 64)))
       (is = 1 (length (with-text failed "contract 7 (" "output channel 1:" "first differ at sample 3000")))
@@ -984,7 +1153,9 @@ which SAMPLES, a function, returns true."
         (ranged '(saw sin-osc pulse white-noise rand-bipolar dust lf-noise0 lf-noise1))
         (neither '(rand-uniform irand)))
     (dolist (ugen (union referenced (union ranged neither)))
-      (multiple-value-bind (failed passed skips) (run-generated-contract ugen)
+      ;; The other checks of each run in its own contract test.
+      (multiple-value-bind (failed passed skips)
+          (run-checks ugen '(nami-engine/measure::check-reference nami-engine/measure::check-output-range))
         (is equal '() failed)
         (is eq (and (member ugen referenced) t) (and (getf (nami:ugen-metadata ugen) :reference) t) "~A" ugen)
         (is eq (and (member ugen ranged) t) (and (getf (nami:ugen-metadata ugen) :output-range) t) "~A" ugen)

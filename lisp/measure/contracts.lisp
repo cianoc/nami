@@ -56,10 +56,10 @@ Examples:
 ;;; its results name the channel when there are several.
 ;;;
 ;;; A ugen is multichannel here when it has several output channels or an
-;;; input several channels wide (MULTICHANNEL-P). The audio channels of a
-;;; multichannel ugen carry noise of their own (seeded SEED + the channel), so
-;;; that one read in place of another shows; those of any other ugen carry
-;;; the same noise, seeded SEED.
+;;; input several channels wide (MULTICHANNEL-P). Every audio channel, whether
+;;; of one input or of several, carries noise of its own (NOISE-SEEDS), so that
+;;; one read in place of another shows, and two that are subtracted do not
+;;; cancel.
 
 (defun input-channels (ugen input-widths)
   "The channels of each input of UGEN's width-1 wrapper, in declaration order;
@@ -105,10 +105,9 @@ NAMI:UGEN-TEST-SYNTHDEF), in declaration order, channel by channel."
 
 (defun noise-seeds (ugen input-widths seed)
   "The seed of the white noise on each audio channel of UGEN's width-1
-wrapper: SEED + the channel for a multichannel ugen, else SEED."
-  (let ((multichannel (multichannel-p ugen input-widths)))
-    (loop for c below (ugen-audio-input-count ugen input-widths)
-          collect (if multichannel (+ seed c) seed))))
+wrapper: SEED + the channel."
+  (loop for c below (ugen-audio-input-count ugen input-widths)
+        collect (+ seed c)))
 
 (defun noise-inputs (ugen input-widths frames seed)
   "White noise for each audio channel of UGEN's width-1 wrapper (NOISE-SEEDS)."
@@ -162,6 +161,34 @@ default); channel c of an input n channels wide, c/2n of the range further."
                             (+ lo (* 0.75d0 (- hi lo)))
                             v)))))
 
+(defun distinct-event-params (ugen input-widths)
+  "EVENT-PARAMS, but with no two parameters moving to one value, so that one
+read in place of another shows: a value an earlier parameter moves to is
+replaced by the first of the points 1/2, 1/4, 3/4, 1/8, 5/8, ... of the way
+through the input's range that is free and not the input's default. (A range
+too narrow to hold enough values keeps the one it had.)"
+  (let* ((params (wrapper-params ugen input-widths))
+         (attempts (* 4 (+ 4 (length params))))
+         (taken '()))
+    (flet ((free-point (input)
+             (destructuring-bind (lo hi) (nami::input-range input)
+               (loop for k from 1 to attempts
+                     ;; K's bits mirrored about the binary point.
+                     for part = (loop for bits = k then (ash bits -1)
+                                      for weight = 1/2 then (/ weight 2)
+                                      until (zerop bits)
+                                      sum (* weight (logand bits 1)))
+                     for v = (+ lo (* (float part 1d0) (- hi lo)))
+                     unless (or (member v taken :test #'=) (= v (nami::ugen-input-default input)))
+                       return v))))
+      (loop for param in params
+            for (key target) in (event-params ugen input-widths)
+            for v = (or (and (member target taken :test #'=)
+                             (free-point (wrapper-param-input param)))
+                        target)
+            do (push v taken)
+            collect (list key v)))))
+
 (defmacro with-wrapper ((lib ugen &key (block-size '*block-size*) (sample-rate '*sample-rate*)
                                       (width 1) (simd t) input-widths)
                         &body body)
@@ -202,9 +229,10 @@ one per array input of its ugen, in declaration order, with CONTRACT-ARRAY."
         when (eq kind :array)
           append (list name (contract-array max (incf position)))))
 
-(defun run-outputs (lib frames &key args events inputs)
-  "The output channels of a run of the wrapper LIB, its array inputs full (ARRAY-ARGS)."
-  (run-synthdef lib :frames frames :args (append (array-args lib) args) :events events :inputs inputs))
+(defun run-outputs (lib frames &key args events inputs (ftz t))
+  "The output channels of a run of the wrapper LIB, its array inputs full
+(ARRAY-ARGS). FTZ is RUN-SYNTHDEF's."
+  (run-synthdef lib :frames frames :args (append (array-args lib) args) :events events :inputs inputs :ftz ftz))
 
 (defun first-difference (a b)
   "The first index where A and B differ bit for bit, or NIL."
@@ -380,7 +408,7 @@ a delay, say) can be meant: they are notes."
          (k (output-channels ugen input-widths))
          (frames +bounded-frames+)
          (noise (noise-inputs ugen input-widths frames seed))
-         (seeds (and (plusp n) (multichannel-p ugen input-widths)
+         (seeds (and (plusp n) (or (> n 1) (multichannel-p ugen input-widths))
                      (seeds-text (noise-seeds ugen input-widths seed))))
          (specials (loop for (name . values) in (special-values)
                          collect (let ((x (silence frames)))
@@ -443,6 +471,9 @@ defaults, with white noise (SEED) on the audio inputs. Non-finite output is
 a note naming the first non-finite sample (as for special audio inputs, a
 plan 2 ruling); a run that errors or does not finish fails."
   (let* ((k (output-channels ugen input-widths))
+         (seeds (noise-seeds ugen input-widths seed))
+         ;; One seed is SEED; several are given.
+         (noise-text (if (rest seeds) (format nil ", white-noise ~A" (seeds-text seeds)) ""))
          (frames +special-param-frames+)
          (noise (noise-inputs ugen input-widths frames seed)))
     (with-wrapper (lib ugen :input-widths input-widths)
@@ -457,26 +488,29 @@ plan 2 ruling); a run that errors or does not finish fails."
                                                      :inputs noise)
                                       (harness-error (e)
                                         (record nil 2 ugen
-                                                "parameter ~(~S~) = ~A at ~A: the run did not finish: ~A"
-                                                key name mode e)
+                                                "parameter ~(~S~) = ~A at ~A~A: the run did not finish: ~A"
+                                                key name mode noise-text e)
                                         nil))
                          for c from 0
                          for i = (first-non-finite out)
                          do (if i
-                                (note 2 ugen "parameter ~(~S~) = ~A at ~A: ~Anon-finite output at sample ~D (~A) (reported, not a failure)"
-                                      key name mode (channel-text c k) i (non-finite-name (aref out i)))
-                                (record t 2 ugen "parameter ~(~S~) = ~A at ~A: ~Afinite output"
-                                        key name mode (channel-text c k))))))))))
+                                (note 2 ugen "parameter ~(~S~) = ~A at ~A~A: ~Anon-finite output at sample ~D (~A) (reported, not a failure)"
+                                      key name mode noise-text (channel-text c k) i (non-finite-name (aref out i)))
+                                (record t 2 ugen "parameter ~(~S~) = ~A at ~A~A: ~Afinite output"
+                                        key name mode noise-text (channel-text c k))))))))))
 
-(defun reference-run (ugen seed block-size input-widths &key (frames 8192) (event-at 1000))
+(defun reference-run (ugen seed block-size input-widths
+                      &key (frames 8192) (event-at 1000) (moves (event-params ugen input-widths)) (ftz t))
   "UGEN's output channels at BLOCK-SIZE: white noise (NOISE-INPUTS, from SEED)
 on every audio input, default params, and every ranged parameter moved at
-sample EVENT-AT."
+sample EVENT-AT, to its value in MOVES, a list of (name value). FTZ is
+RUN-SYNTHDEF's."
   (with-wrapper (lib ugen :block-size block-size :input-widths input-widths)
     (run-outputs lib frames
                  :inputs (noise-inputs ugen input-widths frames seed)
-                 :events (loop for (param value) in (event-params ugen input-widths)
-                               collect (list event-at param value)))))
+                 :events (loop for (param value) in moves
+                               collect (list event-at param value))
+                 :ftz ftz)))
 
 (defun block-size-check-skip-reason (ugen &optional input-widths)
   "Why the block-size check skips UGEN, or NIL: a ugen whose output depends
@@ -605,20 +639,19 @@ RULE ends that of a failure."
 (defparameter +simd-event-at+ 1000)
 
 (defun simd-lane-run (ugen input-widths width lane draws seed frames)
-  "The run of lane LANE of UGEN's wrapper of WIDTH lanes, as a plist:
-:PARAMS, the lane's parameters (DRAWS's LANE-th, but an :expand nil input
-takes lane 0's, as it is shared); :ARGS, :EVENTS and :INPUTS, the lane's
-part of the wide run (wrapper parameter names for WIDTH; an :expand nil
-input's only in lane 0), :INPUTS a list per audio channel of the width-1
-wrapper; and :NARROW-ARGS, :NARROW-EVENTS and :NARROW-INPUTS, the run of the
-width-1 wrapper with the lane's parameters and inputs. At +SIMD-EVENT-AT+ the
-lane's expanding parameters move to the next lane's drawn values (at width 1,
-to those of DRAWS's second), and in a
-multichannel ugen the shared ones to those of DRAWS's last, one more than the
-lanes. :MOVED is the plist of the values moved to, and :SEEDS the seeds of the
-noise on the lane's audio channels. The lane's audio inputs are white noise seeded SEED + LANE (an
-:expand nil input's, SEED), with 4 more per audio channel in a multichannel
-ugen, so that all differ."
+  "The run of lane LANE of UGEN's wrapper of WIDTH lanes, as a plist: :PARAMS,
+the lane's parameters (DRAWS's LANE-th, but an :expand nil input takes lane
+0's, as it is shared); :ARGS, :EVENTS and :INPUTS, the lane's part of the wide
+run (wrapper parameter names for WIDTH; an :expand nil input's only in lane
+0), :INPUTS a list per audio channel of the width-1 wrapper; and :NARROW-ARGS,
+:NARROW-EVENTS and :NARROW-INPUTS, the run of the width-1 wrapper with the
+lane's parameters and inputs. At +SIMD-EVENT-AT+ the lane's expanding
+parameters move to the next lane's drawn values (at width 1, to those of
+DRAWS's second), and in a multichannel ugen the shared ones to those of
+DRAWS's last, one more than the lanes. :MOVED is the plist of the values moved
+to, and :SEEDS the seeds of the noise on the lane's audio channels. The lane's
+audio inputs are white noise seeded SEED + LANE (an :expand nil input's,
+SEED), with 4 more per audio channel, so that all differ."
   (let* ((multichannel (multichannel-p ugen input-widths))
          (params (nth lane draws))
          (next (nth (if (= width 1) 1 (mod (1+ lane) width)) draws))
@@ -647,7 +680,7 @@ ugen, so that all differ."
     (loop for input in (audio-channel-inputs ugen input-widths)
           for c from 0
           for expands = (nami::input-expands-p input)
-          for noise-seed = (+ seed (if expands lane 0) (if multichannel (* 4 c) 0))
+          for noise-seed = (+ seed (if expands lane 0) (* 4 c))
           for noise = (white-noise frames :seed noise-seed)
           do (setf seeds (append seeds (list noise-seed))
                    narrow-inputs (append narrow-inputs (list noise))
@@ -759,7 +792,7 @@ wrapper REFERENCE-RUN makes with the audio channels NOISE: a number, a list of
 one per channel for an input several channels wide, or an array input's
 vector."
   (let ((params (wrapper-params ugen input-widths))
-        (moved (event-params ugen input-widths))
+        (moved (distinct-event-params ugen input-widths))
         (array-position -1))
     (flet ((channel-readers (input channels)
              (if (nami::input-range input)
@@ -835,11 +868,9 @@ Two samples agree when all 64 bits do and they are finite."
            (let ((a (aref compiled i)) (b (aref reference i)))
              (values nil
                      (format nil "~:[compiled and reference first differ~;non-finite output~] at sample ~D: ~
-                                  compiled ~A (#x~16,'0X), reference ~A (#x~16,'0X)~:[~; (the compiled ~
-                                  code flushes subnormal numbers to zero, as the engine does; Lisp does not)~]"
+                                  compiled ~A (#x~16,'0X), reference ~A (#x~16,'0X)"
                              (or (non-finite-p a) (non-finite-p b)) i
-                             (value-text a) (double-bits a) (value-text b) (double-bits b)
-                             (or (sb-ext:float-denormalized-p a) (sb-ext:float-denormalized-p b))))))
+                             (value-text a) (double-bits a) (value-text b) (double-bits b)))))
           (problem
            (values nil (format nil "the reference failed at sample ~D: ~A" count problem)))
           (t
@@ -850,28 +881,55 @@ Two samples agree when all 64 bits do and they are finite."
   (let ((seeds (noise-seeds ugen input-widths seed)))
     (if seeds (format nil "white-noise ~A" (seeds-text seeds)) "no audio input")))
 
+(defun constant-from-p (signal start)
+  "True when every sample of SIGNAL from START on has the bits of the one there."
+  (loop with bits = (double-bits (aref signal start))
+        for i from start below (length signal)
+        always (= bits (double-bits (aref signal i)))))
+
+(defun note-little-compared (ugen signal event-at channels)
+  "Notes that SIGNAL, an output channel check 7 passed, is silent, or constant
+from sample EVENT-AT on; CHANNELS names it."
+  (let ((v (aref signal event-at)))
+    (cond ((every #'zerop signal)
+           (note 7 ugen "~Athe compared output is 0.0 at every sample" channels))
+          ((constant-from-p signal event-at)
+           (note 7 ugen "~Athe compared output is ~S at every sample from sample ~D on" channels v event-at)))))
+
 (defun check-reference (ugen seed &optional input-widths)
   "Check 7: UGEN's compiled output and its :REFERENCE are equal bit for bit, on
-every output channel, in REFERENCE-RUN's run at *BLOCK-SIZE*. There is no
-tolerance. Non-finite output fails even when both have it. The compiled output
-is read from the wrapper's bus, where -0.0 is 0.0, so the sign of a zero is not
-compared."
+every output channel, in REFERENCE-RUN's run at *BLOCK-SIZE* with the moves of
+DISTINCT-EVENT-PARAMS. There is no tolerance. Non-finite output fails even
+when both have it. The compiled output is read from the wrapper's bus, where
+-0.0 is 0.0, so the sign of a zero is not compared. A failure is explained by
+flushing to zero only when the compiled code, run once more without it,
+matches the reference on that channel. A channel that passed but says little
+is noted (NOTE-LITTLE-COMPARED)."
   (if (null (nami::ugen-reference (nami::find-ugen ugen)))
       (record-skip 7 ugen "no :reference")
       (let ((frames +reference-frames+)
             (event-at +reference-event-at+)
-            (k (output-channels ugen input-widths)))
-        (multiple-value-bind (outputs count problem)
-            (run-reference ugen input-widths (noise-inputs ugen input-widths frames seed) frames event-at)
-          (loop for compiled in (reference-run ugen seed *block-size* input-widths
-                                               :frames frames :event-at event-at)
-                for reference in outputs
-                for c from 0
-                do (multiple-value-bind (ok text) (reference-verdict compiled reference count problem)
-                     (record ok 7 ugen "~A~A, default params, moved at sample ~D to ~A: ~A"
-                             (channel-text c k) (audio-text ugen input-widths seed) event-at
-                             (format-params (reduce #'append (event-params ugen input-widths)))
-                             text)))))))
+            (k (output-channels ugen input-widths))
+            (moves (distinct-event-params ugen input-widths))
+            (unflushed nil))
+        (flet ((compiled (ftz)
+                 (reference-run ugen seed *block-size* input-widths
+                                :frames frames :event-at event-at :moves moves :ftz ftz)))
+          (multiple-value-bind (outputs count problem)
+              (run-reference ugen input-widths (noise-inputs ugen input-widths frames seed) frames event-at)
+            (loop for compiled in (compiled t)
+                  for reference in outputs
+                  for c from 0
+                  do (multiple-value-bind (ok text) (reference-verdict compiled reference count problem)
+                       (record ok 7 ugen "~A~A, default params, moved at sample ~D to ~A: ~A~:[~; (the compiled code matches the reference when run without flushing subnormal numbers to zero, which the engine does and Lisp does not)~]"
+                               (channel-text c k) (audio-text ugen input-widths seed) event-at
+                               (format-params (reduce #'append moves))
+                               text
+                               (unless (or ok problem)
+                                 (unless unflushed (setf unflushed (compiled nil)))
+                                 (values (reference-verdict (nth c unflushed) reference count problem))))
+                       (when ok
+                         (note-little-compared ugen compiled event-at (channel-text c k))))))))))
 
 (defparameter +range-event-at+ 48040
   "When check 8 moves the parameters: after as many samples as check 2 runs,
@@ -951,35 +1009,38 @@ the name of an :expand nil input to its width."
            (nami::ugen-input-channels (nami::find-ugen name) widths)))
 
 (defmacro define-contract-tests (&key (ugens :all) (seed 1) input-widths)
-  "Defines a Parachute test contract/<ugen> in the current package for each
-of UGENS (a list of names, or :ALL for every ugen registered when the form is
-expanded), running its contract checks in order: (1) latency, (2) bounded
-and finite output, (3) block-size independence, (4) sample-rate
-independence of the characteristic frequency, (5) SIMD vs scalar (the
-wrapper at widths 2, 3 (one pad lane) and 4, each lane with its own parameters and noise,
-built with :simd t and :simd nil: bit-equal, and each lane bit-equal to a
-width-1 run with its parameters, unless the ugen draws random numbers: each
-channel then has a stream of its own), (6) determinism, (7) the :reference
-(see DEFUGEN): over 8192 samples of white noise, with default parameters, all
-moved at sample 1000, the compiled output has the bits of the reference's; no
-tolerance, and a NaN or infinity on either side fails (only the sign of a zero
-is not compared: a bus turns -0.0 into 0.0), (8) the :output-range:
-with each of check 2's parameter draws, moved late in the run to the next
-draw, every sample is within it, and a NaN is not. A check is
+  "Defines a Parachute test contract/<ugen> in the current package for each of
+UGENS (a list of names, or :ALL for every ugen registered when the form is
+expanded), running its contract checks in order: (1) latency, (2) bounded and
+finite output, (3) block-size independence, (4) sample-rate independence of
+the characteristic frequency, (5) SIMD vs scalar (the wrapper at widths 2, 3
+(one pad lane) and 4, each lane with its own parameters and noise, built with
+:simd t and :simd nil: bit-equal, and each lane bit-equal to a width-1 run
+with its parameters, unless the ugen draws random numbers: each channel then
+has a stream of its own), (6) determinism, (7) the :reference (see DEFUGEN):
+over 8192 samples of white noise, with default parameters, all moved at sample
+1000, no two to the same value, the compiled output has the bits of the
+reference's; no tolerance, and a NaN or infinity on either side fails (only
+the sign of a zero is not compared: a bus turns -0.0 into 0.0); a note says so
+when an output channel is silent, or constant from sample 1000 on, (8) the
+:output-range: with each of check 2's parameter draws, moved late in the run
+to the next draw, every sample is within it, and a NaN is not. A check is
 skipped, with a reason, for a ugen that declares nothing for it to check.
-Parameters are drawn with SEED. Each
-failure's message names the check, the ugen, the input signal, the
-parameters and the seed. UGENS is not evaluated. Returns the number of tests
-defined.
+Parameters are drawn with SEED. Each failure's message names the check, the
+ugen, the input signal, the parameters and the seed. UGENS is not evaluated.
+Returns the number of tests defined.
 
 An input declared :expand nil gets the channels its :width declares.
 INPUT-WIDTHS, not evaluated, gives a width to those that declare none: a list
 of (ugen-name :input width ...). An input with neither runs at one channel,
 and the test prints a note that says so.
 
+Every audio channel has noise of its own, seeded SEED, SEED + 1 and so on (in
+(5) the lanes too, by other seeds, which the message gives).
+
 Every check covers every output channel, and names the channel when the ugen
 has several. For a ugen with several output channels or an input several
-channels wide, each input channel has noise of its own, and:
+channels wide:
 - latency is measured with an impulse into each input channel in turn. The
   earliest onset of each output channel, and the earliest each input channel
   causes, must be the declared latency; a later one on a single path is a

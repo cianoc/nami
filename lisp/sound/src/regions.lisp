@@ -1,0 +1,512 @@
+(in-package #:nami-sound)
+
+;;;; Operations on selections, regions, marks and labels: resolving, adding,
+;;;; removing and finding them, Audacity label I/O, and regions from silence
+;;;; and file markers. How they follow edits is in segments.lisp.
+
+;;; Resolving region specs against a sound
+
+(defun %validate-channels (channels nch spec)
+  (when channels
+    (dolist (c channels)
+      (unless (and (integerp c) (<= 0 c (1- nch)))
+        (error 'invalid-region
+               :region-spec spec
+               :message (format nil "Channel ~S out of range [0, ~D)." c nch))))))
+
+(defun resolve-region (sound region-spec)
+  "Resolves REGION-SPEC against SOUND and returns (VALUES START-FRAME END-FRAME CHANNELS).
+REGION-SPEC may be:
+- NIL (the whole sound);
+- a SELECTION or REGION struct;
+- a 2-element list (START END) where each element is seconds or (NAMI:SAMPLES n);
+- a symbol or string naming a region in (SOUND-REGIONS SOUND). If more than
+  one region shares that name, signals INVALID-REGION (naming the matches) with
+  a USE-FIRST restart; pass a REGION struct directly to target a specific
+  occurrence.
+Signals INVALID-REGION with a USE-VALUE restart if invalid or not found.
+
+Examples:
+(let ((s (make-sound-from-arrays (make-array 48000 :initial-element 0.0) :sample-rate 48000)))
+  (multiple-value-list (resolve-region s '(0 1/2))))
+=> (0 24000 NIL)"
+  (check-type sound sound)
+  (let ((n (sound-frames sound))
+        (sr (sound-rate sound))
+        (nch (sound-channels sound)))
+    (loop
+      (cond
+        ((null region-spec)
+         (return (values 0 n nil)))
+        ((selection-p region-spec)
+         (let ((a (selection-start region-spec))
+               (b (selection-end region-spec))
+               (ch (selection-channels region-spec)))
+           (restart-case
+               (progn
+                 (unless (<= 0 a b n)
+                   (error 'invalid-region :region-spec region-spec
+                                          :message (format nil "Selection [~D, ~D) exceeds ~D frames." a b n)))
+                 (%validate-channels ch nch region-spec)
+                 (return (values a b ch)))
+             (use-value (v) (setf region-spec v)))))
+        ((region-p region-spec)
+         (let ((a (region-start region-spec))
+               (b (region-end region-spec))
+               (ch (region-channels region-spec)))
+           (restart-case
+               (progn
+                 (unless (<= 0 a b n)
+                   (error 'invalid-region :region-spec region-spec
+                                          :message (format nil "Region [~D, ~D) exceeds ~D frames." a b n)))
+                 (%validate-channels ch nch region-spec)
+                 (return (values a b ch)))
+             (use-value (v) (setf region-spec v)))))
+        ((and (listp region-spec) (= (length region-spec) 2))
+         (let ((a (time->frames (first region-spec) sr))
+               (b (time->frames (second region-spec) sr)))
+           (if (<= 0 a b n)
+               (return (values a b nil))
+               (restart-case
+                   (error 'invalid-region :region-spec region-spec
+                                          :message (format nil "Span [~D, ~D) invalid for ~D frames." a b n))
+                 (use-value (v) (setf region-spec v))))))
+        ((or (symbolp region-spec) (stringp region-spec))
+         (let ((found (restart-case (find-region sound region-spec)
+                        (use-value (v)
+                          :report "Supply a replacement region specification."
+                          (setf region-spec v)
+                          :retry))))
+           (cond
+             ((eq found :retry) nil)
+             (found
+              (return (values (region-start found) (region-end found) (region-channels found))))
+             (t
+              (restart-case
+                  (error 'invalid-region :region-spec region-spec
+                                         :message (format nil "No region named ~S on sound." region-spec))
+                (use-value (v) (setf region-spec v)))))))
+        (t
+         (restart-case
+             (error 'invalid-region :region-spec region-spec
+                                    :message (format nil "Unrecognised region specification ~S." region-spec))
+           (use-value (v) (setf region-spec v))))))))
+
+;;; Immutable annotation attachment helpers
+
+(defun %with-annotations (sound operation &key (regions (sound-regions sound))
+                                               (marks (sound-marks sound))
+                                               (labels (sound-labels sound)))
+  "Returns a version of SOUND with the same audio and the given annotations."
+  (let ((s (%derive-sound sound operation (identity-map sound :kept t)
+                          :op-kind :local
+                          :op-fn (lambda (in start end)
+                                   (declare (ignore start end))
+                                   in)
+                          :annotations (list regions marks labels))))
+    (notify-change :annotations s :detail operation)
+    s))
+
+(defun find-region (sound name)
+  "Returns the unique REGION named NAME in SOUND, or NIL if none matches.
+If more than one region shares NAME (e.g. after JOIN-SOUNDS or REPEAT), signals
+INVALID-REGION naming all matching spans, with a USE-FIRST restart that returns
+the earliest match in start-frame order. Inspect (SOUND-REGIONS SOUND) to access
+all occurrences directly.
+
+Examples:
+(let* ((s (make-sound-from-arrays (make-array 100 :initial-element 0.0)))
+       (s2 (add-region s :a (nami:samples 10) (nami:samples 50))))
+  (region-end (find-region s2 :a)))
+=> 50"
+  (check-type sound sound)
+  (let ((matches (stable-sort
+                  (remove-if-not (lambda (r) (equal (region-name r) name))
+                                 (sound-regions sound))
+                  #'< :key #'region-start)))
+    (cond
+      ((null matches) nil)
+      ((null (rest matches)) (first matches))
+      (t
+       (restart-case
+           (error 'invalid-region
+                  :region-spec name
+                  :message (format nil "Ambiguous region name ~S: matches ~D regions ~S."
+                                   name (length matches)
+                                   (mapcar (lambda (r)
+                                             (list (region-name r) (region-start r) (region-end r)))
+                                           matches)))
+         (use-first ()
+           :report "Use the earliest matching region in start-frame order."
+           (first matches)))))))
+
+(defun add-region (sound name start end &key channels text)
+  "Returns a new SOUND version with a named REGION [START, END) attached.
+START and END may be seconds or (NAMI:SAMPLES n). CHANNELS, a list of channel
+numbers, limits the region to those channels (default all); it follows them
+through later edits.
+
+Examples:
+(let* ((s (make-sound-from-arrays (make-array 100 :initial-element 0.0)))
+       (s2 (add-region s :hit (nami:samples 10) (nami:samples 40))))
+  (length (sound-regions s2)))
+=> 1"
+  (check-type sound sound)
+  (let* ((sr (sound-rate sound))
+         (a (time->frames start sr))
+         (b (time->frames end sr)))
+    (unless (<= 0 a b (sound-frames sound))
+      (error 'invalid-region :region-spec (list name start end)
+                             :message (format nil "Region [~D, ~D) out of bounds for ~D frames."
+                                              a b (sound-frames sound))))
+    (%validate-channels channels (sound-channels sound) (list name start end))
+    (let ((r (make-region name a b :channels channels :text text)))
+      (%with-annotations sound (list :add-region name a b)
+                         :regions (append (sound-regions sound) (list r))))))
+
+(defun remove-region (sound name)
+  "Returns a new SOUND version with all regions named NAME removed.
+
+Examples:
+(let* ((s (add-region (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                      :a (nami:samples 0) (nami:samples 10)))
+       (s2 (remove-region s :a)))
+  (length (sound-regions s2)))
+=> 0"
+  (check-type sound sound)
+  (%with-annotations sound (list :remove-region name)
+                     :regions (remove name (sound-regions sound) :key #'region-name :test #'equal)))
+
+(defun find-mark (sound name)
+  "Returns the first MARK named NAME in SOUND, or NIL if not found.
+
+Examples:
+(let* ((s (add-mark (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                    :m (nami:samples 25))))
+  (mark-position (find-mark s :m)))
+=> 25"
+  (check-type sound sound)
+  (find name (sound-marks sound) :key #'mark-name :test #'equal))
+
+(defun add-mark (sound name position &key text)
+  "Returns a new SOUND version with a named MARK at POSITION (seconds or NAMI:SAMPLES).
+
+Examples:
+(let ((s (add-mark (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                   :hit (nami:samples 12))))
+  (length (sound-marks s)))
+=> 1"
+  (check-type sound sound)
+  (let ((pos (time->frames position (sound-rate sound))))
+    (unless (<= 0 pos (sound-frames sound))
+      (error 'invalid-region :region-spec (list name position)
+                             :message (format nil "Mark ~D out of bounds for ~D frames."
+                                              pos (sound-frames sound))))
+    (%with-annotations sound (list :add-mark name pos)
+                       :marks (append (sound-marks sound) (list (make-mark name pos :text text))))))
+
+(defun remove-mark (sound name)
+  "Returns a new SOUND version with all marks named NAME removed.
+
+Examples:
+(let* ((s (add-mark (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                    :m (nami:samples 10)))
+       (s2 (remove-mark s :m)))
+  (length (sound-marks s2)))
+=> 0"
+  (check-type sound sound)
+  (%with-annotations sound (list :remove-mark name)
+                     :marks (remove name (sound-marks sound) :key #'mark-name :test #'equal)))
+
+(defun find-label (sound name)
+  "Returns the first SOUND-LABEL named NAME in SOUND, or NIL if not found.
+
+Examples:
+(let ((s (add-label (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                    :l (nami:samples 10) :end (nami:samples 30) :text \"part\")))
+  (label-text (find-label s :l)))
+=> \"part\""
+  (check-type sound sound)
+  (find name (sound-labels sound) :key #'label-name :test #'equal))
+
+(defun add-label (sound name start &key (end start) (text ""))
+  "Returns a new SOUND version with a SOUND-LABEL spanning [START, END) attached.
+
+Examples:
+(let ((s (add-label (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                    :l (nami:samples 5) :text \"click\")))
+  (length (sound-labels s)))
+=> 1"
+  (check-type sound sound)
+  (let* ((sr (sound-rate sound))
+         (a (time->frames start sr))
+         (b (time->frames end sr)))
+    (unless (<= 0 a b (sound-frames sound))
+      (error 'invalid-region :region-spec (list name start end)
+                             :message (format nil "Label [~D, ~D) out of bounds for ~D frames."
+                                              a b (sound-frames sound))))
+    (%with-annotations sound (list :add-label name a b)
+                       :labels (append (sound-labels sound)
+                                       (list (make-label name a :end b :text text))))))
+
+(defun remove-label (sound name)
+  "Returns a new SOUND version with all labels named NAME removed.
+
+Examples:
+(let* ((s (add-label (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                     :l (nami:samples 5) :text \"x\"))
+       (s2 (remove-label s :l)))
+  (length (sound-labels s2)))
+=> 0"
+  (check-type sound sound)
+  (%with-annotations sound (list :remove-label name)
+                     :labels (remove name (sound-labels sound) :key #'label-name :test #'equal)))
+
+;;; Regions from file markers, silence, and Audacity label files
+
+(defun %encode-annotation-name (name)
+  "Encodes annotation NAME (keyword or string) losslessly as a UTF-8 string for
+WAV labl chunks:
+- Keywords encode as \":NAME\".
+- Empty string encodes as \"\\e\".
+- Strings starting with \":\" or \"\\\" escape with a leading \"\\\".
+- All other strings encode verbatim."
+  (cond
+    ((keywordp name) (concatenate 'string ":" (symbol-name name)))
+    ((stringp name)
+     (cond
+       ((zerop (length name)) "\\e")
+       ((or (char= (char name 0) #\:)
+            (char= (char name 0) #\\))
+        (concatenate 'string "\\" name))
+       (t name)))
+    ((symbolp name) (symbol-name name))
+    (t (princ-to-string name))))
+
+(defun %decode-annotation-name (str)
+  "Decodes an annotation name encoded by %ENCODE-ANNOTATION-NAME back to a
+keyword or string (inverse of %ENCODE-ANNOTATION-NAME)."
+  (cond
+    ((or (null str) (zerop (length str))) nil)
+    ((string= str "\\e") "")
+    ((and (> (length str) 1) (char= (char str 0) #\:))
+     (intern (subseq str 1) :keyword))
+    ((and (>= (length str) 2) (char= (char str 0) #\\))
+     (subseq str 1))
+    (t str)))
+
+(defun regions-from-markers (sound)
+  "Converts file cue/BWF markers in (SOUND-METADATA SOUND) into regions, marks,
+and labels on a new SOUND version. Idempotent: annotations already present on
+SOUND (e.g. imported by READ-SOUND) are not duplicated.
+
+Examples:
+(let* ((s (make-sound-from-arrays (make-array 100 :initial-element 0.0)
+                                  :metadata '(:markers ((:position 20 :name \"m1\")))))
+       (s2 (regions-from-markers s)))
+  (mark-position (first (sound-marks s2))))
+=> 20"
+  (check-type sound sound)
+  (let* ((raw (getf (sound-metadata sound) :markers))
+         (n (sound-frames sound))
+         (new-regs (copy-list (sound-regions sound)))
+         (new-marks (copy-list (sound-marks sound)))
+         (new-labels (copy-list (sound-labels sound))))
+    (loop for idx from 0
+          for entry in raw
+          for pos = (getf entry :position)
+          for raw-name = (getf entry :name)
+          for note = (getf entry :text)
+          for purpose = (getf entry :purpose)
+          for slen = (getf entry :length)
+          when (and (integerp pos) (<= 0 pos n))
+            do (let ((name (or (%decode-annotation-name raw-name)
+                               (format nil "marker-~D" idx))))
+                 (cond
+                   ((and (stringp purpose) (string= purpose "rgn ")
+                         (integerp slen) (<= (+ pos slen) n))
+                    (let ((end (+ pos slen)))
+                      (unless (find-if (lambda (r)
+                                         (and (equal (region-name r) name)
+                                              (= (region-start r) pos)
+                                              (= (region-end r) end)))
+                                       new-regs)
+                        (setf new-regs (append new-regs (list (make-region name pos end :text note)))))))
+                   ((and (stringp purpose) (string= purpose "lbl ")
+                         (integerp slen) (<= (+ pos slen) n))
+                    (let ((end (+ pos slen)))
+                      (unless (find-if (lambda (l)
+                                         (and (equal (label-name l) name)
+                                              (= (label-start l) pos)
+                                              (= (label-end l) end)))
+                                       new-labels)
+                        (setf new-labels (append new-labels (list (make-label name pos :end end :text (or note ""))))))))
+                   (t
+                    (unless (find-if (lambda (m)
+                                       (and (equal (mark-name m) name)
+                                            (= (mark-position m) pos)))
+                                     new-marks)
+                      (setf new-marks (append new-marks (list (make-mark name pos :text note)))))))))
+    (%with-annotations sound '(:regions-from-markers)
+                       :regions new-regs :marks new-marks :labels new-labels)))
+
+(defun regions-from-silence (sound &key (threshold-db -50.0d0) (min-silence 0.1d0)
+                                     (min-region 0.05d0) (prefix "region-"))
+  "Detects non-silent segments separated by silences below THRESHOLD-DB lasting
+at least MIN-SILENCE seconds, keeping segments at least MIN-REGION seconds long.
+Returns a new SOUND version with those regions attached.
+
+Examples:
+(let* ((arr (make-array 4800 :element-type 'double-float :initial-element 0.0d0)))
+  (loop for i from 500 below 1500 do (setf (aref arr i) 0.5d0))
+  (loop for i from 3000 below 4000 do (setf (aref arr i) 0.5d0))
+  (let* ((s (make-sound-from-arrays arr :sample-rate 48000 :format :f64))
+         (s2 (regions-from-silence s :min-silence 0.01d0 :min-region 0.01d0)))
+    (length (sound-regions s2))))
+=> 2"
+  (check-type sound sound)
+  (let* ((sr (sound-rate sound))
+         (n (sound-frames sound))
+         (nch (sound-channels sound))
+         (thresh (expt 10.0d0 (/ (float threshold-db 1.0d0) 20.0d0)))
+         (min-sil-frames (max 1 (time->frames min-silence sr)))
+         (min-reg-frames (max 1 (time->frames min-region sr)))
+         (ch (pull-frames sound 0 n))
+         (segments '())
+         (in-sound nil)
+         (reg-start 0)
+         (sil-run 0))
+    (dotimes (i n)
+      (let ((amp 0.0d0))
+        (dotimes (c nch)
+          (let ((a (abs (aref (aref ch c) i))))
+            (when (> a amp) (setf amp a))))
+        (if (>= amp thresh)
+            (progn
+              (unless in-sound
+                (setf in-sound t reg-start i))
+              (setf sil-run 0))
+            (when in-sound
+              (incf sil-run)
+              (when (>= sil-run min-sil-frames)
+                (let ((reg-end (1+ (- i sil-run))))
+                  (when (>= (- reg-end reg-start) min-reg-frames)
+                    (push (cons reg-start reg-end) segments)))
+                (setf in-sound nil sil-run 0))))))
+    (when in-sound
+      (let ((reg-end (- n sil-run)))
+        (when (>= (- reg-end reg-start) min-reg-frames)
+          (push (cons reg-start reg-end) segments))))
+    (let ((new-regs
+            (loop for idx from 1
+                  for (a . b) in (nreverse segments)
+                  collect (make-region (format nil "~A~D" prefix idx) a b))))
+      (%with-annotations sound (list :regions-from-silence threshold-db min-silence min-region)
+                         :regions (append (sound-regions sound) new-regs)))))
+
+(defun %parse-double (str)
+  (let ((*read-eval* nil))
+    (let ((v (read-from-string (string-trim '(#\Space #\Tab #\Return) str))))
+      (unless (realp v)
+        (error 'sound-io-error :message (format nil "Expected number in label file, got ~S." str)))
+      (float v 1.0d0))))
+
+(defun %split-tabs (line)
+  (let ((parts '()) (start 0) (len (length line)))
+    (loop for pos = (position #\Tab line :start start)
+          do (push (subseq line start (or pos len)) parts)
+             (if pos (setf start (1+ pos)) (return (nreverse parts))))))
+
+(defun import-audacity-labels (sound path)
+  "Imports an Audacity tab-separated label file (start<TAB>end<TAB>text in
+seconds) from PATH and returns a new SOUND version with the imported regions,
+marks, and labels attached.
+
+Examples:
+(let* ((tmp (merge-pathnames \"nami-sound-doc-labels.txt\" (uiop:temporary-directory)))
+       (s (make-sound-from-arrays (make-array 48000 :initial-element 0.0) :sample-rate 48000)))
+  (unwind-protect
+       (progn
+         (with-open-file (out tmp :direction :output :if-exists :supersede)
+           (format out \"0.100000~C0.500000~Cverse~%\" #\\Tab #\\Tab))
+         (let ((s2 (import-audacity-labels s tmp)))
+           (region-name (first (sound-regions s2)))))
+    (when (probe-file tmp) (delete-file tmp))))
+=> \"verse\""
+  (check-type sound sound)
+  (let ((sr (sound-rate sound))
+        (n (sound-frames sound))
+        (new-regs (copy-list (sound-regions sound)))
+        (new-marks (copy-list (sound-marks sound)))
+        (new-labels (copy-list (sound-labels sound))))
+    (unless (probe-file path)
+      (error 'sound-io-error :path (namestring path) :message "Audacity label file not found."))
+    (with-open-file (in path :direction :input)
+      (loop for line = (read-line in nil nil)
+            while line
+            for trimmed = (string-trim '(#\Space #\Tab #\Return) line)
+            when (and (plusp (length trimmed)) (not (char= (char trimmed 0) #\#)))
+              do (let ((cols (%split-tabs trimmed)))
+                   (unless (>= (length cols) 2)
+                     (error 'sound-io-error :path (namestring path)
+                                            :message (format nil "Malformed Audacity label line: ~S" line)))
+                   (let* ((a (min n (max 0 (time->frames (%parse-double (first cols)) sr))))
+                          (b (min n (max a (time->frames (%parse-double (second cols)) sr))))
+                          (txt (if (>= (length cols) 3) (third cols) "")))
+                     (setf new-labels (append new-labels (list (make-label txt a :end b :text txt))))
+                     (if (= a b)
+                         (setf new-marks (append new-marks (list (make-mark txt a :text txt))))
+                         (setf new-regs (append new-regs (list (make-region txt a b :text txt)))))))))
+    (%with-annotations sound (list :import-audacity-labels (namestring path))
+                       :regions new-regs :marks new-marks :labels new-labels)))
+
+(defun export-audacity-labels (sound path &key (include :all))
+  "Exports SOUND's regions, marks, and/or labels to PATH in Audacity
+tab-separated format (start_sec<TAB>end_sec<TAB>text) and returns PATH.
+INCLUDE may be :ALL (default), :REGIONS, :MARKS, or :LABELS.
+
+Examples:
+(let* ((tmp (merge-pathnames \"nami-sound-doc-export-labels.txt\" (uiop:temporary-directory)))
+       (s (add-region (make-sound-from-arrays (make-array 48000 :initial-element 0.0) :sample-rate 48000)
+                      \"intro\" 0 1/2)))
+  (unwind-protect
+       (progn
+         (export-audacity-labels s tmp :include :regions)
+         (and (probe-file tmp) t))
+    (when (probe-file tmp) (delete-file tmp))))
+=> T"
+  (check-type sound sound)
+  (let ((sr (sound-rate sound))
+        (rows '()))
+    (when (member include '(:all :regions))
+      (dolist (r (sound-regions sound))
+        (push (list (region-start r) (region-end r)
+                    (or (region-text r) (princ-to-string (region-name r))))
+              rows)))
+    (when (member include '(:all :marks))
+      (dolist (m (sound-marks sound))
+        (push (list (mark-position m) (mark-position m)
+                    (or (mark-text m) (princ-to-string (mark-name m))))
+              rows)))
+    (when (member include '(:all :labels))
+      (dolist (l (sound-labels sound))
+        (push (list (label-start l) (label-end l)
+                    (if (plusp (length (label-text l)))
+                        (label-text l)
+                        (princ-to-string (label-name l))))
+              rows)))
+    ;; Deduplicate identical rows and sort by start, then end
+    (setf rows (sort (remove-duplicates rows :test #'equal)
+                     (lambda (x y)
+                       (or (< (first x) (first y))
+                           (and (= (first x) (first y)) (< (second x) (second y)))))))
+    (ensure-directories-exist (pathname path))
+    (with-open-file (out path :direction :output :if-exists :supersede)
+      (dolist (row rows)
+        (format out "~,6F~C~,6F~C~A~%"
+                (float (frames->seconds (first row) sr) 1.0d0)
+                #\Tab
+                (float (frames->seconds (second row) sr) 1.0d0)
+                #\Tab
+                (third row))))
+    path))

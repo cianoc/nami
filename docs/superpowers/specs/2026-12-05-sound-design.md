@@ -39,7 +39,7 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
 ## Anti-goals (failure even if it works)
 
 - **An edit that loses the original,** or any earlier version still held.
-- **Silent loss of precision:** reducing bit depth without dither, clipping without reporting it, or resampling with a low-quality algorithm without saying so.
+- **Silent loss of precision:** Writing at a lower bit depth applies TPDF dither unless the version is already exact at that depth, which includes a version produced by `dither`. To truncate deliberately, use `(dither s :method :none)`; the choice is recorded in the version history. Exactness, and the `:none` choice, survive any edit that doesn't change sample values, such as plain channel duplication. Silence is exact at every depth. Clipping is reported on write, and resampling never uses a low-quality algorithm without saying so.
 - **A REPL that freezes during a long render** with no way to see progress or cancel.
 - **Recomputing everything for a small change:** editing the last second of a ten-minute file must not re-render ten minutes.
 
@@ -50,7 +50,7 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
 - **Lives in the pattern track's area,** `lisp/sound/`, with its own `.asd` (`nami-sound`), never editing engine files. It may depend on the engine track's Lisp systems for the harness bindings (read-only use).
 - **Error rules from the pattern design:** offline work signals a condition with restarts and stops; there is no live mode in this library.
 - **Licence:** GPL-3.0-or-later, as for the whole project.
-- **Exact positions:** sample positions are integers. Times can be given in seconds, `(samples n)` or `(beats n)` (when a tempo is known), as in the engine.
+- **Exact positions:** sample positions are integers. Times can be given in seconds or `(samples n)` (from `nami`); `(beats n)` arrives with engine plan 5.
 
 ## Approaches considered
 
@@ -92,11 +92,12 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
   2. **Analyse, then local** (peak or loudness normalisation, DC removal, the limiter): one pass over the whole input computes a small result (the peak, the loudness, the gain curve), which is cached for that version. After that the output is computed piece by piece like a local operation.
   3. **Remapping operations** (reverse, cut, paste, splice, repeat, zigzag): each piece of output comes from a known, different piece of the input (the end of the input, for reverse), so they are still computed piece by piece once the input's length is known.
   4. **Truly whole-buffer operations** (most spectral transformations that look across the whole sound, waveset reordering, some granular processes): the output depends on all of the input at once. The first request computes the whole result in one go, which is then cached for that version. They are still lazy and non-destructive (nothing happens until it's needed, and earlier versions are untouched), just not piecewise.
-- **Each operation declares its kind,** so the evaluator knows what to compute. Cached whole results count against the cache budget; if evicted, they are recomputed on the next request. Analyses (category 2) are computed once per version and kept.
+- **Each operation declares its kind,** so the evaluator knows what to compute. Whole-buffer results are held by their version, outside the chunk cache, and freed with it. Analyses (category 2) are computed once per version and kept.
+- **Segment maps.** Every operation declares a segment map: for each span of its output, the source (or sources, for mixes), the start position, the direction, the channels, and whether sample values are unchanged. Regions, marks, labels, loops and exactness are all derived from it by one function.
 - **Pull-based.** A request for a range travels back through the chain, so a later local operation on top of a whole-buffer one only recomputes its own part, using the cached whole result beneath it.
 - **Large files are not loaded whole.** A file root reads on demand through libsndfile's seeking.
 - **Storage** is f32 by default (as the engine stores loaded files); processing is f64. `:format :f64` keeps f64 storage when wanted.
-- **Long operations run in the background** and return a future, with progress reporting and cancellation, so the REPL stays usable. `(await …)` waits as with engine futures.
+- **Long operations run in the background** and return a `sound-future`, with progress reporting (`future-progress`) and cancellation (`cancel-future`), so the REPL stays usable. `(await-sound …)` waits for it (distinct from `nami:await` so both packages can be used together without conflict).
 
 ### Selections, regions, marks and labels
 
@@ -107,7 +108,9 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
   - at silences;
   - from Audacity label files (import and export);
   - from file markers (BWF, AIFF, `cue` and `smpl` chunks).
-- **Regions follow edits** where that is defined: a cut before a region shifts it; a cut through a region shortens it.
+- **Regions follow edits** where that is defined: a cut before a region shifts it. Cutting inside a region shortens it; a region appears more than once only where its audio does (a repeat, a loop, a joined copy). A region continues while its source position moves on in the same direction, including over a cut; a backward jump starts a new one. Each overlapping copy made by a mix is tracked separately. A region limited to some channels follows those channels.
+- **Loops:** A file loop survives if the result holds it whole and continuous from one copy, even if an earlier step cut it; otherwise it is dropped with one warning. Everything a region function does counts as one edit.
+- **Duplicate names:** Naming a region that occurs more than once signals `invalid-region`, listing the matches, with a `use-first` restart that takes the earliest. Pass a region or a span to choose another.
 - **Marks** are single positions; **labels** are named marks or regions with text.
 
 ### The three kinds of process
@@ -130,7 +133,7 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
 - **I/O:**
   - read and write WAV, BWF, RF64, AIFF and FLAC; read Ogg and MP3;
   - metadata and markers;
-  - bit depth and format chosen on write, with dither on any reduction.
+  - bit depth and format chosen on write. Writing at a lower bit depth applies TPDF dither unless the version is already exact at that depth, which includes a version produced by `dither`. To truncate deliberately, use `(dither s :method :none)`; the choice is recorded in the version history. Exactness, and the `:none` choice, survive any edit that doesn't change sample values, such as plain channel duplication. Silence is exact at every depth.
 - **Editing:**
   - trim, cut, copy, paste and insert;
   - splice and join, with crossfades;
@@ -171,7 +174,7 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
   - onsets.
 - **Auditioning:**
   - `(audition s :region … :loop t)` plays a version, or part of it, through the engine once engine plan 3c provides buffers;
-  - until then, it renders to a temporary file and plays it with an external player (`afplay` on macOS, `paplay` or `aplay` on Linux, or one the user configures).
+  - until then, on macOS it renders to a temporary WAV file and plays it with macOS's built-in `afplay`; on other platforms, `audition` signals a clear error with a restart that writes a WAV file and returns its path.
 
 **2. Spectral (S2):** analysis and resynthesis, blur, freeze, time-stretch (phase vocoder, and Paulstretch and NessStretch-style multi-resolution stretching), morph and cross-synthesis, spectral averaging, tracing (keeping the strongest partials), spectral transposition and pitch manipulation, and spectral filtering and editing. The extra window functions of the ExtraWindows quark are added to the engine's window set when this plan needs them (proposed to the engine track, not done here).
 
@@ -190,8 +193,9 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
 
 | Plan | Contents |
 |---|---|
-| **S1. Editing, envelopes, mastering basics** | Versions and evaluation, named sounds, selections and regions, I/O, editing, channels, levels, loudness, limiter, dither, sample-rate conversion (interim), length and pitch changes (good and bad methods), envelopes, analysis, auditioning (external player; engine when 3c exists), stream processes through the harness |
-| **S2. Spectral** | Spectral analysis objects, the spectral families above |
+| **S1a. Sound core: versions, I/O, regions, editing, envelopes, analysis & audition** | Versions and pull-based lazy evaluation (with segment maps, LRU cache, `sound-future`), named sounds (`defsound`), selections/regions/marks/labels, `libsndfile` I/O with TPDF dither on bit-depth reduction, editing, channels, basic levels/fades/silence, envelopes, analysis (`stat`, peak overviews, onsets), auditioning (macOS `afplay` / write-WAV restart until 3c), stream processes through the harness and offline render |
+| **S1b. Mastering basics, SRC, stretch & pitch** | EBU R128 loudness and 4× oversampled true-peak, true-peak look-ahead limiter, noise-shaped dither, sample-rate conversion (`libsamplerate` interim + crude methods), length and pitch changes (Rubber Band offline + characterful bad methods) |
+| **S2. Sound: spectral** | Spectral analysis objects, the spectral families above |
 | **S3. Wavesets, granular, radical** | As listed |
 | *Later* | The visual editor, building on goal 6 |
 
@@ -210,6 +214,6 @@ All of them have been confirmed by the user.
 2. Storage is f32 by default, with f64 processing; f64 storage on request. *(Confirmed.)*
 3. Long operations run in the background and return futures with progress and cancellation. *(Confirmed.)*
 4. Until engine plan 4's resampler is exported, sample-rate conversion uses libsamplerate at its best quality, reported in the result's metadata. *(Confirmed.)*
-5. Before engine plan 3c, auditioning plays a temporary file through an external player. *(Confirmed.)*
+5. Before engine plan 3c, auditioning plays a temporary WAV via macOS's built-in `afplay`; on other platforms it signals an error with a restart that writes a WAV file and returns its path. *(Amended 2026-12-20.)*
 6. Loudness follows EBU R128, with true-peak measured by oversampling. *(Confirmed.)*
 7. Operations on a region splice back with a short crossfade by default. *(Confirmed.)*

@@ -1,0 +1,45 @@
+name: sound
+
+on:
+  push:
+    branches: [main, 'sound-*']
+    paths: ['lisp/sound/**', 'lisp/patterns/**', 'lisp/nami-engine.asd', 'lisp/src/**', 'lisp/measure/**', 'lisp/tools/**', 'engine/**', 'harness/**', 'client/**', 'Makefile', 'tools/odin-version', 'tools/sbcl-version', 'docs/guides/sound.md', 'docs/reference/nami-sound.md', '.github/workflows/sound.yml']
+  pull_request:
+    paths: ['lisp/sound/**', 'lisp/patterns/**', 'lisp/nami-engine.asd', 'lisp/src/**', 'lisp/measure/**', 'lisp/tools/**', 'engine/**', 'harness/**', 'client/**', 'Makefile', 'tools/odin-version', 'tools/sbcl-version', 'docs/guides/sound.md', 'docs/reference/nami-sound.md', '.github/workflows/sound.yml']
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native audio libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsndfile1
+      - name: Read the pinned SBCL and Odin versions
+        id: pins
+        run: |
+          echo "sbcl=$(cat tools/sbcl-version)" >> "$GITHUB_OUTPUT"
+          echo "odin=$(cat tools/odin-version)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/nami-sound-tools
+          key: nami-sound-tools-${{ runner.os }}-${{ steps.pins.outputs.sbcl }}-odin-${{ steps.pins.outputs.odin }}-${{ hashFiles('lisp/patterns/ci-setup.sh') }}
+      - name: Install tools
+        run: lisp/patterns/ci-setup.sh "$HOME/nami-sound-tools"
+      - name: Put SBCL and Odin on PATH
+        run: cat "$HOME/nami-sound-tools/path" >> "$GITHUB_PATH"
+      - name: Build the engine, client, and harness
+        run: make engine client harness
+      - name: Sound tests
+        run: lisp/sound/test.sh
+      - name: Sound engine/harness tests
+        run: lisp/sound/test.sh engine
+      - name: Reference is current
+        run: |
+          lisp/sound/test.sh docs
+          if [ -n "$(git status --porcelain docs/reference/nami-sound.md)" ]; then
+            git status --porcelain docs/reference/nami-sound.md
+            echo "docs/reference/nami-sound.md is out of date; run lisp/sound/test.sh docs and commit." >&2
+            exit 1
+          fi

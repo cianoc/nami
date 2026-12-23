@@ -1,0 +1,698 @@
+(in-package #:nami-sound)
+
+;;;; Segment maps: how an operation's output is made from its input.
+;;;;
+;;;; Every operation declares one, and that's all it says about regions, marks,
+;;;; labels, loops and exactness: the functions here derive them from the map.
+;;;;
+;;;; A segment map is a list of layers. A layer is a list of POS-SEGMENTs that
+;;;; never put two source samples on the same output sample; an operation that
+;;;; adds sounds together has one layer for each of them. Output that no segment
+;;;; covers is silence.
+;;;;
+;;;; The rules:
+;;;; - A region or label continues while its position in the original moves on in
+;;;;   the same direction, including over a gap (a cut). A jump backward starts
+;;;;   a new one.
+;;;; - Each layer after the first makes separate copies, which never join the
+;;;;   original, even where their positions line up.
+;;;; - A region limited to some channels follows those channels.
+;;;; - A loop is there only whole. Edits keep the parts of one that was cut into,
+;;;;   so it comes back if they're put together again. Losing one warns. The steps
+;;;;   of a region function count as one edit: only its result matters.
+;;;; - A sound is exact at a bit depth if every sample is an unchanged sample of
+;;;;   a sound that is, or silence.
+
+(defstruct (pos-segment (:constructor make-pos-segment))
+  "Output frames [OUT-START, OUT-END) come from SOURCE's frames [IN-START,
+IN-END), backward if REVERSED-P. SOURCE is NIL for audio that comes from no
+sound, which is silence if KEPT-P.
+KEPT-P: the sample values are SOURCE's, unchanged.
+CHANNEL-MAP: NIL if output channels are SOURCE's channels, else a vector with,
+for each output channel, the list of source channels in it, or :NONE if this
+segment doesn't reach that channel.
+FOLLOW: what follows the audio. T is everything; NIL is nothing; :REGIONS is
+regions only; :WHOLE is everything, with marks, labels and loops treated as if
+the segment reached every channel."
+  (out-start 0 :type (integer 0) :read-only t)
+  (out-end 0 :type (integer 0) :read-only t)
+  (source nil :read-only t)
+  (in-start 0 :type (integer 0) :read-only t)
+  (in-end 0 :type (integer 0) :read-only t)
+  (reversed-p nil :type boolean :read-only t)
+  (kept-p nil :type boolean :read-only t)
+  (channel-map nil :read-only t)
+  (follow t :type (member t nil :regions :whole) :read-only t))
+
+(defun %segment (source in-start in-end out-start &key reversed-p kept channel-map (follow t))
+  "Returns a list of the one segment putting [IN-START, IN-END) of SOURCE at
+OUT-START, or NIL if it's empty."
+  (when (< in-start in-end)
+    (list (make-pos-segment :out-start out-start :out-end (+ out-start (- in-end in-start))
+                            :source source :in-start in-start :in-end in-end
+                            :reversed-p reversed-p :kept-p (and kept t)
+                            :channel-map channel-map :follow follow))))
+
+(defun %kept-segment (seg)
+  "SEG, declared to keep its source's sample values."
+  (make-pos-segment :out-start (pos-segment-out-start seg) :out-end (pos-segment-out-end seg)
+                    :source (pos-segment-source seg)
+                    :in-start (pos-segment-in-start seg) :in-end (pos-segment-in-end seg)
+                    :reversed-p (pos-segment-reversed-p seg) :kept-p t
+                    :channel-map (pos-segment-channel-map seg) :follow (pos-segment-follow seg)))
+
+(defun identity-map (source &key kept channel-map)
+  "The segment map of an operation that moves nothing. KEPT says whether sample
+values are unchanged."
+  (list (%segment source 0 (sound-frames source) 0 :kept kept :channel-map channel-map)))
+
+(defun %map-sources (map)
+  "The distinct sounds in MAP, in order."
+  (let ((seen (make-hash-table :test #'eq)) (sources '()))
+    (dolist (layer map (nreverse sources))
+      (dolist (seg layer)
+        (let ((source (pos-segment-source seg)))
+          (when (and source (not (gethash source seen)))
+            (setf (gethash source seen) t)
+            (push source sources)))))))
+
+;;; Following spans of audio (regions, labels and loops)
+
+(defstruct (item (:constructor make-item (object id copy start end spans &optional channels)))
+  "A region, label or loop of a source sound, reduced to what edits need. RANK
+is its place among them. SHARED-P is true if another item with the same ID and
+COPY is on a lower channel."
+  object id copy start end spans channels rank shared-p)
+
+(defstruct (item-index (:constructor %make-item-index (items reach)))
+  "ITEMS is a vector ordered by start. REACH holds, for each, the furthest end of
+it and those before it, so that a segment can go straight to the items it meets."
+  items reach)
+
+(defstruct piece
+  "The part of one item span that one segment carries to the output. MASK has a
+bit for each output channel it's on."
+  start length first direction mask object)
+
+(defstruct run
+  "Pieces joined into one region, label or loop of the output. SPANS are as in
+annotations.lisp, but in reverse order until the run is finished. OBJECTS are
+what it's made of, in no order; FIRST-OBJECT is where its first part is from."
+  start end spans mask objects first-object)
+
+(defun %full-mask (channels) (1- (ash 1 channels)))
+
+(defun %channels->mask (channels)
+  (reduce #'logior channels :key (lambda (c) (ash 1 c)) :initial-value 0))
+
+(defun %mask->channels (mask)
+  (loop for c below (integer-length mask) when (logbitp c mask) collect c))
+
+(defun %covered-mask (seg channels)
+  "The output channels SEG reaches."
+  (let ((map (pos-segment-channel-map seg)))
+    (if map
+        (loop with mask = 0
+              for c from 0
+              for entry across map
+              unless (eq entry :none) do (setf mask (logior mask (ash 1 c)))
+              finally (return mask))
+        (%full-mask channels))))
+
+(defun %output-mask (seg item-channels channels)
+  "The output channels on which SEG carries an item of its source limited to
+ITEM-CHANNELS, which isn't NIL."
+  (let ((map (pos-segment-channel-map seg)))
+    (if map
+        (loop with mask = 0
+              for c from 0
+              for entry across map
+              when (and (listp entry) (intersection entry item-channels))
+                do (setf mask (logior mask (ash 1 c)))
+              finally (return mask))
+        (logand (%channels->mask item-channels) (%full-mask channels)))))
+
+(defun %backward-p (seg)
+  "True if SEG plays backward. One frame reads the same either way."
+  (and (pos-segment-reversed-p seg)
+       (> (- (pos-segment-in-end seg) (pos-segment-in-start seg)) 1)))
+
+(defun %item-pieces (item seg mask)
+  "The pieces of ITEM that SEG carries."
+  (loop with in-start = (pos-segment-in-start seg)
+        with in-end = (pos-segment-in-end seg)
+        with out-start = (pos-segment-out-start seg)
+        with backward = (%backward-p seg)
+        for (offset length first direction)
+          in (or (item-spans item)
+                 (list (list 0 (- (item-end item) (item-start item)) 0 1)))
+        for span-start = (+ (item-start item) offset)
+        for a = (max span-start in-start)
+        for b = (min (+ span-start length) in-end)
+        when (< a b)
+          collect (make-piece :start (+ out-start (if backward (- in-end b) (- a in-start)))
+                              :length (- b a)
+                              :first (+ first (* direction (- (if backward (1- b) a) span-start)))
+                              :direction (if backward (- direction) direction)
+                              :mask mask
+                              :object (item-object item))))
+
+(defun %join-pieces (pieces mask)
+  "Joins PIECES, all of one copy of one annotation on the same channels, into
+runs. PIECES are in output order and don't overlap."
+  (let ((runs '()) (run nil))
+    (dolist (p pieces (nreverse runs))
+      (let* ((start (piece-start p)) (length (piece-length p))
+             (first (piece-first p)) (direction (piece-direction p)))
+        (if (and run
+                 (= start (run-end run))
+                 (destructuring-bind (offset last-length last-first last-direction) (first (run-spans run))
+                   (declare (ignore offset))
+                   (and (= direction last-direction)
+                        (plusp (* direction
+                                  (- first (+ last-first (* last-direction (1- last-length)))))))))
+            (let ((last (first (run-spans run))))
+              (if (= first (+ (third last) (* direction (second last))))
+                  (setf (first (run-spans run))
+                        (list (first last) (+ (second last) length) (third last) direction))
+                  (push (list (- start (run-start run)) length first direction) (run-spans run)))
+              (setf (run-end run) (+ start length))
+              (pushnew (piece-object p) (run-objects run) :test #'eq))
+            (progn
+              (setf run (make-run :start start :end (+ start length) :mask mask
+                                  :spans (list (list 0 length first direction))
+                                  :objects (list (piece-object p))
+                                  :first-object (piece-object p)))
+              (push run runs)))))))
+
+(defun %runs-of-copy (pieces channels)
+  "Joins the PIECES of one copy of one annotation, channel by channel. A run
+that is the same on several channels is one run."
+  (let ((pieces (stable-sort pieces #'< :key #'piece-start))
+        (mask (piece-mask (first pieces))))
+    (if (every (lambda (p) (= mask (piece-mask p))) pieces)
+        (%join-pieces pieces mask)
+        (let ((groups '()) (runs '()) (same-runs (make-hash-table :test #'equal)))
+          ;; Channels that carry the same pieces give the same runs.
+          (dotimes (c channels)
+            (let* ((here (remove-if-not (lambda (p) (logbitp c (piece-mask p))) pieces))
+                   (group (find here groups :key #'cdr :test #'equal)))
+              (cond (group (setf (car group) (logior (car group) (ash 1 c))))
+                    (here (push (cons (ash 1 c) here) groups)))))
+          (loop for (group-mask . here) in (nreverse groups)
+                do (dolist (run (%join-pieces here group-mask))
+                     (let* ((key (cons (run-start run) (run-spans run)))
+                            (same (gethash key same-runs)))
+                       (if same
+                           (setf (run-mask same) (logior (run-mask same) (run-mask run))
+                                 (run-objects same) (union (run-objects same) (run-objects run)))
+                           (push (setf (gethash key same-runs) run) runs)))))
+          (nreverse runs)))))
+
+(defun %segment-carries (seg kind channels)
+  "The channel mask on which SEG carries KIND (:REGION or another) when the item
+isn't limited to some channels, or NIL if it doesn't carry KIND."
+  (ecase (pos-segment-follow seg)
+    ((t) (%covered-mask seg channels))
+    ((nil) nil)
+    (:regions (when (eq kind :region) (%covered-mask seg channels)))
+    (:whole (if (eq kind :region) (%covered-mask seg channels) (%full-mask channels)))))
+
+(defun %make-copy-namer ()
+  "Returns a function giving a new COPY for each different list of arguments,
+and the same one for the same arguments."
+  (let ((names (make-hash-table :test #'equal)))
+    (lambda (&rest key)
+      (or (gethash key names)
+          (setf (gethash key names) (%next-annotation-id))))))
+
+(defun %lowest-channel (mask)
+  (1- (integer-length (logand mask (- mask)))))
+
+(defun %item-lowest-channel (item)
+  (reduce #'min (or (item-channels item) '(0))))
+
+(defun %index-items (items)
+  "Returns an ITEM-INDEX of ITEMS, after setting RANK and SHARED-P in each."
+  (let ((lowest (make-hash-table :test #'equal)))
+    (loop for item in items
+          for i from 0
+          for key = (cons (item-id item) (item-copy item))
+          do (setf (item-rank item) i
+                   (gethash key lowest) (min (%item-lowest-channel item)
+                                             (gethash key lowest most-positive-fixnum))))
+    (dolist (item items)
+      (setf (item-shared-p item) (> (%item-lowest-channel item)
+                                    (gethash (cons (item-id item) (item-copy item)) lowest)))))
+  (let* ((sorted (stable-sort (coerce items 'vector) #'< :key #'item-start))
+         (reach (make-array (length sorted)))
+         (furthest 0))
+    (dotimes (i (length sorted))
+      (setf furthest (max furthest (item-end (aref sorted i)))
+            (aref reach i) furthest))
+    (%make-item-index sorted reach)))
+
+(defun %items-in (index in-start in-end)
+  "The items of INDEX that overlap [IN-START, IN-END), in their original order."
+  (let* ((items (item-index-items index))
+         (reach (item-index-reach index))
+         (low 0) (high (length items)))
+    ;; Binary search for the first item from which something reaches IN-START.
+    (loop while (< low high)
+          do (let ((middle (floor (+ low high) 2)))
+               (if (> (aref reach middle) in-start) (setf high middle) (setf low (1+ middle)))))
+    (sort (loop for i from low below (length items)
+                for item = (aref items i)
+                while (< (item-start item) in-end)
+                when (> (item-end item) in-start)
+                  collect item)
+          #'< :key #'item-rank)))
+
+(defun %item-copy-in (item seg layer namer)
+  "The COPY of ITEM that SEG makes in the output. The original stays the
+original on the first layer. Where SEG adds channels together, runs of one copy
+that were on different channels must stay apart: only the lowest keeps its COPY."
+  (let ((copy (if (zerop layer)
+                  (item-copy item)
+                  (funcall namer :layer layer (item-copy item)))))
+    (if (and (item-shared-p item)
+             (find-if (lambda (entry)
+                        (and (consp entry) (rest entry) (intersection entry (item-channels item))))
+                      (pos-segment-channel-map seg)))
+        (funcall namer :fold (%item-lowest-channel item) copy)
+        copy)))
+
+(defun %spread-runs (runs copy namer)
+  "Labels and loops have no channels, so RUNS of one COPY that ended up on
+different channels all reach every channel, as separate copies. Returns a list
+of (COPY RUN)."
+  (let ((lowest (reduce #'min runs :key (lambda (run) (%lowest-channel (run-mask run))))))
+    (loop for run in runs
+          for channel = (%lowest-channel (run-mask run))
+          collect (list (if (= channel lowest) copy (funcall namer :channel channel copy)) run))))
+
+(defun %follow-spans (map channels kind items-of namer)
+  "Follows items through MAP. ITEMS-OF returns a source's items. Returns a list
+of (ID COPY RUN)."
+  (let ((buckets (make-hash-table :test #'equal))
+        (order '())
+        (items (make-hash-table :test #'eq)))
+    (dolist (source (%map-sources map))
+      (setf (gethash source items) (%index-items (funcall items-of source))))
+    (loop for layer in map
+          for index from 0
+          do (dolist (seg layer)
+               (when (and (pos-segment-source seg) (%segment-carries seg kind channels))
+                 (dolist (item (%items-in (gethash (pos-segment-source seg) items)
+                                          (pos-segment-in-start seg) (pos-segment-in-end seg)))
+                   (let ((mask (if (item-channels item)
+                                   (%output-mask seg (item-channels item) channels)
+                                   (%segment-carries seg kind channels))))
+                     (unless (zerop mask)
+                       (dolist (piece (%item-pieces item seg mask))
+                         (let ((key (cons (item-id item) (%item-copy-in item seg index namer))))
+                           (unless (gethash key buckets) (push key order))
+                           (push piece (gethash key buckets))))))))))
+    (loop for key in (nreverse order)
+          for runs = (%runs-of-copy (nreverse (gethash key buckets)) channels)
+          nconc (loop for (copy run) in (if (eq kind :region)
+                                            (mapcar (lambda (run) (list (cdr key) run)) runs)
+                                            (%spread-runs runs (cdr key) namer))
+                      collect (list (car key) copy run)))))
+
+(defun %run-channels (run object-channels channels)
+  "The channel list for RUN, or NIL for every channel. Keeps OBJECT-CHANNELS in
+the order it was written if it's still right."
+  (let ((mask (run-mask run)))
+    (cond ((= mask (%full-mask channels)) nil)
+          ((and object-channels (= mask (%channels->mask object-channels))) object-channels)
+          (t (%mask->channels mask)))))
+
+;;; Following single positions (marks, and regions and labels of no length)
+
+(defun %follow-point (position seg)
+  "The output position to which SEG carries POSITION of its source, or NIL. The
+end of a sound has no sample of its own, so it follows the last one."
+  (let ((in-start (pos-segment-in-start seg)) (in-end (pos-segment-in-end seg))
+        (out-start (pos-segment-out-start seg)) (reversed (pos-segment-reversed-p seg)))
+    (cond ((and (<= in-start position) (< position in-end))
+           (+ out-start (if reversed (- in-end 1 position) (- position in-start))))
+          ((= position in-end (sound-frames (pos-segment-source seg)))
+           (if reversed out-start (pos-segment-out-end seg))))))
+
+(defun %follow-points (map channels kind points-of)
+  "Follows points through MAP. POINTS-OF returns a list of (OBJECT ID POSITION
+CHANNELS) for a source. Returns a list of (OBJECT POSITION MASK), without
+repeats of an annotation at one position."
+  (let ((found (make-hash-table :test #'equal))
+        (order '())
+        (points (make-hash-table :test #'eq)))
+    (dolist (source (%map-sources map))
+      (setf (gethash source points) (funcall points-of source)))
+    (dolist (layer map)
+      (dolist (seg layer)
+        (when (and (pos-segment-source seg) (%segment-carries seg kind channels))
+          (loop for (object id position limited) in (gethash (pos-segment-source seg) points)
+                for to = (%follow-point position seg)
+                for mask = (if limited
+                               (%output-mask seg limited channels)
+                               (%segment-carries seg kind channels))
+                when (and to (plusp mask))
+                  do (let* ((key (cons id to)) (entry (gethash key found)))
+                       (if entry
+                           (setf (third entry) (logior (third entry) mask))
+                           (push (setf (gethash key found) (list object to mask)) order)))))))
+    (stable-sort (nreverse order) #'< :key #'second)))
+
+;;; What each kind of annotation becomes
+
+(defun %derive-regions (map channels namer)
+  (stable-sort
+   (append
+    (loop for (id copy run)
+            in (%follow-spans map channels :region
+                              (lambda (source)
+                                (loop for r in (sound-regions source)
+                                      when (< (region-start r) (region-end r))
+                                        collect (make-item r (region-id r) (region-copy r)
+                                                           (region-start r) (region-end r)
+                                                           (region-spans r) (region-channels r))))
+                              namer)
+          for r = (first (run-objects run))
+          collect (%make-region :id id :copy copy :name (region-name r) :text (region-text r)
+                                :channels (%run-channels run (region-channels r) channels)
+                                :start (run-start run) :end (run-end run)
+                                :spans (reverse (run-spans run))))
+    (loop for (r position mask)
+            in (%follow-points map channels :region
+                               (lambda (source)
+                                 (loop for r in (sound-regions source)
+                                       when (= (region-start r) (region-end r))
+                                         collect (list r (region-id r) (region-start r)
+                                                       (region-channels r)))))
+          collect (%make-region :id (region-id r) :copy (region-copy r)
+                                :name (region-name r) :text (region-text r)
+                                :channels (%run-channels (make-run :mask mask) (region-channels r)
+                                                         channels)
+                                :start position :end position)))
+   #'< :key #'region-start))
+
+(defun %derive-labels (map channels namer)
+  (stable-sort
+   (append
+    (loop for (id copy run)
+            in (%follow-spans map channels :label
+                              (lambda (source)
+                                (loop for l in (sound-labels source)
+                                      when (< (label-start l) (label-end l))
+                                        collect (make-item l (label-id l) (label-copy l)
+                                                           (label-start l) (label-end l)
+                                                           (label-spans l))))
+                              namer)
+          for l = (first (run-objects run))
+          collect (%make-label :id id :copy copy :name (label-name l) :text (label-text l)
+                               :start (run-start run) :end (run-end run)
+                               :spans (reverse (run-spans run))))
+    (loop for (l position)
+            in (%follow-points map channels :label
+                               (lambda (source)
+                                 (loop for l in (sound-labels source)
+                                       when (= (label-start l) (label-end l))
+                                         collect (list l (label-id l) (label-start l) nil))))
+          collect (%make-label :id (label-id l) :copy (label-copy l)
+                               :name (label-name l) :text (label-text l)
+                               :start position :end position)))
+   #'< :key #'label-start))
+
+(defun %derive-marks (map channels)
+  (loop for (m position)
+          in (%follow-points map channels :mark
+                             (lambda (source)
+                               (loop for m in (sound-marks source)
+                                     collect (list m (mark-id m) (mark-position m) nil))))
+        collect (%make-mark :id (mark-id m) :name (mark-name m) :text (mark-text m)
+                            :position position)))
+
+(defstruct pending-loops
+  "What the steps of one edit did to loops. ORIGINS maps each loop track made by
+a step to the loops, from before the edit, that it's made of. LOST has the
+loops of which some step left no whole one."
+  (origins (make-hash-table :test #'eq))
+  (lost (make-hash-table :test #'eq)))
+
+(defvar *pending-loops* nil
+  "The PENDING-LOOPS of the edit that's under way, or NIL outside one.")
+
+(defun %loop-origins (track)
+  "The whole loops from before the current edit that TRACK is made of. Outside
+an edit of several steps, that's TRACK itself if it's whole."
+  (multiple-value-bind (origins found)
+      (if *pending-loops* (gethash track (pending-loops-origins *pending-loops*)) (values nil nil))
+    (cond (found origins)
+          ((%whole-loop-p track) (list track)))))
+
+(defun %note-origins (track sources)
+  "Records during an edit of several steps that TRACK is made of the loops SOURCES."
+  (when *pending-loops*
+    (setf (gethash track (pending-loops-origins *pending-loops*))
+          (remove-duplicates (loop for tr in sources append (%loop-origins tr)))))
+  track)
+
+(defun %warn-lost-loop (track)
+  (warn "Loop [~D, ~D) did not survive edit and was dropped."
+        (loop-track-start track) (loop-track-end track)))
+
+(defun %call-as-one-edit (parent thunk)
+  "Calls THUNK, which edits PARENT in several steps, and returns its result. The
+steps don't warn about loops. Each loop of PARENT, and each that some step lost,
+gives one warning if it isn't whole in the result, whichever versions of it the
+steps used."
+  (if *pending-loops*
+      (funcall thunk)                   ; part of a larger edit
+      (let* ((*pending-loops* (make-pending-loops))
+             (result (funcall thunk))
+             (kept (make-hash-table))
+             ;; The result may not be made from PARENT at all, so PARENT's loops
+             ;; count even if no step lost them.
+             (own (when (soundp result)
+                    (remove-if-not #'%whole-loop-p (sound-loop-tracks parent)))))
+        (when (soundp result)
+          (dolist (tr (sound-loop-tracks result))
+            (when (%whole-loop-p tr)
+              (dolist (origin (%loop-origins tr))
+                (setf (gethash (loop-track-name origin) kept) t)))))
+        ;; Warning about a loop once settles it. PARENT's own position for it is
+        ;; the one to report, so PARENT's loops come first.
+        (let ((lost (pending-loops-lost *pending-loops*)))
+          (dolist (tr (append own
+                              (loop for tr being the hash-keys of lost collect tr)))
+            (unless (gethash (loop-track-name tr) kept)
+              (setf (gethash (loop-track-name tr) kept) t)
+              (%warn-lost-loop tr))))
+        result)))
+
+(defmacro %as-one-edit ((parent) &body body)
+  `(%call-as-one-edit ,parent (lambda () ,@body)))
+
+(defun %derive-loops (parent map channels namer)
+  "Returns the loop tracks for the output, whole and cut off, and reports each
+loop that is lost: with a warning, or to the edit that this is a step of."
+  (let ((runs (stable-sort
+               (%follow-spans map channels :loop
+                              (lambda (source)
+                                (loop for tr in (sound-loop-tracks source)
+                                      collect (make-item tr (loop-track-id tr) (loop-track-copy tr)
+                                                         (loop-track-start tr) (loop-track-end tr)
+                                                         (loop-track-spans tr))))
+                              namer)
+               #'< :key (lambda (entry) (run-start (third entry)))))
+        (names (make-hash-table))
+        (kept (make-hash-table :test #'eq)))
+    (prog1
+        (loop for (id copy run) in runs
+              for objects = (run-objects run)
+              for first = (run-first-object run)
+              ;; A run never repeats a position, so one of full length has all of it.
+              for whole = (= (- (run-end run) (run-start run)) (loop-track-length first))
+              for name = (loop-track-name first)
+              do (when whole
+                   ;; The next whole copy of a loop is a loop of its own.
+                   (when (gethash name names) (setf name (%next-annotation-id)))
+                   (setf (gethash name names) t)
+                   (dolist (tr objects)
+                     (dolist (origin (%loop-origins tr)) (setf (gethash origin kept) t))))
+              collect (%note-origins
+                       (make-loop-track :id id :copy copy :mode (loop-track-mode first)
+                                        :count (loop-track-count first)
+                                        :length (loop-track-length first)
+                                        :start (run-start run) :end (run-end run)
+                                        :spans (reverse (run-spans run)) :name name)
+                       objects))
+      (dolist (source (adjoin parent (%map-sources map)))
+        (dolist (tr (sound-loop-tracks source))
+          (when (%whole-loop-p tr)
+            (dolist (origin (%loop-origins tr))
+              (unless (gethash origin kept)
+                (if *pending-loops*
+                    (setf (gethash origin (pending-loops-lost *pending-loops*)) t)
+                    (%warn-lost-loop origin))))))))))
+
+;;; Exactness
+
+(defconstant +silence-bits+ 1 "Silence is exact at every bit depth.")
+
+(defun %overlapping-p (map)
+  "True if two layers of MAP put audio on the same frame."
+  (when (rest map)
+    (loop with reached = 0
+          for seg in (sort (loop for layer in map append (copy-list layer))
+                           #'< :key #'pos-segment-out-start)
+          thereis (< (pos-segment-out-start seg) reached)
+          do (setf reached (max reached (pos-segment-out-end seg))))))
+
+(defun %derive-exactness (map)
+  "Returns (VALUES EXACT-BITS NONE-BITS) for the output of MAP.
+EXACT-BITS is the greatest depth of the sources if all are exact. NONE-BITS is a
+depth at which some source opted out of dithering, and at which every other one
+did too or is exact."
+  (when (and (every (lambda (layer) (every #'pos-segment-kept-p layer)) map)
+             (not (%overlapping-p map)))
+    (let ((sources (%map-sources map)))
+      (values (cond ((null sources) +silence-bits+)
+                    ((every #'sound-exact-pcm-bits sources)
+                     (reduce #'max sources :key #'sound-exact-pcm-bits)))
+              (loop for bits in (remove nil (mapcar #'sound-dither-none-bits sources))
+                    when (every (lambda (source)
+                                  (let ((exact (sound-exact-pcm-bits source)))
+                                    (or (eql bits (sound-dither-none-bits source))
+                                        (and exact (<= exact bits)))))
+                                sources)
+                      return bits)))))
+
+(defun %unchanged-audio-p (sound original)
+  "True if SOUND holds exactly ORIGINAL's samples, going by segment maps only."
+  (labels ((channels-in-place-p (seg)
+             (let ((map (pos-segment-channel-map seg)))
+               (or (null map)
+                   (loop for c from 0
+                         for entry across map
+                         always (or (eq entry :none) (equal entry (list c)))))))
+           (same-p (s start end offset)
+             ;; Frames [START, END) of S are ORIGINAL's, shifted by OFFSET.
+             (cond
+               ((eq s original) (zerop offset))
+               ((or (null (sound-segment-map s)) (rest (sound-segment-map s))) nil)
+               ;; Going through single floats rounds.
+               ((not (eq (sound-format s) (sound-format original))) nil)
+               (t
+                (let ((covered 0))
+                  (and
+                   (loop for seg in (first (sound-segment-map s))
+                         for a = (max start (pos-segment-out-start seg))
+                         for b = (min end (pos-segment-out-end seg))
+                         for shift = (- (pos-segment-in-start seg) (pos-segment-out-start seg))
+                         always (or (>= a b)
+                                    (progn
+                                      (incf covered (* (- b a)
+                                                       (logcount (%covered-mask seg (sound-channels s)))))
+                                      (and (pos-segment-source seg)
+                                           (pos-segment-kept-p seg)
+                                           (not (%backward-p seg))
+                                           (channels-in-place-p seg)
+                                           (same-p (pos-segment-source seg) (+ a shift) (+ b shift)
+                                                   (- offset shift))))))
+                   (= covered (* (- end start) (sound-channels s)))))))))
+    (and (= (sound-frames sound) (sound-frames original))
+         (= (sound-channels sound) (sound-channels original))
+         (same-p sound 0 (sound-frames sound) 0))))
+
+;;; File metadata
+
+(defun %strip-dither-meta (metadata)
+  (let ((copy (copy-plist metadata)))
+    (remf copy :dither)
+    copy))
+
+(defun %parent-in-place-p (parent map)
+  "True if every frame of PARENT is still at its own position."
+  (loop for seg in (first map)
+          thereis (and (eq parent (pos-segment-source seg))
+                       (= 0 (pos-segment-in-start seg) (pos-segment-out-start seg))
+                       (= (pos-segment-in-end seg) (sound-frames parent))
+                       (not (%backward-p seg)))))
+
+(defun %derive-metadata (parent map tracks none-bits)
+  "PARENT's metadata after the edit: :LOOPS come from TRACKS, the BWF time
+reference moves with the start, and entries that no longer hold are removed."
+  (let ((meta (%strip-dither-meta (sound-metadata parent)))
+        (loops (loop for tr in tracks
+                     when (%whole-loop-p tr)
+                       collect (list :mode (loop-track-mode tr) :start (loop-track-start tr)
+                                     :end (loop-track-end tr) :count (loop-track-count tr))))
+        (bwf (getf (sound-metadata parent) :bwf)))
+    (if loops (setf (getf meta :loops) loops) (remf meta :loops))
+    ;; Raw file markers keep the positions they had in the file.
+    (unless (%parent-in-place-p parent map) (remf meta :markers))
+    (when (and bwf (integerp (getf bwf :time-reference)))
+      (let ((first-seg (loop for layer in map
+                               thereis (find-if (lambda (seg)
+                                                  (and (eq parent (pos-segment-source seg))
+                                                       (not (pos-segment-reversed-p seg))))
+                                                layer))))
+        (when first-seg
+          (let ((new (copy-plist bwf)))
+            (setf (getf new :time-reference)
+                  (max 0 (+ (getf bwf :time-reference)
+                            (- (pos-segment-in-start first-seg) (pos-segment-out-start first-seg))))
+                  (getf meta :bwf) new)))))
+    (when none-bits (setf (getf meta :dither) :none))
+    meta))
+
+;;; The one way to make a sound from another
+
+(defun %untouched-p (parent map)
+  "True if MAP is just PARENT in place, so its annotations stay as they are."
+  (and (null (rest map))
+       (%parent-in-place-p parent map)
+       (let ((seg (first (first map))))
+         (and (null (pos-segment-channel-map seg)) (eq t (pos-segment-follow seg))))
+       (notany #'pos-segment-source (rest (first map)))))
+
+(defun %derive-sound (parent operation map
+                      &key (frames (sound-frames parent)) (rate (sound-rate parent))
+                        (channels (sound-channels parent)) (format (sound-format parent))
+                        op-kind op-fn analysis-fn (pull-parent-p t) snapshot-name
+                        annotations exact-bits none-bits)
+  "Makes the version of PARENT that OPERATION returns. Regions, marks, labels,
+loops, exactness and position-dependent metadata all come from MAP. Only an
+operation that edits annotations passes ANNOTATIONS, a list of regions, marks
+and labels; only DITHER passes EXACT-BITS or NONE-BITS."
+  (let ((untouched (or (= 0 (sound-frames parent) frames) (%untouched-p parent map)))
+        (namer (%make-copy-namer)))
+    (multiple-value-bind (map-exact-bits map-none-bits) (%derive-exactness map)
+      (let* ((none-bits (or none-bits (unless exact-bits map-none-bits)))
+             (tracks (if untouched
+                         ;; Each version has its own, so that a later edit can
+                         ;; tell which version's loop it lost.
+                         (loop for tr in (sound-loop-tracks parent)
+                               collect (%note-origins (copy-loop-track tr) (list tr)))
+                         (%derive-loops parent map channels namer)))
+             (metadata (if untouched
+                           (let ((meta (%strip-dither-meta (sound-metadata parent))))
+                             (when none-bits (setf (getf meta :dither) :none))
+                             meta)
+                           (%derive-metadata parent map tracks none-bits))))
+        (destructuring-bind (regions marks labels)
+            (cond (annotations annotations)
+                  (untouched (list (sound-regions parent) (sound-marks parent) (sound-labels parent)))
+                  (t (list (%derive-regions map channels namer) (%derive-marks map channels)
+                           (%derive-labels map channels namer))))
+          (%make-sound :frames frames :rate rate :channels channels :format format
+                       :parent parent :operation operation
+                       :metadata metadata :loop-tracks tracks
+                       :regions (copy-list regions) :marks (copy-list marks) :labels (copy-list labels)
+                       :exact-pcm-bits (or exact-bits map-exact-bits)
+                       :dither-none-bits none-bits
+                       :snapshot-name snapshot-name
+                       :op-kind op-kind :op-fn op-fn :analysis-fn analysis-fn
+                       :pull-parent-p pull-parent-p :segment-map map))))))

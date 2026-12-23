@@ -1,0 +1,2566 @@
+# nami-sound
+
+Nami sound: offline audio editing, envelopes, analysis, and mastering.
+
+## Functions
+
+### add-change-hook
+
+`(fn)`
+
+Registers FN in *CHANGE-HOOKS* if not already present. FN is called as
+(FUNCALL FN EVENT-TYPE SOUND &KEY DETAIL). Returns FN.
+
+Examples:
+
+```lisp
+(let* ((*change-hooks* nil)
+       (fn (lambda (ev s &key detail) (declare (ignore ev s detail)))))
+  (add-change-hook fn)
+  (length *change-hooks*))
+=> 1
+```
+
+### add-label
+
+`(sound name start &key (end start) (text ""))`
+
+Returns a new SOUND version with a SOUND-LABEL spanning [START, END) attached.
+
+Examples:
+
+```lisp
+(let ((s (add-label (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                    :l (nami:samples 5) :text "click")))
+  (length (sound-labels s)))
+=> 1
+```
+
+### add-mark
+
+`(sound name position &key text)`
+
+Returns a new SOUND version with a named MARK at POSITION (seconds or NAMI:SAMPLES).
+
+Examples:
+
+```lisp
+(let ((s (add-mark (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                   :hit (nami:samples 12))))
+  (length (sound-marks s)))
+=> 1
+```
+
+### add-region
+
+`(sound name start end &key channels text)`
+
+Returns a new SOUND version with a named REGION [START, END) attached.
+START and END may be seconds or (NAMI:SAMPLES n). CHANNELS, a list of channel
+numbers, limits the region to those channels (default all); it follows them
+through later edits.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays (make-array 100 :initial-element 0.0)))
+       (s2 (add-region s :hit (nami:samples 10) (nami:samples 40))))
+  (length (sound-regions s2)))
+=> 1
+```
+
+### apply-synth
+
+`(sound synthdef &key args (tail 0) region (crossfade *default-crossfade*) (block-size 64) (simd t))`
+
+Runs the Nami ugen or synthdef named SYNTHDEF over SOUND (or REGION) offline
+through the engine measurement harness (NAMI-ENGINE/MEASURE). Aligns the output
+by the synthdef's declared latency (SYNTHDEF-INFO-LATENCY) and extends the
+result by TAIL seconds (or NAMI:SAMPLES) for reverb/filter decay.
+
+When SYNTHDEF is a ugen (such as LPF or a user DEFUGEN), it is wrapped with
+NAMI:UGEN-TEST-SYNTHDEF. When SYNTHDEF is mono-in/mono-out and SOUND has
+multiple channels, each channel is processed independently. Evaluated lazily
+as :WHOLE-BUFFER.
+
+Examples (engine):
+
+```lisp
+(nami:defugen sound-doc-gain (in (gain :range (0 4) :default 1)) (* gain in))
+(let* ((s (make-sound-from-arrays #(1.0d0 1.0d0 1.0d0 1.0d0) :sample-rate 48000 :format :f64))
+       (out (apply-synth s 'sound-doc-gain :args '(:gain 1/4))))
+  (aref (aref (sound-samples out) 0) 0))
+=> 0.25d0
+```
+
+### apply-to-region
+
+`(sound region-spec fn &key (crossfade *default-crossfade*))`
+
+Applies FN (a function taking a SOUND and returning a SOUND) to the region
+specified by REGION-SPEC on SOUND, splicing the processed result back into SOUND
+with a raised-cosine crossfade of CROSSFADE seconds (or NAMI:SAMPLES; default
+*DEFAULT-CROSSFADE* = 10 ms; 0 for no crossfade). When REGION-SPEC is NIL,
+applies FN to the whole SOUND.
+
+Whatever FN does counts as one edit. A file loop survives if it's whole in the
+result, even if a step in FN cut into it; otherwise it's dropped with one
+warning.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(1.0d0 1.0d0 1.0d0 1.0d0) :format :f64))
+       (s2 (apply-to-region s (list (nami:samples 1) (nami:samples 3))
+                            (lambda (sub)
+                              (declare (ignore sub))
+                              (make-sound-from-arrays #(0.0d0 0.0d0) :format :f64))
+                            :crossfade 0)))
+  (aref (sound-samples s2) 0))
+=> #(1.0d0 0.0d0 0.0d0 1.0d0)
+```
+
+### audition
+
+`(sound &key region loop)`
+
+Plays SOUND (or REGION) for interactive auditioning.
+On macOS (until engine plan 3c's buffers exist), renders to a temporary WAV
+and plays it via /usr/bin/afplay. LOOP may be NIL (play once), a positive
+integer (play that many times), or T (loop until interrupted).
+On other platforms, signals SOUND-ERROR with a WRITE-WAV restart that writes
+a WAV file to a supplied path and returns that path.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0d0 0.25d0) :format :f64))
+       (tmp (merge-pathnames "nami-sound-doc-audition.wav" (uiop:temporary-directory))))
+  (unwind-protect
+       (let ((*audition-platform* :other))
+         (handler-bind ((sound-error (lambda (c) (write-wav tmp c))))
+           (and (probe-file (audition s)) t)))
+    (when (probe-file tmp) (delete-file tmp))))
+=> T
+```
+
+### await-sound
+
+`(future &key timeout)`
+
+Waits for SOUND-FUTURE to finish (up to TIMEOUT seconds, or forever when NIL).
+Returns the computed value on success, signals SOUND-CANCELLED if cancelled,
+signals the worker's condition on failure, or signals SOUND-ERROR on timeout.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.25 0.5)))
+       (f (eval-async s)))
+  (length (aref (await-sound f) 0)))
+=> 2
+```
+
+### cache-stats
+
+`nil`
+
+Returns a property list describing the LRU audio cache state:
+:ENTRIES, :BYTES, :BUDGET-BYTES, :HITS, :MISSES, and :EVICTIONS.
+
+Examples:
+
+```lisp
+(let ((st (cache-stats)))
+  (and (integerp (getf st :entries)) (integerp (getf st :bytes))))
+=> T
+```
+
+### cancel-future
+
+`(future)`
+
+Requests cancellation of SOUND-FUTURE. Returns T if cancellation was
+requested on an unfinished future, or NIL if FUTURE had already finished.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0 0.5)))
+       (f (eval-async s)))
+  (await-sound f)
+  (cancel-future f))
+=> NIL
+```
+
+### clear-cache
+
+`nil`
+
+Empties the LRU audio chunk cache and resets its counters. Returns NIL.
+
+Examples:
+
+```lisp
+(progn (clear-cache) (getf (cache-stats) :entries))
+=> 0
+```
+
+### compare-sounds
+
+`(a b)`
+
+Compares two SOUND versions A and B and returns a property list describing
+their structural and sample differences: :SAME-RATE-P, :SAME-CHANNELS-P,
+:SAME-FRAMES-P, :FRAMES-DIFF, :MAX-ABS-DIFF, and :RMS-DIFF. Sample diffs are
+computed over the overlapping prefix when rates and channel counts match, or
+NIL otherwise.
+
+Examples:
+
+```lisp
+(let* ((s1 (make-sound-from-arrays #(0.0 0.5 -0.5)))
+       (s2 (make-sound-from-arrays #(0.0 0.5 -0.5))))
+  (getf (compare-sounds s1 s2) :max-abs-diff))
+=> 0.0d0
+```
+
+### copy
+
+`(sound region-spec)`
+
+Extracts REGION-SPEC (a span, SELECTION, REGION, or region name) from SOUND
+as a new SOUND version.
+
+Examples:
+
+```lisp
+(let* ((s (add-region (make-sound-from-arrays #(1.0d0 2.0d0 3.0d0 4.0d0) :format :f64)
+                      :mid (nami:samples 1) (nami:samples 3))))
+  (aref (sound-samples (copy s :mid)) 0))
+=> #(2.0d0 3.0d0)
+```
+
+### cut
+
+`(sound start end)`
+
+Returns a new SOUND with the span [START, END) removed from SOUND.
+Regions before START stay fixed, regions spanning [START, END) shorten, and
+regions after END shift earlier. A file loop that's cut into is dropped with a
+warning.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(10.0d0 20.0d0 30.0d0 40.0d0) :format :f64)))
+  (aref (sound-samples (cut s (nami:samples 1) (nami:samples 3))) 0))
+=> #(10.0d0 40.0d0)
+```
+
+### detect-onsets
+
+`(sound &key (fft-size 1024) (hop 256) (window :hann) (threshold 1.5d0) (min-gap 0.05d0) (flux-floor 0.01d0) (min-relative 0.05d0) (local-window 8) region)`
+
+Detects note/transient onsets in SOUND (or REGION) using half-wave rectified
+spectral flux computed with the engine's own FFT and window functions through
+the harness (NAMI-ENGINE/MEASURE:FFT-REAL and WINDOW). Returns a list of exact
+integer onset frame positions.
+
+Examples (engine):
+
+```lisp
+(let* ((sr 48000)
+       (arr (make-array 24000 :element-type 'double-float :initial-element 0.0d0)))
+  (loop for i from 4800 below 6000 do (setf (aref arr i) (* 0.8d0 (sin (* 0.1d0 i)))))
+  (plusp (length (detect-onsets (make-sound-from-arrays arr :sample-rate sr :format :f64)))))
+=> T
+```
+
+### detect-silence
+
+`(sound &key (threshold-db -50.0d0) (min-duration 0.1d0))`
+
+Detects spans of silence in SOUND where all channels stay below
+THRESHOLD-DB (default -50 dBFS) for at least MIN-DURATION (seconds or
+NAMI:SAMPLES). Returns a list of (START-FRAME END-FRAME) pairs.
+
+Examples:
+
+```lisp
+(let ((arr (make-array 100 :element-type 'double-float :initial-element 0.0d0)))
+  (loop for i from 30 below 60 do (setf (aref arr i) 0.5d0))
+  (detect-silence (make-sound-from-arrays arr :sample-rate 1000 :format :f64)
+                  :min-duration (nami:samples 10)))
+=> ((0 30) (60 100))
+```
+
+### dither
+
+`(sound &key (method :tpdf) (bits 16) (seed 20261220))`
+
+Applies dithering to SOUND for target bit depth BITS (default 16).
+METHOD must be :TPDF (default; :NOISE-SHAPED arrives in S1b) or :NONE
+(explicitly opts out of dithering for BITS-bit writes and records :DITHER :NONE
+in the version history and SOUND-METADATA). :TPDF marks the version as exact at
+BITS; :NONE records a depth-specific opt-out at BITS (so writing at a higher
+depth still dithers unless already exact). Exactness and the opt-out both
+survive any edit that doesn't change sample values, such as TRIM, REVERSE-SOUND,
+JOIN-SOUNDS with another exact sound, annotation edits, and TO-STEREO of a mono
+sound. Silence is exact at every depth.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(0.0d0 0.5d0) :format :f64)))
+  (sound-frames (dither s :method :tpdf :bits 16)))
+=> 2
+```
+
+### dither-tpdf
+
+`(sound &key (bits 16) (seed 20261220))`
+
+Returns a new SOUND version with deterministic TPDF dither applied for
+quantisation to BITS-bit signed PCM (8, 16, 24, or 32). Evaluated lazily
+piece by piece; results are identical regardless of chunk size.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0d0 0.25d0 -0.25d0) :format :f64))
+       (d (dither-tpdf s :bits 16)))
+  (list (sound-frames d) (first (sound-operation d))))
+=> (3 :DITHER)
+```
+
+### envelope-at
+
+`(env time)`
+
+Evaluates ENVELOPE at TIME seconds (double-float), clamping outside [0, duration].
+
+Examples:
+
+```lisp
+(envelope-at (make-envelope '(0 1 0) '(0.5 0.5)) 0.25d0)
+=> 0.5d0
+```
+
+### envelope-curves
+
+`(instance)`
+
+Returns the vector of per-segment curve descriptors of ENVELOPE.
+
+Examples:
+
+```lisp
+(envelope-curves (make-envelope '(0 1 0) '(0.5 0.5) :curves :cosine))
+=> #(:COSINE :COSINE)
+```
+
+### envelope-duration
+
+`(env)`
+
+Returns the total duration of ENVELOPE in seconds as a double-float.
+
+Examples:
+
+```lisp
+(envelope-duration (make-envelope '(0 1 0) '(0.25 0.75)))
+=> 1.0d0
+```
+
+### envelope-levels
+
+`(instance)`
+
+Returns the vector of breakpoint levels of ENVELOPE.
+
+Examples:
+
+```lisp
+(envelope-levels (make-envelope '(0 1 0) '(0.5 0.5)))
+=> #(0.0d0 1.0d0 0.0d0)
+```
+
+### envelope-p
+
+`(object)`
+
+Returns T if OBJECT is an ENVELOPE, else NIL.
+
+Examples:
+
+```lisp
+(envelope-p (make-envelope '(0 1) '(1)))
+=> T
+```
+
+### envelope-times
+
+`(instance)`
+
+Returns the vector of segment durations (in seconds) of ENVELOPE.
+
+Examples:
+
+```lisp
+(envelope-times (make-envelope '(0 1 0) '(0.25 0.75)))
+=> #(0.25d0 0.75d0)
+```
+
+### eval-async
+
+`(sound &key (start 0) end)`
+
+Starts background evaluation of SOUND over [START, END) and returns a
+SOUND-FUTURE. Use AWAIT-SOUND to get the channel arrays, FUTURE-PROGRESS to
+inspect progress, and CANCEL-FUTURE to cancel.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.25 0.75) :format :f64))
+       (f (eval-async s)))
+  (aref (await-sound f) 0))
+=> #(0.25d0 0.75d0)
+```
+
+### export-audacity-labels
+
+`(sound path &key (include :all))`
+
+Exports SOUND's regions, marks, and/or labels to PATH in Audacity
+tab-separated format (start_sec<TAB>end_sec<TAB>text) and returns PATH.
+INCLUDE may be :ALL (default), :REGIONS, :MARKS, or :LABELS.
+
+Examples:
+
+```lisp
+(let* ((tmp (merge-pathnames "nami-sound-doc-export-labels.txt" (uiop:temporary-directory)))
+       (s (add-region (make-sound-from-arrays (make-array 48000 :initial-element 0.0) :sample-rate 48000)
+                      "intro" 0 1/2)))
+  (unwind-protect
+       (progn
+         (export-audacity-labels s tmp :include :regions)
+         (and (probe-file tmp) t))
+    (when (probe-file tmp) (delete-file tmp))))
+=> T
+```
+
+### extract-envelope
+
+`(sound &key (follower :rms) (window 0.02d0) (hop 0.01d0) (attack 0.005d0) (release 0.05d0))`
+
+Extracts an amplitude ENVELOPE from SOUND. FOLLOWER may be :RMS (default),
+:PEAK, or :AR (attack/release follower). WINDOW, HOP, ATTACK, and RELEASE are
+in seconds (or NAMI:SAMPLES).
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays (make-array 4800 :element-type 'double-float :initial-element 0.5d0)
+                                  :sample-rate 48000 :format :f64))
+       (e (extract-envelope s :follower :peak :window 0.01d0 :hop 0.01d0)))
+  (envelope-at e 0.05d0))
+=> 0.5d0
+```
+
+### fade
+
+`(sound &key (in 0) (out 0) (curve :cosine) region (crossfade 0))`
+
+Applies a fade-in of IN and/or fade-out of OUT (seconds or NAMI:SAMPLES)
+to SOUND (or REGION) using CURVE (:LINEAR, :COSINE, :EXP, :LOG, :EQUAL-POWER,
+or a numeric curvature).
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(1.0d0 1.0d0 1.0d0 1.0d0) :format :f64))
+       (f (fade s :in (nami:samples 2) :curve :linear)))
+  (aref (aref (sound-samples f) 0) 0))
+=> 0.0d0
+```
+
+### fade-in
+
+`(sound duration &key (curve :cosine) region (crossfade 0))`
+
+Applies a fade-in of DURATION (seconds or NAMI:SAMPLES) to SOUND (or REGION).
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(1.0d0 1.0d0 1.0d0 1.0d0) :format :f64))
+       (f (fade-in s (nami:samples 4) :curve :linear)))
+  (aref (aref (sound-samples f) 0) 0))
+=> 0.0d0
+```
+
+### fade-out
+
+`(sound duration &key (curve :cosine) region (crossfade 0))`
+
+Applies a fade-out of DURATION (seconds or NAMI:SAMPLES) to SOUND (or REGION).
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(1.0d0 1.0d0 1.0d0 1.0d0) :format :f64))
+       (f (fade-out s (nami:samples 4) :curve :linear)))
+  (aref (aref (sound-samples f) 0) 3))
+=> 0.0d0
+```
+
+### find-label
+
+`(sound name)`
+
+Returns the first SOUND-LABEL named NAME in SOUND, or NIL if not found.
+
+Examples:
+
+```lisp
+(let ((s (add-label (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                    :l (nami:samples 10) :end (nami:samples 30) :text "part")))
+  (label-text (find-label s :l)))
+=> "part"
+```
+
+### find-mark
+
+`(sound name)`
+
+Returns the first MARK named NAME in SOUND, or NIL if not found.
+
+Examples:
+
+```lisp
+(let* ((s (add-mark (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                    :m (nami:samples 25))))
+  (mark-position (find-mark s :m)))
+=> 25
+```
+
+### find-region
+
+`(sound name)`
+
+Returns the unique REGION named NAME in SOUND, or NIL if none matches.
+If more than one region shares NAME (e.g. after JOIN-SOUNDS or REPEAT), signals
+INVALID-REGION naming all matching spans, with a USE-FIRST restart that returns
+the earliest match in start-frame order. Inspect (SOUND-REGIONS SOUND) to access
+all occurrences directly.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays (make-array 100 :initial-element 0.0)))
+       (s2 (add-region s :a (nami:samples 10) (nami:samples 50))))
+  (region-end (find-region s2 :a)))
+=> 50
+```
+
+### find-snapshot
+
+`(sound name)`
+
+Searches SOUND's history for the most recent version tagged NAME by SNAPSHOT.
+Returns that SOUND version, or NIL if not found.
+
+Examples:
+
+```lisp
+(let* ((s0 (make-sound-from-arrays #(0 1)))
+       (s1 (snapshot s0 :base))
+       (s2 (snapshot s1 :next)))
+  (eq (find-snapshot s2 :base) s1))
+=> T
+```
+
+### find-sound
+
+`(name)`
+
+Returns the SOUND registered under NAME, or NIL if not registered.
+
+Examples:
+
+```lisp
+(progn
+  (defsound :doc-find-ex (make-sound-from-arrays #(0 1)))
+  (prog1 (soundp (find-sound :doc-find-ex))
+    (remove-sound :doc-find-ex)))
+=> T
+```
+
+### frames->seconds
+
+`(frames sample-rate)`
+
+Converts integer FRAMES at SAMPLE-RATE (Hz) to exact rational seconds.
+
+Examples:
+
+```lisp
+(frames->seconds 24000 48000)
+=> 1/2
+```
+
+### future-progress
+
+`(future)`
+
+Returns the progress of SOUND-FUTURE as a double-float in [0.0d0, 1.0d0].
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0 0.5)))
+       (f (eval-async s)))
+  (await-sound f)
+  (future-progress f))
+=> 1.0d0
+```
+
+### gain
+
+`(sound amount &key (unit :db) region (crossfade *default-crossfade*))`
+
+Scales SOUND (or REGION) by AMOUNT. UNIT is :DB (default) or :LINEAR.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(0.5d0 -0.5d0) :format :f64)))
+  (aref (sound-samples (gain s 2.0d0 :unit :linear)) 0))
+=> #(1.0d0 -1.0d0)
+```
+
+### history
+
+`(sound)`
+
+Returns the list of SOUND versions from the root version to SOUND, oldest first.
+
+Examples:
+
+```lisp
+(let* ((s0 (make-sound-from-arrays #(0 1)))
+       (s1 (snapshot s0 :v1)))
+  (length (history s1)))
+=> 2
+```
+
+### import-audacity-labels
+
+`(sound path)`
+
+Imports an Audacity tab-separated label file (start<TAB>end<TAB>text in
+seconds) from PATH and returns a new SOUND version with the imported regions,
+marks, and labels attached.
+
+Examples:
+
+```lisp
+(let* ((tmp (merge-pathnames "nami-sound-doc-labels.txt" (uiop:temporary-directory)))
+       (s (make-sound-from-arrays (make-array 48000 :initial-element 0.0) :sample-rate 48000)))
+  (unwind-protect
+       (progn
+         (with-open-file (out tmp :direction :output :if-exists :supersede)
+           (format out "0.100000~C0.500000~Cverse~%" #\Tab #\Tab))
+         (let ((s2 (import-audacity-labels s tmp)))
+           (region-name (first (sound-regions s2)))))
+    (when (probe-file tmp) (delete-file tmp))))
+=> "verse"
+```
+
+### impose-envelope
+
+`(sound env &key region (crossfade *default-crossfade*))`
+
+Multiplies SOUND (or REGION) sample-by-sample by ENVELOPE evaluated at each
+frame's time in seconds. Evaluated lazily as :LOCAL.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays (make-array 1000 :element-type 'double-float :initial-element 1.0d0)
+                                  :sample-rate 1000 :format :f64))
+       (e (make-envelope '(0 1) '(1)))
+       (res (impose-envelope s e)))
+  (aref (aref (sound-samples res) 0) 500))
+=> 0.5d0
+```
+
+### insert
+
+`(sound other at)`
+
+Inserts SOUND OTHER into SOUND at time or sample position AT, shifting
+everything at or after AT later by (SOUND-FRAMES OTHER).
+
+Examples:
+
+```lisp
+(let ((a (make-sound-from-arrays #(1.0d0 2.0d0) :format :f64))
+      (b (make-sound-from-arrays #(9.0d0) :format :f64)))
+  (aref (sound-samples (insert a b (nami:samples 1))) 0))
+=> #(1.0d0 9.0d0 2.0d0)
+```
+
+### iterate
+
+`(sound count &key (delay nil) (gain-decay 1.0d0) (jitter 0) (seed 20261220))`
+
+CDP-style iterate: repeats SOUND COUNT times with onset spacing DELAY
+(seconds or NAMI:SAMPLES; defaults to SOUND's length), per-iteration linear
+amplitude multiplier GAIN-DECAY (default 1.0), and optional deterministic
+onset JITTER (max random shift in seconds or NAMI:SAMPLES). The copies are
+added together, so the regions of each are tracked separately (compare REPEAT).
+With the default spacing, gain and jitter it's the same as REPEAT.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(1.0d0 1.0d0) :format :f64)))
+  (aref (sound-samples (iterate s 3 :gain-decay 0.5d0)) 0))
+=> #(1.0d0 1.0d0 0.5d0 0.5d0 0.25d0 0.25d0)
+```
+
+### join-sounds
+
+`(sounds &key (crossfade 0))`
+
+Concatenates a non-empty list of compatible SOUNDS in order. When CROSSFADE
+is 0 (default), joins cleanly in a single step; when positive, uses
+overlapping raised-cosine crossfades of CROSSFADE seconds.
+
+Examples:
+
+```lisp
+(let ((a (make-sound-from-arrays #(1.0d0 2.0d0) :format :f64))
+      (b (make-sound-from-arrays #(3.0d0 4.0d0) :format :f64)))
+  (aref (sound-samples (join-sounds (list a b))) 0))
+=> #(1.0d0 2.0d0 3.0d0 4.0d0)
+```
+
+### label-end
+
+`(instance)`
+
+Returns the end frame (integer) of LABEL.
+
+Examples:
+
+```lisp
+(label-end (make-label :a 10 :end 20))
+=> 20
+```
+
+### label-name
+
+`(instance)`
+
+Returns the name of LABEL.
+
+Examples:
+
+```lisp
+(label-name (make-label :a 0))
+=> :A
+```
+
+### label-p
+
+`(object)`
+
+Returns T if OBJECT is a LABEL, else NIL.
+
+Examples:
+
+```lisp
+(label-p (make-label :l 0 :text "hi"))
+=> T
+```
+
+### label-start
+
+`(instance)`
+
+Returns the start frame (integer) of LABEL.
+
+Examples:
+
+```lisp
+(label-start (make-label :a 10 :end 20))
+=> 10
+```
+
+### label-text
+
+`(instance)`
+
+Returns the text string of LABEL.
+
+Examples:
+
+```lisp
+(label-text (make-label :a 10 :text "downbeat"))
+=> "downbeat"
+```
+
+### list-sounds
+
+`nil`
+
+Returns a list of all currently registered named sound keys.
+
+Examples:
+
+```lisp
+(listp (list-sounds))
+=> T
+```
+
+### load-sndfile-library
+
+`nil`
+
+Loads libsndfile lazily and resolves its C symbols, returning the loaded
+path or soname string. Thread-safe. Respects *LIBSNDFILE-PATH* when non-NIL;
+otherwise searches standard platform paths. Signals NATIVE-LIBRARY-NOT-FOUND
+with a USE-LIBRARY-PATH restart if libsndfile cannot be loaded.
+
+Examples:
+
+```lisp
+(stringp (load-sndfile-library))
+=> T
+```
+
+### loop-sound
+
+`(sound duration)`
+
+Loops SOUND to exact DURATION (seconds or NAMI:SAMPLES).
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(1.0d0 2.0d0 3.0d0) :format :f64)))
+  (aref (sound-samples (loop-sound s (nami:samples 5))) 0))
+=> #(1.0d0 2.0d0 3.0d0 1.0d0 2.0d0)
+```
+
+### make-envelope
+
+`(levels times &key (curves :linear))`
+
+Constructs an ENVELOPE from LEVELS (sequence of N+1 reals), TIMES (sequence
+of N non-negative durations in seconds), and CURVES (a single curve descriptor
+or sequence of N curve descriptors; default :LINEAR).
+
+Examples:
+
+```lisp
+(envelope-at (make-envelope '(0 1 0) '(1 1)) 0.5d0)
+=> 0.5d0
+```
+
+### make-label
+
+`(name start &key (end start) (text ""))`
+
+Constructs a LABEL from integer frame START to END (default START) with TEXT.
+
+Examples:
+
+```lisp
+(label-text (make-label :p 100 :text "drop"))
+=> "drop"
+```
+
+### make-mark
+
+`(name position &key text)`
+
+Constructs a named MARK at integer frame POSITION.
+
+Examples:
+
+```lisp
+(mark-position (make-mark :onset 440))
+=> 440
+```
+
+### make-region
+
+`(name start end &key channels text)`
+
+Constructs a named REGION over integer frames [START, END).
+
+Examples:
+
+```lisp
+(region-name (make-region :chorus 100 200))
+=> :CHORUS
+```
+
+### make-selection
+
+`(start end &key channels)`
+
+Constructs a SELECTION over integer frames [START, END) with optional CHANNELS.
+Signals INVALID-REGION if START > END or any index is negative.
+
+Examples:
+
+```lisp
+(selection-end (make-selection 100 500 :channels '(0 1)))
+=> 500
+```
+
+### make-silence
+
+`(duration &key (sample-rate 48000) (channels 1) (format :f32))`
+
+Creates a lazy root SOUND of silence lasting DURATION (seconds or NAMI:SAMPLES).
+
+Examples:
+
+```lisp
+(let ((s (make-silence (nami:samples 4) :sample-rate 48000 :format :f64)))
+  (aref (sound-samples s) 0))
+=> #(0.0d0 0.0d0 0.0d0 0.0d0)
+```
+
+### make-sound-from-arrays
+
+`(channels &key (sample-rate 48000) (format :f32) metadata regions marks labels)`
+
+Creates an immutable root SOUND from CHANNELS. CHANNELS may be a single
+1D sequence (mono) or a non-empty list of equal-length 1D sequences (one per
+channel). Data is copied into :F32 (default) or :F64 storage so later mutation
+of the caller's arrays does not affect the sound.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays (list #(0.0 0.5) #(0.5 0.0)) :sample-rate 48000)))
+  (list (sound-channels s) (sound-frames s) (sound-rate s)))
+=> (2 2 48000)
+```
+
+### mark-name
+
+`(instance)`
+
+Returns the name of MARK.
+
+Examples:
+
+```lisp
+(mark-name (make-mark :hit 10))
+=> :HIT
+```
+
+### mark-p
+
+`(object)`
+
+Returns T if OBJECT is a MARK, else NIL.
+
+Examples:
+
+```lisp
+(mark-p (make-mark :m 0))
+=> T
+```
+
+### mark-position
+
+`(instance)`
+
+Returns the integer frame position of MARK.
+
+Examples:
+
+```lisp
+(mark-position (make-mark :hit 10))
+=> 10
+```
+
+### mark-text
+
+`(instance)`
+
+Returns the optional text of MARK, or NIL.
+
+Examples:
+
+```lisp
+(mark-text (make-mark :hit 10 :text "kick"))
+=> "kick"
+```
+
+### merge-channels
+
+`(sounds)`
+
+Combines a non-empty list of SOUNDS (with equal sample rate and frame count)
+into a single multi-channel SOUND by stacking their channels in order. Regions
+of each sound stay on the channels they came from; a region that is the same on
+several channels, as after SPLIT-CHANNELS, becomes one again. Marks, labels and
+loops of every sound are kept.
+
+Examples:
+
+```lisp
+(let ((l (make-sound-from-arrays #(1.0d0 2.0d0) :format :f64))
+      (r (make-sound-from-arrays #(3.0d0 4.0d0) :format :f64)))
+  (sound-channels (merge-channels (list l r))))
+=> 2
+```
+
+### mix
+
+`(sounds &key gains)`
+
+Mixes a non-empty list of compatible SOUNDS by summing their samples (length
+is the maximum of the inputs). Optional GAINS is a list of linear scale factors
+(one per sound, default 1.0). The regions of each sound are tracked separately.
+
+Examples:
+
+```lisp
+(let ((a (make-sound-from-arrays #(0.25d0 0.5d0) :format :f64))
+      (b (make-sound-from-arrays #(0.5d0 -0.25d0) :format :f64)))
+  (aref (sound-samples (mix (list a b))) 0))
+=> #(0.75d0 0.25d0)
+```
+
+### normalize-peak
+
+`(sound &key (target-db 0.0d0) region (crossfade *default-crossfade*))`
+
+Peak-normalises SOUND (or REGION) so its maximum absolute sample equals
+TARGET-DB (default 0.0 dBFS). Silent sounds are left unchanged. Evaluated as
+:ANALYSE-LOCAL (one cached scan, then piecewise pull).
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(0.25d0 -0.5d0) :format :f64)))
+  (aref (sound-samples (normalize-peak s :target-db 0.0d0)) 0))
+=> #(0.5d0 -1.0d0)
+```
+
+### normalize-rms
+
+`(sound &key (target-db -18.0d0) region (crossfade *default-crossfade*))`
+
+RMS-normalises SOUND (or REGION) so its overall RMS (relative to 1.0)
+equals TARGET-DB (default -18.0 dBFS). Silent sounds are left unchanged.
+Evaluated as :ANALYSE-LOCAL.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.5d0 0.5d0 0.5d0 0.5d0) :format :f64))
+       (n (normalize-rms s :target-db 0.0d0)))
+  (aref (sound-samples n) 0))
+=> #(1.0d0 1.0d0 1.0d0 1.0d0)
+```
+
+### overlay
+
+`(base other &key (at 0) (gain 1.0d0))`
+
+Overlays OTHER (scaled by linear GAIN, default 1.0) onto BASE starting at
+time or sample offset AT, extending the output length if needed. Regions of
+OTHER are tracked separately and never join those of BASE, even if both are the
+same sound (compare REPEAT).
+
+Examples:
+
+```lisp
+(let ((a (make-sound-from-arrays #(1.0d0 1.0d0 1.0d0) :format :f64))
+      (b (make-sound-from-arrays #(0.5d0 0.5d0) :format :f64)))
+  (aref (sound-samples (overlay a b :at (nami:samples 1))) 0))
+=> #(1.0d0 1.5d0 1.5d0)
+```
+
+### pan
+
+`(sound position &key region (crossfade *default-crossfade*))`
+
+Equal-power panning of SOUND to stereo. POSITION is a real in [-1, 1]
+(-1 hard left, 0 centre, +1 hard right). For mono input, outputs stereo; for
+stereo input, applies equal-power balance; for >2 channels, downmixes to stereo
+first. Supports :REGION when input is already stereo.
+
+Examples:
+
+```lisp
+(let* ((m (make-sound-from-arrays #(1.0d0 1.0d0) :format :f64))
+       (left (pan m -1.0d0)))
+  (list (sound-channels left) (round (aref (aref (sound-samples left) 0) 0))
+        (round (aref (aref (sound-samples left) 1) 0))))
+=> (2 1 0)
+```
+
+### paste
+
+`(sound other at &key (crossfade 0))`
+
+Pastes OTHER over SOUND starting at AT (overwriting frames [AT, AT+M) and
+extending SOUND if AT+M exceeds its length). Optional CROSSFADE (seconds or
+NAMI:SAMPLES, default 0) crossfades at the paste edges.
+
+Examples:
+
+```lisp
+(let ((a (make-sound-from-arrays #(1.0d0 2.0d0 3.0d0 4.0d0) :format :f64))
+      (b (make-sound-from-arrays #(8.0d0 9.0d0) :format :f64)))
+  (aref (sound-samples (paste a b (nami:samples 1))) 0))
+=> #(1.0d0 8.0d0 9.0d0 4.0d0)
+```
+
+### peak-overview
+
+`(sound &key (bins 512) levels region)`
+
+Computes min/max peak overviews of SOUND (or REGION) for waveform display.
+When LEVELS is NIL, returns a single overview plist (:BINS :FRAMES :FRAMES-PER-BIN
+:MIN :MAX) with BINS buckets. When LEVELS is a list of bin counts (e.g. '(64 256 1024)),
+returns a list of overviews at each zoom level.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0d0 1.0d0 -0.5d0 0.25d0) :format :f64))
+       (ov (peak-overview s :bins 2)))
+  (list (getf ov :bins) (aref (aref (getf ov :max) 0) 0) (aref (aref (getf ov :min) 0) 1)))
+=> (2 1.0d0 -0.5d0)
+```
+
+### read-file-info
+
+`(path)`
+
+Inspects the header of audio file PATH via libsndfile without decoding its
+audio samples. Returns a property list with :FRAMES, :SAMPLE-RATE, :CHANNELS,
+:CONTAINER (:WAV, :BWF, :RF64, :AIFF, :FLAC, :OGG, :MP3), :SUBTYPE,
+:SEEKABLE-P, and :METADATA (including :BWF, :MARKERS, and :LOOPS when present).
+
+Examples:
+
+```lisp
+(let* ((tmp (merge-pathnames "nami-sound-doc-info.wav" (uiop:temporary-directory)))
+       (s (make-sound-from-arrays #(0.0 0.5 -0.5 0.0) :sample-rate 48000)))
+  (unwind-protect
+       (progn
+         (write-sound s tmp :bit-depth :f32)
+         (getf (read-file-info tmp) :frames))
+    (when (probe-file tmp) (delete-file tmp))))
+=> 4
+```
+
+### read-sound
+
+`(path &key (format :f32))`
+
+Opens audio file PATH (WAV, BWF, RF64, AIFF, FLAC, Ogg, or MP3) and returns
+a lazy root SOUND. Audio samples are not loaded into memory until pulled;
+requests seek and read only the needed chunks through libsndfile. Records the
+file's mtime and size and signals SOUND-IO-ERROR if the file changes on disk.
+Imports BWF broadcast info (:BWF), smpl loops (:LOOPS), and cue markers
+(as SOUND-MARKS and SOUND-REGIONS).
+
+Examples:
+
+```lisp
+(let* ((tmp (merge-pathnames "nami-sound-doc-read.wav" (uiop:temporary-directory)))
+       (s (make-sound-from-arrays #(0.0 0.5 -0.5 0.0) :sample-rate 48000 :format :f64)))
+  (unwind-protect
+       (progn
+         (write-sound s tmp :bit-depth :f64)
+         (sound-frames (read-sound tmp :format :f64)))
+    (when (probe-file tmp) (delete-file tmp))))
+=> 4
+```
+
+### region-channels
+
+`(instance)`
+
+Returns the channel list of REGION, or NIL for all channels.
+
+Examples:
+
+```lisp
+(region-channels (make-region :intro 0 10 :channels '(1)))
+=> (1)
+```
+
+### region-end
+
+`(instance)`
+
+Returns the end frame (integer) of REGION.
+
+Examples:
+
+```lisp
+(region-end (make-region :intro 50 100))
+=> 100
+```
+
+### region-name
+
+`(instance)`
+
+Returns the name (symbol or string) of REGION.
+
+Examples:
+
+```lisp
+(region-name (make-region :intro 0 100))
+=> :INTRO
+```
+
+### region-p
+
+`(object)`
+
+Returns T if OBJECT is a REGION, else NIL.
+
+Examples:
+
+```lisp
+(region-p (make-region :a 0 10))
+=> T
+```
+
+### region-start
+
+`(instance)`
+
+Returns the start frame (integer) of REGION.
+
+Examples:
+
+```lisp
+(region-start (make-region :intro 50 100))
+=> 50
+```
+
+### region-text
+
+`(instance)`
+
+Returns the optional descriptive text of REGION, or NIL.
+
+Examples:
+
+```lisp
+(region-text (make-region :intro 0 10 :text "opening"))
+=> "opening"
+```
+
+### regions-from-markers
+
+`(sound)`
+
+Converts file cue/BWF markers in (SOUND-METADATA SOUND) into regions, marks,
+and labels on a new SOUND version. Idempotent: annotations already present on
+SOUND (e.g. imported by READ-SOUND) are not duplicated.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays (make-array 100 :initial-element 0.0)
+                                  :metadata '(:markers ((:position 20 :name "m1")))))
+       (s2 (regions-from-markers s)))
+  (mark-position (first (sound-marks s2))))
+=> 20
+```
+
+### regions-from-onsets
+
+`(sound &key (fft-size 1024) (hop 256) (window :hann) (threshold 1.5d0) (min-gap 0.05d0) (flux-floor 0.01d0) (min-relative 0.05d0) (prefix "onset-"))`
+
+Runs DETECT-ONSETS on SOUND and returns a new SOUND version with a mark at
+each detected onset and regions spanning consecutive onsets.
+
+Examples (engine):
+
+```lisp
+(let* ((sr 48000)
+       (arr (make-array 24000 :element-type 'double-float :initial-element 0.0d0)))
+  (loop for i from 4800 below 6000 do (setf (aref arr i) (* 0.8d0 (sin (* 0.1d0 i)))))
+  (plusp (length (sound-regions (regions-from-onsets (make-sound-from-arrays arr :sample-rate sr :format :f64))))))
+=> T
+```
+
+### regions-from-silence
+
+`(sound &key (threshold-db -50.0d0) (min-silence 0.1d0) (min-region 0.05d0) (prefix "region-"))`
+
+Detects non-silent segments separated by silences below THRESHOLD-DB lasting
+at least MIN-SILENCE seconds, keeping segments at least MIN-REGION seconds long.
+Returns a new SOUND version with those regions attached.
+
+Examples:
+
+```lisp
+(let* ((arr (make-array 4800 :element-type 'double-float :initial-element 0.0d0)))
+  (loop for i from 500 below 1500 do (setf (aref arr i) 0.5d0))
+  (loop for i from 3000 below 4000 do (setf (aref arr i) 0.5d0))
+  (let* ((s (make-sound-from-arrays arr :sample-rate 48000 :format :f64))
+         (s2 (regions-from-silence s :min-silence 0.01d0 :min-region 0.01d0)))
+    (length (sound-regions s2))))
+=> 2
+```
+
+### register-sound
+
+`(name source &key (format :f32) loader)`
+
+Registers a named sound under NAME (symbol or string) and returns the SOUND.
+SOURCE may be an existing SOUND, or a pathname/namestring. When SOURCE is a
+file path, the file is loaded once and cached by path, modification time, and
+FORMAT; calling REGISTER-SOUND again with an unchanged file returns the cached
+SOUND without reloading. LOADER, if supplied, is called as (LOADER PATH :FORMAT FORMAT).
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(0.0 1.0))))
+  (prog1 (eq (register-sound :doc-ex-sound s) s)
+    (remove-sound :doc-ex-sound)))
+=> T
+```
+
+### remix
+
+`(sound matrix)`
+
+Remixes SOUND's channels through MATRIX (a non-empty list of output-channel
+rows, each a list of linear weights of length (SOUND-CHANNELS SOUND)).
+
+Examples:
+
+```lisp
+(let* ((st (make-sound-from-arrays (list #(1.0d0 0.0d0) #(0.0d0 1.0d0)) :format :f64))
+       (swapped (remix st '((0 1) (1 0)))))
+  (aref (sound-samples swapped) 0))
+=> #(0.0d0 1.0d0)
+```
+
+### remove-change-hook
+
+`(fn)`
+
+Removes FN from *CHANGE-HOOKS*. Returns T if FN was present, else NIL.
+
+Examples:
+
+```lisp
+(let* ((*change-hooks* nil)
+       (fn (lambda (ev s &key detail) (declare (ignore ev s detail)))))
+  (add-change-hook fn)
+  (list (remove-change-hook fn) (length *change-hooks*)))
+=> (T 0)
+```
+
+### remove-label
+
+`(sound name)`
+
+Returns a new SOUND version with all labels named NAME removed.
+
+Examples:
+
+```lisp
+(let* ((s (add-label (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                     :l (nami:samples 5) :text "x"))
+       (s2 (remove-label s :l)))
+  (length (sound-labels s2)))
+=> 0
+```
+
+### remove-mark
+
+`(sound name)`
+
+Returns a new SOUND version with all marks named NAME removed.
+
+Examples:
+
+```lisp
+(let* ((s (add-mark (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                    :m (nami:samples 10)))
+       (s2 (remove-mark s :m)))
+  (length (sound-marks s2)))
+=> 0
+```
+
+### remove-region
+
+`(sound name)`
+
+Returns a new SOUND version with all regions named NAME removed.
+
+Examples:
+
+```lisp
+(let* ((s (add-region (make-sound-from-arrays (make-array 100 :initial-element 0.0))
+                      :a (nami:samples 0) (nami:samples 10)))
+       (s2 (remove-region s :a)))
+  (length (sound-regions s2)))
+=> 0
+```
+
+### remove-sound
+
+`(name)`
+
+Removes NAME from the named-sound registry. Returns T if it was present, else NIL.
+
+Examples:
+
+```lisp
+(progn
+  (defsound :doc-rm-ex (make-sound-from-arrays #(0 1)))
+  (remove-sound :doc-rm-ex))
+=> T
+```
+
+### render-sound
+
+`(thunk &key (duration 1) (sample-rate 48000) (block-size 64) (format :f32))`
+
+Renders an offline engine graph by calling THUNK inside NAMI:RENDER-OFFLINE
+for DURATION seconds (or NAMI:SAMPLES), loads the rendered audio into an
+immutable SOUND, removes the temporary file, and returns the SOUND.
+
+Examples (engine):
+
+```lisp
+(nami:defsynth sound-doc-osc ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
+(let ((s (render-sound (lambda ()
+                         (let ((n (nami:play 'sound-doc-osc :at 0)))
+                           (nami:free n :at 1/10)))
+                       :duration 1/10 :sample-rate 48000)))
+  (list (sound-frames s) (sound-channels s)))
+=> (4800 2)
+```
+
+### repeat
+
+`(sound count)`
+
+Repeats SOUND COUNT times (a non-negative integer). Each copy keeps its own
+regions. The copies are one after another in a single sound, so a cut from
+inside one copy to a later position in the next leaves one region; copies made
+by OVERLAY, MIX or ITERATE stay separate.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(1.0d0 2.0d0) :format :f64)))
+  (aref (sound-samples (repeat s 3)) 0))
+=> #(1.0d0 2.0d0 1.0d0 2.0d0 1.0d0 2.0d0)
+```
+
+### resolve-region
+
+`(sound region-spec)`
+
+Resolves REGION-SPEC against SOUND and returns (VALUES START-FRAME END-FRAME CHANNELS).
+REGION-SPEC may be:
+- NIL (the whole sound);
+- a SELECTION or REGION struct;
+- a 2-element list (START END) where each element is seconds or (NAMI:SAMPLES n);
+- a symbol or string naming a region in (SOUND-REGIONS SOUND). If more than
+  one region shares that name, signals INVALID-REGION (naming the matches) with
+  a USE-FIRST restart; pass a REGION struct directly to target a specific
+  occurrence.
+Signals INVALID-REGION with a USE-VALUE restart if invalid or not found.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays (make-array 48000 :initial-element 0.0) :sample-rate 48000)))
+  (multiple-value-list (resolve-region s '(0 1/2))))
+=> (0 24000 NIL)
+```
+
+### reverse-sound
+
+`(sound &key region (crossfade *default-crossfade*))`
+
+Reverses SOUND (or REGION when supplied, spliced with CROSSFADE).
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(1.0d0 2.0d0 3.0d0) :format :f64)))
+  (aref (sound-samples (reverse-sound s)) 0))
+=> #(3.0d0 2.0d0 1.0d0)
+```
+
+### selection-channels
+
+`(instance)`
+
+Returns the channel index list of SELECTION, or NIL for all channels.
+
+Examples:
+
+```lisp
+(selection-channels (make-selection 0 10 :channels '(0)))
+=> (0)
+```
+
+### selection-end
+
+`(instance)`
+
+Returns the end frame (integer) of SELECTION.
+
+Examples:
+
+```lisp
+(selection-end (make-selection 10 20))
+=> 20
+```
+
+### selection-p
+
+`(object)`
+
+Returns T if OBJECT is a SELECTION, else NIL.
+
+Examples:
+
+```lisp
+(selection-p (make-selection 0 100))
+=> T
+```
+
+### selection-start
+
+`(instance)`
+
+Returns the start frame (integer) of SELECTION.
+
+Examples:
+
+```lisp
+(selection-start (make-selection 10 20))
+=> 10
+```
+
+### snapshot
+
+`(sound name)`
+
+Returns a new immutable SOUND version tagged with NAME (a symbol or string),
+with SOUND as its parent. Creating the snapshot does not copy or render audio;
+when pulled, the snapshot caches its own chunks under the LRU budget.
+
+Examples:
+
+```lisp
+(let* ((s0 (make-sound-from-arrays #(0 1)))
+       (s1 (snapshot s0 :before-edit)))
+  (list (sound-snapshot-name s1) (eq (sound-parent s1) s0)))
+=> (:BEFORE-EDIT T)
+```
+
+### sndfile-supported-formats
+
+`nil`
+
+Returns a list of format keywords supported by the loaded libsndfile build
+among :WAV, :BWF, :RF64, :AIFF, :FLAC, :OGG, and :MP3.
+
+Examples:
+
+```lisp
+(and (member :wav (sndfile-supported-formats)) t)
+=> T
+```
+
+### sndfile-version
+
+`nil`
+
+Returns the version string reported by the loaded libsndfile library
+(e.g. "libsndfile-1.2.2").
+
+Examples:
+
+```lisp
+(and (search "libsndfile" (sndfile-version)) t)
+=> T
+```
+
+### sound-channels
+
+`(instance)`
+
+Returns the number of audio channels in SOUND (a positive integer).
+
+Examples:
+
+```lisp
+(sound-channels (make-sound-from-arrays (list #(0 1) #(1 0))))
+=> 2
+```
+
+### sound-duration
+
+`(sound)`
+
+Returns the exact duration of SOUND in seconds as a rational number.
+
+Examples:
+
+```lisp
+(sound-duration (make-sound-from-arrays (make-array 24000 :initial-element 0) :sample-rate 48000))
+=> 1/2
+```
+
+### sound-format
+
+`(instance)`
+
+Returns the storage format of SOUND, either :F32 (default) or :F64.
+
+Examples:
+
+```lisp
+(sound-format (make-sound-from-arrays #(0 1) :format :f64))
+=> :F64
+```
+
+### sound-frames
+
+`(instance)`
+
+Returns the number of sample frames in SOUND (a non-negative integer).
+
+Examples:
+
+```lisp
+(sound-frames (make-sound-from-arrays #(0 0.5 0 -0.5)))
+=> 4
+```
+
+### sound-future-cancelled-p
+
+`(future)`
+
+Returns T if SOUND-FUTURE was cancelled, else NIL.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0 0.5)))
+       (f (eval-async s)))
+  (await-sound f)
+  (sound-future-cancelled-p f))
+=> NIL
+```
+
+### sound-future-done-p
+
+`(future)`
+
+Returns T if SOUND-FUTURE has finished (fulfilled, failed, or cancelled), else NIL.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0 0.5)))
+       (f (eval-async s)))
+  (await-sound f)
+  (sound-future-done-p f))
+=> T
+```
+
+### sound-future-p
+
+`(object)`
+
+Returns T if OBJECT is a SOUND-FUTURE, else NIL.
+
+Examples:
+
+```lisp
+(sound-future-p 42)
+=> NIL
+```
+
+### sound-labels
+
+`(instance)`
+
+Returns the list of labels attached to SOUND.
+
+Examples:
+
+```lisp
+(sound-labels (make-sound-from-arrays #(0 1)))
+=> NIL
+```
+
+### sound-marks
+
+`(instance)`
+
+Returns the list of marks attached to SOUND.
+
+Examples:
+
+```lisp
+(sound-marks (make-sound-from-arrays #(0 1)))
+=> NIL
+```
+
+### sound-metadata
+
+`(instance)`
+
+Returns the metadata property list of SOUND (file metadata, markers, etc.).
+
+Examples:
+
+```lisp
+(sound-metadata (make-sound-from-arrays #(0 1) :metadata '(:title "tone")))
+=> (:TITLE "tone")
+```
+
+### sound-operation
+
+`(instance)`
+
+Returns the operation descriptor (a list or keyword) that produced SOUND.
+
+Examples:
+
+```lisp
+(sound-operation (make-sound-from-arrays #(0 1)))
+=> (:SOURCE :ARRAY)
+```
+
+### sound-parent
+
+`(instance)`
+
+Returns the parent SOUND version that produced SOUND, or NIL for a root sound.
+
+Examples:
+
+```lisp
+(sound-parent (make-sound-from-arrays #(0 1)))
+=> NIL
+```
+
+### sound-rate
+
+`(instance)`
+
+Returns the sample rate of SOUND in Hz (a positive integer).
+
+Examples:
+
+```lisp
+(sound-rate (make-sound-from-arrays #(0 0) :sample-rate 44100))
+=> 44100
+```
+
+### sound-regions
+
+`(instance)`
+
+Returns the list of regions attached to SOUND.
+
+Examples:
+
+```lisp
+(sound-regions (make-sound-from-arrays #(0 1)))
+=> NIL
+```
+
+### sound-samples
+
+`(sound &key (start 0) end)`
+
+Evaluates SOUND over [START, END) and returns a vector of channel arrays
+of type (SIMPLE-ARRAY DOUBLE-FLOAT (*)). START and END may be seconds (real)
+or (NAMI:SAMPLES n); END defaults to the end of SOUND.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(0.0 0.5 -0.5 1.0) :format :f64)))
+  (aref (sound-samples s :start (nami:samples 1) :end (nami:samples 3)) 0))
+=> #(0.5d0 -0.5d0)
+```
+
+### sound-snapshot-name
+
+`(instance)`
+
+Returns the snapshot name of SOUND if created by SNAPSHOT, else NIL.
+
+Examples:
+
+```lisp
+(sound-snapshot-name (snapshot (make-sound-from-arrays #(0 1)) :orig))
+=> :ORIG
+```
+
+### soundp
+
+`(object)`
+
+Returns T if OBJECT is a SOUND, else NIL.
+
+Examples:
+
+```lisp
+(list (soundp (make-sound-from-arrays #(0 1))) (soundp 42))
+=> (T NIL)
+```
+
+### splice
+
+`(a b &key (crossfade *default-crossfade*))`
+
+Joins sounds A and B with an overlapping raised-cosine crossfade of
+CROSSFADE seconds (or NAMI:SAMPLES; default *DEFAULT-CROSSFADE* = 10 ms).
+Total length is (+ (SOUND-FRAMES A) (SOUND-FRAMES B) (- xf)).
+
+Examples:
+
+```lisp
+(let ((a (make-sound-from-arrays #(1.0d0 1.0d0) :format :f64))
+      (b (make-sound-from-arrays #(2.0d0 2.0d0) :format :f64)))
+  (aref (sound-samples (splice a b :crossfade 0)) 0))
+=> #(1.0d0 1.0d0 2.0d0 2.0d0)
+```
+
+### split-channels
+
+`(sound)`
+
+Splits SOUND into a list of mono SOUNDs, one per channel, evaluated lazily.
+Each has the regions that are on its channel.
+
+Examples:
+
+```lisp
+(let ((st (make-sound-from-arrays (list #(1.0d0 2.0d0) #(3.0d0 4.0d0)) :format :f64)))
+  (mapcar (lambda (s) (aref (sound-samples s) 0)) (split-channels st)))
+=> (#(1.0d0 2.0d0) #(3.0d0 4.0d0))
+```
+
+### stat
+
+`(sound &key region (clip-threshold 1.0d0) (max-clip-positions 1000))`
+
+Computes SoX-style statistics for SOUND (or REGION) in a chunked pass.
+Returns a property list containing:
+:FRAMES, :DURATION, :RATE, :CHANNELS, :PEAK, :PEAK-DB, :MIN, :MAX, :RMS,
+:RMS-DB, :DC-OFFSET, :CREST-FACTOR, :CREST-DB, :CLIPPING-COUNT,
+:CLIPPING-POSITIONS, and :PER-CHANNEL.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.5d0 -0.5d0) :format :f64))
+       (st (stat s)))
+  (list (getf st :peak) (getf st :rms) (getf st :dc-offset) (getf st :clipping-count)))
+=> (0.5d0 0.5d0 0.0d0 0)
+```
+
+### time->frames
+
+`(time sample-rate &key (allow-negative nil))`
+
+Converts TIME to an exact integer frame count at SAMPLE-RATE (Hz).
+TIME may be a real number of seconds (rounded to the nearest frame using
+rational arithmetic) or a NAMI:SAMPLES value. Signals SOUND-ERROR with a
+USE-VALUE restart on invalid or disallowed negative values.
+
+Examples:
+
+```lisp
+(time->frames 1/2 48000)
+=> 24000
+(time->frames (nami:samples 123) 48000)
+=> 123
+```
+
+### to-mono
+
+`(sound &key (method :average))`
+
+Converts SOUND to a 1-channel mono SOUND. METHOD may be :AVERAGE (default,
+equal-weight mean of channels), :SUM, :LEFT (channel 0), or :RIGHT (channel 1).
+
+Examples:
+
+```lisp
+(let ((st (make-sound-from-arrays (list #(1.0d0 0.0d0) #(0.0d0 1.0d0)) :format :f64)))
+  (aref (sound-samples (to-mono st)) 0))
+=> #(0.5d0 0.5d0)
+```
+
+### to-stereo
+
+`(sound)`
+
+Converts SOUND to a 2-channel stereo SOUND: duplicates mono to both channels,
+returns stereo unchanged, or folds >2 channels evenly into left/right.
+
+Examples:
+
+```lisp
+(let ((m (make-sound-from-arrays #(0.5d0 -0.5d0) :format :f64)))
+  (sound-channels (to-stereo m)))
+=> 2
+```
+
+### trim
+
+`(sound start end)`
+
+Returns a new SOUND containing only the span [START, END) of SOUND.
+START and END may be seconds or (NAMI:SAMPLES n). Regions, marks, and labels
+follow their audio.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(10.0d0 20.0d0 30.0d0 40.0d0) :format :f64)))
+  (aref (sound-samples (trim s (nami:samples 1) (nami:samples 3))) 0))
+=> #(20.0d0 30.0d0)
+```
+
+### trim-silence
+
+`(sound &key (threshold-db -50.0d0) (start t) (end t))`
+
+Trims leading (when START is true) and/or trailing (when END is true)
+silence below THRESHOLD-DB from SOUND. Regions follow via TRIM.
+
+Examples:
+
+```lisp
+(let ((arr (make-array 10 :element-type 'double-float :initial-element 0.0d0)))
+  (setf (aref arr 3) 0.5d0 (aref arr 6) 0.5d0)
+  (sound-frames (trim-silence (make-sound-from-arrays arr :format :f64))))
+=> 4
+```
+
+### truncate-silence
+
+`(sound &key (threshold-db -50.0d0) (min-duration 0.2d0) (keep 0.05d0))`
+
+Shortens any silent span below THRESHOLD-DB lasting longer than MIN-DURATION
+down to KEEP (seconds or NAMI:SAMPLES). Regions follow their audio.
+
+Examples:
+
+```lisp
+(let ((arr (make-array 100 :element-type 'double-float :initial-element 0.0d0)))
+  (loop for i from 0 below 20 do (setf (aref arr i) 0.5d0))
+  (loop for i from 80 below 100 do (setf (aref arr i) 0.5d0))
+  (sound-frames (truncate-silence (make-sound-from-arrays arr :sample-rate 1000 :format :f64)
+                                  :min-duration (nami:samples 20)
+                                  :keep (nami:samples 10))))
+=> 50
+```
+
+### undo
+
+`(sound &optional (steps 1))`
+
+Returns the ancestor version STEPS back from SOUND (default 1). Signals
+SOUND-ERROR with a USE-VALUE restart if SOUND has fewer than STEPS ancestors.
+
+Examples:
+
+```lisp
+(let* ((s0 (make-sound-from-arrays #(0 1)))
+       (s1 (snapshot s0 :v1)))
+  (eq (undo s1) s0))
+=> T
+```
+
+### unload-sndfile-library
+
+`nil`
+
+Unloads libsndfile if currently loaded and clears cached foreign pointers.
+Safe to call when not loaded. Returns NIL.
+
+Examples:
+
+```lisp
+(progn (unload-sndfile-library) (stringp (load-sndfile-library)))
+=> T
+```
+
+### use-first
+
+`(&optional condition)`
+
+Invokes the active USE-FIRST restart, used when FIND-REGION or RESOLVE-REGION
+signals INVALID-REGION because a region name matches more than one region.
+
+Examples:
+
+```lisp
+(handler-bind ((invalid-region (lambda (c) (use-first c))))
+  (restart-case (error 'invalid-region :region-spec :verse :message "ambiguous")
+    (use-first () :first-match)))
+=> :FIRST-MATCH
+```
+
+### use-library-path
+
+`(path &optional condition)`
+
+Invokes the active USE-LIBRARY-PATH restart with PATH (a pathname or
+namestring), typically from a handler for NATIVE-LIBRARY-NOT-FOUND.
+
+Examples:
+
+```lisp
+(handler-bind ((sound-error (lambda (c) (use-library-path "/opt/lib/libsndfile.dylib" c))))
+  (restart-case (error 'sound-error :message "missing")
+    (use-library-path (p) p)))
+=> "/opt/lib/libsndfile.dylib"
+```
+
+### warp-envelope
+
+`(env &key (scale 1.0d0) (offset 0.0d0) invert (exaggerate 1.0d0) (smooth 0) (time-scale 1.0d0))`
+
+Returns a new transformed ENVELOPE:
+- INVERT (boolean): reflects levels around (max 1.0 max-level).
+- EXAGGERATE (positive real): raises normalised levels to power EXAGGERATE.
+- SMOOTH (non-negative integer): moving-average radius over breakpoints.
+- SCALE / OFFSET: linear amplitude scaling and offset.
+- TIME-SCALE (positive real): scales all segment durations.
+
+Examples:
+
+```lisp
+(envelope-levels (warp-envelope (make-envelope '(0 0.5 1) '(1 1)) :invert t))
+=> #(1.0d0 0.5d0 0.0d0)
+```
+
+### write-sound
+
+`(sound path &key format bit-depth (seed 20261220) metadata (report-clipping t))`
+
+Writes SOUND to PATH (WAV, BWF, RF64, AIFF, or FLAC) via libsndfile and
+returns PATH. FORMAT defaults from PATH's extension; BIT-DEPTH defaults to
+:F32 for WAV/RF64 and :PCM24 for FLAC/BWF/AIFF.
+
+Writes to a temporary file in the same directory as the resolved target (following
+symlinks), fsyncs it, verifies the frame count and the last frame, and atomically
+renames it over the target on success, keeping the original file's mode. If
+anything fails, the original stays as it was. Refuses read-only targets.
+Overwriting a sound's own source file completes safely without corrupting the
+output; call READ-SOUND again afterwards to read the updated file (earlier
+uncached versions referencing the old file will signal SOUND-IO-ERROR).
+
+Writing at an integer PCM depth (:PCM8, :PCM16, :PCM24, :PCM32) applies TPDF
+dither unless SOUND is already exact at or below that depth (which includes a
+version produced by DITHER-TPDF, or a PCM file only trimmed/remapped), or was
+explicitly opted out at that target depth via (DITHER s :METHOD :NONE :BITS n).
+Integer PCM outputs disable libsndfile's double normalisation
+(SFC_SET_NORM_DOUBLE) and write exact signed integer code values.
+On WAV/BWF, writes BWF bext chunks, cue markers (marks, WAV regions via
+cue+ltxt, labels, names/text via LIST/adtl labl/note), and smpl loops; warns if
+a non-WAV format drops annotations or loops, or if >100 cue entries or >16
+loops are truncated. Signals CLIPPING-WARNING if any sample exceeds [-1.0, 1.0]
+when REPORT-CLIPPING is true.
+
+Examples:
+
+```lisp
+(let* ((tmp (merge-pathnames "nami-sound-doc-write.wav" (uiop:temporary-directory)))
+       (s (make-sound-from-arrays #(0.0 0.25 -0.25) :sample-rate 48000)))
+  (unwind-protect
+       (progn
+         (write-sound s tmp :bit-depth :pcm16)
+         (and (probe-file tmp) t))
+    (when (probe-file tmp) (delete-file tmp))))
+=> T
+```
+
+### write-wav
+
+`(path &optional condition)`
+
+Invokes the active WRITE-WAV restart with PATH (a pathname or namestring),
+used by AUDITION on non-macOS platforms to write a WAV file instead of playing
+audio.
+
+Examples:
+
+```lisp
+(handler-bind ((sound-error (lambda (c) (write-wav "/tmp/out.wav" c))))
+  (restart-case (error 'sound-error :message "no player")
+    (write-wav (p) p)))
+=> "/tmp/out.wav"
+```
+
+### zigzag
+
+`(sound times &key (crossfade 0))`
+
+CDP-style zigzag extension: walks through SOUND along the list of time
+positions TIMES (seconds or NAMI:SAMPLES, at least 2 points), reading forward
+when T_i < T_{i+1} and reversed when T_i > T_{i+1}. Optional CROSSFADE blends
+the turning points.
+
+Examples:
+
+```lisp
+(let ((s (make-sound-from-arrays #(0.0d0 1.0d0 2.0d0 3.0d0) :format :f64)))
+  (aref (sound-samples (zigzag s (list (nami:samples 0) (nami:samples 3) (nami:samples 1)))) 0))
+=> #(0.0d0 1.0d0 2.0d0 2.0d0 1.0d0)
+```
+
+## Macros
+
+### defsound
+
+`(name source &key (format :f32) loader)`
+
+Defines or refreshes a named sound NAME from SOURCE (a SOUND or file path).
+Re-evaluating DEFSOUND with an unchanged file returns the cached SOUND without
+reloading.
+
+Examples:
+
+```lisp
+(prog1 (soundp (defsound :doc-macro-sound (make-sound-from-arrays #(0 1))))
+  (remove-sound :doc-macro-sound))
+=> T
+```
+
+## Generic functions
+
+### clipping-warning-count
+
+`(condition)`
+
+Returns the number of clipped samples reported by CLIPPING-WARNING C.
+
+Examples:
+
+```lisp
+(clipping-warning-count (make-condition 'clipping-warning :count 12 :peak 1.5d0))
+=> 12
+```
+
+### clipping-warning-peak
+
+`(condition)`
+
+Returns the peak absolute sample amplitude reported by CLIPPING-WARNING C.
+
+Examples:
+
+```lisp
+(clipping-warning-peak (make-condition 'clipping-warning :count 1 :peak 1.25d0))
+=> 1.25d0
+```
+
+### invalid-region-spec
+
+`(condition)`
+
+Returns the offending region specification from INVALID-REGION condition C.
+
+Examples:
+
+```lisp
+(invalid-region-spec (make-condition 'invalid-region :region-spec :missing))
+=> :MISSING
+```
+
+### native-library-install-hint
+
+`(condition)`
+
+Returns the platform-specific installation hint string for the missing library in C.
+
+Examples:
+
+```lisp
+(native-library-install-hint (make-condition 'native-library-not-found :library-name "x" :install-hint "brew install x"))
+=> "brew install x"
+```
+
+### native-library-name
+
+`(condition)`
+
+Returns the logical name of the missing native library in C.
+
+Examples:
+
+```lisp
+(native-library-name (make-condition 'native-library-not-found :library-name "libsndfile"))
+=> "libsndfile"
+```
+
+### native-library-searched
+
+`(condition)`
+
+Returns the list of paths or sonames tried when loading the library in C.
+
+Examples:
+
+```lisp
+(native-library-searched (make-condition 'native-library-not-found :library-name "x" :searched '("a" "b")))
+=> ("a" "b")
+```
+
+### sound-error-message
+
+`(condition)`
+
+Returns the error message string from SOUND-ERROR condition C.
+
+Examples:
+
+```lisp
+(sound-error-message (make-condition 'sound-error :message "oops"))
+=> "oops"
+```
+
+### sound-io-path
+
+`(condition)`
+
+Returns the file path associated with SOUND-IO-ERROR condition C, or NIL.
+
+Examples:
+
+```lisp
+(sound-io-path (make-condition 'sound-io-error :path "a.wav" :message "failed"))
+=> "a.wav"
+```
+
+### unsupported-format-name
+
+`(condition)`
+
+Returns the unsupported format designator from UNSUPPORTED-FORMAT condition C.
+
+Examples:
+
+```lisp
+(unsupported-format-name (make-condition 'unsupported-format :format-name :wma))
+=> :WMA
+```
+
+## Variables and symbol macros
+
+### *audition-command-runner*
+
+Optional hook (LAMBDA (COMMAND-LIST) ...) used by AUDITION instead of
+UIOP:RUN-PROGRAM, so tests can verify the exact afplay invocation without
+opening an audio device.
+
+Examples:
+
+```lisp
+(let ((ran nil))
+  (let ((*audition-command-runner* (lambda (cmd) (setf ran cmd)))
+        (*audition-platform* :darwin))
+    (audition (make-sound-from-arrays #(0.0d0 0.5d0) :format :f64))
+    (string= (first ran) "/usr/bin/afplay")))
+=> T
+```
+
+### *audition-platform*
+
+Current platform keyword for AUDITION (:DARWIN on macOS, :OTHER elsewhere).
+Bindable in tests to exercise both macOS afplay and non-macOS restart paths.
+
+Examples:
+
+```lisp
+(and (member *audition-platform* '(:darwin :other)) t)
+=> T
+```
+
+### *cache-budget-mb*
+
+Maximum memory budget in megabytes for the LRU audio chunk cache.
+Default is 256 MB. Setting a smaller value evicts least-recently-used entries
+on the next cache write.
+
+Examples:
+
+```lisp
+(plusp *cache-budget-mb*)
+=> T
+```
+
+### *change-hooks*
+
+List of functions called when a sound version, snapshot, region, or named
+sound changes. Each hook is called as (FUNCALL HOOK EVENT-TYPE SOUND &KEY DETAIL).
+
+Examples:
+
+```lisp
+(listp *change-hooks*)
+=> T
+```
+
+### *chunk-frames*
+
+Default chunk size in frames for piecewise lazy evaluation and caching.
+
+Examples:
+
+```lisp
+(plusp *chunk-frames*)
+=> T
+```
+
+### *default-crossfade*
+
+Default raised-cosine crossfade duration in seconds (10 ms) at region splice
+edges. Pass :CROSSFADE 0 to disable crossfading.
+
+Examples:
+
+```lisp
+(= *default-crossfade* 0.01d0)
+=> T
+```
+
+### *libsndfile-path*
+
+Explicit path or soname for libsndfile loaded by LOAD-SNDFILE-LIBRARY.
+When NIL, standard platform locations are searched (/opt/homebrew/lib and
+/usr/local/lib on macOS; libsndfile.so.1 on Linux).
+
+Examples:
+
+```lisp
+(let ((*libsndfile-path* "/nonexistent/libsndfile.dylib"))
+  (handler-case (load-sndfile-library)
+    (native-library-not-found (c) (native-library-name c))))
+=> "libsndfile"
+```
+
+## Conditions
+
+### clipping-warning
+
+Signalled when samples exceed [-1.0, 1.0] during write or conversion,
+so precision loss or clipping is never silent.
+
+Examples:
+
+```lisp
+(clipping-warning-count (make-condition 'clipping-warning :count 3 :peak 1.25d0))
+=> 3
+```
+
+### invalid-region
+
+Signalled when a region, span, or selection is malformed or out of bounds.
+
+Examples:
+
+```lisp
+(invalid-region-spec (make-condition 'invalid-region :region-spec '(5 2) :message "start > end"))
+=> (5 2)
+```
+
+### native-library-not-found
+
+Signalled when a required native shared library (such as libsndfile)
+cannot be loaded. Readers: NATIVE-LIBRARY-NAME, NATIVE-LIBRARY-SEARCHED,
+and NATIVE-LIBRARY-INSTALL-HINT. Loaders establish a USE-LIBRARY-PATH restart.
+
+Examples:
+
+```lisp
+(let ((c (make-condition 'native-library-not-found
+                         :library-name "libsndfile"
+                         :searched '("/no/such.dylib")
+                         :install-hint "Install libsndfile.")))
+  (native-library-name c))
+=> "libsndfile"
+```
+
+### sound-cancelled
+
+Signalled by AWAIT-SOUND when a background SOUND-FUTURE was cancelled
+via CANCEL-FUTURE before completion.
+
+Examples:
+
+```lisp
+(sound-error-message (make-condition 'sound-cancelled))
+=> "Sound operation was cancelled."
+```
+
+### sound-error
+
+Base condition for all errors signalled by NAMI-SOUND.
+SOUND-ERROR-MESSAGE returns the human-readable description.
+
+Examples:
+
+```lisp
+(handler-case (error 'sound-error :message "bad audio")
+  (sound-error (c) (sound-error-message c)))
+=> "bad audio"
+```
+
+### sound-io-error
+
+Signalled when reading or writing an audio file fails.
+
+Examples:
+
+```lisp
+(sound-io-path (make-condition 'sound-io-error :path "foo.wav" :message "not found"))
+=> "foo.wav"
+```
+
+### unsupported-format
+
+Signalled when an audio format or codec is not supported by the
+loaded libsndfile build or by the requested operation.
+
+Examples:
+
+```lisp
+(unsupported-format-name (make-condition 'unsupported-format :format-name :wma))
+=> :WMA
+```
+
+## Classes and types
+
+### envelope
+
+A breakpoint envelope represented by LEVELS (N+1 reals), TIMES (N segment
+durations in seconds), and CURVES (N curve descriptors: :LINEAR, :COSINE,
+:EXP, :LOG, :STEP, or numeric curvature).
+
+Examples:
+
+```lisp
+(let ((e (make-envelope '(0 1 0) '(0.5 0.5))))
+  (list (envelope-p e) (envelope-duration e)))
+=> (T 1.0d0)
+```
+
+### label
+
+A named label attached to a SOUND, spanning [START, END) (point label when
+START = END) with descriptive TEXT.
+
+Examples:
+
+```lisp
+(let ((l (make-label :note 100 :end 200 :text "A4")))
+  (list (label-name l) (label-start l) (label-end l) (label-text l)))
+=> (:NOTE 100 200 "A4")
+```
+
+### mark
+
+A named single-frame position stored with a SOUND.
+
+Examples:
+
+```lisp
+(let ((m (make-mark :hit 1200 :text "snare")))
+  (list (mark-name m) (mark-position m)))
+=> (:HIT 1200)
+```
+
+### region
+
+A named frame span [START, END) stored with a SOUND, with optional CHANNELS and TEXT.
+
+Examples:
+
+```lisp
+(let ((r (make-region :verse 0 48000 :text "Verse 1")))
+  (list (region-name r) (region-start r) (region-end r)))
+=> (:VERSE 0 48000)
+```
+
+### selection
+
+A frame span [START, END) with optional CHANNELS list (NIL means all channels).
+
+Examples:
+
+```lisp
+(let ((sel (make-selection 0 48000)))
+  (list (selection-start sel) (selection-end sel)))
+=> (0 48000)
+```
+
+### sound
+
+An immutable version of an audio sound. Each operation returns a new SOUND
+whose SOUND-PARENT is the input version; nothing is mutated in place.
+
+Examples:
+
+```lisp
+(soundp (make-sound-from-arrays #(0.0d0 0.5d0 -0.5d0)))
+=> T
+```
+
+### sound-future
+
+A background evaluation handle supporting progress reporting (FUTURE-PROGRESS),
+cancellation (CANCEL-FUTURE), and blocking wait (AWAIT-SOUND).
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0 0.5 1.0)))
+       (f (eval-async s)))
+  (prog1 (sound-future-p f)
+    (await-sound f)))
+=> T
+```
+
+---
+
+Generated by lisp/tools/reference.lisp; do not edit.

@@ -16,3 +16,6 @@
 
 - [x] **Track: P2d — Player: Timelines, Lanes, Swing, Loops & Cues**
   *Link: [./tracks/p2d_player_20261219/index.md](./tracks/p2d_player_20261219/index.md)*
+
+- [x] **Track: S1a — Sound Core: Versions, I/O, Regions, Editing, Envelopes, Analysis & Audition**
+  *Link: [./tracks/s1a_sound_core_20261220/index.md](./tracks/s1a_sound_core_20261220/index.md)*

@@ -1,0 +1,290 @@
+(in-package #:nami-sound)
+
+;;;; Selections, regions, marks, labels and file loops as immutable structs.
+;;;;
+;;;; Regions, labels and loops remember where their audio came from, so that
+;;;; edits can follow it (see segments.lisp):
+;;;;   ID     identifies the annotation, and is kept by every edit.
+;;;;   COPY   tells apart copies of it that can sound at the same time.
+;;;;   SPANS  lists the pieces of the original annotation it's made of, each
+;;;;          (OFFSET LENGTH FIRST DIRECTION): from frame OFFSET of this one,
+;;;;          LENGTH frames play the original from position FIRST, forward (1)
+;;;;          or backward (-1). NIL means the whole original, unchanged.
+
+(defvar *annotation-id-lock* (bt2:make-lock :name "nami-sound annotation-id"))
+(defvar *next-annotation-id* 0)
+
+(defun %next-annotation-id ()
+  (bt2:with-lock-held (*annotation-id-lock*)
+    (incf *next-annotation-id*)))
+
+;;; Immutable annotation structs
+
+(defstruct (selection (:constructor %make-selection)
+                      (:predicate selection-p))
+  "A frame span [START, END) with optional CHANNELS list (NIL means all channels).
+
+Examples:
+(let ((sel (make-selection 0 48000)))
+  (list (selection-start sel) (selection-end sel)))
+=> (0 48000)"
+  (start 0 :type (integer 0) :read-only t)
+  (end 0 :type (integer 0) :read-only t)
+  (channels nil :read-only t))
+
+(setf (documentation 'selection-p 'function)
+      "Returns T if OBJECT is a SELECTION, else NIL.
+
+Examples:
+(selection-p (make-selection 0 100))
+=> T"
+      (documentation 'selection-start 'function)
+      "Returns the start frame (integer) of SELECTION.
+
+Examples:
+(selection-start (make-selection 10 20))
+=> 10"
+      (documentation 'selection-end 'function)
+      "Returns the end frame (integer) of SELECTION.
+
+Examples:
+(selection-end (make-selection 10 20))
+=> 20"
+      (documentation 'selection-channels 'function)
+      "Returns the channel index list of SELECTION, or NIL for all channels.
+
+Examples:
+(selection-channels (make-selection 0 10 :channels '(0)))
+=> (0)")
+
+(defun make-selection (start end &key channels)
+  "Constructs a SELECTION over integer frames [START, END) with optional CHANNELS.
+Signals INVALID-REGION if START > END or any index is negative.
+
+Examples:
+(selection-end (make-selection 100 500 :channels '(0 1)))
+=> 500"
+  (unless (and (integerp start) (integerp end) (<= 0 start end))
+    (error 'invalid-region
+           :region-spec (list start end)
+           :message (format nil "Selection [~S, ~S) must satisfy 0 <= start <= end." start end)))
+  (%make-selection :start start :end end :channels (copy-list channels)))
+
+(defstruct (region (:constructor %make-region)
+                   (:predicate region-p))
+  "A named frame span [START, END) stored with a SOUND, with optional CHANNELS and TEXT.
+
+Examples:
+(let ((r (make-region :verse 0 48000 :text \"Verse 1\")))
+  (list (region-name r) (region-start r) (region-end r)))
+=> (:VERSE 0 48000)"
+  (id 0 :type integer :read-only t)
+  (name nil :read-only t)
+  (start 0 :type (integer 0) :read-only t)
+  (end 0 :type (integer 0) :read-only t)
+  (channels nil :read-only t)
+  (text nil :read-only t)
+  (copy 0 :type integer :read-only t)
+  (spans nil :read-only t))
+
+(setf (documentation 'region-p 'function)
+      "Returns T if OBJECT is a REGION, else NIL.
+
+Examples:
+(region-p (make-region :a 0 10))
+=> T"
+      (documentation 'region-name 'function)
+      "Returns the name (symbol or string) of REGION.
+
+Examples:
+(region-name (make-region :intro 0 100))
+=> :INTRO"
+      (documentation 'region-start 'function)
+      "Returns the start frame (integer) of REGION.
+
+Examples:
+(region-start (make-region :intro 50 100))
+=> 50"
+      (documentation 'region-end 'function)
+      "Returns the end frame (integer) of REGION.
+
+Examples:
+(region-end (make-region :intro 50 100))
+=> 100"
+      (documentation 'region-channels 'function)
+      "Returns the channel list of REGION, or NIL for all channels.
+
+Examples:
+(region-channels (make-region :intro 0 10 :channels '(1)))
+=> (1)"
+      (documentation 'region-text 'function)
+      "Returns the optional descriptive text of REGION, or NIL.
+
+Examples:
+(region-text (make-region :intro 0 10 :text \"opening\"))
+=> \"opening\"")
+
+(defun make-region (name start end &key channels text)
+  "Constructs a named REGION over integer frames [START, END).
+
+Examples:
+(region-name (make-region :chorus 100 200))
+=> :CHORUS"
+  (unless (and (integerp start) (integerp end) (<= 0 start end))
+    (error 'invalid-region
+           :region-spec (list name start end)
+           :message (format nil "Region ~S [~S, ~S) must satisfy 0 <= start <= end." name start end)))
+  (%make-region :id (%next-annotation-id)
+                :name name :start start :end end :channels (copy-list channels) :text text))
+
+(defstruct (mark (:constructor %make-mark)
+                 (:predicate mark-p))
+  "A named single-frame position stored with a SOUND.
+
+Examples:
+(let ((m (make-mark :hit 1200 :text \"snare\")))
+  (list (mark-name m) (mark-position m)))
+=> (:HIT 1200)"
+  (id 0 :type integer :read-only t)
+  (name nil :read-only t)
+  (position 0 :type (integer 0) :read-only t)
+  (text nil :read-only t))
+
+(setf (documentation 'mark-p 'function)
+      "Returns T if OBJECT is a MARK, else NIL.
+
+Examples:
+(mark-p (make-mark :m 0))
+=> T"
+      (documentation 'mark-name 'function)
+      "Returns the name of MARK.
+
+Examples:
+(mark-name (make-mark :hit 10))
+=> :HIT"
+      (documentation 'mark-position 'function)
+      "Returns the integer frame position of MARK.
+
+Examples:
+(mark-position (make-mark :hit 10))
+=> 10"
+      (documentation 'mark-text 'function)
+      "Returns the optional text of MARK, or NIL.
+
+Examples:
+(mark-text (make-mark :hit 10 :text \"kick\"))
+=> \"kick\"")
+
+(defun make-mark (name position &key text)
+  "Constructs a named MARK at integer frame POSITION.
+
+Examples:
+(mark-position (make-mark :onset 440))
+=> 440"
+  (unless (and (integerp position) (>= position 0))
+    (error 'invalid-region
+           :region-spec (list name position)
+           :message (format nil "Mark ~S position ~S must be a non-negative integer." name position)))
+  (%make-mark :id (%next-annotation-id) :name name :position position :text text))
+
+(defstruct (label (:constructor %make-label)
+                  (:predicate label-p)
+                  (:conc-name label-))
+  "A named label attached to a SOUND, spanning [START, END) (point label when
+START = END) with descriptive TEXT.
+
+Examples:
+(let ((l (make-label :note 100 :end 200 :text \"A4\")))
+  (list (label-name l) (label-start l) (label-end l) (label-text l)))
+=> (:NOTE 100 200 \"A4\")"
+  (id 0 :type integer :read-only t)
+  (name nil :read-only t)
+  (start 0 :type (integer 0) :read-only t)
+  (end 0 :type (integer 0) :read-only t)
+  (text "" :read-only t)
+  (copy 0 :type integer :read-only t)
+  (spans nil :read-only t))
+
+(setf (documentation 'label-p 'function)
+      "Returns T if OBJECT is a LABEL, else NIL.
+
+Examples:
+(label-p (make-label :l 0 :text \"hi\"))
+=> T"
+      (documentation 'label-name 'function)
+      "Returns the name of LABEL.
+
+Examples:
+(label-name (make-label :a 0))
+=> :A"
+      (documentation 'label-start 'function)
+      "Returns the start frame (integer) of LABEL.
+
+Examples:
+(label-start (make-label :a 10 :end 20))
+=> 10"
+      (documentation 'label-end 'function)
+      "Returns the end frame (integer) of LABEL.
+
+Examples:
+(label-end (make-label :a 10 :end 20))
+=> 20"
+      (documentation 'label-text 'function)
+      "Returns the text string of LABEL.
+
+Examples:
+(label-text (make-label :a 10 :text \"downbeat\"))
+=> \"downbeat\"")
+
+(defun make-label (name start &key (end start) (text ""))
+  "Constructs a LABEL from integer frame START to END (default START) with TEXT.
+
+Examples:
+(label-text (make-label :p 100 :text \"drop\"))
+=> \"drop\""
+  (unless (and (integerp start) (integerp end) (<= 0 start end))
+    (error 'invalid-region
+           :region-spec (list name start end)
+           :message (format nil "Label ~S [~S, ~S) must satisfy 0 <= start <= end." name start end)))
+  (%make-label :id (%next-annotation-id) :name name :start start :end end :text (or text "")))
+
+;;; A sound made from new audio is a new original, even if its regions or labels
+;;; were taken from another sound: they no longer say where the audio came from.
+
+(defun %region-of-new-audio (region)
+  (%make-region :id (%next-annotation-id) :name (region-name region) :text (region-text region)
+                :start (region-start region) :end (region-end region)
+                :channels (region-channels region)))
+
+(defun %label-of-new-audio (label)
+  (%make-label :id (%next-annotation-id) :name (label-name label) :text (label-text label)
+               :start (label-start label) :end (label-end label)))
+
+(defstruct loop-track
+  "A file loop as edits see it, or a part of one that was cut into: edits keep
+the parts, so that a later one can put them back together. LENGTH is the whole
+loop's length. NAME is the same for one loop in every version of a sound, and
+differs between the loops of one version, copies included."
+  (id 0 :type integer :read-only t)
+  (mode :forward :read-only t)
+  (count 0 :read-only t)
+  (length 0 :type (integer 0) :read-only t)
+  (start 0 :type (integer 0) :read-only t)
+  (end 0 :type (integer 0) :read-only t)
+  (copy 0 :type integer :read-only t)
+  (spans nil :read-only t)
+  (name (%next-annotation-id) :type integer :read-only t))
+
+(defun %whole-loop-p (track)
+  (= (loop-track-length track) (- (loop-track-end track) (loop-track-start track))))
+
+(defun %metadata-loop-tracks (metadata)
+  "Returns loop tracks for the :LOOPS entry of a root sound's METADATA."
+  (loop for lp in (getf metadata :loops)
+        for start = (or (getf lp :start) 0)
+        for end = (or (getf lp :end) start)
+        when (< start end)
+          collect (make-loop-track :id (%next-annotation-id)
+                                   :mode (or (getf lp :mode) :forward)
+                                   :count (or (getf lp :count) 0)
+                                   :length (- end start) :start start :end end)))

@@ -248,6 +248,18 @@ Examples:
            :message (format nil "Label ~S [~S, ~S) must satisfy 0 <= start <= end." name start end)))
   (%make-label :id (%next-annotation-id) :name name :start start :end end :text (or text "")))
 
+;;; A sound made from new audio is a new original, even if its regions or labels
+;;; were taken from another sound: they no longer say where the audio came from.
+
+(defun %region-of-new-audio (region)
+  (%make-region :id (%next-annotation-id) :name (region-name region) :text (region-text region)
+                :start (region-start region) :end (region-end region)
+                :channels (region-channels region)))
+
+(defun %label-of-new-audio (label)
+  (%make-label :id (%next-annotation-id) :name (label-name label) :text (label-text label)
+               :start (label-start label) :end (label-end label)))
+
 (defstruct loop-track
   "A file loop as edits see it. LENGTH is the whole loop's length. SOURCES is
 only set inside a region operation: the loops of the surrounding sound that

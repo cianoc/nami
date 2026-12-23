@@ -245,9 +245,9 @@ Examples:
                            :parent nil
                            :operation '(:source :array)
                            :metadata (copy-plist metadata)
-                           :regions (copy-list regions)
+                           :regions (mapcar #'%region-of-new-audio regions)
                            :marks (copy-list marks)
-                           :labels (copy-list labels)
+                           :labels (mapcar #'%label-of-new-audio labels)
                            :loop-tracks (%metadata-loop-tracks metadata)
                            :op-kind :root
                            :source (list :arrays copied))))

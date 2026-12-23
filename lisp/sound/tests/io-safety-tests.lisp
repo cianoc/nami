@@ -74,7 +74,9 @@
     (dolist (n '(7 8))
       (let ((nami-sound::*after-write-temp-hook*
               (lambda (tmp) (sb-posix:truncate tmp (- (sb-posix:stat-size (sb-posix:stat tmp)) 4)))))
-        (true (write-failure (noise-sound n) (concatenate 'string folder "short.aiff") :bit-depth :pcm8))))))
+        (let ((failure (write-failure (noise-sound n) (concatenate 'string folder "short.aiff") :bit-depth :pcm8)))
+          (true (and failure (search (format nil "(4/~D frames)" n) (princ-to-string failure)))
+                "Expected 4 of ~D frames in ~A" n failure))))))
 
 (define-test failed-writes-leave-the-original-tests
   :parent nami-sound/tests
@@ -166,12 +168,12 @@
         (is = 100 (sound-frames (read-sound real))))
       ;; New audio for a private file is private from the start, and ends with the
       ;; original's mode.
-      (dolist (mode '(#o600 #o640))
+      (dolist (mode '(#o600 #o640 #o666))
         (let ((during nil))
           (sb-posix:chmod real mode)
           (let ((nami-sound::*after-write-temp-hook* (lambda (tmp) (setf during (file-mode tmp)))))
             (write-sound other real))
-          (is = mode during)
+          (is = 0 (logandc2 during mode) "Mode ~O during the write is wider than ~O" during mode)
           (is = mode (file-mode real))))
       ;; A new file gets the usual mode.
       (let ((new (concatenate 'string real-folder "new.wav")) (mask (sb-posix:umask 0)))

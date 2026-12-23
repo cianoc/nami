@@ -194,6 +194,16 @@ if it wasn't dithered."
     (is equal '((:all 0 100 nil) (:right 10 50 nil)) (region-rows (to-mono s)))
     (is equal '((:all 0 100 nil)) (region-rows (to-mono s :method :left)))
     (is equal '((:right 0 40 nil) (:all 0 40 nil)) (region-rows (copy s :right)))
+    ;; Blending channels in part of the sound adds the region to the other channel
+    ;; there, and leaves it whole on its own.
+    (is equal '((:right 10 50 (1)) (:right 20 30 (0)))
+        (remove :all (region-rows (apply-to-region s (span 20 30)
+                                                   (lambda (x) (remix x '((0.8d0 0.2d0) (0.2d0 0.8d0))))
+                                                   :crossfade 0))
+                :key #'first))
+    ;; Folding pieces to mono and joining them is the same as folding the whole.
+    (is equal '((:all 0 100 nil) (:right 10 50 nil))
+        (region-rows (join-sounds (list (to-mono (trim s (fr 0) (fr 20))) (to-mono (trim s (fr 20) (fr 100)))))))
     ;; Reversing one channel turns only that channel's part of a region.
     (is equal '((:all 0 20 (0)) (:all 0 100 (1)) (:right 10 50 (1)) (:all 20 40 (0)) (:all 40 100 (0)))
         (region-rows (reverse-sound s :region (make-selection 20 40 :channels '(0)) :crossfade 0)))))
@@ -261,6 +271,10 @@ if it wasn't dithered."
               :loops '((600 900) (1100 1400) (2600 2900)) :warned '((1600 1900)))
         ;; Only one leg plays the loop whole.
         (edit (zigzag s (list (fr 0) (fr 950) (fr 700)) :crossfade (fr 10)) :loops '((600 900)))
+        ;; A version of the sound that moved nothing has loops of its own.
+        (dolist (same (list (gain s -3.0d0) (snapshot s :same) (add-mark s :m (fr 1))))
+          (edit (insert s same (fr 700)) :loops '((1300 1600)) :warned '((600 900)))
+          (edit (insert same s (fr 700)) :loops '((1300 1600)) :warned '((600 900))))
         ;; A region operation reports each lost loop once, at its own position.
         (edit (apply-to-region s (span 0 1000) (lambda (x) (trim x (fr 0) (fr 800))) :crossfade 0)
               :warned '((600 900)))
@@ -350,6 +364,8 @@ if it wasn't dithered."
       (is = 0.0d0 (written-error silence bits))
       (is eql bits (exact-bits (insert (exact-sound 60 :bits bits) silence (fr 30)))))
     (is eql 16 (exact-bits (overlay silence (exact-sound 20) :at (fr 60)))))
+  ;; Nothing at all is exact too.
+  (is eql 1 (exact-bits (trim (float-sound 10) (fr 3) (fr 3))))
   ;; The greatest depth wins, whichever way the sounds are combined.
   (let ((s16 (exact-sound 100)) (s24 (exact-sound 100 :bits 24 :seed 3)))
     (dolist (edited (list (join-sounds (list s16 s24)) (join-sounds (list s24 s16))
@@ -393,6 +409,18 @@ if it wasn't dithered."
       (true (opted-out-p edited))
       (is = 0.0d0 (written-error edited 16))
       (is <= (/ 0.5d0 128) (written-error edited 8)))))
+
+;;; Regions given to a new root sound belong to its audio, not to where they came from
+
+(define-test regions-of-a-new-root-are-its-own-tests
+  :parent nami-sound/tests
+  (let* ((v (add-label (marked-sound 100 :v) :l (fr 0) :end (fr 100)))
+         (a (trim v (fr 0) (fr 80))) (b (trim v (fr 20) (fr 100)))
+         (root (make-sound-from-arrays (make-array 80 :initial-element 0.0d0) :sample-rate 1000 :format :f64
+                                       :regions (append (sound-regions a) (sound-regions b))
+                                       :labels (append (sound-labels a) (sound-labels b)))))
+    (is equal '((:v 0 70) (:v 0 70)) (region-spans (cut root (fr 40) (fr 50))))
+    (is equal '((:l 0 70) (:l 0 70)) (label-spans (cut root (fr 40) (fr 50))))))
 
 ;;; Many copies
 

@@ -18,6 +18,8 @@
         (is eq s (audition s))
         (is = 1 (length calls))
         (is string= "/usr/bin/afplay" (first (first calls)))
+        ;; Two sessions auditioning at once must not share the file.
+        (true (search (format nil "-~D-" (sb-posix:getpid)) (second (first calls))))
         (is = 4 saw-wav)
         ;; Temp WAV cleaned up after audition returns
         (false (probe-file (second (first calls))))))
@@ -33,8 +35,7 @@
         (is = 3 (length calls))
         (is = 2 frames-seen)))
     ;; 3. Non-macOS path signals sound-error and write-wav restart writes WAV & returns path
-    (let ((out (merge-pathnames (format nil "nami-sound-audition-restart-~D.wav" (get-universal-time))
-                                (uiop:temporary-directory)))
+    (let ((out (make-temp-audio-path "audition-restart" "wav"))
           (*audition-platform* :other))
       (unwind-protect
            (progn

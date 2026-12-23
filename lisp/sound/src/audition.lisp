@@ -47,8 +47,9 @@ Examples:
   (check-type sound sound)
   (let ((target (if region (copy sound region) sound)))
     (if (eq *audition-platform* :darwin)
+        ;; Every process starts with the same random state, so use its number.
         (let ((tmp (merge-pathnames (format nil "nami-sound-audition-~D-~D.wav"
-                                            (get-universal-time) (random 1000000))
+                                            (sb-posix:getpid) (%next-annotation-id))
                                     (uiop:temporary-directory))))
           (unwind-protect
                (progn

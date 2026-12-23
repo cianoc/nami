@@ -201,7 +201,7 @@ such run on all channels."
                           minimize (if (fourth other) (reduce #'min (fourth other)) 0))))
         (dolist (cell (fifth run))
           (setf (gethash cell new-copy)
-                (if (= lowest (if spread base 0)) (cell-copy cell) (list tag lowest (cell-copy cell)))))))
+                (if (= lowest base) (cell-copy cell) (list tag lowest (cell-copy cell)))))))
     (flet ((rename (cell)
              (let ((new (copy-cell cell)))
                (setf (cell-copy new) (gethash cell new-copy (cell-copy cell)))
@@ -422,7 +422,7 @@ or NIL when the chosen edit doesn't fit."
                         (let ((sub (ref-slice m a b)))
                           (declare (ignorable sub))
                           (ref-replace m a b ,middle)))))
-      (case (random 34 rng)
+      (case (random 38 rng)
         (0 (edit :trim t (m) (trim s (fr a) (fr b)) (ref-slice m a b)))
         ((1 2) (let ((b (min b (+ a 1 (random 60 rng)))))
                  (edit :cut t (m) (cut s (fr a) (fr b))
@@ -508,6 +508,22 @@ or NIL when the chosen edit doesn't fit."
                           (ref-arrange (- (+ (- b a) (abs (- b c))) (* 5 xf)) channels
                                        (list (list :model m :a a :b b)
                                              (list* :at (- b a (* 5 xf)) :layer xf back)))))))))
+        ;; A version of the sound itself that moved nothing
+        ((34 35) (when small
+                   (let ((copy (if (zerop (random 2 rng)) (gain s -3.0d0) (snapshot s :same)))
+                         (cm m))
+                     (edit :insert-unmoved nil (m cm) (insert s copy (fr a))
+                           (ref-concat (ref-slice m 0 a) cm (ref-slice m a n))))))
+        ;; Channels added together, in part of the sound
+        (36 (when (> channels 1)
+              (region-edit :blend-in-region nil
+                           (lambda (x) (remix x '((0.8d0 0.2d0) (0.2d0 0.8d0))))
+                           (ref-arrange (- b a) 2
+                                        (list (list :model (ref-separate-channels sub '(:region))
+                                                    :route (constantly '(0 1))))))))
+        (37 (edit :crossfaded-region nil (m)
+                  (reverse-sound s :region (span a b) :crossfade (fr 3))
+                  (ref-replace m a b (ref-reverse (ref-slice m a b)))))
         ;; Channels edited apart, so annotations differ between them
         ((30 31 32)
          (when (> channels 1)
@@ -620,5 +636,7 @@ or NIL when the chosen edit doesn't fit."
     (true (> (gethash :lost-loops stats 0) 50))
     (true (> (gethash :insert-older stats 0) 50))
     (true (> (gethash :overlay-self stats 0) 50))
+    (true (> (gethash :insert-unmoved stats 0) 20))
+    (true (> (gethash :blend-in-region stats 0) 10))
     (true (> (gethash :zigzag-crossfade stats 0) 5))
     (true (> (gethash :reverse-one-channel stats 0) 10))))

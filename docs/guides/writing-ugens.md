@@ -330,8 +330,8 @@ other ugens, and each call gets its own state:
 ```
 
 `measure:alias-energy` fits the harmonics of the given fundamental to the
-signal and returns the energy left over, in dB relative to the whole. The
-clipper's harmonics above Nyquist fold back between the harmonics below it.
+signal and returns the energy left over, in dB relative to the whole signal
+less its DC offset. The clipper's harmonics above Nyquist fold back between the harmonics below it.
 Again only the second half counts, since the filter's start-up transient
 is not harmonic either:
 

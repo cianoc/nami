@@ -10,17 +10,20 @@ Measurement tools for Nami: the offline synthdef harness
 `(signal sr f0)`
 
 The energy of SIGNAL that is neither DC nor harmonic of F0, in dB relative
-to SIGNAL's total energy.
+to SIGNAL's total energy without its DC offset (the energy of SIGNAL less its
+mean), so an offset does not change the reading.
 
 Method: FIT-HARMONIC-MODEL with every harmonic k f0 below Nyquist, a
 least-squares harmonic fit in the style of IEEE 1057's four-parameter sine
 fit over the whole signal (harmonics within one bin, sr/N, of Nyquist are
 left out, so energy there counts as alias energy), with f0 refined (from the parabolic-interpolated
 FFT peak, then by a linearised frequency term until it converges). The fitted
-DC and harmonics are subtracted; the residual's energy over the total is the
+DC and harmonics are subtracted; the residual's energy over that total is the
 result. So an oscillator slightly off F0 is not counted as aliasing; anything
 between harmonics is. Fewer than 4 periods of F0, a fit that does not
-converge, or a fitted f0 more than 3 bins from F0 signals MEASUREMENT-ERROR.
+converge, or a fitted f0 more than 3 bins from F0 signals MEASUREMENT-ERROR; so
+does a SIGNAL that is silent or nothing but an offset. With an offset about 1e6
+times the rest of SIGNAL the fit does not converge.
 
 Returns (values dB info), info a plist :F0 (the fitted frequency in Hz)
 :HARMONICS :ITERATIONS :SAMPLES. For a fundamental that sweeps, see
@@ -993,8 +996,9 @@ Examples:
 
 The energy of a ugen's output that is neither DC nor a harmonic of its
 fundamental, while that sweeps exponentially from FROM to TO Hz over SECONDS,
-in dB relative to the output's total energy: its aliasing, if it is otherwise
-clean. UGEN-SPEC is (ugen-name . param-plist), as for UGEN-OUTPUT; channel 0 of
+in dB relative to the output's total energy without its DC offset (the energy
+of the output less its mean), so an offset does not change the reading: its
+aliasing, if it is otherwise clean. UGEN-SPEC is (ugen-name . param-plist), as for UGEN-OUTPUT; channel 0 of
 the output is measured. The sweep drives one of:
 - PARAM (default :FREQ), the parameter that sets an oscillator's fundamental.
   The oscillator must add freq / sample-rate to its phase each sample; the
@@ -1010,7 +1014,9 @@ stops at the sample where k times the fundamental reaches Nyquist; what an
 oscillator folds back from there is left, and counts. ORDER is the order of the
 polynomial in time that each harmonic's amplitude may follow within a frame, so
 that a filter's changing gain is not read as aliasing. Every sample after SETTLE
-counts once, however many frames cover it.
+counts once, however many frames cover it. A FRAME near the shortest allowed
+reads low, by up to about 2.6 dB on a naive saw: with so few samples per unknown
+the fit takes up some of the aliasing.
 
 The first SETTLE seconds of the output (default: one FRAME, FRAME /
 SAMPLE-RATE) count in nothing, so that a filter's start-up from silence is not
@@ -1021,9 +1027,11 @@ SETTLE 0 every sample counts.
 The floor. A ugen whose gain or delay changes with frequency does not read as
 clean even with no aliasing at all. At the defaults a sine reads about -79 dB
 through a mean of two samples, -76 dB through ONEPOLE, -58 dB through LPF and
-HPF and -54 dB through BPF (each at 1 kHz), and a band-limited saw -61 dB
-through the mean and -69 dB through a one-pole at 1 kHz. A reading at or below
-the floor of a comparable filter means nothing: the aliasing may be far lower.
+HPF and -54 dB through BPF (each at 1 kHz and its default q), and a band-limited
+saw -61 dB through the mean and -69 dB through a one-pole at 1 kHz. A resonant
+filter's floor is much higher: about -8.5 dB for LPF at q 10, -4.2 dB for BPF at
+q 20. A reading at or below the floor of a comparable filter means nothing: the
+aliasing may be far lower.
 For the sines each step of ORDER lowers the floor by 18 dB or more, and for the
 three SVF filters half the FRAME does by about 18 dB. The saw's hardly moves
 above ORDER 2: the filter rings on after each harmonic stops at Nyquist, and
@@ -1041,8 +1049,8 @@ it at the low end: a higher FROM is much faster.
 Signals MEASUREMENT-ERROR when both PARAM and INPUT are given, when UGEN-SPEC
 gives PARAM a value, for a name the ugen does not have, for a sweep that does
 not rise, reaches Nyquist, leaves PARAM's range or has less than one FRAME left
-after SETTLE, for a FRAME too short for the harmonics, and for an output that is silent or not
-finite.
+after SETTLE, for a FRAME too short for the harmonics, and for an output that is
+silent, nothing but an offset, or not finite.
 
 Examples:
 

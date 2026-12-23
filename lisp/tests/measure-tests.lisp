@@ -985,19 +985,21 @@ from sample 8192 on, ~,4F and ~,4F dB~%"
 
 (define-test sweep-alias-counts-every-sample-once
   ;; 20000 samples, frames of 4096 every 1500: starts 0, 1500 .. 15000, and
-  ;; 15904 for the last samples. By hand from the frames' residuals.
+  ;; 15904 for the last samples. By hand from the frames' residuals, over the
+  ;; energy of X less its mean.
   (multiple-value-bind (f p) (sweep-parts 1000 10000 20000 48000)
     (let* ((x (add-tone (harmonic-sweep f p 48000 5) 7777.7d0 -20 48000))
            (legendre (am::legendre-table 1 4096))
            (starts (append (loop for s from 0 to 15000 by 1500 collect s) '(15904)))
            (residuals (mapcar (lambda (s) (am::sweep-frame-residual x f p 48000d0 s legendre 'test)) starts))
+           (mean (/ (reduce #'+ x) 20000))
            (sum 0d0))
       (dotimes (i 20000)
         (let ((values (loop for s in starts for r in residuals
                             when (< -1 (- i s) 4096) collect (expt (aref r (- i s)) 2))))
           (true (or values (error "sample ~D is in no frame" i)))
           (incf sum (/ (reduce #'+ values) (length values)))))
-      (is = (am::power-db (/ sum (energy x)))
+      (is = (am::power-db (/ sum (loop for v across x sum (expt (- v mean) 2))))
           (am::sweep-alias-energy-of-signal x f p 48000d0 :order 1 :frame 4096 :hop 1500)))))
 
 (define-test sweep-alias-phase-matches-oscillators
@@ -1039,6 +1041,11 @@ from sample 8192 on, ~,4F and ~,4F dB~%"
       (remhash "SWEEP-CLIP" nami::*ugens*)
       (remhash "SWEEP-CLIP-LATE" nami::*ugens*))))
 
+(defparameter *not-finite*
+  (list sb-ext:double-float-positive-infinity sb-ext:single-float-positive-infinity
+        (sb-kernel:make-double-float #x7ff80000 0) (sb-kernel:make-single-float #x7fc00000))
+  "Infinities and NaNs. In a variable: SBCL can't compile a loop over the literal NaNs.")
+
 (define-test sweep-alias-errors
   (with-measurement-cache
     (flet ((check (part spec &rest keys)
@@ -1064,6 +1071,21 @@ from sample 8192 on, ~,4F and ~,4F dB~%"
       (check ":hop 0 is not" '(saw) :hop 0)
       (dolist (settle '(-1 :a #c(1 1)))
         (check (format nil ":settle ~S is not a number of seconds" settle) '(saw) :settle settle))
+      ;; An infinity or a NaN, single or double.
+      (dolist (bad *not-finite*)
+        (check ":SECONDS" '(saw) :seconds bad)
+        (check "is not a finite number of seconds" '(saw) :seconds bad)
+        (check ":SETTLE" '(saw) :settle bad)
+        (check "is not a finite number of seconds" '(saw) :settle bad))
+      (check "is not a finite number of seconds" '(saw) :settle sb-ext:double-float-negative-infinity)
+      ;; An array input can't be swept, whichever way it is named.
+      (unwind-protect
+           (progn
+             (eval '(nami:defugen sweep-array (in (gains :type (array :max 4)))
+                     (* in (aref gains 0))))
+             (dolist (how '(:param :input))
+               (check ":GAINS of SWEEP-ARRAY is an array input: it cannot be swept" '(sweep-array) how :gains)))
+        (remhash "SWEEP-ARRAY" nami::*ugens*))
       ;; Shorter than one frame; one frame exactly is enough.
       (check "8191 samples: at least 8192" '(saw) :from 2000 :seconds 8191/48000 :settle 0)
       (true (finite-p (am:sweep-alias-energy '(saw) :from 2000 :seconds 8192/48000 :settle 0)))
@@ -1078,6 +1100,71 @@ from sample 8192 on, ~,4F and ~,4F dB~%"
       (let ((x (harmonic-sweep f p 48000 1)))
         (setf (aref x 8191) (sb-kernel:make-double-float #x7ff80000 0))
         (fail (am::sweep-alias-energy-of-signal x f p 48000d0) am:measurement-error)))))
+
+;;; An offset is in neither energy: the readings below are compared with the
+;;; same signal's without one, to 1e-6 dB (rounding only).
+
+(defun offset-by (x offset)
+  (map '(simple-array double-float (*)) (lambda (v) (+ v offset)) x))
+
+(define-test alias-energy-ignores-an-offset
+  ;; Naive saws, steady and swept. At 1e4 the offset holds 3e8 times the saw's
+  ;; energy: the saw's must not come from the difference of two such numbers.
+  (flet ((check (who saw reading)
+           (let ((plain (funcall reading saw)))
+             (dolist (offset '(1d0 10d0 -10d0 1d4))
+               (let ((got (funcall reading (offset-by saw offset))))
+                 (true (<= (abs (- got plain)) 1d-6) "~A, offset ~A: ~A dB, without it ~A"
+                       who offset got plain))))))
+    (check "alias-energy" (map '(simple-array double-float (*)) (lambda (p) (- (* 2 p) 1))
+                               (loop for i below 16384 collect (mod (/ (* 1234.5d0 i) 48000) 1)))
+           (lambda (x) (am:alias-energy x 48000 1234.5d0)))
+    (multiple-value-bind (f p) (sweep-parts 1000 10000 24000 48000)
+      (check "sweep-alias-energy" (map '(simple-array double-float (*)) (lambda (p) (- (* 2 p) 1)) p)
+             (lambda (x) (am::sweep-alias-energy-of-signal x f p 48000d0)))))
+  ;; Through a ugen.
+  (with-measurement-cache
+    (unwind-protect
+         (progn
+           (eval '(nami:defugen offset-saw ((freq :range (0 24000) :default 440) (offset :range (0 10) :default 0))
+                   (+ (saw freq) offset)))
+           (flet ((reading (offset)
+                    (am:sweep-alias-energy (list 'offset-saw :offset offset) :from 2000 :seconds 1/2)))
+             (dolist (offset '(1 10))
+               (true (<= (abs (- (reading offset) (reading 0))) 1d-6) "offset ~A: ~A dB, without it ~A"
+                     offset (reading offset) (reading 0)))))
+      (remhash "OFFSET-SAW" nami::*ugens*))))
+
+(define-test alias-energy-of-only-an-offset-errors
+  (multiple-value-bind (f p) (sweep-parts 1000 10000 24000 48000)
+    (flet ((messages (x)
+             (list (error-message (lambda () (am:alias-energy x 48000 1000)))
+                   (error-message (lambda () (am::sweep-alias-energy-of-signal x f p 48000d0)))))
+           (constant (c) (make-array 24000 :element-type 'double-float :initial-element c))
+           (sine (amp) (map '(simple-array double-float (*)) (lambda (p) (* amp (sin (* 2 pi p)))) p)))
+      ;; Constants, 0.1 and 1/3 not exactly representable; then ones whose last
+      ;; bit flickers, as a computed constant's may.
+      (dolist (x (list (constant 1d0) (constant 0.1d0) (constant (/ 3d0)) (constant -1d5) (constant 1d-9)
+                       (map '(simple-array double-float (*))
+                            (lambda (v) (if (plusp v) (* 0.1d0 (+ 1 double-float-epsilon)) 0.1d0))
+                            (am:white-noise 24000))))
+        (loop for m in (messages x) for who in '("alias-energy: " "sweep-alias-energy: ")
+              do (true (and m (search who m) (search "nothing but an offset" m)) "~A at ~A: ~S" who (aref x 0) m)))
+      ;; Silence keeps its own error.
+      (dolist (m (messages (constant 0d0)))
+        (true (and m (search "silent" m)) "~S" m))
+      ;; A quiet signal on a large offset is still a signal.
+      (is eq nil (second (messages (offset-by (sine 1d-9) 1000d0))))
+      (is eq nil (error-message (lambda () (am:alias-energy (offset-by (sine-1000 24000 :amp 1d-3) 1000d0)
+                                                            48000 1000))))))
+  ;; Through a ugen whose output does not move.
+  (with-measurement-cache
+    (unwind-protect
+         (progn
+           (eval '(nami:defugen offset-only (in) (+ 0.1d0 (* 0 in))))
+           (let ((m (error-message (lambda () (am:sweep-alias-energy '(offset-only) :input :in :from 2000 :seconds 1/2)))))
+             (true (and m (search "nothing but an offset" m)) "~S" m)))
+      (remhash "OFFSET-ONLY" nami::*ugens*))))
 
 ;;; Several synthdefs in one library (%BUILD-BATCH, BUILD-SYNTHDEFS's batch
 ;;; builder).

@@ -708,19 +708,50 @@ than 3 bins (of sr/N) from F0."
               (incf fundamental (* f f))))
           (values residual fundamental fitted harmonics iterations))))))
 
+;;; The energy that ALIAS-ENERGY and SWEEP-ALIAS-ENERGY divide by.
+
+(defun energy-without-offset (x what who)
+  "The energy of X less its mean (its offset). WHAT names X in the errors: X is
+silent, or nothing but an offset. The differences from X's first sample are
+taken first, and their mean from them, so that a large offset costs no more
+than the rounding X already has: the difference of X's energy and the mean's
+would lose as many digits as the offset's energy has over the rest.
+
+X is nothing but an offset when what varies is, in RMS, at most
+DOUBLE-FLOAT-EPSILON times 2, 2^-52, of the offset. That is one unit in the last
+place of the offset, or less: no more than the rounding of a constant output,
+and nothing can be measured in it."
+  (declare (type dvec x))
+  (let ((n (length x)))
+    (if (zerop n)
+        0d0
+        (let* ((first (aref x 0))
+               (mean (/ (loop for v across x sum (- v first) of-type double-float) n))
+               (energy (loop for v across x sum (expt (- v first mean) 2) of-type double-float))
+               (offset (+ first mean)))
+          (when (zerop (loop for v across x sum (* v v) of-type double-float))
+            (measurement-error "~(~A~): ~A is silent." who what))
+          (when (<= (sqrt (/ energy n)) (* (scale-float 1d0 -52) (abs offset)))
+            (measurement-error "~(~A~): ~A is nothing but an offset, ~A: what varies is no more than its rounding."
+                               who what offset))
+          energy))))
+
 (defun alias-energy (signal sr f0)
   "The energy of SIGNAL that is neither DC nor harmonic of F0, in dB relative
-to SIGNAL's total energy.
+to SIGNAL's total energy without its DC offset (the energy of SIGNAL less its
+mean), so an offset does not change the reading.
 
 Method: FIT-HARMONIC-MODEL with every harmonic k f0 below Nyquist, a
 least-squares harmonic fit in the style of IEEE 1057's four-parameter sine
 fit over the whole signal (harmonics within one bin, sr/N, of Nyquist are
 left out, so energy there counts as alias energy), with f0 refined (from the parabolic-interpolated
 FFT peak, then by a linearised frequency term until it converges). The fitted
-DC and harmonics are subtracted; the residual's energy over the total is the
+DC and harmonics are subtracted; the residual's energy over that total is the
 result. So an oscillator slightly off F0 is not counted as aliasing; anything
 between harmonics is. Fewer than 4 periods of F0, a fit that does not
-converge, or a fitted f0 more than 3 bins from F0 signals MEASUREMENT-ERROR.
+converge, or a fitted f0 more than 3 bins from F0 signals MEASUREMENT-ERROR; so
+does a SIGNAL that is silent or nothing but an offset. With an offset about 1e6
+times the rest of SIGNAL the fit does not converge.
 
 Returns (values dB info), info a plist :F0 (the fitted frequency in Hz)
 :HARMONICS :ITERATIONS :SAMPLES. For a fundamental that sweeps, see
@@ -732,9 +763,7 @@ Examples:
 => \"-60.00\""
   (let* ((x (signal-vector signal 'alias-energy))
          (sr (positive-rate sr 'alias-energy))
-         (total (loop for v across x sum (* v v) of-type double-float)))
-    (when (and (plusp (length x)) (zerop total))
-      (measurement-error "alias-energy: the signal is silent."))
+         (total (energy-without-offset x "the signal" 'alias-energy)))
     (multiple-value-bind (residual fundamental fitted harmonics iterations)
         (fit-harmonic-model x sr f0 nil 'alias-energy)
       (declare (ignore fundamental))
@@ -1011,6 +1040,14 @@ too many for a frame of ~D samples (at least ~D are needed). Use a longer :frame
       (measurement-error "~(~A~): the fit of ~D harmonics at :order ~D did not settle at ~,1F Hz. Use a lower :order."
                          who (1- (length stops)) (1- (length legendre)) (aref frequencies start)))))
 
+(defun finite-seconds (key seconds who)
+  "SECONDS, the value of the argument KEY, unless it is an infinity or a NaN:
+then a MEASUREMENT-ERROR."
+  (if (and (floatp seconds)
+           (or (sb-ext:float-infinity-p seconds) (sb-ext:float-nan-p seconds)))
+      (measurement-error "~(~A~): ~S ~A is not a finite number of seconds." who key seconds)
+      seconds))
+
 (defun check-sweep (from to seconds settle order frame hop sr who)
   "Signals unless these describe a sweep that can be measured. Returns (values
 from ratio samples settle-samples)."
@@ -1020,6 +1057,8 @@ from ratio samples settle-samples)."
     (measurement-error "~(~A~): :to ~S is not a frequency above :from, ~S Hz." who to from))
   (unless (< to (/ sr 2))
     (measurement-error "~(~A~): :to ~S Hz is not below Nyquist, ~F Hz." who to (/ sr 2)))
+  (finite-seconds :seconds seconds who)
+  (finite-seconds :settle settle who)
   (unless (and (realp seconds) (plusp seconds))
     (measurement-error "~(~A~): :seconds ~S is not a positive number." who seconds))
   (unless (typep order '(integer 0))
@@ -1050,7 +1089,7 @@ at least ~D, one :frame, are needed."
 (defun sweep-alias-energy-of-signal (signal frequencies phases sr &key (order 2) (frame 8192) (hop 2048)
                                                                     (who 'sweep-alias-energy))
   "The energy of SIGNAL that is neither DC nor a harmonic of the sweep, in dB
-relative to SIGNAL's total: see SWEEP-ALIAS-ENERGY. FREQUENCIES and PHASES are
+relative to SIGNAL's total without its offset: see SWEEP-ALIAS-ENERGY. FREQUENCIES and PHASES are
 the sweep's (SWEEP-FREQUENCIES, SWEEP-PHASES), as long as SIGNAL. A sample that
 several frames cover counts once: the mean of its squared residuals."
   (declare (type dvec signal frequencies phases))
@@ -1058,11 +1097,9 @@ several frames cover counts once: the mean of its squared residuals."
          (legendre (legendre-table order frame))
          (squares (make-signal n))
          (covers (make-array n :element-type 'fixnum :initial-element 0))
-         (total (loop for v across signal sum (* v v) of-type double-float)))
-    (unless (stable-p signal :bound 1d100)
-      (measurement-error "~(~A~): the output is not finite." who))
-    (when (zerop total)
-      (measurement-error "~(~A~): the output is silent." who))
+         (total (if (stable-p signal :bound 1d100)
+                    (energy-without-offset signal "the output" who)
+                    (measurement-error "~(~A~): the output is not finite." who))))
     (flet ((add (start)
              (let ((e (sweep-frame-residual signal frequencies phases sr start legendre who)))
                (declare (type dvec e))
@@ -1081,6 +1118,13 @@ several frames cover counts once: the mean of its squared residuals."
   (and key (symbolp key)
        (find (symbol-name key) (nami::ugen-inputs ugen)
              :key (lambda (i) (symbol-name (nami::input-name i))) :test #'string=)))
+
+(defun check-not-array-input (input name who)
+  "Signals when INPUT, an input of the ugen NAME or NIL, takes an array: neither
+:PARAM nor :INPUT can sweep one."
+  (when (and input (nami::input-array-max input))
+    (measurement-error "~(~A~): :~A of ~A is an array input: it cannot be swept."
+                       who (nami::input-name input) name)))
 
 (defun sweep-synthdef (ugen param simd)
   "Defines and builds a synthdef that calls the UGEN object with its input
@@ -1125,6 +1169,7 @@ the ramp in SWEEP-SYNTHDEF, and that ramp."
     (let* ((ugen (nami::find-ugen name))
            (input (named-input ugen param))
            (to (* from (expt ratio frames))))
+      (check-not-array-input input name who)
       (cond ((null input)
              (measurement-error "~(~A~): ~A has no parameter ~S; its inputs are ~{~(~A~)~^ ~}."
                                 who name param (mapcar #'nami::input-name (nami::ugen-inputs ugen))))
@@ -1156,12 +1201,13 @@ and silence on the others."
          (n (length phases))
          (sine (make-signal n)))
     (declare (type dvec phases))
+    (check-not-array-input swept name who)
     (cond ((null swept)
            (measurement-error "~(~A~): ~A has no input ~S; its inputs are ~{~(~A~)~^ ~}."
                               who name input (mapcar #'nami::input-name (nami::ugen-inputs ugen))))
-          ((or (nami::input-range swept) (nami::input-array-max swept))
-           (measurement-error "~(~A~): ~S of ~A is a parameter, not an audio input~:[~;: give it as :param~]."
-                              who input name (nami::input-range swept))))
+          ((nami::input-range swept)
+           (measurement-error "~(~A~): ~S of ~A is a parameter, not an audio input: give it as :param."
+                              who input name)))
     (dotimes (i n) (setf (aref sine i) (* level (sin (* 2 pi (aref phases i))))))
     (let ((channels (loop for i in (nami::ugen-inputs ugen)
                           for width in (nami::ugen-input-channels ugen)
@@ -1176,8 +1222,9 @@ and silence on the others."
                                        settle (sample-rate *sample-rate*))
   "The energy of a ugen's output that is neither DC nor a harmonic of its
 fundamental, while that sweeps exponentially from FROM to TO Hz over SECONDS,
-in dB relative to the output's total energy: its aliasing, if it is otherwise
-clean. UGEN-SPEC is (ugen-name . param-plist), as for UGEN-OUTPUT; channel 0 of
+in dB relative to the output's total energy without its DC offset (the energy
+of the output less its mean), so an offset does not change the reading: its
+aliasing, if it is otherwise clean. UGEN-SPEC is (ugen-name . param-plist), as for UGEN-OUTPUT; channel 0 of
 the output is measured. The sweep drives one of:
 - PARAM (default :FREQ), the parameter that sets an oscillator's fundamental.
   The oscillator must add freq / sample-rate to its phase each sample; the
@@ -1193,7 +1240,9 @@ stops at the sample where k times the fundamental reaches Nyquist; what an
 oscillator folds back from there is left, and counts. ORDER is the order of the
 polynomial in time that each harmonic's amplitude may follow within a frame, so
 that a filter's changing gain is not read as aliasing. Every sample after SETTLE
-counts once, however many frames cover it.
+counts once, however many frames cover it. A FRAME near the shortest allowed
+reads low, by up to about 2.6 dB on a naive saw: with so few samples per unknown
+the fit takes up some of the aliasing.
 
 The first SETTLE seconds of the output (default: one FRAME, FRAME /
 SAMPLE-RATE) count in nothing, so that a filter's start-up from silence is not
@@ -1204,9 +1253,11 @@ SETTLE 0 every sample counts.
 The floor. A ugen whose gain or delay changes with frequency does not read as
 clean even with no aliasing at all. At the defaults a sine reads about -79 dB
 through a mean of two samples, -76 dB through ONEPOLE, -58 dB through LPF and
-HPF and -54 dB through BPF (each at 1 kHz), and a band-limited saw -61 dB
-through the mean and -69 dB through a one-pole at 1 kHz. A reading at or below
-the floor of a comparable filter means nothing: the aliasing may be far lower.
+HPF and -54 dB through BPF (each at 1 kHz and its default q), and a band-limited
+saw -61 dB through the mean and -69 dB through a one-pole at 1 kHz. A resonant
+filter's floor is much higher: about -8.5 dB for LPF at q 10, -4.2 dB for BPF at
+q 20. A reading at or below the floor of a comparable filter means nothing: the
+aliasing may be far lower.
 For the sines each step of ORDER lowers the floor by 18 dB or more, and for the
 three SVF filters half the FRAME does by about 18 dB. The saw's hardly moves
 above ORDER 2: the filter rings on after each harmonic stops at Nyquist, and
@@ -1224,8 +1275,8 @@ it at the low end: a higher FROM is much faster.
 Signals MEASUREMENT-ERROR when both PARAM and INPUT are given, when UGEN-SPEC
 gives PARAM a value, for a name the ugen does not have, for a sweep that does
 not rise, reaches Nyquist, leaves PARAM's range or has less than one FRAME left
-after SETTLE, for a FRAME too short for the harmonics, and for an output that is silent or not
-finite.
+after SETTLE, for a FRAME too short for the harmonics, and for an output that is
+silent, nothing but an offset, or not finite.
 
 Examples:
 (> (sweep-alias-energy '(saw) :from 1000) (sweep-alias-energy '(sin-osc) :from 1000))

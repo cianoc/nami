@@ -96,8 +96,9 @@ bit for each output channel it's on."
 
 (defstruct run
   "Pieces joined into one region, label or loop of the output. SPANS are as in
-annotations.lisp, but in reverse order until the run is finished."
-  start end spans mask objects)
+annotations.lisp, but in reverse order until the run is finished. OBJECTS are
+what it's made of, in no order; FIRST-OBJECT is where its first part is from."
+  start end spans mask objects first-object)
 
 (defun %full-mask (channels) (1- (ash 1 channels)))
 
@@ -180,7 +181,8 @@ runs. PIECES are in output order and don't overlap."
             (progn
               (setf run (make-run :start start :end (+ start length) :mask mask
                                   :spans (list (list 0 length first direction))
-                                  :objects (list (piece-object p))))
+                                  :objects (list (piece-object p))
+                                  :first-object (piece-object p)))
               (push run runs)))))))
 
 (defun %runs-of-copy (pieces channels)
@@ -505,7 +507,7 @@ loop that is lost: with a warning, or to the edit that this is a step of."
     (prog1
         (loop for (id copy run) in runs
               for objects = (run-objects run)
-              for first = (first objects)
+              for first = (run-first-object run)
               ;; A run never repeats a position, so one of full length has all of it.
               for whole = (= (- (run-end run) (run-start run)) (loop-track-length first))
               for name = (loop-track-name first)

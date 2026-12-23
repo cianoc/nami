@@ -312,6 +312,14 @@ if it wasn't dithered."
                                (lambda (x) (trim (gain (repeat x 2) -3.0d0) (fr 0) (fr 700)))
                                :crossfade 0)
               :loops '((600 900)))
+        ;; A loop joined from parts of two is the one that its first part is from.
+        (let* ((two (repeat (looped-sound 100 '(20 50)) 2))
+               (joined (muffling (join-sounds (list (trim two (fr 0) (fr 35)) (trim two (fr 135) (fr 200)))))))
+          (is equal '((20 50)) (loop-spans joined))
+          (edit (apply-to-region joined (span 0 100)
+                                 (lambda (x) (declare (ignore x)) (trim two (fr 0) (fr 40)))
+                                 :crossfade 0)
+                :warned '((20 50) (120 150))))
         ;; Nested region functions settle with the outermost one.
         (edit (apply-to-region s (span 500 1000)
                                (lambda (x)

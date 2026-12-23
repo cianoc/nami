@@ -1,7 +1,7 @@
 (in-package #:nami-sound/tests)
 
 ;;;; Tests for Task 5: selections, regions, marks, labels, Audacity label I/O,
-;;;; silence/marker regions, position-map region tracking, and region splicing.
+;;;; silence/marker regions, segment-map region tracking, and region splicing.
 
 (define-test selection-region-mark-label-tests
   :parent nami-sound/tests
@@ -64,7 +64,7 @@
       (is = 2800 (region-start (second (sound-regions s2))))
       (is = 3800 (region-end (second (sound-regions s2)))))))
 
-(define-test position-map-region-tracking-tests
+(define-test segment-map-region-tracking-tests
   :parent nami-sound/tests
   (let* ((s (make-sound-from-arrays (make-array 100 :initial-element 0.0d0) :format :f64))
          (s (add-region s :r (engine:samples 20) (engine:samples 50)))

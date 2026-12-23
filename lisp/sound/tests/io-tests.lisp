@@ -270,7 +270,7 @@ libsndfile directly so read-sound can be tested on Ogg and MP3 without external 
 
 (define-test io-loops-and-bext-follow-edits-tests
   :parent nami-sound/tests
-  ;; R4: smpl loops map through position-map, dropped loops warn, and
+  ;; R4: smpl loops map through segment-map, dropped loops warn, and
   ;; bext :time-reference shifts by the new start frame.
   (let* ((p (make-temp-audio-path "r4-trimmed" "bwf"))
          (bwf-in '(:description "Edit-tracked" :time-reference 48000))

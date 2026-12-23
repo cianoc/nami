@@ -15,13 +15,13 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
   - [x] Implement `time.lisp`, `version.lisp`, `registry.lisp`.
   - [x] Verify `lisp/sound/test.sh`.
 
-- [x] Task 3: Pull-based lazy evaluator, position maps, thread-safe LRU cache & `sound-future`
-  - [x] Write failing tests for all 4 operation kinds (local, analyse-then-local, remapping with explicit position maps, whole-buffer), piecewise pull verification (editing the end of a long sound does not recompute the start), f64 processing with f32/f64 storage, LRU cache eviction under `*cache-budget-mb*` (default 256 MB), and `sound-future` (`await-sound`, `future-progress`, `cancel-future`).
+- [x] Task 3: Pull-based lazy evaluator, segment maps, thread-safe LRU cache & `sound-future`
+  - [x] Write failing tests for all 4 operation kinds (local, analyse-then-local, remapping with explicit segment maps, whole-buffer), piecewise pull verification (editing the end of a long sound does not recompute the start), f64 processing with f32/f64 storage, LRU cache eviction under `*cache-budget-mb*` (default 256 MB), and `sound-future` (`await-sound`, `future-progress`, `cancel-future`).
   - [x] Write property tests: pulling any span gives the exact slice of the whole result across random operation chains and random spans; results are identical across chunk sizes and with a tiny cache budget forcing eviction.
   - [x] Write thread-safety tests: concurrent cache/evaluator access under `sound-future`, and mid-run cancellation leaving the cache consistent.
   - [x] Implement `cache.lisp`, `futures.lisp`, `eval.lisp`.
   - [x] Verify `lisp/sound/test.sh`.
-  - [x] **Per-task review** (lazy evaluator, position maps, cache eviction, and thread safety / cancellation consistency).
+  - [x] **Per-task review** (lazy evaluator, segment maps, cache eviction, and thread safety / cancellation consistency).
 
 ## Phase 2: I/O, Regions, Editing, Channels & Envelopes
 
@@ -32,10 +32,10 @@ Approved by Cian on 2026-12-20. **Medium tier**: direct implementation with TDD,
   - [x] Verify `lisp/sound/test.sh`.
 
 - [x] Task 5: Selections, regions, marks, labels & region-scoped splicing
-  - [x] Write failing tests for selections, hand-created and silence-based regions, file-marker import, Audacity label import/export, marks & labels (`sound-regions`, `sound-marks`, `sound-labels`), position-map-driven region tracking on simple remaps (shift, slice, reverse, concatenate), and `:region` splicing with 10 ms raised-cosine crossfade (`:crossfade 0` disables).
+  - [x] Write failing tests for selections, hand-created and silence-based regions, file-marker import, Audacity label import/export, marks & labels (`sound-regions`, `sound-marks`, `sound-labels`), segment-map-driven region tracking on simple remaps (shift, slice, reverse, concatenate), and `:region` splicing with 10 ms raised-cosine crossfade (`:crossfade 0` disables).
   - [x] Implement `regions.lisp`, `splice.lisp`.
   - [x] Verify `lisp/sound/test.sh`.
-  - [x] **Per-task review** (position-map region tracking and edge-case boundary math).
+  - [x] **Per-task review** (segment-map region tracking and edge-case boundary math).
 
 - [x] Task 6: Editing & channel operations
   - [x] Write failing tests for `trim`, `cut`, `copy`, `paste`, `insert`, `splice`, `join-sounds` (with crossfades), `mix`/`overlay`, `repeat`, `loop-sound`, `reverse-sound`, `zigzag`, `iterate`, and `split-channels`, `merge-channels`, `remix`, `pan`, `to-mono`, `to-stereo`.

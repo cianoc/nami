@@ -119,7 +119,7 @@
       (is = 3 (length rs))
       (is equal '(20 70 120) (mapcar #'region-start rs)))))
 
-(define-test region-scoped-splice-position-map-tests
+(define-test region-scoped-splice-segment-map-tests
   :parent nami-sound/tests
   ;; The 3 regression cases from PR #25 review B1:
   ;; With region :r on [0, 100) of a 200-frame sound:

@@ -61,6 +61,23 @@ OUT-START, or NIL if it's empty."
                     :reversed-p (pos-segment-reversed-p seg) :kept-p t
                     :channel-map (pos-segment-channel-map seg) :follow (pos-segment-follow seg)))
 
+(defun %scaled-segment (source in-start in-end out-start out-end
+                        &key reversed-p channel-map (follow t))
+  "Returns a list of the one segment mapping [IN-START, IN-END) of SOURCE onto
+[OUT-START, OUT-END) with exact rational scale (OUT-END - OUT-START) / (IN-END - IN-START),
+or NIL if either span is empty. KEPT-P is always NIL."
+  (when (and (< in-start in-end) (< out-start out-end))
+    (list (make-pos-segment :out-start out-start :out-end out-end
+                            :source source :in-start in-start :in-end in-end
+                            :reversed-p reversed-p :kept-p nil
+                            :channel-map channel-map :follow follow))))
+
+(defun scaled-map (source out-frames &key reversed-p channel-map (follow t))
+  "The segment map of an operation that scales all of SOURCE onto OUT-FRAMES.
+Sample values are never marked as kept."
+  (list (%scaled-segment source 0 (sound-frames source) 0 out-frames
+                         :reversed-p reversed-p :channel-map channel-map :follow follow)))
+
 (defun identity-map (source &key kept channel-map)
   "The segment map of an operation that moves nothing. KEPT says whether sample
 values are unchanged."
@@ -92,7 +109,7 @@ it and those before it, so that a segment can go straight to the items it meets.
 (defstruct piece
   "The part of one item span that one segment carries to the output. MASK has a
 bit for each output channel it's on."
-  start length first direction mask object)
+  start length first step cov-start cov-end mask object)
 
 (defstruct run
   "Pieces joined into one region, label or loop of the output. SPANS are as in
@@ -133,29 +150,60 @@ ITEM-CHANNELS, which isn't NIL."
         (logand (%channels->mask item-channels) (%full-mask channels)))))
 
 (defun %backward-p (seg)
-  "True if SEG plays backward. One frame reads the same either way."
+  "True if SEG plays backward. One output frame reads the same either way."
   (and (pos-segment-reversed-p seg)
-       (> (- (pos-segment-in-end seg) (pos-segment-in-start seg)) 1)))
+       (> (- (pos-segment-out-end seg) (pos-segment-out-start seg)) 1)))
 
 (defun %item-pieces (item seg mask)
   "The pieces of ITEM that SEG carries."
-  (loop with in-start = (pos-segment-in-start seg)
-        with in-end = (pos-segment-in-end seg)
-        with out-start = (pos-segment-out-start seg)
-        with backward = (%backward-p seg)
-        for (offset length first direction)
-          in (or (item-spans item)
-                 (list (list 0 (- (item-end item) (item-start item)) 0 1)))
-        for span-start = (+ (item-start item) offset)
-        for a = (max span-start in-start)
-        for b = (min (+ span-start length) in-end)
-        when (< a b)
-          collect (make-piece :start (+ out-start (if backward (- in-end b) (- a in-start)))
-                              :length (- b a)
-                              :first (+ first (* direction (- (if backward (1- b) a) span-start)))
-                              :direction (if backward (- direction) direction)
-                              :mask mask
-                              :object (item-object item))))
+  (let* ((in-start (pos-segment-in-start seg))
+         (in-end (pos-segment-in-end seg))
+         (out-start (pos-segment-out-start seg))
+         (out-end (pos-segment-out-end seg))
+         (in-len (- in-end in-start))
+         (out-len (- out-end out-start)))
+    (when (and (plusp in-len) (plusp out-len))
+      (let ((ratio (/ out-len in-len))
+            (inv-ratio (/ in-len out-len))
+            (rev (pos-segment-reversed-p seg))
+            (backward (%backward-p seg))
+            (item-len (- (item-end item) (item-start item))))
+        (loop for (offset length first step cov-start cov-end)
+                in (or (item-spans item)
+                       (list (list 0 item-len 1/2 1 0 item-len)))
+              for span-start = (+ (item-start item) offset)
+              for a = (max span-start in-start)
+              for b = (min (+ span-start length) in-end)
+              when (< a b)
+                append (let ((u-start (if rev
+                                          (ceiling (- (* (- in-end b) ratio) 1/2))
+                                          (ceiling (- (* (- a in-start) ratio) 1/2))))
+                             (u-end (if rev
+                                        (ceiling (- (* (- in-end a) ratio) 1/2))
+                                        (ceiling (- (* (- b in-start) ratio) 1/2)))))
+                         (when (< u-start u-end)
+                           (let* ((span-end (+ span-start length))
+                                  (edge-a (if (= a span-start)
+                                              (if (plusp step) cov-start cov-end)
+                                              (+ first (* (- a span-start 1/2) step))))
+                                  (edge-b (if (= b span-end)
+                                              (if (plusp step) cov-end cov-start)
+                                              (+ first (* (- b span-start 1/2) step))))
+                                  (sub-cov-start (min edge-a edge-b))
+                                  (sub-cov-end (max edge-a edge-b))
+                                  (x0 (if rev
+                                          (- in-end (* (+ u-start 1/2) inv-ratio))
+                                          (+ in-start (* (+ u-start 1/2) inv-ratio))))
+                                  (p-first (+ first (* (- x0 (+ span-start 1/2)) step)))
+                                  (p-step (* step inv-ratio (if backward -1 1))))
+                             (list (make-piece :start (+ out-start u-start)
+                                               :length (- u-end u-start)
+                                               :first p-first
+                                               :step p-step
+                                               :cov-start sub-cov-start
+                                               :cov-end sub-cov-end
+                                               :mask mask
+                                               :object (item-object item)))))))))))
 
 (defun %join-pieces (pieces mask)
   "Joins PIECES, all of one copy of one annotation on the same channels, into
@@ -163,27 +211,57 @@ runs. PIECES are in output order and don't overlap."
   (let ((runs '()) (run nil))
     (dolist (p pieces (nreverse runs))
       (let* ((start (piece-start p)) (length (piece-length p))
-             (first (piece-first p)) (direction (piece-direction p)))
+             (first (piece-first p)) (step (piece-step p))
+             (dir (signum step))
+             (cov-start (piece-cov-start p)) (cov-end (piece-cov-end p)))
         (if (and run
                  (= start (run-end run))
-                 (destructuring-bind (offset last-length last-first last-direction) (first (run-spans run))
-                   (declare (ignore offset))
-                   (and (= direction last-direction)
-                        (plusp (* direction
-                                  (- first (+ last-first (* last-direction (1- last-length)))))))))
-            (let ((last (first (run-spans run))))
-              (if (= first (+ (third last) (* direction (second last))))
+                 (destructuring-bind (offset last-length last-first last-step last-cs last-ce)
+                     (first (run-spans run))
+                   (declare (ignore offset last-cs last-ce))
+                   (let ((last-dir (signum last-step)))
+                     (and (= dir last-dir)
+                          (plusp (* dir
+                                    (- first (+ last-first (* (1- last-length) last-step)))))))))
+            (let* ((last (first (run-spans run)))
+                   (last-offset (first last))
+                   (last-length (second last))
+                   (last-first (third last))
+                   (last-step (fourth last))
+                   (last-cs (fifth last))
+                   (last-ce (sixth last)))
+              (if (and (= step last-step)
+                       (= first (+ last-first (* last-length last-step)))
+                       (if (plusp dir) (= last-ce cov-start) (= cov-end last-cs)))
                   (setf (first (run-spans run))
-                        (list (first last) (+ (second last) length) (third last) direction))
-                  (push (list (- start (run-start run)) length first direction) (run-spans run)))
+                        (list last-offset (+ last-length length) last-first last-step
+                              (min last-cs cov-start) (max last-ce cov-end)))
+                  (push (list (- start (run-start run)) length first step cov-start cov-end)
+                        (run-spans run)))
               (setf (run-end run) (+ start length))
               (pushnew (piece-object p) (run-objects run) :test #'eq))
             (progn
               (setf run (make-run :start start :end (+ start length) :mask mask
-                                  :spans (list (list 0 length first direction))
+                                  :spans (list (list 0 length first step cov-start cov-end))
                                   :objects (list (piece-object p))
                                   :first-object (piece-object p)))
               (push run runs)))))))
+
+(defun %run-position-key (run)
+  "Canonical position key for RUN across channels, independent of span split
+points or coverage endpoints: (START . COALESCED-(OFFSET LENGTH FIRST STEP))."
+  (let ((merged '()))
+    (dolist (sp (reverse (run-spans run)))
+      (destructuring-bind (offset length first step cs ce) sp
+        (declare (ignore cs ce))
+        (let ((prev (first merged)))
+          (if (and prev
+                   (= step (fourth prev))
+                   (= first (+ (third prev) (* (second prev) (fourth prev)))))
+              (setf (first merged)
+                    (list (first prev) (+ (second prev) length) (third prev) step))
+              (push (list offset length first step) merged)))))
+    (cons (run-start run) merged)))
 
 (defun %runs-of-copy (pieces channels)
   "Joins the PIECES of one copy of one annotation, channel by channel. A run
@@ -201,7 +279,7 @@ that is the same on several channels is one run."
                     (here (push (cons (ash 1 c) here) groups)))))
           (loop for (group-mask . here) in (nreverse groups)
                 do (dolist (run (%join-pieces here group-mask))
-                     (let* ((key (cons (run-start run) (run-spans run)))
+                     (let* ((key (%run-position-key run))
                             (same (gethash key same-runs)))
                        (if same
                            (setf (run-mask same) (logior (run-mask same) (run-mask run))
@@ -333,12 +411,18 @@ the order it was written if it's still right."
 (defun %follow-point (position seg)
   "The output position to which SEG carries POSITION of its source, or NIL. The
 end of a sound has no sample of its own, so it follows the last one."
-  (let ((in-start (pos-segment-in-start seg)) (in-end (pos-segment-in-end seg))
-        (out-start (pos-segment-out-start seg)) (reversed (pos-segment-reversed-p seg)))
-    (cond ((and (<= in-start position) (< position in-end))
-           (+ out-start (if reversed (- in-end 1 position) (- position in-start))))
-          ((= position in-end (sound-frames (pos-segment-source seg)))
-           (if reversed out-start (pos-segment-out-end seg))))))
+  (let* ((in-start (pos-segment-in-start seg)) (in-end (pos-segment-in-end seg))
+         (out-start (pos-segment-out-start seg)) (out-end (pos-segment-out-end seg))
+         (in-len (- in-end in-start)) (out-len (- out-end out-start))
+         (reversed (pos-segment-reversed-p seg)))
+    (when (and (plusp in-len) (plusp out-len))
+      (let ((ratio (/ out-len in-len)))
+        (cond ((and (<= in-start position) (< position in-end))
+               (if reversed
+                   (+ out-start (floor (* (- in-end position 1/2) ratio)))
+                   (+ out-start (ceiling (- (* (- position in-start) ratio) 1/2)))))
+              ((= position in-end (sound-frames (pos-segment-source seg)))
+               (if reversed out-start out-end)))))))
 
 (defun %follow-points (map channels kind points-of)
   "Follows points through MAP. POINTS-OF returns a list of (OBJECT ID POSITION
@@ -512,8 +596,11 @@ loop that is lost: with a warning, or to the edit that this is a step of."
         (loop for (id copy run) in runs
               for objects = (run-objects run)
               for first = (run-first-object run)
-              ;; A run never repeats a position, so one of full length has all of it.
-              for whole = (= (- (run-end run) (run-start run)) (loop-track-length first))
+              for spans = (reverse (run-spans run))
+              ;; A loop is whole iff its spans cover [0, orig-length) continuously
+              ;; without gaps and occupy at least one output frame.
+              for whole = (and (< (run-start run) (run-end run))
+                               (%whole-spans-p spans (loop-track-length first)))
               for name = (loop-track-name first)
               do (when whole
                    ;; The next whole copy of a loop is a loop of its own.
@@ -526,7 +613,7 @@ loop that is lost: with a warning, or to the edit that this is a step of."
                                         :count (loop-track-count first)
                                         :length (loop-track-length first)
                                         :start (run-start run) :end (run-end run)
-                                        :spans (reverse (run-spans run)) :name name)
+                                        :spans spans :name name)
                        objects))
       (dolist (source (adjoin parent (%map-sources map)))
         (dolist (tr (sound-loop-tracks source))
@@ -550,12 +637,22 @@ loop that is lost: with a warning, or to the edit that this is a step of."
           thereis (< (pos-segment-out-start seg) reached)
           do (setf reached (max reached (pos-segment-out-end seg))))))
 
+(defun %unscaled-segment-p (seg)
+  (= (- (pos-segment-out-end seg) (pos-segment-out-start seg))
+     (- (pos-segment-in-end seg) (pos-segment-in-start seg))))
+
 (defun %derive-exactness (map)
   "Returns (VALUES EXACT-BITS NONE-BITS) for the output of MAP.
 EXACT-BITS is the greatest depth of the sources if all are exact. NONE-BITS is a
 depth at which some source opted out of dithering, and at which every other one
-did too or is exact."
-  (when (and (every (lambda (layer) (every #'pos-segment-kept-p layer)) map)
+did too or is exact. Time-scaled segments never preserve exactness."
+  (when (and (every (lambda (layer)
+                      (every (lambda (seg)
+                               (and (pos-segment-kept-p seg)
+                                    (or (null (pos-segment-source seg))
+                                        (%unscaled-segment-p seg))))
+                             layer))
+                    map)
              (not (%overlapping-p map)))
     (let ((sources (%map-sources map)))
       (values (cond ((null sources) +silence-bits+)
@@ -597,12 +694,14 @@ did too or is exact."
                                                        (logcount (%covered-mask seg (sound-channels s)))))
                                       (and (pos-segment-source seg)
                                            (pos-segment-kept-p seg)
+                                           (%unscaled-segment-p seg)
                                            (not (%backward-p seg))
                                            (channels-in-place-p seg)
                                            (same-p (pos-segment-source seg) (+ a shift) (+ b shift)
                                                    (- offset shift))))))
                    (= covered (* (- end start) (sound-channels s)))))))))
     (and (= (sound-frames sound) (sound-frames original))
+         (= (sound-rate sound) (sound-rate original))
          (= (sound-channels sound) (sound-channels original))
          (same-p sound 0 (sound-frames sound) 0))))
 
@@ -614,25 +713,28 @@ did too or is exact."
     copy))
 
 (defun %parent-in-place-p (parent map)
-  "True if every frame of PARENT is still at its own position."
+  "True if every frame of PARENT is still at its own position, unscaled."
   (loop for seg in (first map)
           thereis (and (eq parent (pos-segment-source seg))
                        (= 0 (pos-segment-in-start seg) (pos-segment-out-start seg))
                        (= (pos-segment-in-end seg) (sound-frames parent))
+                       (= (pos-segment-out-end seg) (sound-frames parent))
                        (not (%backward-p seg)))))
 
-(defun %derive-metadata (parent map tracks none-bits)
+(defun %derive-metadata (parent map tracks none-bits rate)
   "PARENT's metadata after the edit: :LOOPS come from TRACKS, the BWF time
-reference moves with the start, and entries that no longer hold are removed."
+reference moves with the start (and scales on sample-rate change), and entries
+that no longer hold are removed."
   (let ((meta (%strip-dither-meta (sound-metadata parent)))
         (loops (loop for tr in tracks
                      when (%whole-loop-p tr)
                        collect (list :mode (loop-track-mode tr) :start (loop-track-start tr)
                                      :end (loop-track-end tr) :count (loop-track-count tr))))
-        (bwf (getf (sound-metadata parent) :bwf)))
+        (bwf (getf (sound-metadata parent) :bwf))
+        (in-rate (sound-rate parent)))
     (if loops (setf (getf meta :loops) loops) (remf meta :loops))
     ;; Raw file markers keep the positions they had in the file.
-    (unless (%parent-in-place-p parent map) (remf meta :markers))
+    (unless (and (= rate in-rate) (%parent-in-place-p parent map)) (remf meta :markers))
     (when (and bwf (integerp (getf bwf :time-reference)))
       (let ((first-seg (loop for layer in map
                                thereis (find-if (lambda (seg)
@@ -640,19 +742,24 @@ reference moves with the start, and entries that no longer hold are removed."
                                                        (not (pos-segment-reversed-p seg))))
                                                 layer))))
         (when first-seg
-          (let ((new (copy-plist bwf)))
+          (let* ((new (copy-plist bwf))
+                 (shifted (+ (getf bwf :time-reference) (pos-segment-in-start first-seg)))
+                 (scaled (if (= rate in-rate)
+                             shifted
+                             (round (* shifted (/ rate in-rate))))))
             (setf (getf new :time-reference)
-                  (max 0 (+ (getf bwf :time-reference)
-                            (- (pos-segment-in-start first-seg) (pos-segment-out-start first-seg))))
+                  (max 0 (- scaled (pos-segment-out-start first-seg)))
                   (getf meta :bwf) new)))))
     (when none-bits (setf (getf meta :dither) :none))
     meta))
 
 ;;; The one way to make a sound from another
 
-(defun %untouched-p (parent map)
-  "True if MAP is just PARENT in place, so its annotations stay as they are."
-  (and (null (rest map))
+(defun %untouched-p (parent map rate)
+  "True if MAP is just PARENT in place at the same sample rate, so its
+annotations stay as they are."
+  (and (= rate (sound-rate parent))
+       (null (rest map))
        (%parent-in-place-p parent map)
        (let ((seg (first (first map))))
          (and (null (pos-segment-channel-map seg)) (eq t (pos-segment-follow seg))))
@@ -667,7 +774,8 @@ reference moves with the start, and entries that no longer hold are removed."
 loops, exactness and position-dependent metadata all come from MAP. Only an
 operation that edits annotations passes ANNOTATIONS, a list of regions, marks
 and labels; only DITHER passes EXACT-BITS or NONE-BITS."
-  (let ((untouched (or (= 0 (sound-frames parent) frames) (%untouched-p parent map)))
+  (let ((untouched (or (and (= 0 (sound-frames parent) frames) (= rate (sound-rate parent)))
+                       (%untouched-p parent map rate)))
         (namer (%make-copy-namer)))
     (multiple-value-bind (map-exact-bits map-none-bits) (%derive-exactness map)
       (let* ((none-bits (or none-bits (unless exact-bits map-none-bits)))
@@ -681,7 +789,7 @@ and labels; only DITHER passes EXACT-BITS or NONE-BITS."
                            (let ((meta (%strip-dither-meta (sound-metadata parent))))
                              (when none-bits (setf (getf meta :dither) :none))
                              meta)
-                           (%derive-metadata parent map tracks none-bits))))
+                           (%derive-metadata parent map tracks none-bits rate))))
         (destructuring-bind (regions marks labels)
             (cond (annotations annotations)
                   (untouched (list (sound-regions parent) (sound-marks parent) (sound-labels parent)))

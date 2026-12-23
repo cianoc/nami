@@ -2738,6 +2738,27 @@ the number of `odin build` runs."
               (true (and m (search "PTA-GAIN" m) (search "PTA-CONV" m) (search "2 inputs" m))
                     "~S" m))))))))
 
+;;; A parameter type's :convert is a call of its ugen, so an input declared
+;;; :width refuses the parameter's one channel, as in a call written out.
+
+(define-test param-type-convert-width
+  (with-propagation-scratch (:synthdefs (ptw-a ptw-b))
+    (with-param-type-scratch (ptw-two ptw-one)
+      (with-scratch-ugens (ptw-wide ptw-narrow)
+        (with-scratch-synthdef-cache (cache)
+          (eval '(nami:defugen ptw-wide ((x :expand nil :width 2)) (length x)))
+          (eval '(nami:defugen ptw-narrow ((x :expand nil :width 1)) (* 3 (chan x 0))))
+          (eval '(nami:defparam-type ptw-two :range (0 1) :default 1 :convert ptw-wide))
+          (eval '(nami:defparam-type ptw-one :range (0 1) :default 1 :convert ptw-narrow))
+          (let ((m (handler-case (progn (nami::define-synthdef 'ptw-a '((g :type ptw-two)) '((out 0 g))) nil)
+                     (nami:synth-compile-error (e) (nami:synth-compile-error-message e)))))
+            (true (and m (search "Input X of PTW-WIDE" m) (search ":width 2" m) (search "gives it 1" m))
+                  "~S" m))
+          ;; One channel is what a :width 1 input wants: as the call written out.
+          (nami::define-synthdef 'ptw-a '((g :type ptw-one)) '((out 0 g)))
+          (nami::define-synthdef 'ptw-b '((g :range (0 1) :default 1)) '((out 0 (ptw-narrow g))))
+          (is equal (nami:synthdef-ir 'ptw-b) (nami:synthdef-ir 'ptw-a)))))))
+
 ;;; Graphviz export (compiler/graphviz.lisp).
 
 (defun graphviz-lines (name)

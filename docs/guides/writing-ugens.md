@@ -677,8 +677,9 @@ one-channel run, because those are different streams:
 In the engine, a node's seed comes from the global seed and the node's ID,
 so a score renders to the same samples every time. The global seed is 0
 until you set it with `(boot :seed 42)` or `set-random-seed`, which
-applies to the nodes started after it. `play` takes a `:seed` for one
-node, whatever the global seed is:
+applies to nodes whose `play` the engine receives after it; one already
+scheduled for a later time keeps the seed it was given. `play` takes a
+`:seed` for one node, whatever the global seed is:
 
 ```lisp no-run
 (set-random-seed 43)

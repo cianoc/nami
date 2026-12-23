@@ -130,8 +130,8 @@ Cmd_Render :: struct {
 Cmd_Quit :: struct {}
 // No payload; replied to with STATUS_OK.
 Cmd_Status :: struct {}
-// Sets the global seed, which the seeds of nodes started after it derive
-// from (docs/spec.md, "Random numbers"); replied to with OK.
+// Sets the global seed, from which the seeds of nodes whose NEW_NODE is
+// received after it derive (docs/spec.md, "Random numbers"); replied to with OK.
 Cmd_Set_Seed :: struct {
 	seed: u64,
 }

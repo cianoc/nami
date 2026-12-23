@@ -76,8 +76,9 @@ import "engine:abi"
 // SET_SEED: sets the global seed (0 at first) and replies OK. A NEW_NODE's
 // node starts with the seed it carries (has_seed), else with node_seed(global
 // seed, node ID); its start gets it in Start_Args.seed (docs/spec.md,
-// "Random numbers"). A change of the global seed reaches only the nodes
-// started after it.
+// "Random numbers"). A change of the global seed applies to nodes whose
+// NEW_NODE is received after it; one already scheduled for a later time keeps
+// the seed it was given.
 //
 // STATUS: replies STATUS_OK from the Device_Counters the Control was given (a
 // zeroed set of its own when none was: the null driver) and the late-event

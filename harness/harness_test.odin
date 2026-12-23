@@ -304,6 +304,38 @@ test_run_grouped :: proc(t: ^testing.T) {
 	}
 }
 
+// ah_state_equals_image calls the synthdef's state_size and shared_size: they
+// run with the floating-point traps masked too, and the caller's environment
+// is restored. (The descriptor's two sizes are replaced on the loaded copy.)
+@(test)
+test_state_equals_image_masks_traps :: proc(t: ^testing.T) {
+	@(static) masked: [2]bool
+	masked = {}
+	lib := ah_open(fixture_path(), 48000, 64)
+	if !testing.expectf(t, lib != nil, "ah_open: %s", ah_last_error()) {return}
+	defer ah_close(lib)
+	inst := ah_new(lib, 0)
+	if !testing.expect(t, inst != nil) {return}
+	defer ah_free(inst)
+	n := (^Instance)(inst)
+	saved := n.def.desc
+	defer n.def.desc = saved
+	desc := saved^
+	desc.state_size = proc "c" (sample_rate: f64) -> int {masked[0] = fpenv.traps_masked(); return 0}
+	desc.shared_size = proc "c" (sample_rate: f64) -> int {masked[1] = fpenv.traps_masked(); return 0}
+	n.def.desc = &desc
+
+	old := fpenv.unmask_traps()
+	before := fpenv.read_env()
+	result := ah_state_equals_image(inst)
+	after := fpenv.read_env()
+	fpenv.restore(old)
+	testing.expect_value(t, result, 1)
+	testing.expect(t, masked[0], "state_size ran with the caller's traps on")
+	testing.expect(t, masked[1], "shared_size ran with the caller's traps on")
+	testing.expect_value(t, after, before)
+}
+
 // ah_start passes its seed to `start` as Start_Args.seed (synth ABI v5): the
 // seed_probe fixture keeps it in its state.
 @(test)

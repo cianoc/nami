@@ -99,6 +99,30 @@ GLOBAL, the node given :SEED SEED when SEED."
                          (map '(simple-array double-float (*)) (lambda (x) (* 0.5d0 x))
                               (am:white-noise 4800 :seed 5335821781813837761)))))))
 
+(define-test set-random-seed-timing
+  ;; The global seed applies to the nodes whose PLAY the engine receives after
+  ;; it is set: one already scheduled for a later time keeps the seed it was given.
+  (at::with-scratch-synthdef-cache (cache)
+    (nami:defsynth random-test-noise () (out 0 (white-noise)))
+    (flet ((render (&rest order)
+             (let ((path (random-test-wav 'random-test-seed-timing)))
+               (unwind-protect
+                    (progn
+                      (nami:render-offline
+                       (lambda ()
+                         (dolist (step order)
+                           (ecase step
+                             (:play (nami:play 'random-test-noise :at (nami:samples 480)))
+                             (:seed (nami:set-random-seed 42)))))
+                       path :duration (nami:samples 4800))
+                      (subseq (first (at::read-wav path)) 480))
+                 (uiop:delete-file-if-exists path)))))
+      ;; The node seeds from global seeds 0 and 42 are those of RANDOM-REPRODUCIBLE.
+      (true (same-bits-p (render :play :seed) (am:white-noise 4320 :seed 1934642756139019538))
+            "a node scheduled before SET-RANDOM-SEED did not keep its seed")
+      (true (same-bits-p (render :seed :play) (am:white-noise 4320 :seed 5335821781813837760))
+            "a node scheduled after SET-RANDOM-SEED did not take the new seed"))))
+
 (define-test render-offline-seed
   ;; :SEED is the global seed of the render's own engine, 0 by default, and
   ;; (SERVER-SEED) of a live server is evaluated against that server.

@@ -854,13 +854,14 @@ Examples (engine):
 
 (defun set-random-seed (n &key (server *server*))
   "Sets SERVER's global random seed to N, an (unsigned-byte 64), and
-returns N. Every node started after it seeds its random ugens from N and
-its node ID (or from the :SEED given to PLAY), so a score renders the same
-numbers on every run until the seed changes; nodes already running keep
-theirs. Waits up to 5 s for the engine's reply. Signals a TYPE-ERROR naming
-N for anything but an (unsigned-byte 64), such as -1, 2^64 or 1.5, before
-anything is sent: the seed stays as it was. Signals an error when no
-server is running. If the reply doesn't come in time the wait's error is
+returns N. It applies to nodes whose PLAY the engine receives after it:
+each seeds its random ugens from N and its node ID (or from the :SEED given
+to PLAY), so a score renders the same numbers on every run until the seed
+changes. Nodes already running, and one already scheduled for a later time,
+keep the seed they were given. Waits up to 5 s for the engine's reply.
+Signals a TYPE-ERROR naming N for anything but an (unsigned-byte 64), such
+as -1, 2^64 or 1.5, before anything is sent: the seed stays as it was.
+Signals an error when no server is running. If the reply doesn't come in time the wait's error is
 signalled and the engine may or may not have taken N, while SERVER-SEED
 still returns the old seed: call SET-RANDOM-SEED again.
 

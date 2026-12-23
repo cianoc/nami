@@ -83,7 +83,8 @@ package harness
 // Floating-point environment. The caller may be SBCL, which enables the
 // invalid, divide-by-zero and overflow traps, and they apply to foreign code
 // too. Every export that runs synthdef code (ah_open, ah_new, ah_start,
-// ah_run, ah_run_timed, ah_run_grouped, ah_reset) therefore saves the
+// ah_run, ah_run_timed, ah_run_grouped, ah_reset, and ah_state_equals_image
+// for the synthdef's two sizes) therefore saves the
 // caller's environment on entry, masks those traps and sets the instance's
 // flush-to-zero mode (fpenv.enable_ftz_masked or fpenv.disable_ftz_masked),
 // and restores the caller's environment, traps included, on every return
@@ -304,6 +305,10 @@ ah_reset :: proc "c" (inst: rawptr) -> i32 {
 ah_state_equals_image :: proc "c" (inst: rawptr) -> i32 {
 	context = runtime.default_context()
 	defer free_all(context.temp_allocator)
+	// `state_size` and `shared_size` run as in ah_new: with flush-to-zero,
+	// traps masked.
+	old_fp := fpenv.enable_ftz_masked()
+	defer fpenv.restore(old_fp)
 	n := (^Instance)(inst)
 	if n == nil {return set_error(AH_ERR_ARG, "ah_state_equals_image: instance is null")}
 	d := n.def.desc

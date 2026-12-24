@@ -20,11 +20,11 @@ Approved by Cian on 2026-12-23. **Medium tier**: direct TDD implementation, **Cl
   - [x] Write failing tests (true-peak compliance on hot transients & `fs/4` peaks, transparency 3 dB below ceiling, stereo linking, `:region`, exactness dropped).
   - [x] Implement `limit-true-peak`.
   - [x] Measure numbers and propose final bounds to Cian.
-- [~] Task 4: Noise-shaped dither
+- [x] Task 4: Noise-shaped dither
   - [x] Write failing tests (`dither :method :noise-shaped`, `dither-noise-shaped`, determinism, `:exact-bits` / `write-sound` skip-dither, in-band noise vs TPDF).
   - [x] Implement noise-shaped dither in `dither.lisp`.
-  - [~] Measure in-band noise vs TPDF and propose final bounds to Cian.
-  - [ ] **Listening check 1 (wait for Cian):** loudness, limiter, 8-bit TPDF vs noise-shaped dither.
+  - [x] Measure in-band noise vs TPDF and propose final bounds to Cian.
+  - [x] **Listening check 1 (wait for Cian):** loudness, limiter, 8-bit TPDF vs noise-shaped dither.
 
 ## Phase 3: Sample-Rate Conversion & Varispeed
 

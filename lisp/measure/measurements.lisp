@@ -1657,6 +1657,22 @@ and the wall time of the ah_run_grouped call)."
                        :group-blocks group-blocks :group-ns group-ns
                        :group-outputs outputs :group-wall-ns wall))))))))))
 
+(defun cost-summary (data block-size)
+  "MEASURE-COST's plist from DATA, COST-DATA's. A group's time is that of its
+blocks together, so one of them took at least their average: the slowest
+group's, rounded up as a clock reads whole ns, counts as a block's time."
+  (let* ((counted (subseq (getf data :block-ns) +cost-warm-up-blocks+))
+         (group-blocks (getf data :group-blocks))
+         (group-ns (getf data :group-ns))
+         (per-sample (/ (median group-ns) (* group-blocks block-size))))
+    (list :ns-per-sample per-sample
+          :ns-per-block (* per-sample block-size)
+          :max-ns-per-block (max (reduce #'max counted)
+                                 (values (ceiling (reduce #'max group-ns) group-blocks)))
+          :blocks (length counted)
+          :groups (length group-ns)
+          :group-blocks group-blocks)))
+
 (defun %measure-cost (spec &rest keys &key frames block-size (who 'measure-cost) &allow-other-keys)
   (unless (and (typep block-size '(integer 1)) (zerop (logand block-size (1- block-size))))
     (measurement-error "~(~A~): block size ~S is not a power of two." who block-size))
@@ -1664,17 +1680,7 @@ and the wall time of the ah_run_grouped call)."
     (unless (and (typep frames '(integer 1)) (zerop (mod frames block-size)) (>= frames minimum))
       (measurement-error "~(~A~): ~S frames: a whole number of ~D-frame blocks is needed, at least ~D (~D warm-up blocks and ~D groups of at least 1 block)."
                          who frames block-size minimum +cost-warm-up-blocks+ +cost-min-groups+)))
-  (let* ((data (apply #'cost-data spec keys))
-         (counted (subseq (getf data :block-ns) +cost-warm-up-blocks+))
-         (group-blocks (getf data :group-blocks))
-         (group-ns (getf data :group-ns))
-         (per-sample (/ (median group-ns) (* group-blocks block-size))))
-    (list :ns-per-sample per-sample
-          :ns-per-block (* per-sample block-size)
-          :max-ns-per-block (reduce #'max counted)
-          :blocks (length counted)
-          :groups (length group-ns)
-          :group-blocks group-blocks)))
+  (cost-summary (apply #'cost-data spec keys) block-size))
 
 (defun measure-cost (spec &key (frames 480000) (block-size *block-size*) (sample-rate *sample-rate*)
                             (simd t simd-p) (ftz t))
@@ -1687,7 +1693,7 @@ every audio input, the spec's parameters as start arguments, with
 flush-to-zero when FTZ (RUN-SYNTHDEF's :FTZ), twice on fresh instances. The
 first 16 blocks of each run are a warm-up and are not counted. The first run
 times each block's `process` call (ah_run_timed, monotonic clock); from it
-come :MAX-NS-PER-BLOCK and the group size: enough consecutive blocks to take
+comes the group size: enough consecutive blocks to take
 at least about 10 us on this machine (from the faster half of the blocks,
 enlarged once if the groups' median falls short). The second run times whole
 groups (ah_run_grouped: one clock read before and one after each group's
@@ -1695,7 +1701,9 @@ groups (ah_run_grouped: one clock read before and one after each group's
 :NS-PER-SAMPLE, the median over groups of group time / group frames (per
 frame: for a wrapper of several channels, all of them);
 :NS-PER-BLOCK, that times BLOCK-SIZE;
-:MAX-NS-PER-BLOCK, the slowest counted block (per block, not per group);
+:MAX-NS-PER-BLOCK, the slowest counted block of the first run, or, when that
+is more, the slowest group's average per block, rounded up: some block took at
+least so long, and it is never below :NS-PER-BLOCK;
 :BLOCKS, the number of blocks counted (FRAMES / BLOCK-SIZE - 16);
 :GROUPS, the number of groups timed (blocks after the last whole group are
 not run in the grouped run); :GROUP-BLOCKS, blocks per group.

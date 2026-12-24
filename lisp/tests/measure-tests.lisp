@@ -2916,6 +2916,26 @@ channel by channel; returns the SIMD outputs."
     (fail (am:measure-cost '(lpf :simd nil) :simd t) am:measurement-error)
     (fail (am:measure-cost 42) am:measurement-error)))
 
+(define-test cost-summary-slowest-block
+  ;; Made-up timings, in ns: 16 warm-up blocks, then the counted ones; and
+  ;; groups of 4 blocks of 64 frames.
+  (flet ((summary (counted group-ns)
+           (am::cost-summary (list :block-ns (coerce (append (loop repeat 16 collect 9000) counted) 'vector)
+                                   :group-blocks 4 :group-ns (coerce group-ns 'vector))
+                             64)))
+    ;; The grouped run was slower: one of the 4 blocks that took 3061 ns
+    ;; together took 766 or more.
+    (let ((cost (summary '(500 583 510 490) '(3060 3056 3061))))
+      (is eql 766 (getf cost :max-ns-per-block))
+      (is = 765 (getf cost :ns-per-block))
+      (is = 4 (getf cost :blocks))
+      (is = 3 (getf cost :groups)))
+    ;; The per-block run had the slowest block; the warm-up is not counted.
+    (is eql 1200 (getf (summary '(500 1200 510 490) '(3060 3056 3061)) :max-ns-per-block))
+    ;; All groups alike: the median is the slowest.
+    (let ((cost (summary '(500 500 500 500) '(3001 3001 3001))))
+      (true (<= (getf cost :ns-per-block) (getf cost :max-ns-per-block)) "~S" cost))))
+
 (define-test cost-groups-are-timed
   ;; test_run_grouped's guarantees through MEASURE-COST's runs: at least 32
   ;; groups, every group's time positive, their sum at most the wall time

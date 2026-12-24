@@ -445,7 +445,7 @@ every audio input, the spec's parameters as start arguments, with
 flush-to-zero when FTZ (RUN-SYNTHDEF's :FTZ), twice on fresh instances. The
 first 16 blocks of each run are a warm-up and are not counted. The first run
 times each block's `process` call (ah_run_timed, monotonic clock); from it
-come :MAX-NS-PER-BLOCK and the group size: enough consecutive blocks to take
+comes the group size: enough consecutive blocks to take
 at least about 10 us on this machine (from the faster half of the blocks,
 enlarged once if the groups' median falls short). The second run times whole
 groups (ah_run_grouped: one clock read before and one after each group's
@@ -453,7 +453,9 @@ groups (ah_run_grouped: one clock read before and one after each group's
 :NS-PER-SAMPLE, the median over groups of group time / group frames (per
 frame: for a wrapper of several channels, all of them);
 :NS-PER-BLOCK, that times BLOCK-SIZE;
-:MAX-NS-PER-BLOCK, the slowest counted block (per block, not per group);
+:MAX-NS-PER-BLOCK, the slowest counted block of the first run, or, when that
+is more, the slowest group's average per block, rounded up: some block took at
+least so long, and it is never below :NS-PER-BLOCK;
 :BLOCKS, the number of blocks counted (FRAMES / BLOCK-SIZE - 16);
 :GROUPS, the number of groups timed (blocks after the last whole group are
 not run in the grouped run); :GROUP-BLOCKS, blocks per group.

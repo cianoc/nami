@@ -24,9 +24,10 @@
     (is = 1.0d0 (first seen-rs)))
 
   ;; 2. Region-scoped, splice, and mix runs report smooth progress throughout the
-  ;;    whole-buffer evaluation (input pull + DSP engine; Rubber Band itself covers
-  ;;    about 45 percentage points of the >= 50-point span), monotonically
-  ;;    non-decreasing (approved bound: >= 10 distinct values spanning >= 50 pts).
+  ;;    whole-buffer evaluation (input pull + DSP engine; for the region stretch
+  ;;    and pitch cases, Rubber Band itself covers about 45 percentage points of
+  ;;    the >= 50-point span), monotonically non-decreasing (approved bound:
+  ;;    >= 10 distinct values spanning >= 50 pts).
   (let* ((s (add-region (make-sine-sound 440.0d0 3.0d0 :sample-rate 48000 :amplitude 0.5d0)
                         :mid (engine:samples 24000) (engine:samples 120000)))
          (a (make-sine-sound 440.0d0 1.0d0 :sample-rate 48000 :amplitude 0.5d0))
@@ -80,12 +81,13 @@
            ;; Case 2: two region stretches [2s, 3.5s) then [1s, 1.5s); pull [0, 0.5s)
            (st2a (time-stretch s 1.5d0 :region (list 2.0d0 3.5d0)))
            (st2b (time-stretch st2a 1.5d0 :region (list 1.0d0 1.5d0)))
-           ;; Case 3 & 4: splice / mix with a join containing a late stretch; pull [0, 0.5s)
+           ;; Case 3 & 4: splice / mix with the join first (so the unneeded late stretch
+           ;; is in the first input); pull [0, 0.5s)
            (a (make-sine-sound 440.0d0 1.0d0 :sample-rate 48000 :amplitude 0.5d0))
            (late-st3 (time-stretch a 1.5d0))
-           (sp (splice a (join-sounds (list a late-st3)) :crossfade 0.01d0))
+           (sp (splice (join-sounds (list a late-st3)) a :crossfade 0.01d0))
            (late-st4 (time-stretch a 1.5d0))
-           (mx (mix (list a (join-sounds (list a late-st4))))))
+           (mx (mix (list (join-sounds (list a late-st4)) a))))
       (dolist (snd (list g1 st2b sp mx))
         (let ((wbs (find-whole-buffer-nodes snd)))
           (true (plusp (length wbs)))

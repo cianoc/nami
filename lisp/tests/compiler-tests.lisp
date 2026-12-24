@@ -3440,7 +3440,8 @@ through conversions to f64; NIL when it is not a constant."
           do (true (and message (search part message)) "~S: ~A" body message))))
 
 (define-test written-number-chosen-by-width
-  ;; A number that a call's width chose: its errors wait for the call.
+  ;; A number that a call's width chose: CHAN's "out of range" waits for the
+  ;; call. The other errors of a written number don't.
   (with-scratch-ugens (wc-ugen)
     (flet ((constant (form)
              ;; The constant that FORM's :out node writes.
@@ -3460,7 +3461,14 @@ through conversions to f64; NIL when it is not a constant."
                     (local-feedback (y :delay n) (+ 1 y)) (delay-n 1 1/1000 :max n)))
       (let ((message (ugen-error `(nami:defugen wc-ugen ((x :expand nil))
                                     (let ((n (ecase (length x) (2 1) (3 1)))) ,body)))))
-        (true (search "add a clause for one channel." (or message "")) "~S: ~A" body message)))))
+        (true (search "add a clause for one channel." (or message "")) "~S: ~A" body message)))
+    ;; What is no signal either: say what wanted the number.
+    (loop for (part . body) in '(("The index of CHAN must be a literal non-negative integer, not M." chan x m)
+                                 (":MAX takes a literal positive integer, not M." loop for i below 4 :max m sum i)
+                                 ("The index of CHAN must be a literal non-negative integer, not (IF "
+                                  chan x (if (= (length x) 1) :a :b)))
+          for message = (ugen-error `(nami:defugen wc-ugen ((x :expand nil) (m :one-of (:a :b))) ,body))
+          do (true (search part (or message "")) "~S: ~A" body message))))
 
 (define-test written-number-single-float
   ;; A variable's single float warns where it is bound, not again at :MAX.

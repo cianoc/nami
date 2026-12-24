@@ -175,9 +175,11 @@ CHAN: its LITERAL-NUMBER, else FORM itself, which is none."
   (or (literal-number graph form) form))
 
 (defun written-number-advice (graph form)
-  "What the error that FORM is no written number adds: CHOSEN-VALUE-ADVICE."
+  "What the error that FORM is no written number adds: CHOSEN-VALUE-ADVICE, or
+an empty string when FORM is no signal, such as a variable bound to a keyword."
   (if (and *width-check* (or (conditional-form-p form) (assoc form (graph-params graph))))
-      (chosen-value-advice graph (list (compile-value graph form)) nil)
+      (handler-case (chosen-value-advice graph (list (compile-value graph form)) nil)
+        (synth-compile-error () ""))
       ""))
 
 (defun literal-integers (graph forms)

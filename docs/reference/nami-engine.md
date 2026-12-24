@@ -1628,9 +1628,9 @@ channels, an i64 constant; (mix signal) sums the channels left to right;
 the channels across two, as SuperCollider's Splay.ar. OUT takes a flat
 signal only.
 
-Where a literal number is asked for (:MAX of a delay line or a LOOP, the index
-of CHAN, the D of LOCAL-FEEDBACK), a variable that LET or LET* binds to one
-counts as that number.
+Where a literal number is asked for (for instance :MAX of a delay line or a
+LOOP, the index of CHAN, the D of LOCAL-FEEDBACK), a variable that LET or LET*
+binds to one counts as that number.
 
 Arrays: a vector literal #(400 800 1200) is one constant array and never
 expands; so is an array parameter's name. An array is taken only by LET

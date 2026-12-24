@@ -311,4 +311,5 @@ search on the Hann-windowed DFT magnitude."
                    (f-meas (%estimate-tone-freq (mid v) sr f-exp))
                    (cents (* 1200.0d0 (log (/ f-meas f-exp) 2.0d0))))
               (true (<= (abs cents) 0.05d0))
-              (true (<= (abs (- (float (sound-frames v) 1.0d0) len-exp)) 1.0d0)))))))))
+              (true (<= (abs (- (float (sound-frames v) 1.0d0) len-exp)) 1.0d0)))))))
+    (clear-cache)))

@@ -44,9 +44,9 @@ Approved by Cian on 2026-12-23. **Medium tier**: direct TDD implementation, **Cl
   - [x] Write failing tests (lazy loader, `*librubberband-path*`, R3/R2 engine recorded in metadata, `:semitones`/`:cents`/`:ratio`, `:formants :keep`, `:region`, random-chain property test additions).
   - [x] Implement `ffi-rubberband.lisp`, `time-stretch`, `pitch-shift`; add `librubberband2` to `.github/workflows/sound.yml`.
   - [x] Measure length & pitch accuracy and propose final bounds to Cian.
-- [ ] Task 8: Characterful bad stretch/pitch methods
-  - [ ] Write failing tests (`:granular`, `:ola`, `:drop-repeat`, `:zero-order`, determinism, `:region`, random-chain property test additions).
-  - [ ] Implement bad methods.
+- [~] Task 8: Characterful bad stretch/pitch methods
+  - [x] Write failing tests (`:granular`, `:ola`, `:drop-repeat`, `:zero-order`, determinism, `:region`, random-chain property test additions).
+  - [x] Implement bad methods.
   - [ ] **Listening check 3 (wait for Cian):** Rubber Band stretch/pitch, varispeed, and bad methods.
 
 ## Phase 5: Futures, Property Tests & Gate

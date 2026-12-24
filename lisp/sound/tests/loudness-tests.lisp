@@ -320,4 +320,5 @@
     ;; Fewer than 2 short-term blocks (exact 3.0 s = 1 block) -> NIL
     (is eq nil (getf (loudness (make-sine-sound 997.0d0 3.0d0 :sample-rate 48000
                                                 :amplitude (db->lin -23.0d0) :channels 2))
-                     :lra))))
+                     :lra))
+    (clear-cache)))

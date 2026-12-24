@@ -1266,13 +1266,17 @@ Examples:
 
 ### pitch-shift
 
-`(sound amount &key (unit :semitones) (method :rubberband) (formants :shift) region (crossfade *default-crossfade*))`
+`(sound amount &key (unit :semitones) (method :rubberband) (formants :shift) (grain-size 0.05d0) (jitter 0.01d0) (block-size 0.015d0) (seed 20261220) region (crossfade *default-crossfade*))`
 
 Shifts the pitch of SOUND (or REGION) by AMOUNT in UNIT (:SEMITONES default,
 :CENTS, or :RATIO) without changing duration, returning a new lazy SOUND
-version. METHOD defaults to :RUBBERBAND (offline two-pass R3 Finer with R2
-Faster fallback). FORMANTS is :SHIFT (default) or :KEEP (preserves vocal/timbral
-formants).
+version. METHOD selects the algorithm:
+- :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback;
+- :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
+- :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
+- :DROP-REPEAT — block drop/repeat stretch + zero-order resample (:BLOCK-SIZE);
+- :ZERO-ORDER — zero-order pitch shift with no interpolation at all.
+FORMANTS is :SHIFT (default) or :KEEP (for :RUBBERBAND).
 
 Duration, regions, marks, labels, and loops stay in place. Exactness is dropped.
 
@@ -2101,12 +2105,16 @@ Examples:
 
 ### time-stretch
 
-`(sound ratio &key (method :rubberband) region (crossfade *default-crossfade*))`
+`(sound ratio &key (method :rubberband) (grain-size 0.05d0) (jitter 0.01d0) (block-size 0.015d0) (seed 20261220) region (crossfade *default-crossfade*))`
 
 Changes the duration of SOUND (or REGION) by RATIO without changing pitch,
 returning a new lazy SOUND version. RATIO > 1 lengthens; 0 < RATIO < 1 shortens.
-METHOD defaults to :RUBBERBAND (offline two-pass R3 Finer with R2 Faster
-fallback; engine recorded in SOUND-METADATA under :RUBBERBAND-ENGINE).
+METHOD selects the algorithm:
+- :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback;
+- :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
+- :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
+- :DROP-REPEAT — drops or repeats whole blocks (:BLOCK-SIZE, default 15 ms);
+- :ZERO-ORDER — zero-order sample drop/repeat with no interpolation.
 
 Regions, marks, labels, and loops scale with the length change; regions
 straddling a :REGION-scoped stretch continue across its boundaries. Exactness

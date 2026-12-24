@@ -237,4 +237,5 @@ radix-2 FFT with :HANN or :BLACKMAN-HARRIS windowing."
                   do (let ((ex (- (* 10.0d0 (log (max 1.0d-30 (aref psd b)) 10.0d0))
                                   (%dither-local-floor-db psd b :guard 4 :span 24))))
                        (when (> ex max-spur) (setf max-spur ex))))
-            (true (<= max-spur 5.0d0))))))))
+            (true (<= max-spur 5.0d0)))))))
+  (clear-cache))

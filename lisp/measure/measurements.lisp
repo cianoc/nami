@@ -1137,7 +1137,8 @@ several frames cover counts once: the mean of its squared residuals."
 PARAM (a list, as UGEN-INPUTS holds it) swept: parameters %SWEEP-FROM and
 %SWEEP-RATIO, and the others of UGEN's test wrapper, whose other inputs it has
 too. Output 0 is the ugen's first, output 1 the frequencies. Returns the
-library's path."
+library's path and the synthdef's hash, which picks it out of a library of
+several."
   (let ((params '()) (ranges '()) (args '()) (channel 0))
     (loop for input in (nami::ugen-inputs ugen)
           for channels in (nami::ugen-input-channels ugen)

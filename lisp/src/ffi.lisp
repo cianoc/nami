@@ -64,11 +64,15 @@ been moved to another checkout, or another machine, since it was saved."
 
 (pushnew 'forget-repository-root sb-ext:*init-hooks*)
 
+;; Loading this file again, maybe from another checkout, forgets it too.
+(forget-repository-root)
+
 (defun repository-root ()
   "Returns the repository directory, a pathname: the parent of the directory
 holding nami-engine.asd. The default engine, library and build paths are
 relative to it. It is looked up once per process, through ASDF (which reads
-the file system), and again when a saved image starts.
+the file system), and again when a saved image starts or the system is
+loaded again.
 
 Examples:
 (uiop:directory-pathname-p (repository-root))

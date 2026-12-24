@@ -770,7 +770,8 @@ Examples (engine):
 Returns the repository directory, a pathname: the parent of the directory
 holding nami-engine.asd. The default engine, library and build paths are
 relative to it. It is looked up once per process, through ASDF (which reads
-the file system), and again when a saved image starts.
+the file system), and again when a saved image starts or the system is
+loaded again.
 
 Examples:
 

@@ -440,7 +440,12 @@ ASDF:SYSTEM-SOURCE-DIRECTORY it made."
            (nami:repository-root)
            (nami:repository-root)))
       (is = 1 lookups "~D lookups after the image starts" lookups)
-      (is equal root last))))
+      (is equal root last))
+    ;; So does loading ffi.lisp again, as loading the system from another
+    ;; checkout does.
+    (let ((nami::*repository-root* #p"/nonexistent/"))
+      (load (asdf:output-file 'asdf:compile-op (asdf:find-component "nami-engine" '("ffi"))))
+      (is equal root (nami:repository-root)))))
 
 ;;; LOAD_SYNTHDEF entries (protocol v3). The fixture library
 ;;; build/fixtures/fixture.<ext> (make fixtures) holds two synthdefs,

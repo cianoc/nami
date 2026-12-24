@@ -1393,10 +1393,12 @@ of it in a cache of its own (under CACHE), and not silently."
 
 (define-test batched-synthdefs-run-by-name
   ;; A synthdef built in a batch shares its library with the others: by name,
-  ;; as a ugen spec and in a contract test's wrapper it is still the one that
-  ;; runs. Nothing is built again.
+  ;; as a ugen spec, in a contract test's wrapper and in a cost measurement it
+  ;; is still the one that runs. Nothing is built again.
   (at::with-scratch-synthdef-cache (cache)
-    (loop for (name value) in '((batch-three 3d0) (batch-five 5d0) (batch-seven 7d0))
+    ;; BATCH-FIVE is 5 exactly, with an oscillator's cost for MEASURE-COST to time.
+    (loop for (name value) in '((batch-three 3d0) (batch-five (+ 5d0 (* 0d0 (sin-osc 1000))))
+                                (batch-seven 7d0))
           do (nami::define-synthdef name '() `((out 0 ,value)) :internal t))
     (let ((saw (nami:ugen-test-synthdef 'saw :block-size 64))
           (other-cache (merge-pathnames "batched/" cache)))
@@ -1410,6 +1412,16 @@ of it in a cache of its own (under CACHE), and not silently."
         (check-bit-equal (am:ugen-output '(saw :freq 1000) 64)
                          (reference-run 'saw 64 (constantly '(1000d0)))
                          "a ugen spec")
+        (am::with-wrapper (lib 'saw :block-size 64)
+          (check-bit-equal (first (am:run-synthdef lib :frames 64 :args '(:freq 1000)))
+                           (reference-run 'saw 64 (constantly '(1000d0)))
+                           "a contract test's wrapper"))
+        (true (plusp (getf (am:measure-cost 'batch-five :block-size 64) :ns-per-sample)))
+        (true (every (lambda (x) (= x 5d0))
+                     (first (getf (am::cost-data 'batch-five :frames 480000 :block-size 64
+                                                             :sample-rate 48000)
+                                  :block-outputs)))
+              "a cost measurement ran another synthdef")
         (is = 0 (- (nami::odin-build-count) before) "built again")
         ;; A library opened by path: the hash chooses; without it a library of
         ;; several refuses to guess.

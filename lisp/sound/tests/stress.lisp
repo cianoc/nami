@@ -10,8 +10,8 @@
 ;;;;
 ;;;; To compare two versions of the code, log the same SEED with both. The chains don't
 ;;;; depend on the code, so the logs hold the same versions line by line. A log also has
-;;;; what the model can't judge: the order of annotations, spans, copies, names, metadata
-;;;; and segment maps.
+;;;; what the model can't judge: the order of annotations, copies, names, metadata and
+;;;; segment maps.
 
 (defparameter *processes* 7)
 (defparameter *seeds* 14 "How many seeds, from the one given on, a MODEL or LOG run uses.")
@@ -286,6 +286,10 @@ a mismatch; this keeps those of the first edit that went wrong in each chain."
   "VALUE on one line."
   (let ((*print-pretty* nil)) (prin1-to-string value)))
 
+(defun error-text (condition)
+  "What CONDITION says, on one line."
+  (substitute #\Space #\Newline (princ-to-string condition)))
+
 (defun tabbed (fields)
   "The strings FIELDS on one line, with tabs between them."
   (format nil (format nil "~~{~~A~~^~C~~}" #\Tab) fields))
@@ -304,38 +308,50 @@ a mismatch; this keeps those of the first edit that went wrong in each chain."
 
 (defun run-in-processes (mode seed function)
   "Splits the seeds of a MODEL or LOG run over processes. Calls FUNCTION with the file that
-each one wrote, in the order of their seeds. Signals an error if one of them failed."
-  (let* ((each (/ *seeds* *processes*))
-         (script (namestring (asdf:system-relative-pathname "nami-sound" "test.sh")))
-         (processes
+each one wrote, in the order of their seeds. Signals an error if one of them failed. The
+files are deleted in any case."
+  (let ((each (/ *seeds* *processes*))
+        (script (namestring (asdf:system-relative-pathname "nami-sound" "test.sh")))
+        (parts '()))                    ; (PATH FIRST-SEED PROCESS)s
+    (unwind-protect
+         (progn
            (loop for first-seed from seed by each repeat *processes*
                  for path = (make-temp-audio-path "stress" "txt")
-                 collect (list path first-seed
-                               (uiop:launch-program
-                                (list "sh" script "stress" "work" mode (princ-to-string first-seed)
-                                      (princ-to-string each) (namestring path))
-                                :output :interactive :error-output :interactive)))))
-    (unwind-protect
-         (let ((failed (loop for (nil first-seed process) in processes
-                             unless (zerop (uiop:wait-process process)) collect first-seed)))
-           (when failed
-             (error "The process~P for the ~D seeds from ~{~D~^ and ~} on failed, so there's no result."
-                    (length failed) each failed))
-           (loop for (path) in processes do (funcall function path)))
-      (loop for (path) in processes when (probe-file path) do (delete-file path)))))
+                 do (push (list path first-seed
+                                (uiop:launch-program
+                                 (list "sh" script "stress" "work" mode (princ-to-string first-seed)
+                                       (princ-to-string each) (namestring path))
+                                 :output :interactive :error-output :interactive))
+                          parts))
+           (setf parts (nreverse parts))
+           (let ((failed (loop for (nil first-seed process) in parts
+                               unless (zerop (uiop:wait-process process)) collect first-seed)))
+             (when failed
+               (error "The process~P for the ~D seeds from ~{~D~^ and ~} on failed, so there's no result."
+                      (length failed) each failed)))
+           (loop for (path) in parts
+                 do (funcall function path)
+                    (delete-file path)))
+      (loop for (path nil process) in parts
+            do (when (uiop:process-alive-p process)
+                 (uiop:terminate-process process)
+                 (uiop:wait-process process))
+               (when (probe-file path) (delete-file path))))))
 
 ;;; Against the model
 
 (defun write-mismatches (seed out)
-  "Writes (GENERATOR CHAINS MISMATCHES) to OUT for each generator."
+  "Writes (GENERATOR SEED CHAINS MISMATCHES) to OUT for each generator."
   (dolist (g *generators*)
-    (format out "~A~%"
-            (printed (list (generator-name g) (generator-model-chains g)
-                           ;; An error in one chain ends those of its generator for this seed.
-                           (handler-case (funcall (generator-run g) (generator-model-chains g) seed)
-                             (error (c) (list (list :seed seed :trial :unknown
-                                                    :error (substitute #\Space #\Newline
-                                                                       (princ-to-string c))))))))))
+    (let ((chains (generator-model-chains g)))
+      (format out "~A~%"
+              (printed (handler-case
+                           (list (generator-name g) seed chains (funcall (generator-run g) chains seed))
+                         ;; An error in one chain ends those of its generator for this seed, so
+                         ;; none of them count.
+                         (error (c)
+                           (list (generator-name g) seed 0
+                                 (list (list :seed seed :trial :unknown :error (error-text c))))))))))
   (clear-cache))
 
 (defun print-mismatch (name mismatch)
@@ -346,49 +362,60 @@ each one wrote, in the order of their seeds. Signals an error if one of them fai
 
 (defun stress-model (seed)
   "Prints the first mismatches of each chain that has any, then how many chains of each
-generator do. Returns true if none does."
-  (let ((totals (loop for g in *generators* collect (list (generator-name g) 0 0))))
+generator do. Returns true if none does, and all chains were made."
+  (let ((rows '()) (complete t))
     (run-in-processes "model" seed
       (lambda (path)
         (let ((*package* (find-package '#:nami-sound/tests)))
           (with-open-file (in path :external-format :utf-8)
             (loop for row = (read in nil) while row
-                  do (destructuring-bind (name chains mismatches) row
-                       (dolist (mismatch mismatches) (print-mismatch name mismatch))
-                       (let ((total (assoc name totals :test #'string=)))
-                         (incf (second total) chains)
-                         (incf (third total) (length mismatches)))))))))
+                  do (push row rows)
+                     (dolist (mismatch (fourth row)) (print-mismatch (first row) mismatch)))))))
     (format t "~&~%Seeds ~D to ~D~%~32A ~9@A ~12@A~%" seed (+ seed *seeds* -1)
             "generator" "chains" "mismatching")
-    (loop for (name chains wrong) in totals do (format t "~32A ~9:D ~12:D~%" name chains wrong))
-    (let ((wrong (reduce #'+ totals :key #'third)))
-      (format t "~32A ~9:D ~12:D~%" "all" (reduce #'+ totals :key #'second) wrong)
-      (zerop wrong))))
+    (flet ((total (name rows expected)
+             (let ((chains (reduce #'+ rows :key #'third))
+                   (wrong (loop for row in rows sum (length (fourth row)))))
+               (format t "~32A ~9:D ~12:D~%" name chains wrong)
+               (unless (= chains expected)
+                 (setf complete nil)
+                 (format t "  There should be ~:D chains.~%" expected))
+               wrong)))
+      (dolist (g *generators*)
+        (total (generator-name g) (remove (generator-name g) rows :key #'first :test-not #'string=)
+               (* *seeds* (generator-model-chains g))))
+      (let ((wrong (total "all" rows (* *seeds* (reduce #'+ *generators* :key #'generator-model-chains)))))
+        (and complete (zerop wrong))))))
 
 ;;; Log lines
 ;;;
-;;; A line has these fields, with tabs between them: the generator, seed, trial and step; the
+;;; The first line of a log says which code made it, and how many chains there are. The others
+;;; have these fields, with tabs between them: the generator, seed, trial and step; the
 ;;; version, :RESULT for what the edit made, or as in VERSIONS-INSIDE; the edit; what
 ;;; VERSION-LOG-LINE gives; and the model's verdict.
 
 (defstruct names
-  "How the annotations, copies and loop names of a chain are written: :N5.2 is the second that
-first appeared on the chain's line 5. Counting from 1 on each line, one more or less of them
-on a line doesn't change how those that appear later are written."
-  (table (make-hash-table :test #'equal)) (line 1) (count 0)
+  "How the annotations, copies and loop names of a chain are written: :N5.2-7 is the one of
+its kind that first appeared on the chain's line 5, at the frames [2, 7), and :N5.2-7.2 the
+second there. So one more or less on a line doesn't change how the others are written."
+  (table (make-hash-table :test #'equal)) ; (KIND . NUMBER) -> how it's written
+  (counts (make-hash-table :test #'equal)) ; (KIND START END) -> how many first appeared there
+  (line 1)
   loops) ; what LOOP-NAME-MISMATCHES has found out: (NAME-IN-THE-MODEL . NAMES-IN-THE-CODE)s
 
 (defun next-line (names)
   (incf (names-line names))
-  (setf (names-count names) 0))
+  (clrhash (names-counts names)))
 
-(defun name-of (names kind number)
-  "How NUMBER, which the code gave to something of KIND, is written."
+(defun name-of (names kind number start end)
+  "How NUMBER, which the code gave to something of KIND at [START, END), is written."
   (let ((key (cons kind number)))
     (or (gethash key (names-table names))
-        (setf (gethash key (names-table names))
-              (intern (format nil "N~D.~D" (names-line names) (incf (names-count names)))
-                      :keyword)))))
+        (let ((count (incf (gethash (list kind start end) (names-counts names) 0))))
+          (setf (gethash key (names-table names))
+                (intern (format nil "N~D.~D-~D~@[.~D~]" (names-line names) start end
+                                (when (> count 1) count))
+                        :keyword))))))
 
 (defun span-rows (spans)
   ;; A sixth element, which some have, is only for the edit that's under way.
@@ -418,8 +445,8 @@ REVERSED-P KEPT-P CHANNEL-MAP FOLLOW) for each segment of each layer."
   "Everything about the sound of VERSION that an edit derives, and the WARNINGS, in the
 order the code has them. NAMES is the chain's."
   (let ((s (version-sound version)))
-    (flet ((id (number) (name-of names :annotation number))
-           (copy (number) (if (eql 0 number) 0 (name-of names :copy number))))
+    (flet ((id (kind number start end) (name-of names kind number start end))
+           (copy (kind number start end) (if (eql 0 number) 0 (name-of names kind number start end))))
       (tabbed
        (loop for (field value)
                on (list
@@ -428,94 +455,167 @@ order the code has them. NAMES is the chain's."
                    :dither-none (nami-sound::sound-dither-none-bits s)
                    :regions
                    (loop for r in (sound-regions s)
-                         collect (list (region-name r) (region-start r) (region-end r)
+                         for start = (region-start r) and end = (region-end r)
+                         collect (list (region-name r) start end
                                        (region-channels r) (region-text r)
-                                       (id (nami-sound::region-id r)) (copy (nami-sound::region-copy r))
+                                       (id :region (nami-sound::region-id r) start end)
+                                       (copy :region-copy (nami-sound::region-copy r) start end)
                                        (span-rows (nami-sound::region-spans r))))
                    :labels
                    (loop for l in (sound-labels s)
-                         collect (list (label-name l) (label-start l) (label-end l) (label-text l)
-                                       (id (nami-sound::label-id l)) (copy (nami-sound::label-copy l))
+                         for start = (label-start l) and end = (label-end l)
+                         collect (list (label-name l) start end (label-text l)
+                                       (id :label (nami-sound::label-id l) start end)
+                                       (copy :label-copy (nami-sound::label-copy l) start end)
                                        (span-rows (nami-sound::label-spans l))))
                    :marks
                    (loop for m in (sound-marks s)
-                         collect (list (mark-name m) (mark-position m) (mark-text m)
-                                       (id (nami-sound::mark-id m))))
+                         for at = (mark-position m)
+                         collect (list (mark-name m) at (mark-text m)
+                                       (id :mark (nami-sound::mark-id m) at at)))
                    ;; Whole loops, and the parts of those that were cut into.
                    :loops
                    (loop for tr in (nami-sound::sound-loop-tracks s)
-                         collect (list (nami-sound::loop-track-start tr) (nami-sound::loop-track-end tr)
+                         for start = (nami-sound::loop-track-start tr)
+                         for end = (nami-sound::loop-track-end tr)
+                         collect (list start end
                                        (nami-sound::loop-track-mode tr) (nami-sound::loop-track-count tr)
                                        (nami-sound::loop-track-length tr)
-                                       (id (nami-sound::loop-track-id tr))
-                                       (copy (nami-sound::loop-track-copy tr))
-                                       (name-of names :loop (nami-sound::loop-track-name tr))
+                                       (id :loop (nami-sound::loop-track-id tr) start end)
+                                       (copy :loop-copy (nami-sound::loop-track-copy tr) start end)
+                                       (id :loop-name (nami-sound::loop-track-name tr) start end)
                                        (span-rows (nami-sound::loop-track-spans tr))))
-                   :metadata (sorted-plist (sound-metadata s))
+                   :public-loops (getf (sound-metadata s) :loops)
+                   :metadata (sorted-plist (uiop:remove-plist-key :loops (sound-metadata s)))
                    :warnings warnings
                    :map (map-rows (nami-sound::sound-segment-map s)))
              by #'cddr
              collect (format nil "~(~A~) ~A" field (printed value)))))))
 
-(defun loop-name-mismatches (version names)
-  "Loops, and parts of loops, of VERSION that the code takes for others than the model does:
-((:LOOP-NAME START END)) for the first, or NIL. Names differ between the two, so this keeps
-track in NAMES of which goes with which. Several loops on the same frames can go with each
-other in any way that fits what came before. VERSION-MISMATCHES sees such a mistake only
-once it leads to a wrong warning."
-  (let* ((version-loops
-           (append (loop for run in (ref-runs (version-model version) :loop)
-                         collect (list (list (second run) (third run) (ref-whole-loop-p run))
-                                       (cell-name (first (fifth run))) nil))
-                   (loop for tr in (nami-sound::sound-loop-tracks (version-sound version))
-                         when (< (nami-sound::loop-track-start tr) (nami-sound::loop-track-end tr))
-                           collect (list (list (nami-sound::loop-track-start tr)
-                                               (nami-sound::loop-track-end tr)
-                                               (nami-sound::%whole-loop-p tr))
-                                         nil (nami-sound::loop-track-name tr)))))
-         (places (remove-duplicates (mapcar #'first version-loops) :test #'equal)))
-    (dolist (place places)
-      (let* ((here (remove place version-loops :key #'first :test-not #'equal))
-             (expected (remove-duplicates (remove nil (mapcar #'second here))))
-             (got (remove-duplicates (remove nil (mapcar #'third here)))))
-        ;; Where the numbers differ, the loops themselves do.
-        (when (= (length expected) (length got))
-          (dolist (name expected)
-            (let* ((known (assoc name (names-loops names)))
-                   (possible (if known
-                                 (intersection (rest known) got)
-                                 (remove-if (lambda (code-name)
-                                              (loop for (other . code-names) in (names-loops names)
-                                                      thereis (and (equal code-names (list code-name))
-                                                                   (not (member other expected)))))
-                                            got))))
-              (cond ((null possible)
-                     (return-from loop-name-mismatches (list (cons :loop-name (subseq place 0 2)))))
-                    (known (setf (rest known) possible))
-                    (t (push (cons name possible) (names-loops names)))))))))))
+(defun span-frames (spans length)
+  "What each of LENGTH frames plays of an annotation with SPANS: (DIRECTION START END) for
+each, as in the model's cells. A sliver, which has no frames, counts as one."
+  (loop for (nil frames direction start end) in (or spans (list (list 0 length 1 0 length)))
+        for count = (max 1 frames)
+        for width = (/ (- end start) count)
+        append (loop for k below count
+                     for from = (+ start (* width (if (plusp direction) k (- count k 1))))
+                     collect (list direction from (+ from width)))))
 
-(defun verdict (mismatches)
-  (if mismatches
-      (format nil "differs from the model: ~A"
-              (printed (remove-duplicates mismatches :from-end t :test #'equal)))
+(defun cell-frames (cells)
+  (loop for cell in cells collect (list (cell-dir cell) (cell-cov-lo cell) (cell-cov-hi cell))))
+
+(defun model-loop-parts (m)
+  "((START END WHOLE-P FRAMES) NAME) for each loop of M, whole or cut off, and each sliver
+of one that a later edit might still need."
+  (append (loop for run in (ref-runs m :loop)
+                for (nil start end nil cells) = run
+                collect (list (list start end (ref-whole-loop-p run)
+                                    (cell-frames (subseq cells 0 (- end start))))
+                              (cell-name (first cells))))
+          ;; Loops are on all channels alike.
+          (loop for cells across (aref (ref-gaps m) 0)
+                for position from 0
+                append (loop for cell in cells
+                             when (eq :loop (ann-kind (cell-ann cell)))
+                               collect (list (list position position nil (cell-frames (list cell)))
+                                             (cell-name cell))))))
+
+(defun code-loop-parts (s)
+  "The same for the sound S."
+  (loop for tr in (nami-sound::sound-loop-tracks s)
+        for start = (nami-sound::loop-track-start tr)
+        for end = (nami-sound::loop-track-end tr)
+        collect (list (list start end (and (nami-sound::%whole-loop-p tr) t)
+                            (span-frames (nami-sound::loop-track-spans tr) (- end start)))
+                      (nami-sound::loop-track-name tr))))
+
+(defun span-mismatches (version)
+  "The kinds of annotations, (:REGION-SPANS) and so on, of which some in VERSION play other
+parts than in the model. VERSION-MISMATCHES sees only where they are."
+  (let ((s (version-sound version)) (m (version-model version)))
+    (flet ((model-rows (kind)
+             (loop for (ann start end channels cells) in (ref-runs m kind)
+                   collect (list (ann-name ann) start end (when (eq kind :region) channels) (ann-text ann)
+                                 (cell-frames (subseq cells 0 (- end start))))))
+           (row (name start end channels text spans)
+             (when (< start end)        ; a point has no spans
+               (list (list name start end channels text (span-frames spans (- end start)))))))
+      (loop for (kind expected got)
+              in (list (list :region-spans
+                             (model-rows :region)
+                             (loop for r in (sound-regions s)
+                                   append (row (region-name r) (region-start r) (region-end r)
+                                               (region-channels r) (region-text r)
+                                               (nami-sound::region-spans r))))
+                       (list :label-spans
+                             (model-rows :label)
+                             (loop for l in (sound-labels s)
+                                   append (row (label-name l) (label-start l) (label-end l) nil
+                                               (label-text l) (nami-sound::label-spans l))))
+                       (list :loop-spans
+                             (mapcar #'first (model-loop-parts m))
+                             (mapcar #'first (code-loop-parts s))))
+            unless (equal (sort-rows expected) (sort-rows got)) collect kind))))
+
+(defun loop-name-mismatches (version names)
+  "(:LOOP-NAME) if the code takes a loop, or a part of one, in VERSION for another than the
+model does, or NIL. Names differ between the two, so this keeps track in NAMES of which
+goes with which. Several loops on the same frames can go with each other in any way that
+fits what came before. VERSION-MISMATCHES sees such a mistake only once it leads to a wrong
+warning."
+  (let* ((in-model (model-loop-parts (version-model version)))
+         (in-code (code-loop-parts (version-sound version)))
+         (places (remove-duplicates (mapcar #'first in-model) :test #'equal)))
+    (dolist (place places)
+      (flet ((here (parts) (remove place parts :key #'first :test-not #'equal))
+             (names-of (parts) (remove-duplicates (mapcar #'second parts))))
+        (let* ((expected (names-of (here in-model))) (got (names-of (here in-code))))
+          ;; If the numbers of loops differ, that's for SPAN-MISMATCHES.
+          (when (= (length (here in-model)) (length (here in-code)))
+            (unless (= (length expected) (length got))
+              (return-from loop-name-mismatches '(:loop-name)))
+            (dolist (name expected)
+              (let* ((known (assoc name (names-loops names)))
+                     (possible (if known
+                                   (intersection (rest known) got)
+                                   (remove-if (lambda (code-name)
+                                                (loop for (other . code-names) in (names-loops names)
+                                                        thereis (and (equal code-names (list code-name))
+                                                                     (not (member other expected)))))
+                                              got))))
+                (cond ((null possible) (return-from loop-name-mismatches '(:loop-name)))
+                      (known (setf (rest known) possible))
+                      (t (push (cons name possible) (names-loops names))))))))))))
+
+(defun verdict (kinds)
+  "The model's verdict on a version, which KINDS of its mismatches are: those of
+VERSION-MISMATCHES, SPAN-MISMATCHES and LOOP-NAME-MISMATCHES."
+  (if kinds
+      (format nil "differs from the model: ~A" (printed (remove-duplicates kinds :from-end t)))
       "agrees with the model"))
 
 (defun write-step (out place edit version warnings mismatches names)
   "Writes the lines for VERSION, which EDIT made, and those inside it to OUT."
-  (flet ((line (what version warnings differs)
+  (flet ((loop-names (known) (make-names :loops (mapcar #'copy-list known)))
+         (line (what version warnings kinds known-names)
            (write-line (tabbed (list place (printed what) (format nil "edit ~A" (printed edit))
                                      (version-log-line version warnings names)
-                                     (verdict differs)))
+                                     (verdict (append kinds (span-mismatches version)
+                                                      (loop-name-mismatches version known-names)))))
                        out)
            (next-line names)))
-    ;; A key of MISMATCHES is a KIND, or (WHAT KIND) for the versions inside.
-    (line :result version warnings
-          (append (remove-if-not #'keywordp (mapcar #'first mismatches))
-                  (mapcar #'first (loop-name-mismatches version names))))
-    (loop for (what sound model) in (version-inside version)
-          do (line what (make-version what sound model) '()
-                   (loop for (key) in mismatches
-                         when (and (consp key) (equal what (first key))) collect (second key))))))
+    ;; A key of MISMATCHES is a KIND, or (WHAT KIND) for the versions inside. The model names
+    ;; new loops afresh in each of these, so for them only what was known before the edit counts.
+    (let ((known (names-loops names)))
+      (setf (names-loops names) (mapcar #'copy-list known))
+      (line :result version warnings (remove-if-not #'keywordp (mapcar #'first mismatches))
+            names)
+      (loop for (what sound model) in (version-inside version)
+            do (line what (make-version what sound model) '()
+                     (loop for (key) in mismatches
+                           when (and (consp key) (equal what (first key))) collect (second key))
+                     (loop-names known))))))
 
 (defun write-chain (generator seed trial out)
   "Writes the lines for one chain to OUT."
@@ -529,8 +629,7 @@ once it leads to a wrong warning."
         ;; There's no version to go on from.
         (error (c)
           (write-line (tabbed (list (place) ":RESULT" "edit unknown"
-                                    (format nil "error ~A" (substitute #\Space #\Newline
-                                                                       (princ-to-string c)))
+                                    (format nil "error ~A" (error-text c))
                                     (verdict '(:error))))
                       out))))))
 
@@ -540,29 +639,75 @@ once it leads to a wrong warning."
     (dotimes (trial (generator-log-chains g)) (write-chain g seed trial out)))
   (clear-cache))
 
+(defun expected-log-chains ()
+  (* *seeds* (reduce #'+ *generators* :key #'generator-log-chains)))
+
+(defun code-fields ()
+  "Which code this is: the directory of its source, and a hash of its segments.lisp."
+  (let ((file (asdf:system-relative-pathname "nami-sound" "src/segments.lisp")))
+    (list (format nil "code ~A" (namestring (uiop:pathname-directory-pathname file)))
+          (format nil "segments.lisp ~(~{~2,'0X~}~)" (coerce (sb-md5:md5sum-file file) 'list)))))
+
 (defun stress-log (seed path)
-  "Writes the log for *SEEDS* seeds from SEED on to PATH. Returns true."
-  (let ((lines 0) (wrong 0))
+  "Writes the log for *SEEDS* seeds from SEED on to PATH. Returns true if it has all chains,
+and none ended with an error."
+  (let ((lines 0) (wrong 0) (errors 0) (chains 0) (chain nil))
     (call-with-output-file path
       (lambda (out)
+        (write-line (tabbed (append (code-fields)
+                                    (list (format nil "seeds ~D to ~D" seed (+ seed *seeds* -1))
+                                          (format nil "chains ~D" (expected-log-chains)))))
+                    out)
         (run-in-processes "log" seed
           (lambda (part)
             (with-open-file (in part :external-format :utf-8)
               (loop for line = (read-line in nil) while line
                     do (write-line line out)
                        (incf lines)
-                       (unless (line-agrees-p line) (incf wrong))))))))
+                       (unless (equal chain (line-chain line))
+                         (setf chain (line-chain line))
+                         (incf chains))
+                       (when (line-error-p line) (incf errors))
+                       (when (line-kinds line) (incf wrong))))))))
     (format t "~&Seeds ~D to ~D: ~:D versions in ~A. The code differs from the model in ~:D of them.~%"
             seed (+ seed *seeds* -1) lines path wrong)
-    t))
+    (and (report-errors errors)
+         (report-chains chains (expected-log-chains)))))
+
+(defun report-errors (count)
+  "Says so and returns false if there are errors."
+  (cond ((zerop count) t)
+        (t (format t "~:D chain~:P ended with an error.~%" count) nil)))
+
+(defun report-chains (count expected)
+  "Says so and returns false if chains are missing."
+  (cond ((= count expected) t)
+        (t (format t "There are ~:D chains, and there should be ~:D.~%" count expected) nil)))
 
 ;;; Comparing logs
+;;;
+;;; What the old code got wrong may change, if the new code gets it right. That's settled for
+;;; each field of a line: one can differ only if the old code's verdict has a kind of mismatch
+;;; that shows in such a change, and the new code's has none. All other fields have to be equal.
+
+(defparameter *field-kinds*
+  '(("size" :frames) ("exact" :exactness) ("regions" :region :region-spans)
+    ("labels" :label :label-spans) ("marks" :mark) ("loops" :loop :loop-spans :loop-name)
+    ("public-loops" :loop) ("warnings" :warnings))
+  "The fields that the model judges, each with the kinds of mismatches that show in it.")
 
 (defun fields (line)
   (uiop:split-string line :separator '(#\Tab)))
 
-(defun line-agrees-p (line)
-  (uiop:string-suffix-p line (verdict '())))
+(defun line-kinds (line)
+  "The kinds of mismatches in the verdict of LINE."
+  (let* ((verdict (subseq line (1+ (position #\Tab line :from-end t))))
+         (list (position #\( verdict)))
+    (when list
+      (let ((*read-eval* nil)) (read-from-string verdict t nil :start list)))))
+
+(defun line-error-p (line)
+  (member :error (line-kinds line)))
 
 (defun line-chain (line)
   "The generator, seed and trial of LINE."
@@ -571,6 +716,53 @@ once it leads to a wrong warning."
 (defun line-version (line)
   "What tells which version LINE is about: its place in the chain, and the edit."
   (subseq (fields line) 0 3))
+
+(defun field-name (field)
+  (subseq field 0 (position #\Space field)))
+
+(defun differing-fields (old new)
+  "(NAME OLD NEW) for each field between the edit and the verdict in which the lines OLD and
+NEW of one version differ."
+  (loop for old-field in (butlast (nthcdr 3 (fields old)))
+        for new-field in (butlast (nthcdr 3 (fields new)))
+        unless (string= old-field new-field)
+          collect (list (field-name old-field) old-field new-field)))
+
+(defun field-change (name old new)
+  "Compares the field called NAME in two lines. Returns in a few words what changes from OLD
+to NEW, and the kinds of mismatches that such a change can fix. The model says nothing about
+the order of annotations, or which of them are copies, only which loop is which."
+  (flet ((rows (field)
+           (let ((*read-eval* nil)) (read-from-string field t nil :start (1+ (length name)))))
+         (without-names (row)           ; :N5.2-7 and so on, and the 0 of an original
+           (remove-if (lambda (x) (or (eql x 0) (and (keywordp x) (find #\. (symbol-name x))))) row)))
+    (let ((kinds (rest (assoc name *field-kinds* :test #'string=))))
+      (if (not (member name '("regions" "labels" "marks" "loops") :test #'string=))
+          (values name kinds)
+          (let ((old (rows old)) (new (rows new)))
+            (cond ((equal (sort-rows old) (sort-rows new)) (values (format nil "order of ~A" name) '()))
+                  ((equal (sort-rows (mapcar #'without-names old)) (sort-rows (mapcar #'without-names new)))
+                   (values (format nil "identity of ~A" name) (intersection kinds '(:loop-name))))
+                  (t (values name kinds))))))))
+
+(defun fixed-kinds (old new)
+  "The kinds of mismatches that the line OLD has and NEW hasn't, if that accounts for all that
+differs between the two. If not, NIL, and why not."
+  (let ((old-kinds (line-kinds old)) (new-kinds (line-kinds new)))
+    (flet ((no (why) (return-from fixed-kinds (values nil why))))
+      (when (or (line-error-p old) (line-error-p new)) (no "an error"))
+      (unless (equal (line-version old) (line-version new)) (no "another version"))
+      (let ((more (set-difference new-kinds old-kinds))
+            (fixed (remove-if (lambda (kind) (member kind new-kinds)) old-kinds)))
+        (when more (no (format nil "new mismatches ~A" (printed more))))
+        (let ((unexplained
+                (loop for (name old-field new-field) in (differing-fields old new)
+                      for (change kinds) = (multiple-value-list (field-change name old-field new-field))
+                      unless (and (intersection kinds fixed) (not (intersection kinds new-kinds)))
+                        collect change)))
+          (when unexplained (no (format nil "~{~A~^, ~}" unexplained))))
+        ;; A verdict on what is the same can change after an earlier line did.
+        (if fixed fixed (no "the verdict"))))))
 
 (defun chain-reader (stream)
   "Returns a function that gives the lines of the next chain in STREAM, or NIL at the end."
@@ -582,12 +774,13 @@ once it leads to a wrong warning."
               do (setf next (read-line stream nil))
               while (and next (string= chain (line-chain next))))))))
 
-(defun print-difference (old new old-lines)
-  "Shows where the lines OLD and NEW differ, one of which can be NIL, and the edits in
-OLD-LINES, the chain, that led to them."
-  (destructuring-bind (place what edit . old-fields) (fields (or old new))
-    (declare (ignore edit))
-    (format t "~&~%~A, version ~A~%  The chain up to there; edits name their sources by step:~%" place what)
+(defun print-difference (old new why old-lines)
+  "Shows where the lines OLD and NEW differ, one of which can be NIL, WHY that's wrong, and
+the edits in OLD-LINES, the chain, that led to them."
+  (destructuring-bind (place what . fields) (fields (or old new))
+    (declare (ignore fields))
+    (format t "~&~%~A, version ~A: ~A~%  The chain up to there; edits name their sources by step:~%"
+            place what why)
     (loop for line in old-lines
           for (step what edit size) = (fields line)
           when (string= what ":RESULT")
@@ -598,54 +791,90 @@ OLD-LINES, the chain, that led to them."
           ((not (equal (line-version old) (line-version new)))
            ;; The fourth field is the size, or the error that ended the chain.
            (format t "  The new log has another version here:~{ ~A~}~%" (subseq (fields new) 0 4)))
-          (t (loop for old-field in old-fields
-                   for new-field in (nthcdr 3 (fields new))
-                   unless (string= old-field new-field)
-                     do (format t "  old: ~A~%  new: ~A~%" old-field new-field))
-             (when (string= (car (last old-fields)) (car (last (fields new))))
-               (format t "  both: ~A~%" (car (last old-fields))))))))
+          (t (loop for (nil old-field new-field) in (differing-fields old new)
+                   do (format t "  old: ~A~%  new: ~A~%" old-field new-field))
+             (format t "  The old code ~A.~%  The new code ~A.~%"
+                     (first (last (fields old))) (first (last (fields new))))))))
+
+(defun read-log-header (in path)
+  "Reads the first line of the log IN, from PATH, prints it, and returns its fields."
+  (let ((header (read-line in nil)))
+    (unless (uiop:string-prefix-p "code " header)
+      (error "~A doesn't start with the code that made it, so it isn't a log." path))
+    (format t "~&~A~%~{  ~A~%~}" path (fields header))
+    (fields header)))
+
+(defun print-counts (title table)
+  "Prints the numbers in TABLE, highest first, under TITLE."
+  (when (plusp (hash-table-count table))
+    (format t "~A~%" title)
+    (loop for (key . count) in (sort (loop for key being the hash-keys of table using (hash-value count)
+                                           collect (cons key count))
+                                     (lambda (a b) (or (> (cdr a) (cdr b))
+                                                       (and (= (cdr a) (cdr b)) (string< (car a) (car b))))))
+          do (format t "  ~8:D  ~A~%" count key))))
 
 (defun stress-compare (old-path new-path &key (show 5))
-  "Compares two logs of the same seeds. Returns true if they have the same versions, and
-wherever a line differs, the old code is wrong by the model and the new code right. Prints
-the first line that breaks this in each of the first SHOW chains with any."
-  (let ((lines 0) (differing 0) (bad 0) (bad-chains '()) (old-wrong 0) (new-wrong 0))
-    (flet ((bad (old new chain)
+  "Compares two logs of the same seeds from two versions of the code. Returns true if they
+have the same versions, no errors, and differ only where the old code is wrong by the model
+and the new code right. Prints the first line that breaks this in each of the first SHOW
+chains with any, and counts by kind."
+  (let ((lines 0) (differing 0) (old-wrong 0) (new-wrong 0) (errors 0) (chains 0)
+        (bad 0) (bad-chains '()) (expected 0) (other-code-p nil)
+        (accepted (make-hash-table :test #'equal)) (rejected (make-hash-table :test #'equal)))
+    (flet ((bad (old new why chain)
              (incf bad)
+             (incf (gethash (format nil "~A: ~A" (subseq (first chain) 0 (search " seed " (first chain))) why)
+                            rejected 0))
              (unless (equal (line-chain (first chain)) (first bad-chains))
                (push (line-chain (first chain)) bad-chains)
-               (when (<= (length bad-chains) show) (print-difference old new chain)))))
+               (when (<= (length bad-chains) show) (print-difference old new why chain)))))
       (with-open-file (old-in old-path :external-format :utf-8)
         (with-open-file (new-in new-path :external-format :utf-8)
+          (destructuring-bind (old-source old-hash . old-chains) (read-log-header old-in old-path)
+            (declare (ignore old-source))
+            (destructuring-bind (new-source new-hash . new-chains) (read-log-header new-in new-path)
+              (declare (ignore new-source))
+              (setf other-code-p (string/= old-hash new-hash)
+                    expected (parse-integer (second old-chains) :start (length "chains ")))
+              (unless (equal old-chains new-chains)
+                (error "The logs weren't made with the same seeds and generators."))))
           (loop with next-old = (chain-reader old-in) and next-new = (chain-reader new-in)
                 for old-lines = (funcall next-old)
                 for new-lines = (funcall next-new)
                 while (or old-lines new-lines)
                 do (unless (and old-lines new-lines
                                 (string= (line-chain (first old-lines)) (line-chain (first new-lines))))
-                     (error "The logs hold different chains, so they weren't made with the same ~
-                             seeds and generators: ~A in ~A, ~A in ~A."
+                     (error "The logs hold different chains: ~A in ~A, ~A in ~A."
                             (if old-lines (line-chain (first old-lines)) "none left") old-path
                             (if new-lines (line-chain (first new-lines)) "none left") new-path))
+                   (incf chains)
+                   (when (or (some #'line-error-p old-lines) (some #'line-error-p new-lines)) (incf errors))
                    (loop for k below (max (length old-lines) (length new-lines))
                          for old = (nth k old-lines)
                          for new = (nth k new-lines)
                          do (incf lines)
-                            (when (and old (not (line-agrees-p old))) (incf old-wrong))
-                            (when (and new (not (line-agrees-p new))) (incf new-wrong))
+                            (when (and old (line-kinds old)) (incf old-wrong))
+                            (when (and new (line-kinds new)) (incf new-wrong))
                             (unless (equal old new)
                               (incf differing)
-                              (unless (and old new
-                                           (equal (line-version old) (line-version new))
-                                           (not (line-agrees-p old)) (line-agrees-p new))
-                                (bad old new (if old old-lines new-lines)))))))))
+                              (multiple-value-bind (kinds why)
+                                  (if (and old new) (fixed-kinds old new) (values nil "missing from a log"))
+                                (if kinds
+                                    (dolist (kind kinds) (incf (gethash (printed kind) accepted 0)))
+                                    (bad old new why (if old old-lines new-lines))))))))))
     (when (> (length bad-chains) show)
       (format t "~&~%... and ~:D more chains.~%" (- (length bad-chains) show)))
     (format t "~&~%~:D versions. By the model, the old code is wrong in ~:D and the new code in ~:D.~%"
             lines old-wrong new-wrong)
-    (format t "~:D differ: in ~:D the old code is wrong and the new code right, in ~:D not.~%"
+    (format t "~:D differ: in ~:D the new code is right where the old code is wrong, in ~:D not.~%"
             differing (- differing bad) bad)
-    (and (plusp lines) (zerop bad))))
+    (print-counts "What the new code gets right (a version can have several):" accepted)
+    (print-counts "What else differs:" rejected)
+    (unless other-code-p
+      (format t "Both logs are from the same segments.lisp, so this says nothing about a change.~%"))
+    (let ((no-errors-p (report-errors errors)) (complete-p (report-chains chains expected)))
+      (and other-code-p no-errors-p complete-p (plusp lines) (zerop bad)))))
 
 ;;; Timings
 
@@ -753,17 +982,25 @@ a check failed, or 2 if ARGUMENTS make no sense."
                (merge-pathnames (uiop:parse-native-namestring name)
                                 (uiop:parse-native-namestring directory :ensure-directory t)))
              (asked-for-p (name count)
-               (and (equal mode name) (= count (length rest)))))
-      (uiop:quit
-       (if (cond ((asked-for-p "model" 1) (stress-model (number (first rest))))
-                 ((asked-for-p "log" 2) (stress-log (number (first rest)) (file (second rest))))
-                 ((asked-for-p "compare" 2) (stress-compare (file (first rest)) (file (second rest))))
-                 ((asked-for-p "timing" 0) (stress-timing))
-                 ;; What RUN-IN-PROCESSES starts.
-                 ((asked-for-p "work" 4)
-                  (destructuring-bind (what first-seed seeds path) rest
-                    (work what (number first-seed) (number seeds) (file path))
-                    t))
-                 (t (usage)))
-           0
-           1)))))
+               (and (equal mode name) (= count (length rest))))
+             (run ()
+               (cond ((asked-for-p "model" 1) (stress-model (number (first rest))))
+                     ((asked-for-p "log" 2) (stress-log (number (first rest)) (file (second rest))))
+                     ((asked-for-p "compare" 2) (stress-compare (file (first rest)) (file (second rest))))
+                     ((asked-for-p "timing" 0) (stress-timing))
+                     ;; What RUN-IN-PROCESSES starts.
+                     ((asked-for-p "work" 4)
+                      (destructuring-bind (what first-seed seeds path) rest
+                        (work what (number first-seed) (number seeds) (file path))
+                        t))
+                     (t (usage)))))
+      ;; Otherwise it would be 0, as if all were well.
+      (sb-sys:enable-interrupt sb-unix:sigterm
+                               (lambda (&rest arguments)
+                                 (declare (ignore arguments))
+                                 (sb-ext:exit :code 1)))
+      ;; test.sh would leave Lisp at once on an error, and RUN-IN-PROCESSES has to clean up.
+      (uiop:quit (if (handler-case (run)
+                       (error (c) (format *error-output* "~&ERROR: ~A~%" c) nil))
+                     0
+                     1)))))

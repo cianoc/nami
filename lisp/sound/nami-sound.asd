@@ -76,7 +76,7 @@
   :description "Long checks of nami-sound's segment maps, run by hand: random chains
 against the reference model, logs of two versions of the code to compare, and timings."
   :license "GPL-3.0-or-later"
-  :depends-on ("nami-sound/tests")
+  :depends-on ("nami-sound/tests" (:require "sb-md5"))
   :pathname "tests/"
   :components ((:file "stress")))
 

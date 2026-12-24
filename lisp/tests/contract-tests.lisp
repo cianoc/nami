@@ -46,8 +46,8 @@ lists: check 3's two block sizes, and what CHECK-SIMD compares."
 
 (defun prebuild-contracts (ugens &key width-1)
   "PREBUILD-SYNTHDEFS for the test wrappers that the contracts of UGENS run,
-and for the width-1 wrappers of the ugens WIDTH-1, of which only checks 4, 7
-or 8 are run. A wrapper this misses is built when it is run."
+and for the width-1 wrappers of the ugens WIDTH-1, whose other checks (3 and
+5) are not run. A wrapper this misses is built when it is run."
   (let ((batches '()))                  ; ((block-size simd) . synthdefs)
     (flet ((add (ugen width block-size simd)
              (let ((key (list block-size simd)))
@@ -544,7 +544,7 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
       (is = 1 (length failed) "~S" failed)
       (check-only-fails failed 1 "late-b: input b: " "output onset at sample 1 (default params), declared latency 0; "
                         ":align nil"))
-    ;; Silent alone: measured with the other input at 1.
+    ;; Silent alone: the onset is that with the other input at 1.
     (multiple-value-bind (failed passed) (run-generated-contract 'ring)
       (is equal '() failed)
       (dolist (input '("a" "b"))
@@ -553,7 +553,8 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
       (false (with-text passed "is not checked")))
     (let ((failed (run-check-1 'ring-late)))
       (is equal '("b") (failing-inputs failed))
-      (true (with-text failed "input b: " "onset at sample 1 (default params, the other audio inputs at 1), declared latency 0")))
+      (true (with-text failed "input b: " "onset at sample 1 (default params, the other audio inputs at 1), declared latency 0"))
+      (is = 1 (length (with-text (nth-value 1 (run-check-1 'ring-late)) "input a: " "onset at sample 0 (default params, the other audio inputs at 1)"))))
     (let ((failed (run-check-1 'early-a)))
       (is equal '("a") (failing-inputs failed))
       (true (with-text failed "input a: " "onset at sample 0 (default params), declared latency 1")))
@@ -566,9 +567,11 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
         (is equal '() failed)
         (is = 1 (length (with-text passed "is not checked")))
         (is = 1 (length (with-text passed "input b reaches no output" "its latency is not checked")))))
-    (let ((failed (run-check-1 'all-dead)))
+    (multiple-value-bind (failed passed) (run-check-1 'all-dead)
       (is = 1 (length failed) "~S" failed)
-      (check-only-fails failed 1 "output onset at no sample (default params), declared latency 0"))
+      (check-only-fails failed 1 "output onset at no sample (default params), declared latency 0")
+      ;; Once: no note says the same of the inputs.
+      (false (with-text passed "reaches no output")))
     (multiple-value-bind (failed passed) (run-check-1 'late-side)
       (is equal '() failed)
       (is = 1 (length (with-text passed "input channel 2 (side) reaches output channel 1 at sample 1"))))
@@ -582,6 +585,135 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
     (let ((failed (run-check-1 'very-late)))
       (is equal '("b") (failing-inputs failed))
       (true (with-text failed "input b: " "onset at sample 48000 (default params)")))))
+
+;;; The onset is the first change the impulse makes, whatever the ugen puts out
+;;; without it, and with the other inputs silent or at 1, whichever is earlier.
+
+(define-test latency-early-key
+  ;; A key read ahead of a delayed input, through a product: the delayed input
+  ;; is silent, or not yet there, when the key first acts.
+  (with-test-ugens ((limiter (in key) :latency 48
+                      (* (delay-n in 1/1000 :max 1/1000) (- 1 (min 1 (onepole (abs key) 1/2)))))
+                    (limiter-nil (in (key :align nil)) :latency 48
+                      (* (delay-n in 1/1000 :max 1/1000) (- 1 (min 1 (onepole (abs key) 1/2)))))
+                    (product (in key) :latency 48 (* (delay-n in 1/1000 :max 1/1000) key))
+                    (product-nil (in (key :align nil)) :latency 48 (* (delay-n in 1/1000 :max 1/1000) key))
+                    ;; The key delayed too: right.
+                    (limiter-late (in key) :latency 48
+                      (* (delay-n in 1/1000 :max 1/1000)
+                         (- 1 (min 1 (onepole (abs (delay-n key 1/1000 :max 1/1000)) 1/2)))))
+                    (product-late (in key) :latency 48
+                      (* (delay-n in 1/1000 :max 1/1000) (delay-n key 1/1000 :max 1/1000))))
+    (prebuild-contracts '() :width-1 '(limiter limiter-nil product product-nil limiter-late product-late))
+    (dolist (ugen '(limiter product))
+      (let ((failed (run-check-1 ugen)))
+        (is equal '("key") (failing-inputs failed) "~A" ugen)
+        (is = 1 (length (with-text failed "input key: impulse at sample 48048, "
+                          "output onset at sample 0 (default params, the other audio inputs at 1), declared latency 48"))
+            "~A: ~S" ugen failed)))
+    (dolist (ugen '(limiter-nil product-nil))
+      (multiple-value-bind (failed passed) (run-check-1 ugen)
+        (is equal '() failed "~A" ugen)
+        (is = 1 (length (with-text passed "input key is declared :align nil")) "~A" ugen)
+        (is = 1 (length (with-text passed "input in: " "output onset at sample 48 (")) "~A" ugen)))
+    (dolist (ugen '(limiter-late product-late))
+      (multiple-value-bind (failed passed) (run-check-1 ugen)
+        (is equal '() failed "~A" ugen)
+        (dolist (input '("in" "key"))
+          (is = 1 (length (with-text passed (format nil "input ~A: " input) "output onset at sample 48 (")) "~A" ugen))))))
+
+(define-test latency-own-output
+  ;; Output that is not zero on silence is not a response.
+  (with-test-ugens ((noise-late (in) (+ (white-noise) (z1 in)))
+                    (offset-late (in) (+ 1 (z1 in)))
+                    (cos-late (in) (cos (z1 in)))
+                    ;; The gain is 1 until the key arrives.
+                    (gain-late (key) (- 1 (min 1 (abs (delay-n key 1/100 :max 1/100)))))
+                    (tone-and (in (freq :range (20 2000) :default 440 :units "Hz")) (+ (sin-osc freq) in)))
+    (prebuild-contracts '() :width-1 '(noise-late offset-late cos-late gain-late tone-and))
+    (loop for (ugen input onset) in '((noise-late "in" 1) (offset-late "in" 1) (cos-late "in" 1) (gain-late "key" 480))
+          do (let ((failed (run-check-1 ugen)))
+               (is equal (list input) (failing-inputs failed) "~A" ugen)
+               (is = 1 (length (with-text failed (format nil "input ~A: " input)
+                                 (format nil "output onset at sample ~D (default params), declared latency 0" onset)))
+                   "~A: ~S" ugen failed)))
+    (multiple-value-bind (failed passed) (run-check-1 'tone-and)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "input in: " "output onset at sample 0 (default params), declared latency 0"))))))
+
+(define-test latency-silent-or-held
+  ;; Late alone, at once with the other input at 1.
+  (with-test-ugens ((both-ways (a b) (+ (* a b) (z1 b)))
+                    (both-ways-1 (a b) :latency 1 (+ (* a b) (z1 b)))
+                    (sum-product (a b) (list (+ a b) (* a b)))
+                    (sum-late-product (a b) (list (+ a b) (* a (z1 b))))
+                    ;; A acts at once, though B's delayed 1 takes a second to come.
+                    (after-a-second (a b) (* a (delay-n b 1 :max 1))))
+    (prebuild-contracts '() :width-1 '(both-ways both-ways-1 sum-product sum-late-product after-a-second))
+    (multiple-value-bind (failed passed) (run-check-1 'both-ways)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "input b: " "output onset at sample 0 (default params, the other audio inputs at 1)"))))
+    (let ((failed (run-check-1 'both-ways-1)))
+      (is equal '("a" "b") (failing-inputs failed))
+      (is = 1 (length (with-text failed "input b: " "output onset at sample 0 (")) "~S" failed))
+    (multiple-value-bind (failed passed) (run-check-1 'sum-product)
+      (is equal '() failed)
+      (false (with-text passed "later than")))
+    (multiple-value-bind (failed passed) (run-check-1 'sum-late-product)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "input channel 1 (b) reaches output channel 1 at sample 1")))
+      (is = 1 (length (with-text passed "later than"))))
+    (multiple-value-bind (failed passed) (run-check-1 'after-a-second)
+      (is equal '("b") (failing-inputs failed))
+      (is = 1 (length (with-text failed "input b: " "output onset at sample 48000 (")))
+      (is = 1 (length (with-text passed "input a: " "output onset at sample 0 ("))))))
+
+(define-test latency-non-finite-placed
+  ;; The sample is counted from the impulse, or, before it, from the start.
+  (with-test-ugens ((grows (a b) (+ (* 0 b) (fb (y) (+ a (* 2 y))))))
+    (prebuild-contracts '() :width-1 '(grows))
+    (let ((failed (run-check-1 'grows)))
+      (is = 2 (length failed) "~S" failed)
+      (is = 1 (length (with-text failed "input a: " "default params: non-finite output at sample 1024 (+inf) after the impulse")))
+      ;; A is at 1 from the start, long before B's impulse.
+      (is = 1 (length (with-text failed "input b: " "the other audio inputs at 1: non-finite output at sample 1023 (+inf) of the run, before the impulse"))))))
+
+(define-test latency-dead-outputs
+  ;; An output channel that no input reaches fails, :align nil or not, once.
+  (with-test-ugens ((dead-out (in (key :align nil)) (list (+ in key) (* 0 in)))
+                    (dead-nil ((in :align nil)) (* 0 in))
+                    (dead-one (in) (* 0 in)))
+    (prebuild-contracts '() :width-1 '(dead-out dead-nil dead-one))
+    (let ((failed (run-check-1 'dead-out)))
+      (is = 1 (length failed) "~S" failed)
+      (check-only-fails failed 1 "output channel 1: " "output onset at no sample (default params), declared latency 0"))
+    (dolist (ugen '(dead-nil dead-one))
+      (multiple-value-bind (failed passed) (run-check-1 ugen)
+        (is = 1 (length failed) "~A: ~S" ugen failed)
+        (check-only-fails failed 1 "output onset at no sample (default params), declared latency 0")
+        (false (with-text passed "reaches no output") "~A" ugen)))))
+
+(define-test latency-unreached-outputs
+  ;; An output channel that no input reaches fails when it is silent, and is a
+  ;; note when it is not, in any of the runs without the impulse.
+  (with-test-ugens ((dead-and-noise (in) (list in (* 0 in) (white-noise)))
+                    ;; Silent but for the maximum of G.
+                    (noise-at-max (in (g :range (0 1) :default 0)) (list in (* g (white-noise))))
+                    ;; Silent but where B is held at 1, and for longer than the check waits.
+                    (far-late (a b) (list (+ a b) (delay-n b 2 :max 2))))
+    (prebuild-contracts '() :width-1 '(dead-and-noise noise-at-max far-late))
+    (flet ((unreached (diagnostics channel)
+             (length (with-text diagnostics (format nil "output channel ~D: " channel)
+                       "no audio input changes the output" "not silent"))))
+      (multiple-value-bind (failed passed) (run-check-1 'dead-and-noise)
+        (is = 1 (length failed) "~S" failed)
+        (check-only-fails failed 1 "output channel 1: " "output onset at no sample (default params), declared latency 0")
+        (is = 0 (unreached passed 1))
+        (is = 1 (unreached passed 2)))
+      (dolist (ugen '(noise-at-max far-late))
+        (multiple-value-bind (failed passed) (run-check-1 ugen)
+          (is equal '() failed)
+          (is = 1 (unreached passed 1) "~A" ugen))))))
 
 (define-test latency-align-nil
   ;; An input delayed on purpose, or read ahead, fails unless it is declared
@@ -622,7 +754,7 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                    "~A" ugen)))
     ;; The other input is still checked.
     (is = 1 (length (with-text (nth-value 1 (run-check-1 'ahead-nil)) "input in: " "sample 48 (default params), declared latency 48")))
-    (is = 1 (length (with-text (nth-value 1 (run-check-1 'key-out)) "output channel 1: no input but those declared :align nil")))))
+    (is = 1 (length (with-text (nth-value 1 (run-check-1 'key-out)) "output channel 1: only inputs declared :align nil reach the output")))))
 
 (define-test latency-at-range-ends
   ;; An input passes when the ranges' minimum or maximum, all together, give

@@ -80,7 +80,6 @@ digits becomes _, and a leading digit gets a s_ prefix."
         (concatenate 'string "s_" id)
         id)))
 
-
 ;;; The operators of the expression language: (symbol-name arity IR-op). Each
 ;;; becomes one node (id op . operand-ids), emitted by EXPRESSION-CODE
 ;;; (emit.lisp). IF takes both branches as ordinary operands, so both are
@@ -237,6 +236,7 @@ redefined have been compiled again."
   "The :max of INPUT when it is declared :type (array :max n), else NIL."
   (let ((type (getf (rest input) :type)))
     (and type (getf (rest type) :max))))
+
 (defun input-aligned-p (input)
   "Whether INPUT is delay-compensated: true unless it is declared :align nil."
   (getf (rest input) :align t))

@@ -164,14 +164,18 @@ The test builds the ugen's wrapper (a synthdef with a parameter per ranged
 input and an audio input per unranged one) several ways and runs eight
 checks, each at 48 kHz and block size 64 unless it says otherwise:
 
-1. Latency: an impulse at sample 0 on each audio input in turn, the others
-   silent, gives its first output at the sample the ugen declares with
-   `:latency` (default 0), at the default parameters, or with every ranged
-   input at its minimum, or with every one at its maximum. An input that
-   gives no output alone, like either factor of a product, is tried again
-   with the others held at 1; if it still gives none, a note says so. An
-   input declared `:align nil` (below) is not checked, and a note says that
-   too. Skipped for a ugen with no audio input.
+1. Latency: an impulse on each audio input in turn first changes the
+   output as many samples later as the ugen declares with `:latency`
+   (default 0), at the default parameters, or with every ranged input at its
+   minimum, or with every one at its maximum. A change is a difference from
+   the same run without the impulse, so what the ugen puts out by itself
+   doesn't count. The other inputs are silent in one pair of runs and held
+   at 1 in another, where either factor of a product shows, and the earlier
+   change counts. A note names an input that changes nothing. An output that
+   no input changes fails if it is silent, and gets a note if it has a
+   signal of its own, such as noise. An input declared `:align nil` (below)
+   is not checked, and a note says that too. Skipped for a ugen with no
+   audio input.
 2. Bounded: with white noise in and 32 sets of parameters drawn from their
    ranges, the output stays finite and within `:max-output` (default 1e6).
    Then NaN, infinities, 1e300 and the smallest normal double go into each

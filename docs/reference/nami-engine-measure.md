@@ -1402,14 +1402,17 @@ Every audio channel has noise of its own, seeded SEED, SEED + 1 and so on (in
 (5) the lanes too, by other seeds, which the message gives).
 
 Latency is measured with an impulse into each audio input (each channel of a
-wide one) in turn, the others silent. The earliest onset each causes, and the
-earliest in each output channel, must be the declared latency with the
-default parameters, or with every ranged one at its minimum, or with every
-one at its maximum; a later one on a single path is a note. An input that
-reaches no output alone, such as a factor of a product, is measured again
-with the others held at 1, where the onset is the first sample that differs
-from the run without the impulse; one that still reaches none is a note. An
-input declared :ALIGN NIL (see DEFUGEN) is not checked, which is a note too.
+wide one) in turn. The onset is the first change it makes from a run without
+it, counted from the impulse: the earlier of that with the other inputs silent
+and that with them at 1, as a factor of a product shows only there. They are
+at 1 from a second, and the declared latency, before the impulse; a path that
+needs one of them delayed by more does not show. The earliest onset each input
+causes, and the earliest in each output channel, must be the declared latency
+with the default parameters, or with every ranged one at its minimum, or with
+every one at its maximum; a later one on a single path is a note. An input
+that reaches no output is a note; an output channel that no input reaches
+fails if it is silent, and is a note if it has a signal of its own. An input
+declared :ALIGN NIL (see DEFUGEN) is not checked, which is a note too.
 
 Every check covers every output channel, and names the channel when the ugen
 has several. For a ugen with several output channels or an input several

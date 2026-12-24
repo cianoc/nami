@@ -1673,8 +1673,8 @@ required. Returns NAME.
     form ...)
 
 An INPUT-SPEC is NAME or (NAME &key range default units (expand t) type width
-(align t)): RANGE is (lo hi), DEFAULT a number. An input declared :EXPAND NIL takes no
-part in multichannel expansion: the body gets its whole value, and is
+(align t)): RANGE is (lo hi), DEFAULT a number. An input declared :EXPAND NIL
+takes no part in multichannel expansion: the body gets its whole value, and is
 compiled for its width at each call (a body that needs it wider than one
 channel is checked there, not at definition). In the body, (length x) of
 such an input X is its number of channels, an i64 constant (F64 converts

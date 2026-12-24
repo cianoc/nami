@@ -402,13 +402,13 @@ Load the client in SBCL from the repository root, then boot and mind the volume:
 
 Listen for: in the naive runs, extra tones that fall while the sweep rises, and a rough, metallic top. In the band-limited runs, only the rising tone, just as bright low down, with no clicks and no jump in level.
 
-**2. After Task 11: zipper noise.** A 220 Hz sine whose level steps every 50 ms for 5 s, first as sent, then smoothed by a one-pole at 10 Hz:
+**2. After Task 11: zipper noise.** A 225 Hz sine whose level steps every 50 ms for 5 s, first as sent, then smoothed by a one-pole at 10 Hz. (Not 220 Hz, as first planned: 50 ms is exactly 11 of its cycles, so every jump landed on a zero crossing.)
 
 ```lisp
 (defsynth level-raw ((level :range (0 1) :default 0.1))
-  (out 0 (let ((x (* level (sin-osc 220)))) (list x x))))
+  (out 0 (let ((x (* level (sin-osc 225)))) (list x x))))
 (defsynth level-smooth ((level :range (0 1) :default 0.1))
-  (out 0 (let ((x (* (onepole level 10) (sin-osc 220)))) (list x x))))
+  (out 0 (let ((x (* (onepole level 10) (sin-osc 225)))) (list x x))))
 (let ((start (+ (now) 1/2)))
   (loop for name in '(level-raw level-smooth)
         for at from start by 6

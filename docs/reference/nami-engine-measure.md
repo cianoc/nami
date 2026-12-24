@@ -367,6 +367,57 @@ Examples:
 => 0
 ```
 
+### intermodulation
+
+`(signal sr f1 f2 &key (order 3))`
+
+The intermodulation of the tones F1 and F2 in SIGNAL (sample rate SR), in dB:
+the power at the products |m F1 + n F2| and |m F1 - n F2|, m and n at least 1 and
+m + n at most ORDER, relative to the power at F1 and F2. SIGNAL is what a ugen
+makes of the sum of two sines (UGEN-OUTPUT's :INPUTS), without its start-up. A
+linear ugen makes no products.
+
+A frequency counts once, however many m and n give it. Left out are products at
+0 Hz, those that fall on F1, F2 or a harmonic of either, where they cannot be
+told from harmonic distortion (THD), and those at Nyquist or above: what folds
+back from there is aliasing, which ALIAS-ENERGY measures. So choose tones of
+which neither is a simple multiple of the other or of their difference.
+
+Method: least squares on the whole of SIGNAL, of DC, F1, F2, all their harmonics
+up to one bin (SR / samples) below Nyquist, and the products, all in one fit, so
+that the tones do not leak into the products. Tones on no bin are measured as
+exactly as any. F1 and F2 are taken as given, not refined: a sine of 1000.01 Hz
+measured as one of 1000 Hz leaves a residue near it that reads as products.
+
+Returns (values dB info), info a plist :PRODUCTS, a list of (m n Hz dB) with n
+below 0 for a difference and dB relative to F1 and F2 as well; :RESIDUAL, the
+power that the fit leaves, in the same dB; and :SAMPLES. A reading far below
+:RESIDUAL may come from noise, a mistuned tone or products above ORDER.
+
+Signals MEASUREMENT-ERROR when F1 or F2 is not between 0 and Nyquist, or both
+are the same; when no product is left; when SIGNAL is shorter than a period of
+either; when a product, F1 or F2 is less than one bin from another of the
+frequencies or Nyquist, so that SIGNAL is too short to separate them (the error
+names both, and the length they need); when F1 or F2 is not in SIGNAL, its power
+being 10 dB or more below what the fit leaves; and for a SIGNAL that is not
+finite.
+
+Examples:
+
+```lisp
+(let ((x (multitone 48000 '(1013 1187))))   ; each of amplitude 1/2
+  (format nil "~,2F" (intermodulation (map 'vector (lambda (v) (+ v (* 1/100 v v))) x)
+                                     48000 1013 1187)))
+=> "-46.02"
+(let ((x (multitone 48000 '(1013 1187))))
+  (mapcar (lambda (p) (subseq p 0 3))
+          (getf (nth-value 1 (intermodulation x 48000 1013 1187 :order 2)) :products)))
+=> ((1 -1 174.0d0) (1 1 2200.0d0))
+(handler-case (intermodulation (multitone 48000 '(1000 2000)) 48000 1000 2000)
+  (measurement-error (c) (subseq (princ-to-string c) 0 48)))
+=> "intermodulation: there is no product to measure "
+```
+
 ### library-load-block-size
 
 `(lib)`
@@ -1400,6 +1451,80 @@ Examples:
   (with-open-file (s path :element-type '(unsigned-byte 8))
     (file-length s)))
 => 88
+```
+
+### zipper-noise
+
+`(ugen-spec &key param from to (at 4800) (frames 48000) (cutoff 4000) (phase 0) (sample-rate *sample-rate*))`
+
+The noise that a jump of a ugen's parameter adds, in dB relative to the input's
+power: the clicks, or zipper noise, of a parameter that is not smoothed.
+UGEN-SPEC is (ugen-name . param-plist), as for UGEN-OUTPUT, without PARAM; channel
+0 of the output is measured. The ugen must have exactly one audio input, not
+counting those with a :default, which are held at it.
+
+It runs twice for FRAMES samples on a 1 kHz sine of amplitude 1. PARAM is FROM up
+to sample AT. In one run it is TO from sample AT on. In the other it ramps there
+over 4800 samples, linearly in the value sent: at sample AT + k, k from 0 to 4799,
+it is FROM + (TO - FROM) (k + 1) / 4800. The reading is the energy above CUTOFF Hz
+of the difference of the two outputs in the samples AT to AT + 4799, over the
+energy of the sine in the same samples. A declared latency is allowed for: the
+output's samples are taken that much later. Nothing after them counts, so FRAMES
+only has to be at least AT + 4800.
+
+How to read it. A bare gain that jumps from 0 to 1 reads -36 dB, and half the jump
+6 dB less. Smoothed, the same gain reads (at 48 kHz):
+
+  smoothing                              reading
+  ONEPOLE at 10 Hz                        -91 dB
+  the mean of the last 4800 values       -107 dB
+  two ONEPOLEs at 10 Hz                  -144 dB
+  the mean of 2400, twice                -157 dB
+
+The first two still leave a corner in the gain at AT, though no jump. The reading
+depends on FROM, TO and the ugen's other parameters, so test the jumps that will be
+played. It is a comparison with the ramped run: a ugen that gives the same output
+for both reads -300 dB or so, which says only that. With a CUTOFF near 1 kHz or
+below it, the changing level of the sine counts too.
+
+PHASE says where in its cycle the sine is at sample AT, in radians past its peak,
+at every sample rate. At 0, the default, it is at its peak, because the click of a
+gain is as high as the sine is when the gain jumps. At (/ pi 2) it crosses zero,
+and the bare gain reads 16 dB less, -52 dB. A filter's worst moment may be
+elsewhere: try several phases and take the highest reading.
+
+The details. The difference is exactly 0 before AT, so its start in the segment
+is real, and is not windowed. Its end may be cut off while it is still large,
+which would add a click, so its last 960 samples are tapered: sample 3840 + j is
+multiplied by 10 v^3 - 15 v^4 + 6 v^5 with v = 1 - (j + 1/2) / 960. A difference
+that is still as large as the sine there reads -164 dB with the default CUTOFF at
+48 kHz, -143 dB at 96 kHz and -122 dB at 192 kHz: a floor for such ugens. The 4800
+samples are then padded with zeros to 8192, and the energy is the sum over the
+spectrum's bins above CUTOFF of the squared magnitude over 8192, twice for each but
+the one at Nyquist.
+The parameter moves by events in both runs, one a sample, as SET-PARAM sends them.
+Both runs have the same random seed.
+
+Signals MEASUREMENT-ERROR for a PARAM that the ugen does not have, that is an
+audio, literal or array input or several channels wide, or that UGEN-SPEC gives a
+value; when FROM or TO is outside PARAM's range at SAMPLE-RATE, or both are the
+same; when AT + 4800 is above FRAMES; for a CUTOFF not between 0 and Nyquist, a
+PHASE that is not a finite number, a SAMPLE-RATE of 2000 or less, a ugen without
+exactly one audio input, and an output that is not finite.
+
+Examples:
+
+```lisp
+(nami:defugen doc-gain (in (gain :range (0 1) :default 1)) (* in gain))
+(format nil "~,1F" (zipper-noise '(doc-gain) :param :gain :from 0 :to 1))
+=> "-35.9"
+(nami:defugen doc-smooth-gain (in (gain :range (0 1) :default 1)) (* in (onepole gain 10)))
+(< (zipper-noise '(doc-smooth-gain) :param :gain :from 0 :to 1)
+   (zipper-noise '(doc-gain) :param :gain :from 0 :to 1))
+=> T
+(handler-case (zipper-noise '(doc-gain) :param :gain :from 0 :to 2)
+  (measurement-error (c) (princ-to-string c)))
+=> "zipper-noise: :to 2 is outside the range of :GAIN of DOC-GAIN, 0.0 to 1.0."
 ```
 
 ## Macros

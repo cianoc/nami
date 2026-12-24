@@ -650,7 +650,7 @@ A ugen's external contract is its domain signature; inside, it may use any domai
 
 Code that runs once per event rather than once per sample (`on-pull` and `on-reset`, and a voice pool's `:choke`) also takes run-time conditions in these forms, and runs only the branch chosen. In both places `if` never runs both branches, and `select` always does.
 
-**Oscillators.** `saw` and `pulse` are band-limited: aliasing at least 90 dB below the signal, a spectrum flat to 15 kHz at a 48 kHz sample rate, and no latency. Their edges ring, so a held `saw` peaks at up to 1.43, and a held `pulse` at about 1.43, rising to 1.7 where the pulse (or the gap between pulses) is only a few samples long, and to 1.9 above 5 kHz. `lf-saw` and `lf-pulse` are the naive shapes, exactly −1 to 1, for modulation. They hold `freq` between 0 and Nyquist and `width` between 0 and 1, so through-zero FM needs `lf-saw` or `lf-pulse`.
+**Oscillators.** `saw` and `pulse` are band-limited: aliasing at least 90 dB below the signal, a spectrum flat to 15 kHz at a 48 kHz sample rate, and no latency. Their edges ring, so a held `saw` peaks at up to 1.43, and a held `pulse` at about 1.43, rising to 1.7 where the pulse (or the gap between pulses) is only a few samples long, and to 1.9 above 5 kHz. `lf-saw` and `lf-pulse` are the naive shapes, exactly −1 to 1, for modulation. `saw` and `pulse` hold `freq` between 0 and Nyquist and `width` between 0 and 1, so through-zero FM needs `lf-saw` or `lf-pulse`.
 
 `min` and `max` follow IEEE 754-2019 minimum and maximum: the result is NaN if either input is NaN, and -0 is below +0, whatever the argument order, so clipping with them never hides a NaN.
 

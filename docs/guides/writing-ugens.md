@@ -2,12 +2,12 @@
 
 You will write a lowpass filter as a ugen, give it a Lisp reference that
 the compiled code must match bit for bit, run the contract tests every ugen
-should pass, and measure its frequency response, distortion, aliasing and
-cost. You will then turn it into a cascade of a variable number of stages
-with a state array and a `loop`, write a comb filter on a delay line,
-excite it with noise that repeats from a seed, and see where to keep such
-ugens in a system of your own. Last, you play two
-of them through the engine and listen.
+should pass, and measure its frequency response, distortion, aliasing,
+intermodulation, zipper noise and cost. You will then turn it into a cascade
+of a variable number of stages with a state array and a `loop`, write a comb
+filter on a delay line, excite it with noise that repeats from a seed, and see
+where to keep such ugens in a system of your own. Last, you play two of them
+through the engine and listen.
 
 The guide assumes you have read [the getting-started
 tutorial](engine-getting-started.md), or at least know what `defsynth` and
@@ -459,6 +459,82 @@ does not count: `:settle` ignores the start of the output, about 0.17 seconds
 by default.) A reading at the floor says nothing about how much lower the
 aliasing is, so measure a clean ugen of the same kind before you trust a low
 number.
+
+Music is rarely one sine at a time. Two tones through a nonlinearity also make
+tones at the sums and differences of their multiples, which are harmonics of
+neither and so sound out of tune. `measure:intermodulation` gives their power
+relative to the two tones, in dB. It takes a signal, like `thd`, and the two
+frequencies. Choose two that are no simple multiples of each other, and leave out
+the start-up:
+
+```lisp
+(defparameter *two-tones*
+  (map 'vector (lambda (a b) (/ (+ a b) 2)) (sine 57600 1013.7d0) (sine 57600 1187.3d0)))
+```
+
+```lisp
+(defun two-tone-test (spec)
+  (measure:intermodulation (subseq (measure:ugen-output spec 57600 :inputs (list *two-tones*)) 9600)
+                           48000 1013.7d0 1187.3d0))
+=> TWO-TONE-TEST
+(< (two-tone-test '(my-lowpass :freq 1000)) -200)
+=> T
+(round (two-tone-test '(my-drive :freq 1000 :drive 8)))
+=> -12
+(round (two-tone-test '(my-drive :freq 1000 :drive 1)))
+=> -20
+```
+
+A linear ugen makes no such products, so the lowpass is at the numerical floor
+(about −290 dB). The clipper makes many. It treats both signs of its input alike,
+so the strong ones have an odd order: here 2 f1 − f2 at 840.1 Hz and 2 f2 − f1 at
+1360.9 Hz, right beside the tones, where no filter gets rid of them. The second
+value lists each product with its level. `:order` (default 3) is the highest sum
+of the two multiples that counts, so compare readings of the same order, and at
+the same input level: a quieter input distorts less.
+
+So far no parameter has moved. When one jumps, as `set-param` makes it, the
+output can click, and a run of such jumps, from a slider say, is heard as zipper
+noise. `measure:zipper-noise` runs the ugen on a 1 kHz sine twice, once with the
+parameter jumping from `:from` to `:to` and once with it ramping there over 4800
+samples, and gives the power above 4 kHz of the difference, relative to the
+input:
+
+```lisp
+(round (measure:zipper-noise '(my-lowpass) :param :freq :from 1000 :to 4000))
+=> -50
+```
+
+For comparison, a bare gain that jumps from 0 to 1 reads −36 dB. The filter's
+output cannot jump, since its state doesn't, but its slope does.
+
+The sine is at its peak when the parameter jumps. That is the worst moment for a
+gain, but for a filter another may be worse. `:phase` moves the sine, in radians
+past its peak, so try the jump at several places in the cycle and take the
+highest reading:
+
+```lisp
+(round (loop for eighth below 8
+             maximize (measure:zipper-noise '(my-lowpass) :param :freq :from 1000 :to 4000
+                                                          :phase (* 2 pi eighth 1/8))))
+=> -47
+```
+
+The cure is to smooth the parameter, which `my-lowpass` can do as well as any
+one-pole:
+
+```lisp
+(defugen my-smooth-lowpass (in (freq :range (1 20000) :default 1000 :units "Hz"))
+  :description "MY-LOWPASS with its cutoff smoothed by a one-pole at 10 Hz."
+  (my-lowpass in (my-lowpass freq 10)))
+=> MY-SMOOTH-LOWPASS
+(round (measure:zipper-noise '(my-smooth-lowpass) :param :freq :from 1000 :to 4000))
+=> -101
+```
+
+The smoothing takes 51 dB off the click, at the price of a cutoff that arrives
+late. The reading depends on the jump, its moment and the other parameters, so use
+it to compare two versions of a ugen on the same jump.
 
 Last, cost: `measure:cost-ns-per-sample` times the wrapper over a million
 samples of white noise and returns the best of five runs, in nanoseconds

@@ -1738,6 +1738,293 @@ them: its integral is exact."
              (true (and m (search "nothing but an offset" m)) "~S" m)))
       (remhash "OFFSET-ONLY" nami::*ugens*))))
 
+;;; INTERMODULATION. What it reads on known tones is M6 of plan 3b3.
+
+(defun tones (n sr &rest amplitudes-and-frequencies)
+  "N samples at SR of the sines given by amplitude and frequency in Hz, in turn,
+each starting at a phase of its own."
+  (let ((x (make-array n :element-type 'double-float :initial-element 0d0)))
+    (loop for (amp hz) on amplitudes-and-frequencies by #'cddr
+          for phase from 0.3d0 by 1.1d0
+          do (dotimes (i n)
+               (incf (aref x i) (* amp (sin (+ phase (/ (* 2 pi hz i) sr)))))))
+    x))
+
+(define-test imd-known-answer
+  ;; Tones of amplitude 1/2 at 1013.7 and 1187.3 Hz, off the bins of one second
+  ;; at 48 kHz: alone; with products of 0.005 at f2 - f1 and 0.002 at 2 f1 - f2;
+  ;; and as x + x^2/100, whose products come by hand: 2 (1/2 sin a) (1/2 sin b) / 100
+  ;; is cos(a - b) / 400 - cos(a + b) / 400, two of amplitude 0.0025.
+  (let* ((f1 1013.7d0) (f2 1187.3d0)
+         (alone (tones 48000 48000 1/2 f1 1/2 f2))
+         (with-products (tones 48000 48000 1/2 f1 1/2 f2 0.005d0 (- f2 f1) 0.002d0 (- (* 2 f1) f2)))
+         (squared (map '(simple-array double-float (*)) (lambda (v) (+ v (* 0.01d0 v v))) alone))
+         (readings (loop for x in (list with-products squared alone)
+                         collect (am:intermodulation x 48000 f1 f2))))
+    (format t "~&imd-known-answer (M6): ~,4F dB with two products, want ~,4F; ~,4F dB for x + x^2/100, want ~,4F; ~
+~,2F dB for the tones alone~%"
+            (first readings) (* 10 (log (/ (+ (expt 0.005d0 2) (expt 0.002d0 2)) (* 2 (expt 0.5d0 2))) 10))
+            (second readings) (* 10 (log (/ (* 2 (expt 0.0025d0 2)) (* 2 (expt 0.5d0 2))) 10))
+            (third readings))
+    (true (every #'finite-p readings))
+    ;; The limits of M6.
+    (loop for got in readings
+          for want in (list (* 10 (log (/ (+ (expt 0.005d0 2) (expt 0.002d0 2)) (* 2 (expt 0.5d0 2))) 10))
+                            (* 10 (log (/ (* 2 (expt 0.0025d0 2)) (* 2 (expt 0.5d0 2))) 10)))
+          do (true (<= (abs (- got want)) 0.1d0) "~,4F dB, want ~,4F" got want))
+    (true (<= (third readings) -140) "~,2F dB for the tones alone" (third readings))
+    (true (< (third readings) (second readings) (first readings)))))
+
+(define-test imd-products-that-count
+  (flet ((products (f1 f2 &rest keys)
+           ;; ((m n) Hz to 0.01), N below 0 for a difference, by frequency.
+           (sort (loop for (m n hz) in (getf (nth-value 1 (apply #'am:intermodulation (tones 48000 48000 1/2 f1 1/4 f2)
+                                                                 48000 f1 f2 keys))
+                                             :products)
+                       collect (list (list m n) (/ (round hz 1/100) 100)))
+                 #'< :key #'second)))
+    (is equalp '(((1 -1) 1736/10) ((1 1) 2201)) (products 1013.7d0 1187.3d0 :order 2))
+    ;; Order 3 is the default.
+    (let ((third '(((1 -1) 1736/10) ((2 -1) 8401/10) ((1 -2) 13609/10) ((1 1) 2201) ((2 1) 32147/10) ((1 2) 33883/10))))
+      (is equalp third (products 1013.7d0 1187.3d0))
+      (is equalp third (products 1013.7d0 1187.3d0 :order 3)))
+    (is = 12 (length (products 1013.7d0 1187.3d0 :order 4)))
+    ;; 1000 and 1500 Hz: 2 f1 - f2 is f2 - f1 again, 2 f2 - f1 is 2 f1 and
+    ;; 2 f2 + f1 is 4 f1.
+    (is equalp '(((1 -1) 500) ((1 1) 2500) ((2 1) 3500)) (products 1000 1500))
+    ;; What reaches Nyquist is left out, and so is what falls on 0 Hz, here 3 f1 - 2 f2
+    ;; of 1000 and 1500 Hz.
+    (is equalp '(((1 -1) 3000) ((2 -1) 7000) ((1 -2) 16000) ((1 1) 23000)) (products 10000 13000))
+    (is equalp '(((1 -1) 500) ((1 1) 2500) ((2 1) 3500) ((1 3) 5500) ((2 3) 6500)) (products 1000 1500 :order 5))
+    ;; A single float is the double of its decimal, as everywhere.
+    (is equalp (products 1013.7d0 1187.3d0) (products 1013.7 1187.3))))
+
+(define-test imd-errors
+  (let ((x (tones 48000 48000 1/2 1013.7d0 1/2 1187.3d0)))
+    (flet ((check (part &rest args)
+             (let ((msg (error-message (lambda () (apply #'am:intermodulation args)))))
+               (true (and msg (search "intermodulation: " msg) (search part msg))
+                     "~S: ~S does not say ~S" (rest args) msg part))))
+      (dolist (bad '(0 -1 24000 :a))
+        (check (format nil "f1 = ~S Hz is not between 0 and 24000.0 Hz (Nyquist)" bad) x 48000 bad 1187.3d0)
+        (check (format nil "f2 = ~S Hz is not between 0 and 24000.0 Hz (Nyquist)" bad) x 48000 1013.7d0 bad))
+      (dolist (bad '(1 0 2.5 nil))
+        (check (format nil ":order ~S is not an integer of at least 2" bad) x 48000 1013.7d0 1187.3d0 :order bad))
+      (check "sample rate 0" x 0 1013.7d0 1187.3d0)
+      (check "is not a vector of reals" '(:a) 48000 1013.7d0 1187.3d0)
+      (check "f1 and f2 are both 1000.0 Hz" x 48000 1000 1000)
+      ;; Every product on f1, f2 or a harmonic, or on 0 Hz.
+      (check "no product" x 48000 1000 2000)
+      ;; Two frequencies less than sr / samples, 1 Hz here, apart, named with the length they need.
+      (check "f1 (1000.0 Hz) and f2 (1000.5 Hz) are 0.5 Hz apart: 48000 samples are too few to separate them, at least 96000"
+             x 48000 1000 1000.5d0)
+      (check "f1 (1000.0 Hz) and f2 - f1 (1000.25 Hz)" x 48000 1000 2000.25d0 :order 2)
+      (check "2 f1 (2000.0 Hz) and 2 f2 - f1 (2000.25 Hz)" x 48000 1000 1500.125d0)
+      (check "48000 samples are less than one period of f1, 0.5 Hz: at least 96000 are needed" x 48000 0.5 1000)
+      (check "f1 + f2 (23999.5 Hz) and Nyquist (24000.0 Hz)" x 48000 10000 13999.5d0 :order 2)
+      ;; A tone that is not there.
+      (check "at f1, 1013.7 Hz" (tones 48000 48000 1/2 1187.3d0) 48000 1013.7d0 1187.3d0)
+      (check "at f2, 1200.3 Hz" x 48000 1013.7d0 1200.3d0)
+      (check "at f1, 1013.7 Hz" (am:silence 48000) 48000 1013.7d0 1187.3d0)
+      (let ((bad (copy-seq x)))
+        (setf (aref bad 100) (sb-kernel:make-double-float #x7ff80000 0))
+        (check "not finite" bad 48000 1013.7d0 1187.3d0)))))
+
+;;; ZIPPER-NOISE. What it reads on a gain is M7 of plan 3b3.
+
+(defun zipper-reference (stepped ramped input at cutoff sr)
+  "The reading of ZIPPER-NOISE from its two outputs and its input, by its
+docstring alone, with a transform of its own: the energy of the 8192-point
+spectrum summed bin by bin, by definition."
+  (let ((d (make-array 4800 :element-type 'double-float)) (sum 0d0))
+    (dotimes (k 4800)
+      (let ((v (if (< k 3840) 1d0 (- 1 (/ (+ (- k 3840) 0.5d0) 960)))))
+        (setf (aref d k) (* (- (aref stepped (+ at k)) (aref ramped (+ at k)))
+                            (- (* 10 (expt v 3)) (* 15 (expt v 4)) (* -6 (expt v 5)))))))
+    (loop for bin from 1 to 4096
+          when (> (/ (* bin sr) 8192) cutoff)
+            do (let ((turn (cis (/ (* -2 pi bin) 8192))) (z #c(1d0 0d0)) (bin-sum #c(0d0 0d0)))
+                 (declare (type (complex double-float) turn z bin-sum))
+                 (dotimes (k 4800)
+                   (incf bin-sum (* (aref d k) z))
+                   (setf z (* z turn)))
+                 (incf sum (* (if (= bin 4096) 1 2) (expt (abs bin-sum) 2)))))
+    (* 10 (log (/ (/ sum 8192) (loop for k below 4800 sum (expt (aref input (+ at k)) 2))) 10))))
+
+(defmacro with-zipper-ugens (&body body)
+  "Runs BODY with the ugens of the zipper tests, their wrappers built together."
+  `(with-measurement-cache
+     (unwind-protect
+          (progn
+            (eval '(nami:defugen zip-gain (in (gain :range (0 2) :default 1)) (* in gain)))
+            ;; A gain that moves by at most 1/4800 a sample.
+            (eval '(nami:defugen zip-slope (in (gain :range (0 1) :default 0))
+                    (state (z 0))
+                    (let ((g (+ z (max (/ -1 4800) (min (/ 1 4800) (- gain z))))))
+                      (setf z g)
+                      (* in g))))
+            ;; The mean of the last N values of X.
+            (eval '(nami:defugen zip-average (x (n :one-of (4800 2400)))
+                    (state (sum 0))
+                    (let ((s (+ sum (- x (delay-n x (/ n (sample-rate)) :max 0.11d0)))))
+                      (setf sum s)
+                      (/ s n))))
+            ;; Gains that take 4800 samples to follow a jump: along a line, whose
+            ;; ends are corners, and along a smooth curve.
+            (eval '(nami:defugen zip-line (in (gain :range (0 1) :default 0))
+                    (* in (zip-average gain :n 4800))))
+            (eval '(nami:defugen zip-curve (in (gain :range (0 1) :default 0))
+                    (* in (zip-average (zip-average gain :n 2400) :n 2400))))
+            (eval '(nami:defugen zip-late (in (gain :range (0 2) :default 1))
+                    :latency 16
+                    (delay-n (zip-gain in gain) (/ 16 (sample-rate)) :max 0.001d0)))
+            (nami:build-synthdefs (mapcar #'nami::define-ugen-test-synthdef
+                                          '(zip-gain zip-slope zip-line zip-curve zip-late))
+                                  :block-size 64)
+            ,@body)
+       (dolist (name '("ZIP-GAIN" "ZIP-SLOPE" "ZIP-AVERAGE" "ZIP-LINE" "ZIP-CURVE" "ZIP-LATE"))
+         (remhash name nami::*ugens*)))))
+
+(defun zipper-input (frames at sr &optional (phase 0))
+  "1 kHz at amplitude 1, PHASE radians past its peak at sample AT."
+  (let ((x (make-array frames :element-type 'double-float)))
+    (dotimes (i frames x)
+      (setf (aref x i) (cos (+ phase (/ (* 2 pi 1000 (- i at)) sr)))))))
+
+(define-test zipper-known-answer
+  ;; Both outputs computed in Lisp, and the reading from them.
+  (with-zipper-ugens
+    (flet ((want (from at sr cutoff stepped ramped &optional (phase 0))
+             ;; The gains of the two runs at sample AT + K are functions of K.
+             (let ((in (zipper-input (+ at 4800) at sr phase)))
+               (flet ((output (gain)
+                        (let ((y (copy-seq in)))
+                          (dotimes (i (length y) y)
+                            (setf (aref y i) (* (aref in i) (if (< i at) from (funcall gain (- i at)))))))))
+                 (zipper-reference (output stepped) (output ramped) in at cutoff sr)))))
+      ;; A bare gain; the last with the sine at a zero crossing at sample AT.
+      (loop for (from to at sr cutoff phase) in `((0 1 4800 48000 4000 0) (1 0 1001 44100 2500.7d0 0)
+                                                  (0.25d0 0.75d0 777 96000 4000 0) (0 1 4800 48000 4000 ,(/ pi 2)))
+            for want = (want from at sr cutoff
+                             (constantly to) (lambda (k) (+ from (* (- to from) (/ (1+ k) 4800d0))))
+                             phase)
+            for got = (am:zipper-noise '(zip-gain) :param :gain :from from :to to :at at :frames (+ at 4800)
+                                                   :cutoff cutoff :sample-rate sr :phase phase)
+            do (format t "~&zipper-known-answer (M7): gain ~A to ~A at sample ~D, ~D Hz, above ~A Hz, phase ~,2F: ~,4F dB, want ~,4F~%"
+                       from to at sr cutoff phase got want)
+               (true (<= (abs (- got want)) 0.1d0) "~,4F dB, want ~,4F" got want))
+      (destructuring-bind (line curve slope gain)
+          (loop for name in '(zip-line zip-curve zip-slope zip-gain)
+                collect (am:zipper-noise (list name) :param :gain :from 0 :to 1 :frames 9600))
+        ;; A gain that averages 4800 values: the jump becomes the ramp, and the
+        ;; ramp its running sum. They still differ by 1/2 at the segment's end.
+        (let ((want (want 0 4800 48000 4000 (lambda (k) (/ (1+ k) 4800d0))
+                          (lambda (k) (/ (* (+ k 1d0) (+ k 2)) (* 2 4800 4800))))))
+          (format t "~&zipper-known-answer (M7): a gain averaged over 4800 samples: ~,4F dB, want ~,4F~%" line want)
+          (true (<= (abs (- line want)) 0.1d0) "~,4F dB, want ~,4F" line want))
+        (format t "~&zipper-known-answer (M7): averaged twice over 2400: ~,2F dB; of limited slope: ~,2F dB~%" curve slope)
+        (true (<= curve -140) "~,2F dB for a gain on a smooth curve" curve)
+        ;; Its two runs are the same if the ramp starts at sample AT.
+        (true (<= slope -140) "~,2F dB for a gain of limited slope" slope)
+        (true (< slope curve line gain))))))
+
+(define-test zipper-runs
+  (with-zipper-ugens
+    (flet ((bits= (a b) (and (= (length a) (length b))
+                             (every (lambda (x y) (= (nami::double-bits x) (nami::double-bits y))) a b))))
+      ;; The sine is at its peak at sample AT, whatever the rate.
+      (loop for (at sr) in '((4800 48000) (4800 44100) (0 96000) (1234 22050))
+            do (is = 1 (aref (am::zipper-sine 5000 at (float sr 1d0)) at)))
+      ;; PHASE is what the sine is past it: 2 pi reads as 0 does.
+      (is = (cos 1d0) (aref (am::zipper-sine 5000 1234 48000d0 1d0) 1234))
+      (let ((peak (am:zipper-noise '(zip-gain) :param :gain :from 0 :to 1 :frames 9600)))
+        (is = peak (am:zipper-noise '(zip-gain) :param :gain :from 0 :to 1 :frames 9600 :phase 0))
+        (true (<= (abs (- peak (am:zipper-noise '(zip-gain) :param :gain :from 0 :to 1 :frames 9600 :phase (* 2 pi))))
+                  1d-6)))
+      ;; PARAM is FROM before sample AT. From there it is TO in one run; in the
+      ;; other it moves by a 4800th at AT itself and is TO at AT + 4799.
+      (multiple-value-bind (stepped ramped sine)
+          (am::zipper-outputs '(zip-gain) :gain 1/4 3/4 100 5000 48000d0 'test)
+        (flet ((gains (fn)
+                 (let ((y (copy-seq sine)))
+                   (dotimes (i 5000 y)
+                     (setf (aref y i) (* (aref sine i) (float (if (< i 100) 1/4 (funcall fn (- i 100))) 1d0)))))))
+          (is = 5000 (length stepped))
+          (true (bits= stepped (gains (constantly 3/4))))
+          (true (bits= ramped (gains (lambda (k) (if (< k 4800) (+ 1/4 (/ (1+ k) 9600)) 3/4)))))
+          ;; The step is what a single event, as SET-PARAM sends, gives.
+          (true (bits= stepped (first (am:run-synthdef (nth-value 0 (nami:ugen-test-synthdef 'zip-gain))
+                                                       :frames 5000 :inputs (list sine) :args '(:gain 1/4)
+                                                       :events '((100 :gain 3/4))))))))
+      ;; Only the difference counts: none before AT, nor after 4800 samples.
+      (is = (am:zipper-noise '(zip-gain) :param :gain :from 0 :to 1 :frames 9600)
+          (am:zipper-noise '(zip-gain) :param :gain :from 0 :to 1))
+      ;; The same reading by name in any package, and scalar.
+      (is = (am:zipper-noise '(zip-gain) :param :gain :from 0 :to 1 :frames 9600)
+          (am:zipper-noise '(zip-gain) :param 'gain :from 0 :to 1 :frames 9600))
+      ;; A declared latency changes nothing.
+      (is = (am:zipper-noise '(zip-gain) :param :gain :from 0 :to 1 :frames 9600)
+          (am:zipper-noise '(zip-late) :param :gain :from 0 :to 1 :frames 9600)))))
+
+(define-test zipper-errors
+  (with-measurement-cache
+    (unwind-protect
+         (progn
+           (eval '(nami:defugen zip-all (in (gain :range (0 (:nyquist 1/24000)) :default 0) (mode :one-of (:a :b))
+                                         (gains :type (array :max 2)) (pair :range (0 1) :expand nil :width 2)
+                                         (offset :default 1))
+                   (+ offset (* in gain (chan pair 0) (aref gains 0) (if (eq mode :a) 1 2)))))
+           (eval '(nami:defugen zip-two (a b (gain :range (0 1) :default 0)) (* gain (+ a b))))
+           (eval '(nami:defugen zip-optional (in (mul :default 2) (gain :range (0 1) :default 0)) (* in mul gain)))
+           (eval '(nami:defugen zip-doubled (in (gain :range (0 1) :default 0)) (* in 2 gain)))
+           (eval '(nami:defugen zip-infinite (in (gain :range (0 1) :default 0)) (/ in gain)))
+           (flet ((check (part spec &rest keys)
+                    (let ((msg (error-message
+                                (lambda () (apply #'am:zipper-noise spec
+                                                  (append keys '(:param :gain :from 0 :to 1)))))))
+                      (true (and msg (search "zipper-noise: " msg) (search part msg))
+                            "~S ~S: ~S does not say ~S" spec keys msg part))))
+             (check "no ugen named NO-SUCH-UGEN" '(no-such-ugen))
+             ;; PARAM.
+             (check "has no parameter NIL" '(zip-all) :param nil)
+             (check "ZIP-ALL has no parameter :NOPE; its inputs are in gain mode gains pair offset" '(zip-all) :param :nope)
+             (check ":IN of ZIP-ALL is an audio input, not a parameter" '(zip-all) :param :in)
+             (check ":OFFSET of ZIP-ALL is an audio input, not a parameter" '(zip-all) :param :offset)
+             (check ":MODE of ZIP-ALL is a literal input: it cannot change while the ugen runs" '(zip-all) :param :mode)
+             (check ":GAINS of ZIP-ALL is an array input" '(zip-all) :param :gains)
+             (check ":PAIR of ZIP-ALL is 2 channels wide" '(zip-all) :param :pair)
+             (check "gives :GAIN a value" '(zip-all :gain 1))
+             ;; FROM and TO; GAIN's range is 0 to half the rate over 24000.
+             (check ":from NIL is not a number" '(zip-all) :from nil)
+             (check ":to :A is not a number" '(zip-all) :to :a)
+             (check ":to 1.5 is outside the range of :GAIN of ZIP-ALL, 0.0 to 1.0" '(zip-all) :to 1.5)
+             (check ":from -1 is outside the range of :GAIN of ZIP-ALL, 0.0 to 1.0" '(zip-all) :from -1)
+             (check "0.0 to 0.5" '(zip-all) :sample-rate 24000)
+             (check ":from and :to are both 1" '(zip-all) :from 1)
+             (dolist (bad *not-finite*)
+               (check ":from " '(zip-all) :from bad)
+               (check ":to " '(zip-all) :to bad)
+               (check ":cutoff " '(zip-all) :cutoff bad)
+               (check ":phase " '(zip-all) :phase bad))
+             (dolist (phase '(nil :a #c(1 1)))
+               (check (format nil ":phase ~S is not a finite number of radians" phase) '(zip-all) :phase phase))
+             ;; The segment.
+             (dolist (at '(-1 1/2 nil)) (check (format nil ":at ~S is not a sample" at) '(zip-all) :at at))
+             (check ":frames 9599 is too short: at least 9600 are needed" '(zip-all) :frames 9599)
+             (check ":frames :A" '(zip-all) :frames :a)
+             (dolist (cutoff '(0 -1 24000 nil))
+               (check (format nil ":cutoff ~S is not between 0 and 24000.0 Hz (Nyquist)" cutoff) '(zip-all) :cutoff cutoff))
+             (check "sample rate 2000" '(zip-all) :sample-rate 2000 :cutoff 500 :to 1/100)
+             ;; The ugen.
+             (check "LF-SAW has no audio input" '(lf-saw) :param :freq :from 100 :to 200)
+             (check "ZIP-TWO has 2 audio inputs, a b" '(zip-two))
+             (check "not finite" '(zip-infinite))
+             ;; An audio input with a default is held at it.
+             (is = (am:zipper-noise '(zip-doubled) :param :gain :from 0 :to 1 :frames 9600)
+                 (am:zipper-noise '(zip-optional) :param :gain :from 0 :to 1 :frames 9600))))
+      (dolist (name '("ZIP-ALL" "ZIP-TWO" "ZIP-OPTIONAL" "ZIP-DOUBLED" "ZIP-INFINITE"))
+        (remhash name nami::*ugens*)))))
+
 ;;; Several synthdefs in one library (%BUILD-BATCH, BUILD-SYNTHDEFS's batch
 ;;; builder).
 

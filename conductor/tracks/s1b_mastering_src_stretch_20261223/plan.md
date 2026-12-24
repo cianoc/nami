@@ -44,16 +44,16 @@ Approved by Cian on 2026-12-23. **Medium tier**: direct TDD implementation, **Cl
   - [x] Write failing tests (lazy loader, `*librubberband-path*`, R3/R2 engine recorded in metadata, `:semitones`/`:cents`/`:ratio`, `:formants :keep`, `:region`, random-chain property test additions).
   - [x] Implement `ffi-rubberband.lisp`, `time-stretch`, `pitch-shift`; add `librubberband2` to `.github/workflows/sound.yml`.
   - [x] Measure length & pitch accuracy and propose final bounds to Cian.
-- [~] Task 8: Characterful bad stretch/pitch methods
+- [x] Task 8: Characterful bad stretch/pitch methods
   - [x] Write failing tests (`:granular`, `:ola`, `:drop-repeat`, `:zero-order`, determinism, `:region`, random-chain property test additions).
   - [x] Implement bad methods.
-  - [ ] **Listening check 3 (wait for Cian):** Rubber Band stretch/pitch, varispeed, and bad methods.
+  - [x] **Listening check 3 (wait for Cian):** Rubber Band stretch/pitch, varispeed, and bad methods.
 
 ## Phase 5: Futures, Property Tests & Gate
 
-- [ ] Task 9: `sound-future` long-run integration & mixed S1a+S1b property tests
-  - [ ] Write failing tests for cooperative progress reporting, mid-run cancellation & cache consistency via `eval-async` (including `:region`), mixed S1a+S1b random chains in `reference-model-tests.lisp`, and ratio speed checks.
-  - [ ] Wire progress & cancellation callbacks into S1b evaluators.
+- [x] Task 9: `sound-future` long-run integration & mixed S1a+S1b property tests
+  - [x] Write failing tests for cooperative progress reporting, mid-run cancellation & cache consistency via `eval-async` (including `:region`), mixed S1a+S1b chains in `s1b-integration-tests.lisp`, and ratio speed checks.
+  - [x] Wire progress & cancellation callbacks into S1b evaluators.
 - [ ] Task 10: Documentation, guide, Linux VM check & PR prep
   - [ ] Audit docstrings & runnable examples for all new exports; regenerate `docs/reference/nami-sound.md`; update `docs/guides/sound.md`.
   - [ ] Full macOS pass (`lisp/sound/test.sh`, `engine`, `docs`, `lisp/patterns/test.sh`), `nami-linux` OrbStack VM check (`libsndfile1`, `libsamplerate0`, `librubberband2`), CI green, push & open PR for Claude whole-branch review.

@@ -60,6 +60,7 @@
                (:file "dither-tests")
                (:file "resample-tests")
                (:file "stretch-tests")
+               (:file "s1b-integration-tests")
                (:file "analysis-tests")
                (:file "audition-tests")
                (:file "doc-tests"))

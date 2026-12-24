@@ -234,6 +234,8 @@ at RATIO, returning a vector of f64 arrays of exact length OUT-FRAMES."
                                 (gen (cffi:foreign-slot-value data '(:struct src-data) 'output-frames-gen)))
                             (incf in-pos used)
                             (incf out-pos gen)
+                            (%report-progress (/ (float (min out-pos out-frames) 1.0d0)
+                                                 (float (max 1 out-frames) 1.0d0)))
                             (when (and (>= in-pos in-frames) (zerop gen))
                               (return)))))
                ;; Deinterleave into f64 output channels (up to out-frames)

@@ -112,10 +112,17 @@ chunk cache, and it's freed with the version."
 (defvar *current-cancel-check-fn* nil
   "Dynamic cancel-check function inherited by nested PULL-FRAMES and ANALYSIS-FN calls.")
 
+(defvar *current-progress-fn* nil
+  "Dynamic progress callback inherited by :WHOLE-BUFFER evaluators during EVAL-ASYNC.")
+
 (defun %check-cancel (cancel-check-fn)
   (let ((fn (or cancel-check-fn *current-cancel-check-fn*)))
     (when (and fn (funcall fn))
       (error 'sound-cancelled))))
+
+(defun %report-progress (fraction)
+  (when *current-progress-fn*
+    (funcall *current-progress-fn* (max 0.0d0 (min 1.0d0 (float fraction 1.0d0))))))
 
 (defun %ensure-analysis (sound cancel-check-fn)
   "Computes and caches the analysis for an :ANALYSE-LOCAL sound thread-safely.
@@ -255,7 +262,8 @@ progress via PROGRESS-FN when supplied."
           (when progress-fn (funcall progress-fn 1.0d0))
           (return-from pull-frames res)))
       (when (eq (sound-op-kind sound) :whole-buffer)
-        (let ((res (%pull-whole-buffer sound start end cancel-fn)))
+        (let* ((*current-progress-fn* (or progress-fn *current-progress-fn*))
+               (res (%pull-whole-buffer sound start end cancel-fn)))
           (when progress-fn (funcall progress-fn 1.0d0))
           (return-from pull-frames res)))
       ;; Piecewise chunked evaluation for :file/:generator roots, :local, :analyse-local, :remap

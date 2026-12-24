@@ -272,7 +272,9 @@ OUT-FRAMES."
                           (load-in-block start len)
                           (cffi:foreign-funcall-pointer
                            (rb-sym "rubberband_study") ()
-                           :pointer state :pointer in-ptrs :uint len :int final-p :void)))
+                           :pointer state :pointer in-ptrs :uint len :int final-p :void)
+                          (%report-progress (* 0.5d0 (/ (float (+ start len) 1.0d0)
+                                                        (float (max 1 in-frames) 1.0d0))))))
                ;; Pass 2: process and drain output
                (loop for start from 0 below in-frames by block-size
                      do (%check-cancel cancel-check)
@@ -282,7 +284,9 @@ OUT-FRAMES."
                           (cffi:foreign-funcall-pointer
                            (rb-sym "rubberband_process") ()
                            :pointer state :pointer in-ptrs :uint len :int final-p :void)
-                          (drain-available)))
+                          (drain-available)
+                          (%report-progress (+ 0.5d0 (* 0.5d0 (/ (float (+ start len) 1.0d0)
+                                                                 (float (max 1 in-frames) 1.0d0)))))))
                (drain-available))
              out-channels)
         (when (and state (not (cffi:null-pointer-p state)))

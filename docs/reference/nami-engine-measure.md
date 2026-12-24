@@ -1415,9 +1415,11 @@ declared latency, with the default parameters, with every ranged one at its
 minimum or with every one at its maximum, and must be the latency in one of
 the three; a later one on a single path is a note. So a dry/wet mix whose dry
 signal is not delayed fails, even if it is fully wet by default. An input's
-own response, with the others silent, decides first in each: when that comes
-at the declared latency it counts, for the output channel too, and an earlier
-onset with something in the other inputs is a note. So a limiter
+own response, with the others silent, decides first: when that is early at
+any of the three it fails, and when it is the declared latency at one, an
+earlier onset with something in the other inputs, at any of the three, is a
+note. The same holds for an output channel. Output that is not finite at the
+minimum or the maximum is a note when the rest pass. So a limiter
 passes whose inputs, each delayed by its look-ahead, share a gain that each
 of them lowers at once. An input that reaches no output is a note; an output
 channel that no input reaches fails if it is silent, and is a note if it has

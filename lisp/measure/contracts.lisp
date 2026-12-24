@@ -514,15 +514,6 @@ none, when no other is there. NIL when ONSETS is empty."
           ((find :non-finite onsets :key #'latency-onset-at))
           (t (first onsets)))))
 
-(defun judged-onset (onsets latency)
-  "The one of the LATENCY-ONSETs ONSETS, those of an input or of an output
-channel, that check 1 compares with LATENCY: the earliest with the other
-audio inputs silent if that is LATENCY, else the earliest of all."
-  (let ((own (remove nil (mapcar #'latency-onset-own onsets))))
-    (if (and own (= (reduce #'min own) latency))
-        (make-latency-onset latency nil nil nil latency)
-        (earliest-onset onsets))))
-
 (defun onsets-text (onsets names)
   "LATENCY-ONSETs or NILs, one for each of the settings NAMES, for a message:
 \"sample 480 (default params), no sample (ranged params at minimum)\"."
@@ -537,6 +528,56 @@ audio inputs silent if that is LATENCY, else the earliest of all."
                                   (t (format nil "sample ~D" at)))
                                 name (and at (latency-others-text onset))))))
 
+(defstruct verdict
+  "Check 1's judgement of an input, or of an output channel: ONSETS, for each
+setting the LATENCY-ONSET that it shows, or NIL; PASSED, the position of the
+first setting that gives the latency, or NIL when none does or when any is
+early; EARLY, the names of the settings that are; THROUGH, for a pass, where
+it acts early through the other inputs, as text, or NIL; and UNKNOWN, the
+names of the settings past the defaults with output that is not finite."
+  onsets passed early through unknown)
+
+(defun judge-latency (onsets-by-setting names latency &optional channel-p)
+  "The VERDICT on ONSETS-BY-SETTING, for each of the settings NAMES the
+LATENCY-ONSETs of an input at the output channels, or, with CHANNEL-P, of the
+inputs at an output channel. The own onset at a setting is the earliest with
+the other audio inputs silent. When one is before LATENCY, or none is and one
+is LATENCY, the own onsets decide; else the earliest of all three pairs do, at
+each setting. With CHANNEL-P a setting where any onset is :NON-FINITE does not
+give the latency."
+  (let* ((earliest (loop for onsets in onsets-by-setting
+                         collect (or (and channel-p (find :non-finite onsets :key #'latency-onset-at))
+                                     (earliest-onset onsets))))
+         (own (loop for onsets in onsets-by-setting
+                    for first in earliest
+                    for own = (loop for onset in onsets
+                                    when (latency-onset-own onset) collect it)
+                    for at = (and own (reduce #'min own))
+                    ;; Not finite: only an early onset counts.
+                    collect (and at (or (< at latency) (integerp (latency-onset-at first))) at)))
+         (own-p (some (lambda (at) (and at (<= at latency))) own))
+         (deciding (if own-p own (loop for onset in earliest collect (and onset (latency-onset-at onset)))))
+         (early (loop for at in deciding
+                      for name in names
+                      when (and (integerp at) (< at latency)) collect name))
+         (passed (and (null early) (position latency deciding))))
+    (flet ((through ()
+             (loop for onset in earliest
+                   for at = (and onset (latency-onset-at onset))
+                   for name in names
+                   when (and (integerp at) (< at latency))
+                     return (format nil "at ~A, before the declared latency ~D (reported, not a failure)"
+                                    (onsets-text (list onset) (list name)) latency))))
+      (make-verdict :onsets (loop for at in own
+                                  for onset in earliest
+                                  collect (if (and own-p at) (make-latency-onset at nil nil nil at) onset))
+                    :passed passed
+                    :early early
+                    :through (and passed (through))
+                    :unknown (loop for onsets in (rest onsets-by-setting)
+                                   for name in (rest names)
+                                   when (find :non-finite onsets :key #'latency-onset-at) collect name)))))
+
 (defun check-latency (ugen &optional input-widths)
   "Check 1: an impulse goes into each audio channel of UGEN in turn, once the
 other inputs have settled (LATENCY-ONSETS). The earliest onset that each
@@ -545,14 +586,16 @@ impulse, must never be before the declared latency, with the default
 parameters, with every ranged one at its minimum or with every one at its
 maximum, and must be the latency in one of the three: a delay or a filter
 that its parameters can make immediate is no latency. The onset with the
-other audio inputs silent, the input's own response, decides when it is the
-latency; an earlier one with something in the others is then a note, as when
-both inputs of a limiter share its gain. Otherwise the earliest of all
-decides. An input declared :ALIGN NIL is not checked, which is noted;
-its impulse only shows which output channels it reaches. An output channel
-that no input reaches fails if it is silent, and is a note if it has a signal
-without the impulse (noise, say). Non-finite output with the default
-parameters fails. An audio channel that reaches no output is a note, and so
+other audio inputs silent, the input's own response, decides when it is early
+at any of the three or is the latency at one; an earlier one with something
+in the others is then a note, as when both inputs of a limiter share its
+gain, even where a parameter mutes the input itself. Otherwise the earliest
+of all decides (JUDGE-LATENCY). An input declared :ALIGN NIL is not checked,
+which is noted; its impulse only shows which output channels it reaches. An
+output channel that no input reaches fails if it is silent, and is a note if
+it has a signal without the impulse (noise, say). Non-finite output with the
+default parameters fails; at another setting it is a note, when the rest
+pass. An audio channel that reaches no output is a note, and so
 is an onset later than the latency on one path of several (crossfeed through
 a delay, say)."
   (let* ((latency (nami::ugen-latency (nami::find-ugen ugen)))
@@ -571,40 +614,25 @@ a delay, say)."
          (runs '())
          (reached '()))
     (labels ((onset-at (onset) (and onset (latency-onset-at onset)))
-             (input-onsets (i)
-               (loop for rows in runs collect (judged-onset (nth i rows) latency)))
-             (output-column (o rows) (loop for row in rows collect (nth o row)))
-             (output-onsets (o &optional (runs runs))
-               (loop for rows in runs
-                     for column = (output-column o rows)
-                     collect (or (find :non-finite column :key #'latency-onset-at)
-                                 (judged-onset column latency))))
-             (early-text (judged onsets)
-               ;; For a note, when JUDGED, per setting, are not early but the
-               ;; earliest of ONSETS, per setting, is: the first such, or NIL.
-               (loop for onset in judged
-                     for earliest in (mapcar #'earliest-onset onsets)
-                     for name in names
-                     when (and (eql (onset-at onset) latency) (< (onset-at earliest) latency))
-                       return (format nil "at ~A, before the declared latency ~D (reported, not a failure)"
-                                      (onsets-text (list earliest) (list name)) latency)))
+             (input-verdict (i)
+               (judge-latency (loop for rows in runs collect (nth i rows)) names latency))
+             (output-verdict (o &optional (runs runs))
+               (judge-latency (loop for rows in runs
+                                    collect (loop for row in rows collect (nth o row)))
+                              names latency t))
              (non-finite-by-default-p (onsets) (eq (onset-at (first onsets)) :non-finite))
              (silent-p (onsets) (notany #'onset-at onsets))
              (sounds-p (o)
                (loop for rows in (append runs reached)
                        thereis (loop for row in rows thereis (latency-onset-sounds (nth o row)))))
-             (early-names (onsets)
-               (loop for onset in onsets
-                     for name in names
-                     when (and (integerp (onset-at onset)) (< (onset-at onset) latency)) collect name))
-             (passed (onsets)
-               ;; The first setting that gives the latency, or NIL, also when
-               ;; any setting is early.
-               (and (null (early-names onsets)) (position latency onsets :key #'onset-at)))
-             (judged-text (onsets)
+             (verdict-text (verdict)
                ;; Up to the setting that passed, or all of them.
-               (let ((passed (passed onsets)))
-                 (onsets-text (if passed (subseq onsets 0 (1+ passed)) onsets) names))))
+               (let ((onsets (verdict-onsets verdict)) (passed (verdict-passed verdict)))
+                 (onsets-text (if passed (subseq onsets 0 (1+ passed)) onsets) names)))
+             (note-unknown (verdict subject)
+               (when (and (verdict-passed verdict) (verdict-unknown verdict))
+                 (note 1 ugen "~Athe output is not finite with ~{~A~^, ~}: its latency is not checked there"
+                       subject (verdict-unknown verdict)))))
       (when (null inputs)
         (record-skip 1 ugen "no audio input")
         (return-from check-latency))
@@ -612,7 +640,7 @@ a delay, say)."
         (when aligned
           (setf runs (loop for (nil . args) in settings
                            collect (latency-onsets lib seeds aligned args impulse-at))))
-        (when (and unaligned (loop for o below k thereis (silent-p (output-onsets o))))
+        (when (and unaligned (loop for o below k thereis (silent-p (verdict-onsets (output-verdict o)))))
           (setf reached (loop for (nil . args) in settings
                               collect (latency-onsets lib seeds unaligned args impulse-at)))))
       (dolist (input (remove-duplicates inputs :from-end t))
@@ -635,32 +663,33 @@ a delay, say)."
                                     (non-finite-name value) (< index impulse-at)))))
       (let ((dead 0))                   ; output channels that no input reaches
         (dotimes (o k)
-          (let* ((onsets (output-onsets o))
-                 (others (and (silent-p onsets) (output-onsets o reached)))
-                 (passed (passed onsets))
-                 (early (and passed (early-text onsets (loop for rows in runs collect (output-column o rows))))))
+          (let* ((verdict (output-verdict o))
+                 (onsets (verdict-onsets verdict))
+                 (others (and reached (silent-p onsets) (output-verdict o reached))))
             (cond ((non-finite-by-default-p onsets))
-                  ((some #'integerp (mapcar #'onset-at others))
+                  ((and others (some #'integerp (mapcar #'onset-at (verdict-onsets others))))
                    (note 1 ugen "~Aonly inputs declared :align nil reach the output: its latency is not checked"
                          (channel-text o k)))
-                  ((and (silent-p onsets) (silent-p others) (sounds-p o))
+                  ((and (silent-p onsets) (or (null others) (silent-p (verdict-onsets others))) (sounds-p o))
                    (note 1 ugen "~Ano audio input changes the output in ~D samples, and it is not silent: ~
                                  its latency is not checked"
                          (channel-text o k) +latency-frames+))
                   (t
                    (when (silent-p onsets) (incf dead))
-                   (when early
-                     (note 1 ugen "~Aan input acts earlier through the others, ~A" (channel-text o k) early))
-                   (record passed 1 ugen
+                   (when (verdict-through verdict)
+                     (note 1 ugen "~Aan input acts earlier through the others, ~A"
+                           (channel-text o k) (verdict-through verdict)))
+                   (note-unknown verdict (channel-text o k))
+                   (record (verdict-passed verdict) 1 ugen
                            "~Aimpulse at sample ~D of each audio input in turn, onsets counted from it: ~
                             earliest output onset at ~A, declared latency ~D"
-                           (channel-text o k) impulse-at (judged-text (or others onsets)) latency)))))
+                           (channel-text o k) impulse-at (verdict-text (or others verdict)) latency)))))
         (loop for c in aligned
               for i from 0
               for input = (latency-input-text ugen c input-widths)
-              for onsets = (input-onsets i)
-              for passed = (passed onsets)
-              for early = (early-names onsets)
+              for verdict = (input-verdict i)
+              for onsets = (verdict-onsets verdict)
+              for passed = (verdict-passed verdict)
               do (cond ((non-finite-by-default-p onsets))
                        ((silent-p onsets)
                         ;; When no output responds at all, that has failed.
@@ -672,17 +701,23 @@ a delay, say)."
                         (record passed 1 ugen
                                 "~A: impulse at sample ~D, onsets counted from it: output onset at ~A, ~
                                  declared latency ~D~A"
-                                input impulse-at (judged-text onsets) latency
+                                input impulse-at (verdict-text verdict) latency
                                 (cond (passed "")
-                                      (early (format nil "; too early with ~{~A~^, ~}: this input is not delayed ~
-                                                          to match the latency (only if it is read ahead of the ~
-                                                          others on purpose, declare it :align nil)"
-                                                     early))
+                                      ((verdict-early verdict)
+                                       (format nil "; too early with ~{~A~^, ~}: this input is not delayed to ~
+                                                    match the latency, or the declared :latency is too high ~
+                                                    (only if it is read ahead of the others on purpose, ~
+                                                    declare it :align nil)"
+                                               (verdict-early verdict)))
+                                      ((verdict-unknown verdict)
+                                       (format nil "; the output is not finite with ~{~A~^, ~}, so its latency ~
+                                                    there is not known"
+                                               (verdict-unknown verdict)))
                                       (t "; if it is meant to be delayed, declare the input :align nil")))))
                  (when passed
-                   (let ((early (early-text onsets (loop for rows in runs collect (nth i rows)))))
-                     (when early
-                       (note 1 ugen "~A acts earlier through the other inputs, ~A" input early)))
+                   (when (verdict-through verdict)
+                     (note 1 ugen "~A acts earlier through the other inputs, ~A" input (verdict-through verdict)))
+                   (note-unknown verdict (format nil "~A: " input))
                    (loop for onset in (nth i (nth passed runs))
                          for late = (latency-onset-at onset)
                          for o from 0
@@ -1401,9 +1436,11 @@ declared latency, with the default parameters, with every ranged one at its
 minimum or with every one at its maximum, and must be the latency in one of
 the three; a later one on a single path is a note. So a dry/wet mix whose dry
 signal is not delayed fails, even if it is fully wet by default. An input's
-own response, with the others silent, decides first in each: when that comes
-at the declared latency it counts, for the output channel too, and an earlier
-onset with something in the other inputs is a note. So a limiter
+own response, with the others silent, decides first: when that is early at
+any of the three it fails, and when it is the declared latency at one, an
+earlier onset with something in the other inputs, at any of the three, is a
+note. The same holds for an output channel. Output that is not finite at the
+minimum or the maximum is a note when the rest pass. So a limiter
 passes whose inputs, each delayed by its look-ahead, share a gain that each
 of them lowers at once. An input that reaches no output is a note; an output
 channel that no input reaches fails if it is silent, and is a note if it has

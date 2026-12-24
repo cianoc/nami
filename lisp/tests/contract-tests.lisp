@@ -754,6 +754,31 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                           "earliest output onset at sample 0 (default params), declared latency 48"))
             "~A: ~S" ugen failed)))))
 
+(define-test latency-non-finite-at-range-end
+  ;; Not finite at the maximum: a note when the other settings give the
+  ;; latency, and otherwise a failure that doesn't advise :align nil.
+  (with-test-ugens ((nan-at-max (in (g :range (0 1) :default 0)) (/ in (- 1 g)))
+                    (nan-late (in (g :range (0 1) :default 0)) (/ (z1 in) (- 1 g)))
+                    ;; Late but at the minimum, where B's impulse gives an infinity.
+                    (inf-from-b (a b (g :range (0 1) :default 1))
+                      (+ (* (- 1 g) a) (* g (z1 a)) (z1 (/ b (- 1 (* b (- 1 g))))))))
+    (prebuild-contracts '() :width-1 '(nan-at-max nan-late inf-from-b))
+    (multiple-value-bind (failed passed) (run-check-1 'nan-at-max)
+      (is equal '() failed)
+      ;; The input, and the output.
+      (is = 2 (length (with-text passed "output is not finite with ranged params at maximum" "not checked there")) "~S" passed)
+      (is = 1 (length (with-text passed "input in: " "not checked there"))))
+    (let ((failed (with-text (run-check-1 'nan-late) "input in: ")))
+      (is = 1 (length failed))
+      (is = 1 (length (with-text failed "non-finite output (ranged params at maximum)" "output is not finite with ranged params at maximum"))
+          "~S" failed)
+      (false (with-text failed ":align nil")))
+    ;; A is in time there, but the output is not judged by A alone.
+    (let ((failed (run-check-1 'inf-from-b)))
+      (is equal '("b") (failing-inputs failed))
+      (is = 1 (length (with-text failed "earliest output onset at sample 1 (default params), non-finite output (ranged params at minimum), sample 1 (ranged params at maximum), declared latency 0"))
+          "~S" failed))))
+
 (define-test latency-non-finite-placed
   ;; The sample is counted from the impulse, or, before it, from the start.
   (with-test-ugens ((grows (a b) (+ (* 0 b) (fb (y) (+ a (* 2 y))))))
@@ -844,7 +869,8 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
 
 (define-test latency-at-range-ends
   ;; An input passes when the ranges' minimum or maximum, all together, give
-  ;; the declared latency, whatever the defaults do.
+  ;; the declared latency, though the defaults don't, unless it is early at any
+  ;; of the three.
   (with-test-ugens ((echo-0 (in (time :range (0 1/2) :default 1/100)) (delay-l in time :max 1/2))
                     (duck-0 (in key (time :range (0 1/100) :default 1/200)) (+ in (delay-l key time :max 1/100)))
                     ;; Immediate at the maximum only.
@@ -923,7 +949,7 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                (is = 2 (length failed) "~A: ~S" ugen failed)
                (is equal '("in") (failing-inputs failed) "~A" ugen)
                (is = 1 (length (with-text failed "input in: " onsets (format nil "; too early with ~A: " early)
-                                 "not delayed to match"))
+                                 "not delayed to match" "declared :latency is too high"))
                    "~A: ~S" ugen failed)
                (is = 1 (length (with-text failed "of each audio input in turn" (concatenate 'string "earliest " onsets)))
                    "~A: ~S" ugen failed)))
@@ -935,6 +961,50 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
       (is = 1 (length late))
       (is = 1 (length (with-text late "if it is meant to be delayed" ":align nil")))
       (false (with-text late "too early")))))
+
+(define-test latency-muted-input
+  ;; Unlike the mixes above, right: a stereo-linked limiter with a balance
+  ;; control, which mutes one input at an end of its range. There that input
+  ;; acts only through the other, by the gain they share, early: a note.
+  (with-test-ugens ((balance (l r (bal :range (0 1) :default 1/2)) :latency 48
+                      (let ((g (/ 1/2 (max 1/2 (+ (abs l) (abs r)))))
+                            (dl (delay-n l 1/1000 :max 1/1000))
+                            (dr (delay-n r 1/1000 :max 1/1000)))
+                        (list (* g (- 1 bal) dl) (* g bal dr))))
+                    ;; L muted by default.
+                    (balance-1 (l r (bal :range (0 1) :default 1)) :latency 48
+                      (let ((g (/ 1/2 (max 1/2 (+ (abs l) (abs r)))))
+                            (dl (delay-n l 1/1000 :max 1/1000))
+                            (dr (delay-n r 1/1000 :max 1/1000)))
+                        (list (* g (- 1 bal) dl) (* g bal dr))))
+                    (balance-mono (l r (bal :range (0 1) :default 1/2)) :latency 48
+                      (let ((g (/ 1/2 (max 1/2 (+ (abs l) (abs r)))))
+                            (dl (delay-n l 1/1000 :max 1/1000))
+                            (dr (delay-n r 1/1000 :max 1/1000)))
+                        (+ (* g (- 1 bal) dl) (* g bal dr))))
+                    ;; L not delayed: wrong.
+                    (balance-early (l r (bal :range (0 1) :default 1/2)) :latency 48
+                      (let ((g (/ 1/2 (max 1/2 (+ (abs l) (abs r)))))
+                            (dl l)
+                            (dr (delay-n r 1/1000 :max 1/1000)))
+                        (list (* g (- 1 bal) dl) (* g bal dr)))))
+    (prebuild-contracts '() :width-1 '(balance balance-1 balance-mono balance-early))
+    (loop for (ugen outputs . inputs) in '((balance 2 "input channel 0 (l)" "input channel 1 (r)")
+                                           (balance-1 2 "input channel 0 (l)" "input channel 1 (r)")
+                                           (balance-mono 1 "input l" "input r"))
+          do (multiple-value-bind (failed passed) (run-check-1 ugen)
+               (is equal '() failed "~A" ugen)
+               (dolist (input inputs)
+                 (is = 1 (length (with-text passed (format nil "~A acts earlier through the other inputs, at sample 0 (" input)))
+                     "~A: ~S" ugen passed)
+                 (is = 1 (length (with-text passed (format nil "~A: " input) "sample 48 (" "declared latency 48"))
+                     "~A: ~S" ugen passed))
+               (is = outputs (length (with-text passed "an input acts earlier through the others, at sample 0 ("))
+                   "~A: ~S" ugen passed)))
+    (let ((failed (run-check-1 'balance-early)))
+      (is = 2 (length failed) "~S" failed)
+      (is = 1 (length (with-text failed "input channel 0 (l): " "output onset at sample 0 (default params)" "too early with default params")))
+      (is = 1 (length (with-text failed "output channel 0: " "earliest output onset at sample 0 (default params)"))))))
 
 (define-test contract-multichannel-bounded
   (with-test-ugens ((loud-out ((x :expand nil :width 4))

@@ -334,7 +334,7 @@ is DROPPED, else a compile error."
       (handler-case (chosen-forms graph form)
         (synth-width-error (e)
           (if *width-check*
-              (return-from compile-conditional (width-placeholder graph :kind :any))
+              (return-from compile-conditional (width-placeholder graph :chosen t))
               (error e))))
     (cond (chosen
            (note-choice narrow)
@@ -344,7 +344,7 @@ is DROPPED, else a compile error."
                      (array-value-narrow value) t))
              value))
           (dropped nil)
-          ((and narrow *width-check*) (width-placeholder graph :kind :any))
+          ((and narrow *width-check*) (width-placeholder graph :chosen t))
           (t (let ((*depends-on-width* narrow))
                (width-choice-error form "~A" (no-value-message form)))))))
 

@@ -295,12 +295,12 @@ to an f64 variable is converted)."
     (if (eq (graph-element graph v) element)
         v
         (cond ((eq element :f64) (convert-node graph v :f64))
-              ((stand-in-kind graph v) (width-placeholder graph :element element))
               ((literal-integer graph value)
                (integer-literal-node graph form (literal-integer graph value) element))
               (t (compile-error form "The value given to state variable ~S is ~(~A~), not ~(~A~); ~
-                                      convert it, as in (~(~A~) x)."
-                                name (graph-element graph v) element element))))))
+                                      convert it, as in (~(~A~) x).~A"
+                                name (graph-element graph v) element element
+                                (chosen-value-advice graph (list v))))))))
 
 (defun compile-setf-element (graph form place value)
   "(setf (aref s i) value): element I of the state array S takes VALUE, I

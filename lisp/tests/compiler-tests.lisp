@@ -2614,7 +2614,7 @@ through conversions to f64; NIL when it is not a constant."
 (define-test if-arrays-chosen-by-width
   ;; Each compiles at its definition, one channel wide, though only a wider
   ;; call has the array it needs, and works at two widths.
-  (with-scratch-ugens (aw-if aw-ecase aw-channels aw-across aw-in aw-input aw-count aw-collect aw-pick aw-user)
+  (with-scratch-ugens (aw-if aw-ecase aw-channels aw-across aw-feedback aw-in aw-input aw-count aw-collect aw-pick aw-user)
     (with-scratch-synthdef-cache (cache)
       (flet ((value (form)
                (define-internal 'aw-synth `(out 0 ,form))
@@ -2642,6 +2642,11 @@ through conversions to f64; NIL when it is not a constant."
         (is = 2d0 (value '(aw-across (list 8 9))))
         (is = 6d0 (value '(aw-across (list 6 7 8 9))))
         (true (no-match '(aw-across (list 7 8 9))))
+        ;; In a feedback form, whose body is tried on a copy first.
+        (eval '(nami:defugen aw-feedback ((x :expand nil))
+                (let ((a (ecase (length x) (2 #(1 2)) (4 #(3 4 5 6))))) (fb (y) (+ (* 0 y) (aref a 1))))))
+        (is = 2d0 (value '(aw-feedback (list 8 9))))
+        (is = 4d0 (value '(aw-feedback (list 6 7 8 9))))
         ;; Given to an array input, also one too long for it at one channel.
         (eval '(nami:defugen aw-in ((a :type (array :max 4))) (aref a 0)))
         (eval '(nami:defugen aw-input ((x :expand nil))
@@ -2698,7 +2703,9 @@ through conversions to f64; NIL when it is not a constant."
     ;; A signal is no array at any width, though this one is a wider call's.
     (dolist (body '((aref (chan x 1) 0) (loop for v across (chan x 1) sum v) (four (chan x 1))
                     (channels (chan x 1)) (aref (if t (chan x 1)) 0)
-                    (aref (mod (ecase (length x) (2 7)) 3) 0) (aref (f64 (ecase (length x) (2 7))) 0)
+                    (aref (f64 (ecase (length x) (2 7))) 0) (aref (* 2 (ecase (length x) (2 7))) 0)
+                    (aref (chan (ecase (length x) (2 (list 1 2)) (4 (list 3 4))) 0) 0)
+                    (aref (mix (ecase (length x) (2 (list 1 2)) (4 (list 3 4)))) 0)
                     (aref (aref (ecase (length x) (2 #(7))) 0) 0)))
       (let ((message (ugen-error `(nami:defugen bad-ugen ((x :expand nil)) ,body))))
         (true (and message (search "array" message)) "~S: ~A" body message)))
@@ -2727,53 +2734,87 @@ through conversions to f64; NIL when it is not a constant."
     ;; The same with the value chosen by the width itself waits.
     (false (ugen-error '(nami:defugen bad-ugen ((x :expand nil) y) (two (if (= (length x) 1) y (list y y))))))))
 
-(define-test if-integers-chosen-by-width
-  ;; An integer that an ECASE without a clause for one channel chooses, where
-  ;; an integer is required: compiled at definition, and right at two widths.
-  (with-scratch-ugens (iw bad-ugen)
+(define-test if-value-keeps-its-type
+  ;; A value that an ECASE without a clause for one channel chooses may be of
+  ;; any type, so at definition nothing is concluded from it: each of these
+  ;; compiles there, and is right at two widths.
+  (with-scratch-ugens (vt)
     (with-scratch-synthdef-cache (cache)
       (loop for (body at-2 at-4)
-              in '(((aref #(5 6 7) (ecase (length x) (2 1) (4 2))) 6 7)
-                   ((let ((k (ecase (length x) (2 1) (4 2)))) (aref #(5 6 7) k)) 6 7)
-                   ((f64 (logand (i32 (chan x 0)) (ecase (length x) (2 1) (4 2)))) 1 2)
-                   ((f64 (logand (ecase (length x) (2 1) (4 2)) (i32 (chan x 0)))) 1 2)
-                   ((f64 (mod (i32 (chan x 0)) (ecase (length x) (2 2) (4 4)))) 1 3)
-                   ((f64 (rem (i32 (chan x 0)) (ecase (length x) (2 2) (4 4)))) 1 3)
-                   ((f64 (/ (i32 (chan x 0)) (ecase (length x) (2 2) (4 4)))) 3 1)
-                   ((f64 (ash (i32 (chan x 0)) (ecase (length x) (2 1) (4 -1)))) 14 3)
-                   ((f64 (wrap-bits (i32 (chan x 0)) (ecase (length x) (2 2) (4 4)))) -1 7)
-                   ;; A value of an integer type, and with literals only.
-                   ((f64 (logand (ecase (length x) (2 (i32 (chan x 1))) (4 (i32 (chan x 3)))) 6)) 2 6)
-                   ((aref #(5 6 7) (mod (ecase (length x) (2 (i32 (chan x 1))) (4 (i32 (chan x 3)))) 2)) 6 5)
-                   ((f64 (lognot (ecase (length x) (2 (i32 (chan x 1))) (4 (i32 (chan x 3)))))) -4 -7)
-                   ((f64 (+ (i32 (chan x 0)) (ecase (length x) (2 1) (4 2)))) 8 9)
-                   ((f64 (wrap-bits (ecase (length x) (2 (i32 (chan x 1))) (4 (i32 (chan x 3)))) 3)) 3 -2)
-                   ;; What an operation makes of one has a type only the call gives too.
-                   ((f64 (+ (u8 (chan x 0)) (logand (ecase (length x) (2 (u8 (chan x 1))) (4 (u8 (chan x 3)))) 6)))
-                    9 13)
-                   ((f64 (+ (u8 (chan x 0)) (ash (ecase (length x) (2 (u8 (chan x 1))) (4 (u8 (chan x 3)))) (i32 1))))
-                    13 19)
-                   ((f64 (logand (i32 (chan x 0)) (+ (ecase (length x) (2 (i32 (chan x 1))) (4 (i32 (chan x 3)))) 1)))
-                    4 7)
-                   ;; Used in a feedback form, whose body is tried on a copy first.
-                   ((let ((k (ecase (length x) (2 1) (4 2)))) (fb (y) (+ (* 0 y) (aref #(5 6 7) k)))) 6 7)
-                   ((loop for i below (ecase (length x) (2 2) (4 4)) sum (i32 (+ 1 i))) 3 10))
-            do (is eq nil (ugen-error `(nami:defugen iw ((x :expand nil)) ,body)) "~S" body)
-               (when (nami::find-ugen 'iw)
+              in '(((+ (u8 y) (loop for i below 3 sum (* i (ecase (length x) (2 1/2) (4 1/4))))) 11.5 10.75)
+                   ((+ (u8 y) (loop for i below 3 sum (* i (ecase (length x) (2 (chan x 1)) (4 (chan x 3)))))) 19 28)
+                   ((+ (u8 y) (loop for i below 3 maximize (* i (ecase (length x) (2 1/2) (4 1/4))))) 11 10.5)
+                   ((+ (u8 y) (aref (loop for i below 3 collect (* i (ecase (length x) (2 1/2) (4 1/4)))) 1))
+                    10.5 10.25)
+                   ((+ (u8 y) (aref (loop for i below 3 collect (* i (ecase (length x) (2 1/2) (4 1/4)))) (i32 1)))
+                    10.5 10.25)
+                   ((+ (u8 y) (loop for i below y :max 3 sum (* i (ecase (length x) (2 1/2) (4 1/4))))) 11.5 10.75)
+                   ((+ (u8 y) (aref (loop for i below y :max 3 collect (* i (ecase (length x) (2 1/2) (4 1/4)))) 1))
+                    10.5 10.25)
+                   ((let ((k (ecase (length x) (2 1/2) (4 1/4)))) (+ (u8 y) (loop for i below 3 sum (* i k))))
+                    11.5 10.75)
+                   ((mix (list (+ (i32 y) (ecase (length x) (2 1/2) (4 1/4))) (u8 y))) 20.5 20.25)
+                   ((let ((k (ecase (length x) (2 1/2) (4 1/4)))) (mix (list (+ (i32 y) k) (u8 y)))) 20.5 20.25)
+                   ((select-nth 0 (* (i32 y) (ecase (length x) (2 1/2) (4 1/4))) (u8 y)) 5 2.5)
+                   ((select (> y 0) (* (i32 y) (ecase (length x) (2 1/2) (4 1/4))) (u8 y)) 5 2.5)
+                   ;; Integers too, where any number will do.
+                   ((f64 (+ (i32 y) (ecase (length x) (2 1) (4 2)))) 11 12)
+                   ((f64 (/ (i32 y) (ecase (length x) (2 2) (4 4)))) 5 2)
+                   ((f64 (loop for i below (ecase (length x) (2 2) (4 4)) sum i)) 1 6))
+            do (is eq nil (ugen-error `(nami:defugen vt ((x :expand nil) y) ,body)) "~S" body)
+               (when (nami::find-ugen 'vt)
                  (loop for (want arg) in `((,at-2 (list 7 3)) (,at-4 (list 7 4 5 6)))
-                       do (define-internal 'iw-synth `(out 0 (f64 (iw ,arg))))
-                          (is = want (first (render-mono 'iw-synth 128)) "~S ~S" body arg))
-                 (true (search "matches none" (or (form-error '(iw 1)) "")) "~S" body)
-                 (remhash "IW" nami::*ugens*)))
-      ;; An integer state variable takes one too.
-      (is eq nil (ugen-error '(nami:defugen iw ((x :expand nil)) (state (s 0 :type i32))
-                               (setf s (ecase (length x) (2 5) (4 6))) (f64 s))))
-      (define-internal 'iw-synth '(out 0 (iw (list 7 3))))
-      (is = 5d0 (first (render-mono 'iw-synth 128)))
-      ;; The other operand's error is still one at definition.
-      (true (search "LOGAND takes" (or (ugen-error '(nami:defugen bad-ugen ((x :expand nil))
-                                                     (logand (sin (chan x 0)) (ecase (length x) (2 1)))))
-                                       ""))))))
+                       do (define-internal 'vt-synth `(out 0 (f64 (vt ,arg 10))))
+                          (is = want (first (render-mono 'vt-synth 128)) "~S ~S" body arg))
+                 (remhash "VT" nami::*ugens*))))))
+
+(define-test if-integer-needs-its-type
+  ;; Where an integer is required, such a value is an error at definition that
+  ;; says what to write; written so, it is right at two widths.
+  (with-scratch-ugens (it bad-ugen)
+    (with-scratch-synthdef-cache (cache)
+      (loop for (at-2 at-4 . body)              ; K: the value
+              in '((6 7 (aref #(5 6 7) k))
+                   (6 7 (let ((v k)) (aref #(5 6 7) v)))
+                   (0 2 (f64 (logand (i32 y) k)))
+                   (9 10 (f64 (logior k 8)))
+                   (0 0 (f64 (mod (i32 y) k)))
+                   (-2 -3 (f64 (lognot k)))
+                   (20 40 (f64 (ash (i32 y) k)))
+                   (1024 2048 (f64 (ash k (i32 y))))
+                   (1 2 (f64 (wrap-bits k 8)))
+                   (1 2 (state (s 0 :type i32)) (setf s k) (f64 s)))
+            do (let ((message (ugen-error `(nami:defugen bad-ugen ((x :expand nil) y)
+                                             ,@(subst '(ecase (length x) (2 1) (4 2)) 'k body)))))
+                 (true (and message (search "add a clause for one channel, or convert it, as in (i32 (ecase ...))"
+                                            message))
+                       "~S: ~A" body message))
+               (dolist (k '((i32 (ecase (length x) (2 1) (4 2)))
+                            (ecase (length x) (1 (i32 1)) (2 (i32 1)) (4 (i32 2)))))
+                 (is eq nil (ugen-error `(nami:defugen it ((x :expand nil) y) ,@(subst k 'k body))) "~S ~S" body k)
+                 (when (nami::find-ugen 'it)
+                   (loop for (want arg) in `((,at-2 (list 7 3)) (,at-4 (list 7 4 5 6)))
+                         do (define-internal 'it-synth `(out 0 (it ,arg 10)))
+                            (is = want (first (render-mono 'it-synth 128)) "~S ~S ~S" body k arg))
+                   (remhash "IT" nami::*ugens*))))
+      ;; WRAP-BITS's count is a literal, so only the clause helps.
+      (dolist (body '((f64 (wrap-bits (i32 y) (ecase (length x) (2 2) (4 4))))
+                      (let ((n (ecase (length x) (2 2) (4 4)))) (f64 (wrap-bits (i32 y) n)))))
+        (let ((message (ugen-error `(nami:defugen bad-ugen ((x :expand nil) y) ,body))))
+          (true (search "add a clause for one channel." (or message "")) "~S: ~A" body message)
+          (false (search "convert it" (or message "")) "~S: ~A" body message)))
+      (is eq nil (ugen-error '(nami:defugen it ((x :expand nil) y)
+                               (f64 (wrap-bits (i32 y) (ecase (length x) (1 1) (2 2) (4 4)))))))
+      (loop for (want arg) in '((-2 (list 7 3)) (-6 (list 7 4 5 6)))
+            do (define-internal 'it-synth `(out 0 (it ,arg 10)))
+               (is = want (first (render-mono 'it-synth 128)) "~S" arg))
+      ;; Errors at every width are errors at definition.
+      (loop for (part . body)
+              in '(("must be a literal integer" (f64 (wrap-bits (i32 y) (+ 1 (ecase (length x) (2 1) (4 2))))))
+                   ("is f64, not i32" (state (s 0 :type i32)) (setf s (+ 1 (ecase (length x) (2 1) (4 2)))) (f64 s))
+                   ("LOGAND takes integers" (logand (sin y) (ecase (length x) (2 1)))))
+            do (let ((message (ugen-error `(nami:defugen bad-ugen ((x :expand nil) y) ,@body))))
+                 (true (and message (search part message)) "~S: ~A" body message))))))
 
 (define-test if-single-float-warning
   ;; A single float in a condition counts as the double the compiler would

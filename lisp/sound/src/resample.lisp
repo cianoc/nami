@@ -25,21 +25,27 @@
     (when (or (zerop in-frames) (zerop out-frames))
       (return-from %resample-linear-channels out))
     (let ((step (/ (float in-rate 1.0d0) (float target-rate 1.0d0)))
-          (last-in (1- in-frames)))
-      (declare (type double-float step))
+          (last-in (1- in-frames))
+          (total (float (max 1 (* nch out-frames)) 1.0d0)))
+      (declare (type double-float step total))
       (dotimes (c nch out)
         (%check-cancel cancel-check)
         (let ((src (aref in-channels c))
-              (dst (aref out c)))
+              (dst (aref out c))
+              (base (* c out-frames)))
           (declare (type (simple-array double-float (*)) src dst))
           (dotimes (i out-frames)
+            (when (zerop (logand i 8191))
+              (%check-cancel cancel-check)
+              (%report-progress (/ (float (+ base i) 1.0d0) total)))
             (let* ((pos (* (float i 1.0d0) step))
                    (i0 (min last-in (floor pos)))
                    (i1 (min last-in (1+ i0)))
                    (frac (- pos (float i0 1.0d0)))
                    (s0 (aref src i0))
                    (s1 (aref src i1)))
-              (setf (aref dst i) (+ s0 (* frac (- s1 s0)))))))))
+              (setf (aref dst i) (+ s0 (* frac (- s1 s0)))))))
+        (%report-progress (/ (float (* (1+ c) out-frames) 1.0d0) total))))
     out))
 
 (defun %resample-drop-channels (in-channels in-rate target-rate out-frames &optional cancel-check)
@@ -49,15 +55,21 @@
          (out (allocate-f64-channels nch out-frames)))
     (when (or (zerop in-frames) (zerop out-frames))
       (return-from %resample-drop-channels out))
-    (let ((last-in (1- in-frames)))
+    (let ((last-in (1- in-frames))
+          (total (float (max 1 (* nch out-frames)) 1.0d0)))
       (dotimes (c nch out)
         (%check-cancel cancel-check)
         (let ((src (aref in-channels c))
-              (dst (aref out c)))
+              (dst (aref out c))
+              (base (* c out-frames)))
           (declare (type (simple-array double-float (*)) src dst))
           (dotimes (i out-frames)
+            (when (zerop (logand i 8191))
+              (%check-cancel cancel-check)
+              (%report-progress (/ (float (+ base i) 1.0d0) total)))
             (let ((idx (min last-in (floor (* i in-rate) target-rate))))
-              (setf (aref dst i) (aref src idx)))))))
+              (setf (aref dst i) (aref src idx)))))
+        (%report-progress (/ (float (* (1+ c) out-frames) 1.0d0) total))))
     out))
 
 (defun resample (sound target-rate &key (method :best))
@@ -83,24 +95,30 @@ Examples:
   (multiple-value-bind (kind converter-type alg-name) (%resample-method-info method)
     (let* ((in-rate (sound-rate sound))
            (in-frames (sound-frames sound))
-           (out-frames (if (zerop in-frames)
-                           0
-                           (max 1 (round (* in-frames target-rate) in-rate))))
-           (ratio (/ (float target-rate 1.0d0) (float in-rate 1.0d0)))
-           (map (scaled-map sound out-frames)))
-      (make-whole-buffer-sound
-       sound
-       (list :resample target-rate :method method :algorithm alg-name)
-       map
-       (lambda (parent cancel-check)
-         (let ((in (pull-frames parent 0 (sound-frames parent))))
-           (ecase kind
-             (:src (%src-resample-channels in ratio out-frames converter-type cancel-check))
-             (:linear (%resample-linear-channels in in-rate target-rate out-frames cancel-check))
-             (:drop (%resample-drop-channels in in-rate target-rate out-frames cancel-check)))))
-       :frames out-frames
-       :rate target-rate
-       :extra-metadata (list :resample-algorithm alg-name)))))
+           (ratio-r (/ target-rate in-rate)))
+      (when (and (eq kind :src)
+                 (or (< ratio-r 1/256) (> ratio-r 256)))
+        (error 'sound-error
+               :message (format nil "resample: ratio ~D/~D (~,6F) is outside libsamplerate's supported range [1/256, 256]."
+                                target-rate in-rate (float ratio-r 1.0d0))))
+      (let* ((out-frames (if (zerop in-frames)
+                             0
+                             (max 1 (round (* in-frames target-rate) in-rate))))
+             (ratio (float ratio-r 1.0d0))
+             (map (scaled-map sound out-frames)))
+        (make-whole-buffer-sound
+         sound
+         (list :resample target-rate :method method :algorithm alg-name)
+         map
+         (lambda (parent cancel-check)
+           (let ((in (pull-frames parent 0 (sound-frames parent))))
+             (ecase kind
+               (:src (%src-resample-channels in ratio out-frames converter-type cancel-check))
+               (:linear (%resample-linear-channels in in-rate target-rate out-frames cancel-check))
+               (:drop (%resample-drop-channels in in-rate target-rate out-frames cancel-check)))))
+         :frames out-frames
+         :rate target-rate
+         :extra-metadata (list :resample-algorithm alg-name))))))
 
 ;;; Varispeed (linked pitch + length change, like tape speed)
 
@@ -123,21 +141,27 @@ Examples:
     (when (or (zerop in-frames) (zerop out-frames))
       (return-from %varispeed-linear-channels out))
     (let ((step (float ratio 1.0d0))
-          (last-in (1- in-frames)))
-      (declare (type double-float step))
+          (last-in (1- in-frames))
+          (total (float (max 1 (* nch out-frames)) 1.0d0)))
+      (declare (type double-float step total))
       (dotimes (c nch out)
         (%check-cancel cancel-check)
         (let ((src (aref in-channels c))
-              (dst (aref out c)))
+              (dst (aref out c))
+              (base (* c out-frames)))
           (declare (type (simple-array double-float (*)) src dst))
           (dotimes (i out-frames)
+            (when (zerop (logand i 8191))
+              (%check-cancel cancel-check)
+              (%report-progress (/ (float (+ base i) 1.0d0) total)))
             (let* ((pos (* (float i 1.0d0) step))
                    (i0 (min last-in (floor pos)))
                    (i1 (min last-in (1+ i0)))
                    (frac (- pos (float i0 1.0d0)))
                    (s0 (aref src i0))
                    (s1 (aref src i1)))
-              (setf (aref dst i) (+ s0 (* frac (- s1 s0)))))))))
+              (setf (aref dst i) (+ s0 (* frac (- s1 s0)))))))
+        (%report-progress (/ (float (* (1+ c) out-frames) 1.0d0) total))))
     out))
 
 (defun %varispeed-zero-order-channels (in-channels ratio out-frames &optional cancel-check)
@@ -148,16 +172,22 @@ Examples:
     (when (or (zerop in-frames) (zerop out-frames))
       (return-from %varispeed-zero-order-channels out))
     (let ((step (float ratio 1.0d0))
-          (last-in (1- in-frames)))
-      (declare (type double-float step))
+          (last-in (1- in-frames))
+          (total (float (max 1 (* nch out-frames)) 1.0d0)))
+      (declare (type double-float step total))
       (dotimes (c nch out)
         (%check-cancel cancel-check)
         (let ((src (aref in-channels c))
-              (dst (aref out c)))
+              (dst (aref out c))
+              (base (* c out-frames)))
           (declare (type (simple-array double-float (*)) src dst))
           (dotimes (i out-frames)
+            (when (zerop (logand i 8191))
+              (%check-cancel cancel-check)
+              (%report-progress (/ (float (+ base i) 1.0d0) total)))
             (let ((idx (min last-in (floor (* (float i 1.0d0) step)))))
-              (setf (aref dst i) (aref src idx)))))))
+              (setf (aref dst i) (aref src idx)))))
+        (%report-progress (/ (float (* (1+ c) out-frames) 1.0d0) total))))
     out))
 
 (defun varispeed (sound ratio &key (method :resample) region (crossfade *default-crossfade*))
@@ -183,26 +213,31 @@ Examples:
     (error 'sound-error
            :message (format nil "varispeed: RATIO must be a positive real number, got ~S." ratio)))
   (multiple-value-bind (kind alg-name) (%varispeed-method-info method)
-    (if region
-        (apply-to-region sound region
-                         (lambda (sub) (varispeed sub ratio :method method))
-                         :crossfade crossfade)
-        (let* ((in-frames (sound-frames sound))
-               (ratio-r (rational ratio))
-               (out-frames (if (zerop in-frames)
-                               0
-                               (max 1 (round (/ in-frames ratio-r)))))
-               (src-ratio (/ 1.0d0 (float ratio 1.0d0)))
-               (map (scaled-map sound out-frames)))
-          (make-whole-buffer-sound
-           sound
-           (list :varispeed (float ratio 1.0d0) :method method :algorithm alg-name)
-           map
-           (lambda (parent cancel-check)
-             (let ((in (pull-frames parent 0 (sound-frames parent))))
-               (ecase kind
-                 (:src (%src-resample-channels in src-ratio out-frames +src-sinc-best-quality+ cancel-check))
-                 (:linear (%varispeed-linear-channels in ratio out-frames cancel-check))
-                 (:zero-order (%varispeed-zero-order-channels in ratio out-frames cancel-check)))))
-           :frames out-frames
-           :extra-metadata (list :varispeed-algorithm alg-name))))))
+    (let ((ratio-r (rational ratio)))
+      (when (and (eq kind :src)
+                 (or (< ratio-r 1/256) (> ratio-r 256)))
+        (error 'sound-error
+               :message (format nil "varispeed: RATIO ~S is outside libsamplerate's supported range [1/256, 256]."
+                                ratio)))
+      (if region
+          (apply-to-region sound region
+                           (lambda (sub) (varispeed sub ratio :method method))
+                           :crossfade crossfade)
+          (let* ((in-frames (sound-frames sound))
+                 (out-frames (if (zerop in-frames)
+                                 0
+                                 (max 1 (round (/ in-frames ratio-r)))))
+                 (src-ratio (/ 1.0d0 (float ratio 1.0d0)))
+                 (map (scaled-map sound out-frames)))
+            (make-whole-buffer-sound
+             sound
+             (list :varispeed (float ratio 1.0d0) :method method :algorithm alg-name)
+             map
+             (lambda (parent cancel-check)
+               (let ((in (pull-frames parent 0 (sound-frames parent))))
+                 (ecase kind
+                   (:src (%src-resample-channels in src-ratio out-frames +src-sinc-best-quality+ cancel-check))
+                   (:linear (%varispeed-linear-channels in ratio out-frames cancel-check))
+                   (:zero-order (%varispeed-zero-order-channels in ratio out-frames cancel-check)))))
+             :frames out-frames
+             :extra-metadata (list :varispeed-algorithm alg-name)))))))

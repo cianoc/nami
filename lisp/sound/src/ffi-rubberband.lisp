@@ -60,13 +60,13 @@ Examples:
         "/usr/local/lib/librubberband.dylib"
         "librubberband.dylib")
       #-darwin
-      '("librubberband.so.2"
-        "librubberband.so.3"
+      '("librubberband.so.3"
+        "librubberband.so.2"
         "librubberband.so")))
 
 (defun rubberband-install-hint ()
   #+darwin "Install via Homebrew: `brew install rubberband`, or set *LIBRUBBERBAND-PATH*."
-  #-darwin "Install runtime package: `sudo apt-get install librubberband2`, or set *LIBRUBBERBAND-PATH*.")
+  #-darwin "Install runtime package: `sudo apt-get install librubberband3` (or `librubberband2` on Ubuntu 24.04), or set *LIBRUBBERBAND-PATH*.")
 
 (defun clear-rubberband-state ()
   (setf *rubberband-library* nil)
@@ -103,7 +103,8 @@ Examples:
   (dolist (name +rubberband-required-exports+)
     (let ((ptr (cffi:foreign-symbol-pointer name)))
       (when (or (null ptr) (cffi:null-pointer-p ptr))
-        (unload-rubberband-library)
+        (ignore-errors (sb-alien:unload-shared-object loaded-path))
+        (clear-rubberband-state)
         (error 'sound-error
                :message (format nil "Loaded librubberband (~A) is missing required symbol ~A."
                                 loaded-path name)))
@@ -181,17 +182,22 @@ Examples:
 => (:R3 :R2)"
   (if (%rb-supports-r3-p) :r3 :r2))
 
+(defvar *last-rubberband-retrieved-frames* nil
+  "Number of frames retrieved from librubberband on the most recent call to
+%RUBBERBAND-PROCESS-CHANNELS (for test verification of actual library output).")
+
 (defun %rubberband-process-channels (in-channels sample-rate time-ratio pitch-scale
-                                     out-frames &key (formants :shift) cancel-check)
+                                     out-frames &key (formants :shift) engine cancel-check)
   "Processes vector IN-CHANNELS of f64 arrays offline through Rubber Band
 (two-pass study + process), returning a vector of f64 arrays of exact length
 OUT-FRAMES."
   (let* ((nch (length in-channels))
          (in-frames (if (plusp nch) (length (aref in-channels 0)) 0)))
     (when (or (zerop nch) (zerop in-frames) (zerop out-frames))
+      (setf *last-rubberband-retrieved-frames* 0)
       (return-from %rubberband-process-channels (allocate-f64-channels nch out-frames)))
     (load-rubberband-library)
-    (let* ((r3-p (%rb-supports-r3-p))
+    (let* ((r3-p (if engine (eq engine :r3) (%rb-supports-r3-p)))
            (options (logior +rb-option-process-offline+
                             +rb-option-channels-together+
                             (if (eq formants :keep)
@@ -288,6 +294,7 @@ OUT-FRAMES."
                           (%report-progress (+ 0.5d0 (* 0.5d0 (/ (float (+ start len) 1.0d0)
                                                                  (float (max 1 in-frames) 1.0d0)))))))
                (drain-available))
+             (setf *last-rubberband-retrieved-frames* out-pos)
              out-channels)
         (when (and state (not (cffi:null-pointer-p state)))
           (ignore-errors

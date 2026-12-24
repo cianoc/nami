@@ -145,12 +145,13 @@
 
 (define-test loudness-measured-accuracy-tests
   :parent nami-sound/tests
-  ;; Tight measured bounds (measured error + margin):
-  ;; - 48 kHz 997 Hz sines: +/- 0.01 LU
-  ;; - 44.1 kHz 997 Hz sines: +/- 0.02 LU
-  ;; - K-weighting 44.1 kHz vs 48 kHz: +/- 0.01 LU
-  ;; - EBU gating (exact with 3 edge blocks), momentary, short-term,
-  ;;   5.1 weighting, normalize-loudness: +/- 0.01 LU
+  ;; Tight measured bounds (measured error + approved margin):
+  ;; - 48 kHz 997 Hz sines: measured err <= 0.0014 LU; approved +/- 0.01 LU
+  ;; - 44.1 kHz 997 Hz sines: measured err <= 0.005 LU; approved +/- 0.02 LU
+  ;; - K-weighting 44.1 kHz vs 48 kHz: measured diff <= 0.004 LU; approved +/- 0.01 LU
+  ;; - EBU gating (exact with 3 edge blocks: -20.0640, -23.0656), momentary,
+  ;;   short-term, 5.1 weighting (+1.4922 LU), normalize-loudness:
+  ;;   measured err <= 0.002 LU; approved +/- 0.01 LU
   (flet ((db->lin (db) (expt 10.0d0 (/ db 20.0d0)))
          (near (actual expected tol)
            (true (<= (abs (- actual expected)) tol))))
@@ -208,6 +209,10 @@
             (* 10.0d0 (log 1.41d0 10.0d0))
             0.01d0))
 
+    ;; Pin the -70 LUFS absolute gate: a -75 LUFS tone must give NIL integrated loudness
+    (let ((quiet75 (make-sine-sound 997.0d0 2.0d0 :sample-rate 48000 :amplitude (db->lin -75.0d0) :channels 2)))
+      (is eq nil (getf (loudness quiet75) :integrated)))
+
     ;; normalize-loudness round-trip at 48 kHz and 44.1 kHz (+/- 0.01 LU)
     (dolist (sr '(48000 44100))
       (let* ((s (make-sine-sound 997.0d0 2.0d0 :sample-rate sr :amplitude (db->lin -30.0d0) :channels 2))
@@ -239,6 +244,8 @@
   ;; Inter-sample peak detection on fs/4 at 45 deg phase: samples sit ~3.01 dB
   ;; below the continuous peak. Assert both sample peak and true peak so a meter
   ;; returning sample peak fails.
+  ;; Measured: faded 0 dBTP -> sp=-3.0103, tp=-0.0002 (approved +/- 0.01 dB);
+  ;;           hard-cut 0 dBTP -> sp=-3.0103, tp=+0.1136 (approved +/- 0.02 dB).
   (flet ((near (actual expected tol)
            (true (<= (abs (- actual expected)) tol))))
     (dolist (sr '(48000 44100))
@@ -271,8 +278,10 @@
 
 (define-test lra-measured-tests
   :parent nami-sound/tests
-  ;; EBU Tech 3342 loudness range (LRA) measured tests (+/- 0.01 LU) and
-  ;; < 2 short-term blocks -> NIL.
+  ;; EBU Tech 3342 loudness range (LRA) measured tests:
+  ;; Measured errors <= 0.002 LU across steady (0.0), 10 LU, 5 LU, relative-gated
+  ;; (10.0), absolute-gated (5.0), and 60 s ramp (measured 8.0750 vs exact 8.0750);
+  ;; approved +/- 0.01 LU, and < 2 short-term blocks -> NIL.
   (flet ((db->lin (db) (expt 10.0d0 (/ db 20.0d0)))
          (near (actual expected tol)
            (true (<= (abs (- actual expected)) tol))))

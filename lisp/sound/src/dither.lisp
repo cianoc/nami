@@ -80,7 +80,7 @@ Examples:
          (setf (aref out c) (%apply-tpdf-channel (aref in c) bits c start seed)))))
    :exact-bits bits))
 
-(defun %apply-noise-shaped-channel (src bits channel seed)
+(defun %apply-noise-shaped-channel (src bits channel seed &optional cancel-check progress-lo progress-hi)
   "Applies deterministic 5th-order F-weighted (Lipshitz-Vanderkooy-Wannamaker)
 psychoacoustic error-feedback noise-shaped dither and quantises SRC to signed
 BITS-bit PCM levels in [-1, 1]."
@@ -96,9 +96,15 @@ BITS-bit PCM levels in [-1, 1]."
          ;; 5-tap F-weighted error-feedback coefficients (Wannamaker 1992):
          ;; N(z) = 1 - 2.033 z^-1 + 2.165 z^-2 - 1.959 z^-3 + 1.590 z^-4 - 0.614 z^-5
          (c1 2.033d0) (c2 -2.165d0) (c3 1.959d0) (c4 -1.590d0) (c5 0.614d0)
-         (e1 0.0d0) (e2 0.0d0) (e3 0.0d0) (e4 0.0d0) (e5 0.0d0))
-    (declare (type double-float step inv-step err-cap c1 c2 c3 c4 c5 e1 e2 e3 e4 e5))
+         (e1 0.0d0) (e2 0.0d0) (e3 0.0d0) (e4 0.0d0) (e5 0.0d0)
+         (plo (if progress-lo (float progress-lo 1.0d0) 0.0d0))
+         (pspan (if progress-hi (- (float progress-hi 1.0d0) plo) 1.0d0))
+         (inv-n (/ 1.0d0 (float (max 1 n) 1.0d0))))
+    (declare (type double-float step inv-step err-cap c1 c2 c3 c4 c5 e1 e2 e3 e4 e5 plo pspan inv-n))
     (dotimes (i n dst)
+      (when (zerop (logand i 8191))
+        (%check-cancel cancel-check)
+        (%report-progress (+ plo (* pspan (* (float i 1.0d0) inv-n)))))
       (let* ((x (aref src i))
              (fb (+ (* c1 e1) (* c2 e2) (* c3 e3) (* c4 e4) (* c5 e5)))
              (shaped (+ x fb))
@@ -136,7 +142,11 @@ Examples:
             (out (make-array nch)))
        (dotimes (c nch out)
          (%check-cancel cancel-check)
-         (setf (aref out c) (%apply-noise-shaped-channel (aref in c) bits c seed)))))
+         (let ((plo (/ (float c 1.0d0) (float (max 1 nch) 1.0d0)))
+               (phi (/ (float (1+ c) 1.0d0) (float (max 1 nch) 1.0d0))))
+           (setf (aref out c)
+                 (%apply-noise-shaped-channel (aref in c) bits c seed cancel-check plo phi))
+           (%report-progress phi)))))
    :exact-bits bits))
 
 (defun dither (sound &key (method :tpdf) (bits 16) (seed 20261220))

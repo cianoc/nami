@@ -246,8 +246,8 @@ windows through the harness:
 
 `loudness` measures EBU R128 integrated loudness (LUFS), momentary and
 short-term series, loudness range (LRA), and 4× oversampled true peak (dBTP).
-`normalize-loudness` targets integrated loudness (optionally capping true peak),
-`limit-true-peak` applies a look-ahead true-peak limiter, and `dither` supports
+`normalize-loudness` targets integrated loudness, `limit-true-peak` applies a
+look-ahead true-peak limiter (8× oversampled detection), and `dither` supports
 5th-order F-weighted noise shaping (`:method :noise-shaped`) alongside TPDF:
 
 ```lisp
@@ -264,9 +264,9 @@ short-term series, loudness range (LRA), and 4× oversampled true peak (dBTP).
 ## Sample-rate conversion, varispeed, time-stretch and pitch-shift
 
 `resample` converts sample rate using `libsamplerate` (`:best`, `:medium`,
-`:fastest`, `:linear`, `:zero-order`) or a crude `:drop` mode, scaling
-annotations and BWF time references automatically. `varispeed` changes speed
-and pitch together (`:resample`, `:tape`, `:zero-order`):
+`:fastest`) or pure-Lisp crude modes (`:linear`, `:drop` / `:zero-order`),
+scaling annotations and BWF time references automatically. `varispeed` changes
+speed and pitch together (`:resample`, `:tape`, `:zero-order`):
 
 ```lisp
 (sound-rate (resample *v2* 44100 :method :best))

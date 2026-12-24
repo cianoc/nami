@@ -80,10 +80,12 @@
       (let ((*libsamplerate-path* real-path))
         (load-samplerate-library))))
 
-  ;; Invalid target rate or method signals sound-error
+  ;; Invalid target rate, out-of-range SRC ratio [1/256, 256], or method signals sound-error up front
   (let ((s (make-silence 0.01d0 :sample-rate 48000 :format :f64)))
     (fail (resample s 0) sound-error)
     (fail (resample s -44100) sound-error)
+    (fail (resample s 100 :method :best) sound-error)
+    (fail (resample s 20000000 :method :best) sound-error)
     (fail (resample s 44100 :method :bogus) sound-error)))
 
 (defun %resample-sine-snr-and-amp (vec sr freq)
@@ -115,8 +117,19 @@
 
 (define-test resample-measured-tests
   :parent nami-sound/tests
-  ;; Approved cross-platform bounds (48 kHz -> 44.1 kHz passband/SNR,
-  ;; and 19003 Hz @ 48 kHz -> 24 kHz stopband aliasing).
+  ;; Approved cross-platform bounds (with measured values):
+  ;; - 48 -> 44.1 kHz passband/SNR (997 / 9973 / 18007 Hz):
+  ;;   :best    flatness measured <= 0.001 dB (approved +/- 0.01), SNR measured >= 136 dB (approved >= 130 dB)
+  ;;   :medium  flatness measured <= 0.001 dB (approved +/- 0.01), SNR measured >= 121 dB (approved >= 115 dB)
+  ;;   :fastest flatness measured <= 0.001 dB (approved +/- 0.01), SNR measured >= 101 dB (approved >= 95 dB)
+  ;;   :linear  997 Hz SNR measured ~62 dB (approved [55, 70] dB)
+  ;;   :drop    997 Hz SNR measured ~28 dB (approved <= 35 dB)
+  ;; - Stopband aliasing (19003 Hz @ 48 -> 24 kHz):
+  ;;   :best >= 145 dB (approved >= 135), :medium >= 119 dB (approved >= 110),
+  ;;   :fastest >= 106 dB (approved >= 100), :linear/:drop <= 0.2 dB (approved <= 1.0 dB)
+  ;; - Upsampling imaging (10993 Hz @ 24 -> 48 kHz):
+  ;;   :best ~115 dB (approved >= 105), :medium ~105 dB (approved >= 95),
+  ;;   :fastest ~80 dB (approved >= 70), :linear ~3.5 dB (approved <= 5), :drop ~1.5 dB (approved <= 3)
   (let ((ref-amp-db (* 20.0d0 (log 0.5d0 10.0d0))))
     (flet ((mid (s)
              (let ((v (aref (sound-samples s) 0)))
@@ -223,17 +236,20 @@
     (is = (aref (aref (sound-samples s) 0) 4700)
         (aref (aref (sound-samples v) 0) 3900)))
 
-  ;; Empty sound & invalid args
+  ;; Empty sound & invalid args (including out-of-range SRC ratio [1/256, 256] up front)
   (let ((empty (make-silence (engine:samples 0) :sample-rate 48000 :format :f64))
         (s (make-silence 0.01d0 :sample-rate 48000 :format :f64)))
     (is = 0 (sound-frames (varispeed empty 2.0d0)))
     (fail (varispeed s 0.0d0) sound-error)
     (fail (varispeed s -1.0d0) sound-error)
+    (fail (varispeed s 1/300 :method :resample) sound-error)
+    (fail (varispeed s 300 :method :resample) sound-error)
     (fail (varispeed s 2.0d0 :method :bogus) sound-error)))
 
 (defun %estimate-tone-freq (vec sr f-guess)
-  "Refines the dominant tone frequency in VEC near F-GUESS Hz via golden-section
-search on the Hann-windowed DFT magnitude."
+  "Estimates the dominant tone frequency in VEC near F-GUESS Hz by scanning a
+fine grid (+/- 5% at 0.25 DFT-bin spacing so it never locks onto a sidelobe)
+and refining around the peak via golden-section search."
   (let* ((n (length vec))
          (win (make-array n :element-type 'double-float)))
     (dotimes (i n)
@@ -249,31 +265,45 @@ search on the Hann-windowed DFT magnitude."
                    (incf re (* x (cos a)))
                    (incf im (* x (sin a)))))
                (+ (* re re) (* im im)))))
-      (let* ((phi (/ (- (sqrt 5.0d0) 1.0d0) 2.0d0))
-             (a (* f-guess 0.98d0))
-             (b (* f-guess 1.02d0))
-             (c (- b (* phi (- b a))))
-             (d (+ a (* phi (- b a))))
-             (fc (mag2 c))
-             (fd (mag2 d)))
-        (dotimes (iter 40 (* 0.5d0 (+ a b)))
-          (if (> fc fd)
-              (setf b d d c fd fc
-                    c (- b (* phi (- b a)))
-                    fc (mag2 c))
-              (setf a c c d fc fd
-                    d (+ a (* phi (- b a)))
-                    fd (mag2 d))))))))
+      (let* ((bin-hz (/ (float sr 1.0d0) (float (max 1 n) 1.0d0)))
+             (step (* 0.25d0 bin-hz))
+             (lo (* f-guess 0.95d0))
+             (hi (* f-guess 1.05d0))
+             (best-f f-guess)
+             (best-m -1.0d0))
+        (loop for f = lo then (+ f step)
+              while (<= f hi)
+              do (let ((m (mag2 f)))
+                   (when (> m best-m)
+                     (setf best-m m best-f f))))
+        (let* ((phi (/ (- (sqrt 5.0d0) 1.0d0) 2.0d0))
+               (a (max lo (- best-f step)))
+               (b (min hi (+ best-f step)))
+               (c (- b (* phi (- b a))))
+               (d (+ a (* phi (- b a))))
+               (fc (mag2 c))
+               (fd (mag2 d)))
+          (dotimes (iter 30 (* 0.5d0 (+ a b)))
+            (if (> fc fd)
+                (setf b d d c fd fc
+                      c (- b (* phi (- b a)))
+                      fc (mag2 c))
+                (setf a c c d fc fd
+                      d (+ a (* phi (- b a)))
+                      fd (mag2 d)))))))))
 
 (define-test varispeed-measured-tests
   :parent nami-sound/tests
-  ;; Approved bounds:
-  ;; - :resample flatness +/- 0.01 dB and SNR >= 130 dB at 2.0x, 0.5x, 1.5x;
-  ;;   2.0x alias attenuation >= 135 dB
-  ;; - :tape SNR in [50, 65] dB at 0.5x and 1.5x; :zero-order SNR <= 35 dB;
-  ;;   both crude methods <= 1.0 dB alias attenuation
-  ;; - Pitch accuracy within +/- 0.05 cents and length within +/- 1 frame at
-  ;;   0.5x, 1.5x, and 1.0594631 (one semitone) for all methods
+  ;; Approved bounds (with measured values):
+  ;; - :resample flatness measured <= 0.001 dB (approved +/- 0.01 dB) and
+  ;;   SNR measured >= 136 dB (approved >= 130 dB) at 2.0x, 0.5x, 1.5x;
+  ;;   2.0x alias attenuation measured >= 145 dB (approved >= 135 dB)
+  ;; - :tape SNR measured ~55-60 dB (approved [50, 65] dB) at 0.5x and 1.5x;
+  ;;   :zero-order SNR measured ~25-30 dB (approved <= 35 dB);
+  ;;   both crude methods alias attenuation measured <= 0.2 dB (approved <= 1.0 dB)
+  ;; - Pitch accuracy measured <= 0.0001 cents (approved +/- 0.05 cents) and
+  ;;   length error measured <= 0.3 frames (approved +/- 1 frame) at 0.5x, 1.5x,
+  ;;   and 1.0594631 (one semitone) for all methods
   (let* ((sr 48000)
          (s997 (make-sine-sound 997.0d0 0.5d0 :sample-rate sr :amplitude 0.5d0))
          (s19k (make-sine-sound 19003.0d0 0.5d0 :sample-rate sr :amplitude 0.5d0))

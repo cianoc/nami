@@ -131,11 +131,12 @@ polyphase FIR (32 taps/phase) so limiter ceiling checks are not circular."
 
 (define-test limiter-measured-tests
   :parent nami-sound/tests
-  ;; Approved bounds:
+  ;; Approved bounds (with measured values):
   ;; - Exact transparency (equalp) 3 dB below ceiling (-4 dBFS / -4 dBTP vs -1 dBTP)
-  ;; - Ceiling compliance: 4x <= ceiling + 0.01 dB, independent 16x <= ceiling + 0.06 dB,
-  ;;   and lower bound >= ceiling - 0.02 dB
-  ;; - Release recovery: +/- 0.005 linear gain
+  ;; - Ceiling compliance (8x detection): 4x measured <= ceiling + 0.0001 dB (approved <= +0.01 dB),
+  ;;   independent 16x measured <= ceiling + 0.0484 dB (approved <= +0.06 dB),
+  ;;   lower bound measured >= ceiling - 0.001 dB (approved >= -0.02 dB)
+  ;; - Release recovery: measured err <= 0.001 linear gain (approved +/- 0.005)
   (flet ((db->lin (db) (expt 10.0d0 (/ db 20.0d0)))
          (check-ceiling (lim ceil)
            (let ((tp4 (true-peak lim))

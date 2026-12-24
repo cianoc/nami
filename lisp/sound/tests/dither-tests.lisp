@@ -80,7 +80,13 @@
 (define-test dither-noise-shaped-measured-tests
   :parent nami-sound/tests
   ;; Approved in-band and high-band noise-shaping bounds vs TPDF on a
-  ;; non-bin-centred 997 Hz -12 dBFS sine at 48 kHz and 44.1 kHz (8 and 16 bits).
+  ;; non-bin-centred 997 Hz -12 dBFS sine at 48 kHz and 44.1 kHz (8 and 16 bits):
+  ;; - 48 kHz (8/16b): measured 0-4 kHz <= -17.5 dB (approved <= -15.0 dB),
+  ;;   0-6 kHz <= -16.1/-15.6 dB (approved <= -15.0/-14.5 dB),
+  ;;   16-22 kHz >= +14.3 dB (approved >= +13.0 dB).
+  ;; - 44.1 kHz (8/16b): measured 0-4 kHz <= -17.0 dB (approved <= -15.0 dB),
+  ;;   0-6 kHz <= -14.7 dB (approved <= -13.5 dB),
+  ;;   16-22 kHz >= +16.4 dB (approved >= +15.0 dB).
   (flet ((err-vec (orig dith)
            (let* ((a (aref (sound-samples orig) 0))
                   (b (aref (sound-samples dith) 0))
@@ -184,7 +190,7 @@ radix-2 FFT with :HANN or :BLACKMAN-HARRIS windowing."
 (define-test dither-noise-shaped-harmonics-and-stability-tests
   :parent nami-sound/tests
   ;; 1. Harmonics: 16-bit, -60 dBFS 997 Hz sine, 4 s @ 48 kHz (4096-pt Hann Welch).
-  ;;    No harmonic (2f..10f) rises more than +3.0 dB above the local noise floor.
+  ;;    Measured max harmonic excess <= +1.8 dB; approved <= +3.0 dB above local floor.
   (let* ((sr 48000)
          (n-fft 4096)
          (s (make-sine-sound 997.0d0 4.0d0 :sample-rate sr :amplitude (expt 10.0d0 -3.0d0)))
@@ -201,8 +207,8 @@ radix-2 FFT with :HANN or :BLACKMAN-HARRIS windowing."
                  (true (<= (- (bin-peak-db psd-n k) (%dither-local-floor-db psd-n k)) 3.0d0))))))
 
   ;; 2. High-level stability: 997 Hz @ -0.1 & 0.0 dBFS, 8-bit and 16-bit, 2 s @ 48 kHz.
-  ;;    Error stays bounded (<= 12 LSB, no growth between halves) and no non-harmonic
-  ;;    spurious tones exceed +5.0 dB above the local noise floor in the error PSD.
+  ;;    Measured max error <= 8.5 LSB (no growth), non-harmonic peaks <= +3.2 dB;
+  ;;    approved <= 12 LSB (growth <= +2 LSB) and non-harmonic peaks <= +5.0 dB.
   (dolist (bits '(8 16))
     (let ((step (expt 2.0d0 (- (1- bits)))))
       (dolist (db '(-0.1d0 0.0d0))

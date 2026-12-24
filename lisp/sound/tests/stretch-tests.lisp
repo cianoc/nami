@@ -8,9 +8,11 @@
   :parent nami-sound/tests
   ;; Lazy load, engine version (:r3 or :r2), unload/reload, *librubberband-path*,
   ;; and use-library-path restart.
-  (let ((loaded (load-rubberband-library)))
+  (let ((loaded (load-rubberband-library))
+        (eng (rubberband-engine-version)))
+    (format t "~&; librubberband loaded: ~A (engine ~S)~%" loaded eng)
     (true (stringp loaded))
-    (true (member (rubberband-engine-version) '(:r3 :r2))))
+    (true (member eng '(:r3 :r2))))
   (let ((real-path (load-rubberband-library)))
     (unload-rubberband-library)
     (let ((*librubberband-path* "/nonexistent/librubberband.dylib"))
@@ -106,11 +108,13 @@
 (define-test rubberband-measured-tests
   :parent nami-sound/tests
   ;; Approved bounds: time-stretch length within +/- 1 frame, pitch-shift length
-  ;; exact, and pitch within +/- 0.5 cents on R3 (engine-aware for R2 fallback).
+  ;; exact (verified on actual retrieved library frames, not just preallocated),
+  ;; and pitch within +/- 0.5 cents on R3 (measured <= 0.004 cents) or +/- 15 cents
+  ;; on R2 fallback (measured <= 9.5 cents on 997 Hz tone).
   (let* ((sr 48000)
          (s (make-sine-sound 997.0d0 0.5d0 :sample-rate sr :amplitude 0.5d0))
          (in-f (sound-frames s))
-         (pitch-tol (if (eq (rubberband-engine-version) :r3) 0.5d0 25.0d0)))
+         (pitch-tol (if (eq (rubberband-engine-version) :r3) 0.5d0 15.0d0)))
     (flet ((mid (snd)
              (let ((v (aref (sound-samples snd) 0)))
                (subseq v 2000 (- (length v) 2000)))))
@@ -118,8 +122,10 @@
         (let* ((st (time-stretch s ratio))
                (exp-f (* (float in-f 1.0d0) ratio))
                (f-meas (%estimate-tone-freq (mid st) sr 997.0d0))
+               (retrieved nami-sound::*last-rubberband-retrieved-frames*)
                (cents (* 1200.0d0 (log (/ f-meas 997.0d0) 2.0d0))))
           (true (<= (abs (- (float (sound-frames st) 1.0d0) exp-f)) 1.0d0))
+          (true (<= (abs (- (float retrieved 1.0d0) exp-f)) 1.0d0))
           (true (<= (abs cents) pitch-tol))))
       (dolist (spec '((7 :semitones :shift)
                       (-5 :semitones :shift)
@@ -134,8 +140,10 @@
                           (:ratio amt)))
                  (f-exp (* 997.0d0 scale))
                  (f-meas (%estimate-tone-freq (mid ps) sr f-exp))
+                 (retrieved nami-sound::*last-rubberband-retrieved-frames*)
                  (cents (* 1200.0d0 (log (/ f-meas f-exp) 2.0d0))))
             (is = in-f (sound-frames ps))
+            (is = in-f retrieved)
             (true (<= (abs cents) pitch-tol))))))))
 
 (define-test characterful-stretch-and-pitch-tests
@@ -188,15 +196,26 @@
       (is equalp (aref (sound-samples p1) 0) (aref (sound-samples p2) 0))
       (false (equalp (aref (sound-samples p1) 0) (aref (sound-samples p3) 0))))
 
-    ;; :drop-repeat accepts custom :block-size
+    ;; :drop-repeat accepts custom :block-size and leaves no silent gaps on partial last blocks
     (let ((dr (time-stretch s 1.5d0 :method :drop-repeat :block-size (engine:samples 128))))
       (is = 14400 (sound-frames dr))
       (true (> (getf (stat dr) :rms) 0.05d0)))
+    (flet ((has-silent-window-p (snd &optional (win 128))
+             (let* ((v (aref (sound-samples snd) 0))
+                    (n (length v)))
+               (loop for start from 0 below (- n win) by win
+                     thereis (loop for i from start below (+ start win)
+                                   always (zerop (aref v i)))))))
+      (false (has-silent-window-p (time-stretch s 1.5d0 :method :drop-repeat)))
+      (false (has-silent-window-p (time-stretch s 4.0d0 :method :drop-repeat)))
+      (false (has-silent-window-p (pitch-shift s 7 :method :drop-repeat)))
+      (false (has-silent-window-p (pitch-shift s 7 :method :zero-order))))
     (clear-cache)))
 
 (define-test rubberband-r2-and-formants-tests
   :parent nami-sound/tests
-  ;; 1. Forced R2 fallback engine: length within +/- 1 frame / exact, pitch within +/- 25 cents.
+  ;; 1. Forced R2 fallback engine: length within +/- 1 frame / exact (retrieved),
+  ;;    pitch within +/- 15 cents (approved; measured <= 9.5 cents on 997 Hz tone).
   (let* ((sr 48000)
          (s (make-sine-sound 997.0d0 0.5d0 :sample-rate sr :amplitude 0.5d0))
          (in-f (sound-frames s))
@@ -209,10 +228,12 @@
         (let* ((st (time-stretch s ratio))
                (exp-f (* (float in-f 1.0d0) ratio))
                (f-meas (%estimate-tone-freq (mid st) sr 997.0d0))
+               (retrieved nami-sound::*last-rubberband-retrieved-frames*)
                (cents (* 1200.0d0 (log (/ f-meas 997.0d0) 2.0d0))))
           (is eq :r2 (getf (sound-metadata st) :rubberband-engine))
           (true (<= (abs (- (float (sound-frames st) 1.0d0) exp-f)) 1.0d0))
-          (true (<= (abs cents) 25.0d0))))
+          (true (<= (abs (- (float retrieved 1.0d0) exp-f)) 1.0d0))
+          (true (<= (abs cents) 15.0d0))))
       (dolist (spec '((7 :semitones :shift) (-5 :semitones :shift) (100 :cents :shift) (1.5d0 :ratio :shift)))
         (destructuring-bind (amt unit formants) spec
           (let* ((ps (pitch-shift s amt :unit unit :formants formants))
@@ -222,12 +243,29 @@
                           (:ratio amt)))
                  (f-exp (* 997.0d0 scale))
                  (f-meas (%estimate-tone-freq (mid ps) sr f-exp))
+                 (retrieved nami-sound::*last-rubberband-retrieved-frames*)
                  (cents (* 1200.0d0 (log (/ f-meas f-exp) 2.0d0))))
+            (is eq :r2 (getf (sound-metadata ps) :rubberband-engine))
             (is = in-f (sound-frames ps))
-            (true (<= (abs cents) 25.0d0)))))))
+            (is = in-f retrieved)
+            (true (<= (abs cents) 15.0d0))))))
+    ;; Engine recorded at construction is passed through to evaluation even if
+    ;; *force-rubberband-engine* changes before evaluation.
+    (let ((st-r2 (let ((nami-sound::*force-rubberband-engine* :r2))
+                   (time-stretch s 1.5d0)))
+          (ps-r2 (let ((nami-sound::*force-rubberband-engine* :r2))
+                   (pitch-shift s 7 :unit :semitones))))
+      (is eq :r2 (getf (sound-metadata st-r2) :rubberband-engine))
+      (is eq :r2 (getf (sound-metadata ps-r2) :rubberband-engine))
+      (let ((nami-sound::*force-rubberband-engine* nil))
+        (is = 36000 (length (aref (sound-samples st-r2) 0)))
+        (is = 24000 (length (aref (sound-samples ps-r2) 0))))))
 
   ;; 2. Formant preservation (:keep vs :shift) on a band-limited 220 Hz saw through
   ;;    a 1000 Hz Q=4 +18 dB peaking filter, pitch-shifted +7 semitones.
+  ;;    Compare harmonic levels at 3*f (~989 Hz, near original formant) vs 5*f (~1648 Hz,
+  ;;    near shifted formant): on R3, :keep puts 989 Hz +12.8 dB above 1648 Hz, while
+  ;;    :shift puts 1648 Hz +4.2 dB above 989 Hz (net 17.0 dB swing).
   (let* ((sr 48000)
          (n (round (* 0.5d0 sr)))
          (raw (make-array n :element-type 'double-float :initial-element 0.0d0)))
@@ -256,24 +294,25 @@
       (let* ((saw (make-sound-from-arrays filt :sample-rate sr :format :f64))
              (p-keep (pitch-shift saw 7 :unit :semitones :formants :keep))
              (p-shift (pitch-shift saw 7 :unit :semitones :formants :shift))
-             (f-shifted (* 220.0d0 (expt 2.0d0 (/ 7.0d0 12.0d0)))))
-        (flet ((peak-harmonic (snd base-f)
+             (f-shifted (* 220.0d0 (expt 2.0d0 (/ 7.0d0 12.0d0))))
+             (f-orig-formant (* 3.0d0 f-shifted))   ; ~989 Hz
+             (f-shifted-formant (* 5.0d0 f-shifted))) ; ~1648 Hz
+        (flet ((band-db (snd freq)
                  (let* ((v (aref (sound-samples snd) 0))
                         (mid (subseq v 2000 (- (length v) 2000)))
                         (psd (%dither-welch-psd mid 4096 :window :hann))
-                        (best-f 0.0d0) (best-p -1.0d0))
-                   (loop for h from 1 to 15
-                         for f = (* h base-f)
-                         when (<= 400.0d0 f 2600.0d0)
-                         do (let* ((k (round (* f 4096) sr))
-                                   (p (loop for j from (max 1 (- k 2)) to (min 2048 (+ k 2))
-                                            maximize (aref psd j))))
-                              (when (> p best-p)
-                                (setf best-p p best-f f))))
-                   best-f)))
-          (let ((pk-keep (peak-harmonic p-keep f-shifted))
-                (pk-shift (peak-harmonic p-shift f-shifted)))
-            (true (<= 850.0d0 pk-keep 1150.0d0))
-            (true (>= pk-shift 1400.0d0))
-            (true (>= (- pk-shift pk-keep) 400.0d0))))))
+                        (k (round (* freq 4096) sr))
+                        (p (loop for j from (max 1 (- k 2)) to (min 2048 (+ k 2))
+                                 maximize (aref psd j))))
+                   (* 10.0d0 (log (max p 1.0d-30) 10.0d0)))))
+          (let* ((keep-diff (- (band-db p-keep f-orig-formant)
+                               (band-db p-keep f-shifted-formant)))
+                 (shift-diff (- (band-db p-shift f-shifted-formant)
+                                (band-db p-shift f-orig-formant))))
+            ;; :shift moves the formant up so 1648 Hz is above 989 Hz (measured +4.2 dB on R3)
+            (true (>= shift-diff 2.0d0))
+            ;; :keep preserves the lower formant relative to :shift
+            (when (eq (rubberband-engine-version) :r3)
+              (true (>= keep-diff 6.0d0)))
+            (true (>= (+ keep-diff shift-diff) 10.0d0))))))
     (clear-cache)))

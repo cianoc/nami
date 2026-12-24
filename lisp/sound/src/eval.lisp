@@ -214,6 +214,10 @@ can be cancelled cleanly without leaving partial analysis state."
              (%pull-remap-raw sound chunk-start chunk-end cancel-check-fn)))))
     (channels-f64->storage f64 (sound-format sound))))
 
+(defvar *whole-buffer-child-progress-fn* nil
+  "Dynamically bound inside %PULL-WHOLE-BUFFER so nested PULL-FRAMES calls on
+the parent sound report into the first half of the outer progress range.")
+
 (defun %pull-whole-buffer (sound start end cancel-check-fn)
   "Computes a :WHOLE-BUFFER sound once and retains the result per version (like
 analyses), so results larger than *CACHE-BUDGET-MB* are never recomputed per chunk."
@@ -221,7 +225,23 @@ analyses), so results larger than *CACHE-BUDGET-MB* are never recomputed per chu
   (let ((stored
           (bt2:with-lock-held ((sound-whole-lock sound))
             (unless (sound-whole-computed-p sound)
-              (let ((*current-cancel-check-fn* (or cancel-check-fn *current-cancel-check-fn*)))
+              (let* ((outer-pf *current-progress-fn*)
+                     (parent-worked nil)
+                     (child-pf (when outer-pf
+                                 (lambda (p)
+                                   (setf parent-worked t)
+                                   (funcall outer-pf
+                                            (* 0.5d0 (max 0.0d0 (min 1.0d0 (float p 1.0d0))))))))
+                     (self-pf (when outer-pf
+                                (lambda (p)
+                                  (let ((cp (max 0.0d0 (min 1.0d0 (float p 1.0d0)))))
+                                    (funcall outer-pf
+                                             (if parent-worked
+                                                 (+ 0.5d0 (* 0.5d0 cp))
+                                                 cp))))))
+                     (*current-cancel-check-fn* (or cancel-check-fn *current-cancel-check-fn*))
+                     (*current-progress-fn* self-pf)
+                     (*whole-buffer-child-progress-fn* child-pf))
                 (%check-cancel *current-cancel-check-fn*)
                 (let ((f64 (funcall (sound-op-fn sound)
                                     (sound-parent sound)
@@ -232,6 +252,13 @@ analyses), so results larger than *CACHE-BUDGET-MB* are never recomputed per chu
                         (sound-whole-computed-p sound) t))))
             (sound-whole-value sound))))
     (storage-slice->f64 stored start (- end start))))
+
+(defun %make-monotonic-progress-fn (progress-fn)
+  (let ((high 0.0d0))
+    (lambda (p)
+      (let ((clamped (max high (min 1.0d0 (float p 1.0d0)))))
+        (setf high clamped)
+        (funcall progress-fn clamped)))))
 
 (defun pull-frames (sound start end &key progress-fn cancel-check-fn)
   "Pulls frames [START, END) of SOUND as a vector of (simple-array double-float (*)),
@@ -245,13 +272,18 @@ progress via PROGRESS-FN when supplied."
            :region-spec (list start end)
            :message (format nil "Frame range [~D, ~D) out of bounds for sound with ~D frames."
                             start end (sound-frames sound))))
-  (let ((total (- end start))
-        (nch (sound-channels sound))
-        (cancel-fn (or cancel-check-fn *current-cancel-check-fn*)))
-    (let ((*current-cancel-check-fn* cancel-fn))
+  (let* ((total (- end start))
+         (nch (sound-channels sound))
+         (cancel-fn (or cancel-check-fn *current-cancel-check-fn*))
+         (active-progress (cond
+                            (progress-fn (%make-monotonic-progress-fn progress-fn))
+                            (*whole-buffer-child-progress-fn* *whole-buffer-child-progress-fn*)
+                            (t *current-progress-fn*))))
+    (let ((*current-cancel-check-fn* cancel-fn)
+          (*whole-buffer-child-progress-fn* nil))
       (when (zerop total)
         (%check-cancel cancel-fn)
-        (when progress-fn (funcall progress-fn 1.0d0))
+        (when progress-fn (funcall active-progress 1.0d0))
         (return-from pull-frames (allocate-f64-channels nch 0)))
       ;; Array roots are already in-memory storage; :file and :generator roots
       ;; flow through the chunked LRU-cached loop for caching, progress, and cancellation.
@@ -259,12 +291,12 @@ progress via PROGRESS-FN when supplied."
                  (eq (first (sound-source sound)) :arrays))
         (%check-cancel cancel-fn)
         (let ((res (%pull-root sound start end)))
-          (when progress-fn (funcall progress-fn 1.0d0))
+          (when progress-fn (funcall active-progress 1.0d0))
           (return-from pull-frames res)))
       (when (eq (sound-op-kind sound) :whole-buffer)
-        (let* ((*current-progress-fn* (or progress-fn *current-progress-fn*))
+        (let* ((*current-progress-fn* active-progress)
                (res (%pull-whole-buffer sound start end cancel-fn)))
-          (when progress-fn (funcall progress-fn 1.0d0))
+          (when active-progress (funcall active-progress 1.0d0))
           (return-from pull-frames res)))
       ;; Piecewise chunked evaluation for :file/:generator roots, :local, :analyse-local, :remap
       (let* ((csize (max 1 *chunk-frames*))
@@ -279,18 +311,26 @@ progress via PROGRESS-FN when supplied."
               do (%check-cancel cancel-fn)
                  (let* ((c-start (* cidx csize))
                         (c-end (min sframes (+ c-start csize)))
+                        (ov-start (max start c-start))
+                        (ov-end (min end c-end))
+                        (ov-len (- ov-end ov-start))
+                        (chunk-lo (/ (float done 1.0d0) (float total 1.0d0)))
+                        (chunk-hi (/ (float (+ done ov-len) 1.0d0) (float total 1.0d0)))
+                        (chunk-pf (when active-progress
+                                    (lambda (sub-p)
+                                      (let ((cp (max 0.0d0 (min 1.0d0 (float sub-p 1.0d0)))))
+                                        (funcall active-progress
+                                                 (+ chunk-lo (* (- chunk-hi chunk-lo) cp)))))))
                         (key (list sid cidx csize))
                         (stored
                           (multiple-value-bind (hit found-p) (cache-get key)
                             (if found-p
                                 hit
-                                (let ((computed (%compute-chunk-stored sound c-start c-end cancel-fn)))
+                                (let* ((*current-progress-fn* chunk-pf)
+                                       (computed (%compute-chunk-stored sound c-start c-end cancel-fn)))
                                   (%check-cancel cancel-fn)
                                   (cache-put key computed (storage-bytes computed sfmt))
                                   computed))))
-                        (ov-start (max start c-start))
-                        (ov-end (min end c-end))
-                        (ov-len (- ov-end ov-start))
                         (src-off (- ov-start c-start))
                         (dst-off (- ov-start start))
                         (slice (storage-slice->f64 stored src-off ov-len)))
@@ -299,8 +339,8 @@ progress via PROGRESS-FN when supplied."
                               :start1 dst-off :end1 (+ dst-off ov-len)
                               :start2 0 :end2 ov-len))
                    (incf done ov-len)
-                   (when progress-fn
-                     (funcall progress-fn (/ (float done 1.0d0) (float total 1.0d0))))))
+                   (when active-progress
+                     (funcall active-progress chunk-hi))))
         out))))
 
 ;;; Wire compare-sounds in version.lisp to the real evaluator

@@ -50,6 +50,8 @@ grain scatter keyed by SEED. PITCH-SCALE != 1.0 resamples inside each grain."
       (loop for out-start from 0 below out-frames by hop-out
             for grain-idx from 0
             do (%check-cancel cancel-check)
+               (when (zerop (logand grain-idx 15))
+                 (%report-progress (/ (float out-start 1.0d0) (float (max 1 out-frames) 1.0d0))))
                (let* ((base-src (if (<= out-frames 1)
                                     0.0d0
                                     (* (/ (float out-start 1.0d0) (float out-frames 1.0d0))
@@ -103,9 +105,11 @@ samples with no crossfading or interpolation."
            (n-in-blks (max 1 (ceiling in-frames blk))))
       (dotimes (b n-out-blks out)
         (%check-cancel cancel-check)
+        (when (zerop (logand b 15))
+          (%report-progress (/ (float b 1.0d0) (float (max 1 n-out-blks) 1.0d0))))
         (let* ((out-off (* b blk))
                (in-blk (min (1- n-in-blks) (floor (* b n-in-blks) (max 1 n-out-blks))))
-               (in-off (* in-blk blk))
+               (in-off (min (- in-frames blk) (* in-blk blk)))
                (len (min blk (- out-frames out-off) (- in-frames in-off))))
           (when (plusp len)
             (dotimes (c nch)
@@ -122,15 +126,21 @@ samples with no crossfading or interpolation."
          (out (allocate-f64-channels nch out-frames)))
     (when (or (zerop nch) (zerop in-frames) (zerop out-frames))
       (return-from %zero-order-stretch-channels out))
-    (let ((last-in (1- in-frames)))
+    (let ((last-in (1- in-frames))
+          (total (float (max 1 (* nch out-frames)) 1.0d0)))
       (dotimes (c nch out)
         (%check-cancel cancel-check)
         (let ((src (aref in-channels c))
-              (dst (aref out c)))
+              (dst (aref out c))
+              (base (* c out-frames)))
           (declare (type (simple-array double-float (*)) src dst))
           (dotimes (i out-frames)
+            (when (zerop (logand i 8191))
+              (%check-cancel cancel-check)
+              (%report-progress (/ (float (+ base i) 1.0d0) total)))
             (let ((idx (min last-in (floor (* i in-frames) out-frames))))
-              (setf (aref dst i) (aref src idx)))))))))
+              (setf (aref dst i) (aref src idx)))))
+        (%report-progress (/ (float (* (1+ c) out-frames) 1.0d0) total))))))
 
 (defun %zero-order-pitch-channels (in-channels pitch-scale out-frames block-frames &optional cancel-check)
   "Zero-order hold pitch shift (no interpolation at all): stretches via crude
@@ -206,7 +216,7 @@ Examples:
              (ecase method
                (:rubberband
                 (%rubberband-process-channels in sr ratio 1.0d0 out-frames
-                                              :formants :shift :cancel-check cancel-check))
+                                              :formants :shift :engine engine :cancel-check cancel-check))
                (:granular
                 (%ola-or-granular-channels in out-frames g-frames j-frames 1.0d0 seed cancel-check))
                (:ola
@@ -284,7 +294,7 @@ Examples:
                (ecase method
                  (:rubberband
                   (%rubberband-process-channels in sr 1.0d0 pitch-scale frames
-                                                :formants formants :cancel-check cancel-check))
+                                                :formants formants :engine engine :cancel-check cancel-check))
                  (:granular
                   (%ola-or-granular-channels in frames g-frames j-frames pitch-scale seed cancel-check))
                  (:ola

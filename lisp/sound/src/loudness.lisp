@@ -18,13 +18,12 @@
                (return sum))
           finally (return sum))))
 
-(defun %build-4x-polyphase-fir (&key (taps-per-phase 16) (beta 8.0d0))
-  "Builds a 4-phase polyphase lowpass FIR filter (4 * TAPS-PER-PHASE taps total)
-using a Kaiser-windowed sinc with cutoff at 0.5 * fs (0.25 of the 4x rate).
-Each phase is normalised to unit DC gain. Phase 0 is an exact unit impulse at
-its centre tap so sample peaks are always preserved."
-  (let* ((os 4)
-         (half (floor taps-per-phase 2))
+(defun %build-polyphase-fir (os &key (taps-per-phase 16) (beta 8.0d0))
+  "Builds an OS-phase polyphase lowpass FIR filter (OS * TAPS-PER-PHASE taps total)
+using a Kaiser-windowed sinc with cutoff at 0.5 * fs. Each phase is normalised to
+unit DC gain. Phase 0 is an exact unit impulse at its centre tap so sample peaks
+are always preserved."
+  (let* ((half (floor taps-per-phase 2))
          (n-total (* os taps-per-phase))
          (half-total (* 0.5d0 (float n-total 1.0d0)))
          (inv-i0 (/ 1.0d0 (%bessel-i0 (float beta 1.0d0))))
@@ -53,8 +52,11 @@ its centre tap so sample peaks are always preserved."
                 (setf (aref coeffs k) (/ (aref coeffs k) sum)))))
         (setf (aref phases p) coeffs)))))
 
-(defparameter *true-peak-4x-phases* (%build-4x-polyphase-fir :taps-per-phase 16 :beta 8.0d0)
-  "4-phase x 16-tap Kaiser-windowed sinc polyphase FIR for 4x true-peak detection.")
+(defparameter *true-peak-4x-phases* (%build-polyphase-fir 4 :taps-per-phase 16 :beta 8.0d0)
+  "4-phase x 16-tap Kaiser-windowed sinc polyphase FIR for 4x true-peak metering.")
+
+(defparameter *true-peak-8x-phases* (%build-polyphase-fir 8 :taps-per-phase 16 :beta 8.0d0)
+  "8-phase x 16-tap Kaiser-windowed sinc polyphase FIR for 8x true-peak limiting.")
 
 (defun %true-peak-linear-range (sound r-start r-end target-ch)
   "Computes the 4x oversampled linear true-peak across TARGET-CH in [R-START, R-END)."
@@ -413,26 +415,30 @@ Examples:
                    (setf (aref dst i) (* (aref src i) scale)))
                  (setf (aref out c) dst)))))))))
 
-;;; True-peak look-ahead limiter (4x linked-channel detection, :analyse-local)
+;;; True-peak look-ahead limiter (8x linked-channel detection, :analyse-local)
 
 (defun %true-peak-envelope (sound)
-  "Computes a per-frame linked-channel 4x true-peak envelope vector of length
-(SOUND-FRAMES SOUND) using *TRUE-PEAK-4X-PHASES*."
+  "Computes a per-frame linked-channel 8x true-peak envelope vector of length
+(SOUND-FRAMES SOUND) using *TRUE-PEAK-8X-PHASES*."
   (let ((n (sound-frames sound))
         (nch (sound-channels sound)))
     (when (zerop n)
       (return-from %true-peak-envelope (make-array 0 :element-type 'double-float)))
-    (let* ((phases *true-peak-4x-phases*)
+    (let* ((phases *true-peak-8x-phases*)
            (p1 (aref phases 1))
            (p2 (aref phases 2))
            (p3 (aref phases 3))
+           (p4 (aref phases 4))
+           (p5 (aref phases 5))
+           (p6 (aref phases 6))
+           (p7 (aref phases 7))
            (taps (length p1))
            (half (floor taps 2))
            (delay (- taps 1 half))
            (env (make-array n :element-type 'double-float :initial-element 0.0d0))
            (histories (make-array nch))
            (csize (max 1 *chunk-frames*)))
-      (declare (type (simple-array double-float (*)) p1 p2 p3 env)
+      (declare (type (simple-array double-float (*)) p1 p2 p3 p4 p5 p6 p7 env)
                (type fixnum taps half delay))
       (dotimes (c nch)
         (setf (aref histories c)
@@ -444,14 +450,21 @@ Examples:
                (loop for k from 0 below (1- taps)
                      do (setf (aref hist k) (aref hist (1+ k))))
                (setf (aref hist (1- taps)) x)
-               (let ((s1 0.0d0) (s2 0.0d0) (s3 0.0d0))
-                 (declare (type double-float s1 s2 s3))
+               (let ((s1 0.0d0) (s2 0.0d0) (s3 0.0d0) (s4 0.0d0)
+                     (s5 0.0d0) (s6 0.0d0) (s7 0.0d0))
+                 (declare (type double-float s1 s2 s3 s4 s5 s6 s7))
                  (dotimes (k taps)
                    (let ((hk (aref hist k)))
                      (incf s1 (* hk (aref p1 k)))
                      (incf s2 (* hk (aref p2 k)))
-                     (incf s3 (* hk (aref p3 k)))))
-                 (let ((pk (max (abs (aref hist half)) (abs s1) (abs s2) (abs s3)))
+                     (incf s3 (* hk (aref p3 k)))
+                     (incf s4 (* hk (aref p4 k)))
+                     (incf s5 (* hk (aref p5 k)))
+                     (incf s6 (* hk (aref p6 k)))
+                     (incf s7 (* hk (aref p7 k)))))
+                 (let ((pk (max (abs (aref hist half))
+                                (abs s1) (abs s2) (abs s3) (abs s4)
+                                (abs s5) (abs s6) (abs s7)))
                        (idx (min (1- n) (max 0 (- step delay)))))
                    (when (> pk (aref env idx))
                      (setf (aref env idx) pk))))))
@@ -543,10 +556,10 @@ Examples:
 (defun limit-true-peak (sound &key (ceiling -1.0d0) (lookahead 0.005d0) (release 0.05d0)
                                    region (crossfade *default-crossfade*))
   "Applies a stereo/multi-channel linked true-peak look-ahead brickwall limiter
-to SOUND (or REGION) so the 4x oversampled true peak stays at or below CEILING
-(dBTP, default -1.0). LOOKAHEAD (default 5 ms) and RELEASE (default 50 ms) may
-be seconds or NAMI:SAMPLES. Signals below CEILING pass unchanged (gain 1.0).
-Evaluated as :ANALYSE-LOCAL; exactness is dropped.
+to SOUND (or REGION) using 8x oversampled true-peak detection so true peaks stay
+at or below CEILING (dBTP, default -1.0). LOOKAHEAD (default 5 ms) and RELEASE
+(default 50 ms) may be seconds or NAMI:SAMPLES. Signals below CEILING pass
+unchanged (gain 1.0). Evaluated as :ANALYSE-LOCAL; exactness is dropped.
 
 Examples:
 (let* ((s (make-silence 0.05d0 :sample-rate 48000 :format :f64))

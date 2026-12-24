@@ -1403,10 +1403,13 @@ Every audio channel has noise of its own, seeded SEED, SEED + 1 and so on (in
 
 Latency is measured with an impulse into each audio input (each channel of a
 wide one) in turn. The onset is the first change it makes from a run without
-it, counted from the impulse: the earlier of that with the other inputs silent
-and that with them at 1, as a factor of a product shows only there. They are
-at 1 from a second, and the declared latency, before the impulse; a path that
-needs one of them delayed by more does not show. The earliest onset each input
+it, counted from the impulse: the earliest of that with the other inputs
+silent, that with them at 1, as a factor of a product may show only there, and
+that with white noise in them (seeded 1, 2 and so on, by channel), as a gain
+that only a changing input opens shows only there. They start a second, and
+the declared latency, before the impulse. A path that needs one of them
+delayed by more, or that is open in none of the three, does not show: its
+input gets a note, if nothing else of it shows. The earliest onset each input
 causes, and the earliest in each output channel, must be the declared latency
 with the default parameters, or with every ranged one at its minimum, or with
 every one at its maximum; a later one on a single path is a note. An input

@@ -587,7 +587,8 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
       (true (with-text failed "input b: " "onset at sample 48000 (default params)")))))
 
 ;;; The onset is the first change the impulse makes, whatever the ugen puts out
-;;; without it, and with the other inputs silent or at 1, whichever is earlier.
+;;; without it, and with the other inputs silent, at 1 or noise, whichever is
+;;; earliest.
 
 (define-test latency-early-key
   ;; A key read ahead of a delayed input, through a product: the delayed input
@@ -667,6 +668,42 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
       (is equal '("b") (failing-inputs failed))
       (is = 1 (length (with-text failed "input b: " "output onset at sample 48000 (")))
       (is = 1 (length (with-text passed "input a: " "output onset at sample 0 ("))))))
+
+(define-test latency-noise-pair
+  ;; A gain that a steady input doesn't open, and one that noise doesn't.
+  (with-test-ugens ((steady-shut (in key) (* (z1 in) (- key (onepole key 100))))
+                    (steady-shut-key (in key) (+ key (* (z1 in) (- key (onepole key 100)))))
+                    (early-shut (in key) :latency 48
+                      (let ((d (delay-n in 1/1000 :max 1/1000))) (* (- d (onepole d 100)) key)))
+                    (early-shut-nil (in (key :align nil)) :latency 48
+                      (let ((d (delay-n in 1/1000 :max 1/1000))) (* (- d (onepole d 100)) key)))
+                    (steady-shut-0 (in key) (* in (- key (onepole key 100))))
+                    ;; Shut with SIDE silent and IN silent, and with SIDE at 1.
+                    (side-shut (in key side) :latency 48
+                      (* (delay-n in 1/1000 :max 1/1000) key (- 1 (delay-n side 1/1000 :max 1/1000))))
+                    ;; Open only with KEY near 1, where noise seldom is.
+                    (noise-shut (in key) (* (z1 in) (max 0 (- key 99/100)))))
+    (prebuild-contracts '() :width-1 '(steady-shut steady-shut-key early-shut early-shut-nil steady-shut-0
+                                       side-shut noise-shut))
+    (loop for (ugen input onset latency others)
+            in '((steady-shut "in" 1 0 "white noise in the other audio inputs")
+                 (steady-shut-key "in" 1 0 "white noise in the other audio inputs")
+                 (early-shut "key" 0 48 "white noise in the other audio inputs")
+                 (side-shut "key" 0 48 "white noise in the other audio inputs")
+                 (noise-shut "in" 1 0 "the other audio inputs at 1"))
+          do (let ((failed (run-check-1 ugen)))
+               (is equal (list input) (failing-inputs failed) "~A" ugen)
+               (is = 1 (length (with-text failed (format nil "input ~A: " input)
+                                 (format nil "output onset at sample ~D (default params, ~A), declared latency ~D"
+                                         onset others latency)))
+                   "~A: ~S" ugen failed)))
+    (multiple-value-bind (failed passed) (run-check-1 'early-shut-nil)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "input key is declared :align nil"))))
+    (multiple-value-bind (failed passed) (run-check-1 'steady-shut-0)
+      (is equal '() failed)
+      (is = 2 (length (with-text passed ": input " "output onset at sample 0 (")))
+      (false (with-text passed "is not checked")))))
 
 (define-test latency-non-finite-placed
   ;; The sample is counted from the impulse, or, before it, from the start.

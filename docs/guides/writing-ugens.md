@@ -169,9 +169,10 @@ checks, each at 48 kHz and block size 64 unless it says otherwise:
    (default 0), at the default parameters, or with every ranged input at its
    minimum, or with every one at its maximum. A change is a difference from
    the same run without the impulse, so what the ugen puts out by itself
-   doesn't count. The other inputs are silent in one pair of runs and held
-   at 1 in another, where either factor of a product shows, and the earlier
-   change counts. A note names an input that changes nothing. An output that
+   doesn't count. The other inputs are silent in one pair of runs, held at 1
+   in another, where either factor of a product shows, and white noise in a
+   third, for a gain that a steady input doesn't open. The earliest change
+   counts. A note names an input that changes nothing. An output that
    no input changes fails if it is silent, and gets a note if it has a
    signal of its own, such as noise. An input declared `:align nil` (below)
    is not checked, and a note says that too. Skipped for a ugen with no

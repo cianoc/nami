@@ -385,9 +385,9 @@ that an input delayed by a second is late, not silent.")
 
 (defparameter +latency-settling+ 48000
   "How long before check 1's impulse, beyond the declared latency, the other
-audio inputs start at 1: a second at the check's 48 kHz, the longest time the
-library's delays take. A path that needs an input delayed by more than that
-does not show.")
+audio inputs start, at 1 or as noise: a second at the check's 48 kHz, the
+longest time the library's delays take. A path that needs an input delayed by
+more than that does not show.")
 
 (defun latency-settings (ugen input-widths)
   "The parameter settings check 1 tries, in order, as (name . args)."
@@ -401,13 +401,13 @@ does not show.")
               (list (cons "ranged params at minimum" (at #'first))
                     (cons "ranged params at maximum" (at #'second))))))))
 
-(defstruct (latency-onset (:constructor make-latency-onset (at held bad sounds)))
+(defstruct (latency-onset (:constructor make-latency-onset (at others bad sounds)))
   "What check 1 measured of an audio channel at an output channel: AT, the
-onset, in samples from the impulse, NIL for none or :NON-FINITE; HELD, whether
-the other audio inputs were at 1; BAD, the (index value) of the first
-non-finite sample, or NIL; and SOUNDS, whether the output is ever over 1e-12
-without the impulse."
-  at held bad sounds)
+onset, in samples from the impulse, NIL for none or :NON-FINITE; OTHERS, what
+the other audio inputs were, NIL for silent, :ONES or :NOISE; BAD, the (index
+value) of the first non-finite sample, or NIL; and SOUNDS, whether the output
+is ever over 1e-12 without the impulse."
+  at others bad sounds)
 
 (defun first-change (with without start)
   "The index, from START on, of the first sample where the signals WITH and
@@ -423,62 +423,75 @@ anything but itself."
                    (> (abs (- a b)) 1d-12))
             return i)))
 
-(defun impulse-onset (with without impulse-at held)
+(defun impulse-onset (with without impulse-at others)
   "The LATENCY-ONSET of an impulse at sample IMPULSE-AT at an output channel,
 the first change it makes: WITH and WITHOUT are the channel in the runs with
-the impulse and without it."
+the impulse and without it, and OTHERS what the other audio inputs were."
   (let ((change (first-change with without impulse-at)))
-    (make-latency-onset (and change (- change impulse-at)) held
+    (make-latency-onset (and change (- change impulse-at)) others
                         (loop for signal in (list with without)
                               for i = (first-non-finite signal)
                               when i return (list i (aref signal i)))
                         (and (first-change without (silence (length without)) 0) t))))
 
-(defun earlier-onset (silent held)
-  "The earlier of two LATENCY-ONSETs of a channel, SILENT with the other audio
-inputs silent and HELD with them at 1 (NIL when there are no others). It is
-:NON-FINITE when SILENT's output is not finite, or when HELD's is not and
-SILENT has no onset. It SOUNDS when either does."
-  (when (and held (or (latency-onset-sounds silent) (latency-onset-sounds held)))
-    (setf (latency-onset-sounds silent) t
-          (latency-onset-sounds held) t))
-  (flet ((non-finite (onset)
-           (make-latency-onset :non-finite (latency-onset-held onset) (latency-onset-bad onset)
-                               (latency-onset-sounds onset))))
-    (cond ((latency-onset-bad silent) (non-finite silent))
-          ((or (null held) (null (latency-onset-at held))) (if (and held (latency-onset-bad held)
-                                                                    (null (latency-onset-at silent)))
-                                                               (non-finite held)
-                                                               silent))
-          ((null (latency-onset-at silent)) (if (latency-onset-bad held) (non-finite held) held))
-          ((< (latency-onset-at held) (latency-onset-at silent)) held)
-          (t silent))))
+(defun earliest-pair (pairs)
+  "The earliest of PAIRS, the LATENCY-ONSETs of one channel with the other
+audio inputs silent, at 1 and noise, in that order (the first alone when there
+are no others); of equals the first. It is :NON-FINITE when the output of a
+pair is not finite and no pair before it has an onset. It SOUNDS when any
+does."
+  (let* ((sounds (some #'latency-onset-sounds pairs))
+         (bad (loop for pair in pairs
+                    when (latency-onset-bad pair) return pair
+                    until (latency-onset-at pair)))
+         (found (remove nil pairs :key #'latency-onset-at))
+         (pair (cond (bad)
+                     (found (reduce (lambda (a b) (if (< (latency-onset-at b) (latency-onset-at a)) b a))
+                                    found))
+                     (t (first pairs)))))
+    (make-latency-onset (if bad :non-finite (latency-onset-at pair))
+                        (latency-onset-others pair) (latency-onset-bad pair) sounds)))
 
-(defun latency-onsets (lib count channels args impulse-at)
-  "For each of CHANNELS, of the COUNT audio channels of the wrapper LIB, a list
-with the LATENCY-ONSET at each output channel of an impulse at sample
-IMPULSE-AT, with the parameters ARGS. Each is the first change that the
-impulse makes, whatever the output is without it, and the earlier of two: with
-the other audio inputs silent, and with them at 1 from the start, where a
-factor of a product shows. What the ugen delays by less than IMPULSE-AT has
-arrived by then."
+(defun latency-onsets (lib seeds channels args impulse-at)
+  "For each of CHANNELS, audio channels of the wrapper LIB, a list with the
+LATENCY-ONSET at each output channel of an impulse at sample IMPULSE-AT, with
+the parameters ARGS. Each is the first change that the impulse makes, whatever
+the output is without it, and the earliest of three: with the other audio
+inputs silent; with them at 1 from the start, where a factor of a product
+shows; and with them white noise from the start, where a gain shows that a
+steady input doesn't open. SEEDS are the noise's seeds, one for each audio
+channel of LIB. What the ugen delays by less than IMPULSE-AT has arrived by
+then. A path that is open in none of the three does not show."
   (let* ((frames (+ impulse-at +latency-frames+))
-         (silence (silence frames))
-         (ones (dc frames 1))
+         (count (length seeds))
+         (silent (make-list count :initial-element (silence frames)))
+         (ones (make-list count :initial-element (dc frames 1)))
+         (noise (and (> count 1) (loop for seed in seeds collect (white-noise frames :seed seed))))
          (impulse (impulse frames :at impulse-at)))
     (labels ((outputs (channel signal others)
                (run-outputs lib frames :args args
-                                       :inputs (loop for c below count
-                                                     collect (if (= c channel) signal others))))
-             (onsets (with without held)
-               (mapcar (lambda (a b) (impulse-onset a b impulse-at held)) with without)))
-      (loop with silent = (and channels (outputs 0 silence silence))
+                                       :inputs (loop for other in others
+                                                     for c from 0
+                                                     collect (if (= c channel) signal other))))
+             (onsets (with without others)
+               (mapcar (lambda (a b) (impulse-onset a b impulse-at others)) with without)))
+      (loop with nothing = (and channels (outputs 0 (first silent) silent))
             for c in channels
-            for alone = (onsets (outputs c impulse silence) silent nil)
-            for held = (and (> count 1)
-                            (onsets (outputs c impulse ones) (outputs c silence ones) t))
-            collect (loop for onset in alone
-                          collect (earlier-onset onset (pop held)))))))
+            for pairs = (cons (onsets (outputs c impulse silent) nothing nil)
+                              (when (> count 1)
+                                (loop for (name others) in `((:ones ,ones) (:noise ,noise))
+                                      collect (onsets (outputs c impulse others)
+                                                      (outputs c (first silent) others)
+                                                      name))))
+            collect (apply #'mapcar (lambda (&rest pairs) (earliest-pair pairs)) pairs)))))
+
+(defun latency-others-text (onset)
+  "What the other audio inputs were for a LATENCY-ONSET, for a message, or NIL
+when they were silent."
+  (ecase (latency-onset-others onset)
+    ((nil) nil)
+    (:ones "the other audio inputs at 1")
+    (:noise "white noise in the other audio inputs")))
 
 (defun latency-input-text (ugen channel input-widths)
   "Audio channel CHANNEL of UGEN's wrapper, for a message of check 1: \"input
@@ -505,12 +518,12 @@ none, when no other is there. NIL when ONSETS is empty."
           (loop for onset in onsets
                 for name in names
                 for at = (and onset (latency-onset-at onset))
-                collect (format nil "~A (~A~:[~;, the other audio inputs at 1~])"
+                collect (format nil "~A (~A~@[, ~A~])"
                                 (case at
                                   ((nil) "no sample")
                                   (:non-finite "non-finite output")
                                   (t (format nil "sample ~D" at)))
-                                name (and at (latency-onset-held onset))))))
+                                name (and at (latency-others-text onset))))))
 
 (defun check-latency (ugen &optional input-widths)
   "Check 1: an impulse goes into each audio channel of UGEN in turn, once the
@@ -529,6 +542,7 @@ than the latency on one path of several (crossfeed through a delay, say)."
          (impulse-at (+ latency +latency-settling+))
          (inputs (audio-channel-inputs ugen input-widths))
          (n (length inputs))
+         (seeds (noise-seeds ugen input-widths 1))
          (k (output-channels ugen input-widths))
          (settings (latency-settings ugen input-widths))
          (names (mapcar #'first settings))
@@ -560,12 +574,12 @@ than the latency on one path of several (crossfeed through a delay, say)."
       (with-wrapper (lib ugen :input-widths input-widths)
         (when aligned
           (loop for (nil . args) in settings
-                do (setf tried (append tried (list (latency-onsets lib n aligned args impulse-at))))
+                do (setf tried (append tried (list (latency-onsets lib seeds aligned args impulse-at))))
                 until (and (loop for i below (length aligned) always (settled-p (input-onsets i)))
                            (loop for o below k always (settled-p (output-onsets o tried))))))
         (when (and unaligned (loop for o below k thereis (silent-p (output-onsets o tried))))
           (setf reached (loop for (nil . args) in settings
-                              collect (latency-onsets lib n unaligned args impulse-at)))))
+                              collect (latency-onsets lib seeds unaligned args impulse-at)))))
       (dolist (input (remove-duplicates inputs :from-end t))
         (unless (nami::input-aligned-p input)
           (note 1 ugen "input ~(~A~) is declared :align nil: its latency is not checked"
@@ -577,11 +591,11 @@ than the latency on one path of several (crossfeed through a delay, say)."
                      for o from 0
                      when (eq (latency-onset-at onset) :non-finite)
                        do (destructuring-bind (index value) (latency-onset-bad onset)
-                            (record nil 1 ugen "~A~A: impulse at sample ~D, default params~:[~;, the other ~
-                                                audio inputs at 1~]: non-finite output at sample ~D (~A) ~
+                            (record nil 1 ugen "~A~A: impulse at sample ~D, default params~@[, ~A~]: ~
+                                                non-finite output at sample ~D (~A) ~
                                                 ~:[after the impulse~;of the run, before the impulse~]"
                                     (channel-text o k) (latency-input-text ugen c input-widths) impulse-at
-                                    (latency-onset-held onset)
+                                    (latency-others-text onset)
                                     (if (< index impulse-at) index (- index impulse-at))
                                     (non-finite-name value) (< index impulse-at)))))
       (let ((dead 0))                   ; output channels that no input reaches
@@ -612,7 +626,7 @@ than the latency on one path of several (crossfeed through a delay, say)."
                         ;; When no output responds at all, that has failed.
                         (when (< dead k)
                           (note 1 ugen "~A reaches no output in ~D samples (~{~A~^, ~}~:[~;; the other audio ~
-                                        inputs silent, and at 1~]): its latency is not checked"
+                                        inputs silent, at 1 and white noise~]): its latency is not checked"
                                 input +latency-frames+ names (> n 1))))
                        (t
                         (record passed 1 ugen
@@ -1327,10 +1341,13 @@ Every audio channel has noise of its own, seeded SEED, SEED + 1 and so on (in
 
 Latency is measured with an impulse into each audio input (each channel of a
 wide one) in turn. The onset is the first change it makes from a run without
-it, counted from the impulse: the earlier of that with the other inputs silent
-and that with them at 1, as a factor of a product shows only there. They are
-at 1 from a second, and the declared latency, before the impulse; a path that
-needs one of them delayed by more does not show. The earliest onset each input
+it, counted from the impulse: the earliest of that with the other inputs
+silent, that with them at 1, as a factor of a product may show only there, and
+that with white noise in them (seeded 1, 2 and so on, by channel), as a gain
+that only a changing input opens shows only there. They start a second, and
+the declared latency, before the impulse. A path that needs one of them
+delayed by more, or that is open in none of the three, does not show: its
+input gets a note, if nothing else of it shows. The earliest onset each input
 causes, and the earliest in each output channel, must be the declared latency
 with the default parameters, or with every ranged one at its minimum, or with
 every one at its maximum; a later one on a single path is a note. An input

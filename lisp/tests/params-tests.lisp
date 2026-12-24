@@ -228,8 +228,9 @@ or NIL."
 (define-test param-integer-values
   ;; An :int or :enum parameter is an i64 in the synth, converted from the
   ;; wire's f64 by D2: truncated toward zero, saturated, NaN 0. A bool is
-  ;; the f64 as sent. N isn't clamped, so that values far outside its range
-  ;; reach the conversion (CLAMP-KINDS has a clamped one).
+  ;; the f64 as sent, held to 0 to 1 (CLAMP-BOOL-AND-ENUM). N isn't clamped, so
+  ;; that values far outside its range reach the conversion (CLAMP-KINDS has a
+  ;; clamped one).
   (at::with-scratch-synthdef-cache (cache)
     (define-param-kinds :clamp nil)
     ;; n and wave become i64, and f64 again at OUT.
@@ -646,6 +647,155 @@ FORM as the variable RESULT."
       (is equal '(96d0) (outputs-at-start name 48000))
       (is equal '(16d0) (outputs-at-start name 48000 :free 8)))))
 
+;; A parameter with no default takes its type's, declared or not; one the type
+;; doesn't declare is held in the parameter's own range, and is never an error.
+(define-test type-default-overridden-range
+  (at::with-scratch-synthdef-cache (cache)
+    (nami:defparam-type held-undeclared :range (10 20))
+    (nami:defparam-type held-undeclared-int :base :int :range (10 20))
+    (nami:defparam-type held-undeclared-raw :range (10 20) :clamp nil)
+    (unwind-protect
+         (progn
+           (loop for (param want)
+                   in '(((x :type held-undeclared) 10d0)
+                        ((x :type held-undeclared :range (0 30)) 10d0)
+                        ((x :type held-undeclared :range (0 5)) 5d0)
+                        ((x :type held-undeclared :range (15 30)) 15d0)
+                        ((x :type held-undeclared :range (0 5) :clamp nil) 5d0)
+                        ((x :type held-undeclared-int :range (0 30)) 10)
+                        ((x :type held-undeclared-int :range (0 5)) 5)
+                        ((x :type held-undeclared-raw :range (0 30)) 10d0)
+                        ((x :type held-undeclared :range (0 30) :default 3) 3d0))
+                 do (nami::define-synthdef 'type-default (list param) '((out 0 x)))
+                    (is eql want (getf (first (nami:synthdef-param-info 'type-default)) :default) "~S" param)
+                    (is = want (second (first (nami:synthdef-params 'type-default))) "~S" param))
+           ;; A range that follows the rate and leaves 10 out at some rates.
+           (nami::define-synthdef 'type-default-rate
+               '((x :type held-undeclared :range ((/ (sample-rate) 1000) 1000))
+                 (y :type held-undeclared-raw :range ((/ (sample-rate) 1000) 1000)))
+             '((out 0 (list x y))))
+           (loop for (rate want) in '((8000 10d0) (48000 48d0))
+                 do (with-default-warnings (warnings) (outputs-at-start 'type-default-rate rate)
+                      (is equal (list want want) result)
+                      (is equal '() warnings))))
+      (dolist (type '("HELD-UNDECLARED" "HELD-UNDECLARED-INT" "HELD-UNDECLARED-RAW"))
+        (remhash type nami::*param-types*)))))
+
+(define-test range-bounds-finite
+  ;; An infinite or NaN bound is refused, by a message naming whose it is.
+  (flet ((error-text (thunk)
+           (handler-case (progn (funcall thunk) nil) (error (e) (princ-to-string e)))))
+    (dolist (bad (list *inf* (- *inf*) (nan) sb-ext:single-float-positive-infinity))
+      (dolist (range (list (list 0 bad) (list bad 0) (list bad bad) (list '(/ (sample-rate) 9) bad)
+                           (list 0 `(* 2 ,bad))))
+        (loop for (text . parts)
+                in (list (list (param-compile-message `((x :range ,range)) '((out 0 0)))
+                               "Parameter X" "range")
+                         (list (error-text (lambda ()
+                                             (nami::register-param-type 'range-bad :range range)))
+                               "defparam-type RANGE-BAD" "range")
+                         (list (error-text (lambda ()
+                                             (nami::register-ugen 'range-bad `((f :range ,range)) '(f))))
+                               "defugen RANGE-BAD" "input F" "range"))
+              do (dolist (part (if (consp (second range)) parts (cons "finite" parts)))
+                   (true (search part (or text "")) "~S: ~A" range text)))))
+    (is eq nil (nami:find-param-type 'range-bad))
+    (false (nami::find-ugen 'range-bad))
+    ;; So is a default that is one, in any range.
+    (dolist (bad (list (nan) *inf*))
+      (dolist (range '((0 1) (0 (sample-rate))))
+        (loop for (text part)
+                in (list (list (param-compile-message `((x :range ,range :default ,bad)) '((out 0 0)))
+                               "Parameter X")
+                         (list (error-text (lambda ()
+                                             (nami::register-ugen
+                                              'range-bad `((f :range ,range :default ,bad)) '(f))))
+                               "input F"))
+              do (true (and text (search part text) (search "outside its range" text)) "~A" text))))))
+
+;; Two synthdefs with one hash: the warning names the one that was opened by
+;; name, and none when the library was opened by its path.
+(define-test default-warning-shared-hash
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((body '((out 0 (* 2 f)))) (rate-range '((/ (sample-rate) 1000) 1000)))
+      (nami::define-synthdef 'shared-aa '((f :type freq :default 5000)) body)
+      (nami::define-synthdef 'shared-bb '((f :type freq :default 5000)) body)
+      ;; The undeclared default is 8, 0 held in the range.
+      (nami::define-synthdef 'shared-declared `((f :range ,rate-range :default 8)) body)
+      (nami::define-synthdef 'shared-undeclared `((f :range ,rate-range)) body)
+      (flet ((opened (name rate)
+               (multiple-value-bind (path hash) (nami:build-synthdef name :block-size 64)
+                 (with-default-warnings (warnings)
+                     (am:close-synthdef-library
+                      (am:open-synthdef-library path :sample-rate rate :block-size 64 :hash hash))
+                   (mapcar (lambda (w) (list (first w) (sixth w))) warnings))))
+             (run (name rate)
+               (with-default-warnings (warnings) (outputs-at-start name rate)
+                 (mapcar (lambda (w) (list (first w) (sixth w))) warnings))))
+        (is equal '((shared-aa 3920d0)) (opened 'shared-aa 8000))
+        (is string= (nami:synthdef-hash 'shared-aa 64) (nami:synthdef-hash 'shared-bb 64))
+        (dolist (name '(shared-aa shared-bb))
+          (is equal '((nil 3920d0)) (opened name 8000))
+          (is equal (list (list name 3920d0)) (run name 8000)))
+        (is string= (nami:synthdef-hash 'shared-declared 64) (nami:synthdef-hash 'shared-undeclared 64))
+        (is equal '((shared-declared 48d0)) (run 'shared-declared 48000))
+        (is equal '() (run 'shared-undeclared 48000))
+        ;; Only one of the two has a declared default to warn of.
+        (is equal '() (opened 'shared-undeclared 48000))))
+    (is equal (concatenate 'string "One of several synthdefs with the same library: the default of "
+                           "parameter F, 5000.0, is outside its range at 8000 Hz; 3920.0 is used.")
+        (let ((*package* (find-package '#:nami-engine/measure-tests)))
+          (princ-to-string (make-condition 'nami:default-clamped
+                                           :synthdef nil :parameter 'f :sample-rate 8000
+                                           :default 5000d0 :value 3920d0))))))
+
+(defvar *closed* 0 "Calls of the harness's ah_close, in CALL-COUNTING-CLOSES.")
+(defvar *ah-close* nil "The harness's ah_close.")
+
+(cffi:defcallback counting-close :void ((library :pointer))
+  (incf *closed*)
+  (cffi:foreign-funcall-pointer *ah-close* () :pointer library :void))
+
+(defun call-counting-closes (thunk)
+  "How many libraries the harness closes while THUNK runs."
+  (am:now-ns)                           ; loads the harness
+  (let* ((symbols nami-engine/measure::*harness-symbols*)
+         (*ah-close* (gethash "ah_close" symbols))
+         (*closed* 0))
+    (unwind-protect (progn (setf (gethash "ah_close" symbols) (cffi:callback counting-close))
+                           (funcall thunk)
+                           *closed*)
+      (setf (gethash "ah_close" symbols) *ah-close*))))
+
+(define-test open-warns-last
+  (at::with-scratch-synthdef-cache (cache)
+    (nami::define-synthdef 'opened-one '((f :type freq :default 5000)) '((out 0 f)))
+    (nami::define-synthdef 'opened-other '((f :type freq :default 5000)) '((out 0 (* 3 f))))
+    (let ((path (nami:build-synthdef 'opened-one :block-size 64))
+          (other (nami:synthdef-hash 'opened-other 64)))
+      ;; The library doesn't hold the other synthdef: an error, and no warning.
+      (is = 1 (call-counting-closes
+               (lambda ()
+                 (with-default-warnings (warnings)
+                     (handler-case (am:open-synthdef-library path :sample-rate 8000 :block-size 64 :hash other)
+                       (am:harness-error () :refused))
+                   (is eq :refused result)
+                   (is equal '() warnings)))))
+      ;; Leaving from the warning closes the library.
+      (is = 1 (call-counting-closes
+               (lambda ()
+                 (is eq :left (handler-case (am:open-synthdef-library path :sample-rate 8000 :block-size 64)
+                                (nami:default-clamped () :left))))))
+      ;; One that opens stays open.
+      (let ((library nil))
+        (is = 0 (call-counting-closes
+                 (lambda ()
+                   (with-default-warnings (warnings)
+                       (setf library (am:open-synthdef-library path :sample-rate 8000 :block-size 64))
+                     (is = 1 (length warnings))
+                     (true result)))))
+        (am:close-synthdef-library library)))))
+
 (define-test default-held-in-engine
   ;; The client warns when it loads the synthdef, once, at the engine's rate.
   (at::with-scratch-synthdef-cache (cache)
@@ -741,6 +891,37 @@ FORM as the variable RESULT."
           (declare (ignore before))
           (list (fourth started) (fourth after))))))
 
+;; A :bool or :enum is always clamped, to 0 to 1 or its members' indices. PLAY and
+;; SET-PARAM send nothing else, so the raw values come from the harness.
+(define-test clamp-bool-and-enum
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((params '((w :type (:enum :a :b) :default :b) (g :type bool :default t) (w3 :type (:enum :a :b :c))))
+          (body '((out 0 (list w g (* 2 g) w3)))))
+      (nami::define-synthdef 'clamp-choices params body)
+      (nami::define-synthdef 'clamp-choices-array (append params '((xs :type (array :max 3)))) body)
+      (nami::define-synthdef 'clamp-no-choices '((x 1) (n :type :int)) '((out 0 (list x n)))))
+    (nami-engine/contract-tests::prebuild-synthdefs '(clamp-choices clamp-choices-array) :block-size 64)
+    (dolist (name '(clamp-choices clamp-choices-array))
+      (is eq nil (some (lambda (p) (get-properties p '(:clamp))) (nami:synthdef-param-info name)))
+      (with-default-warnings (warnings)
+          (loop for (param output before-it . cases)
+                  in (list (list :w 0 0 '(7 1d0) '(2 1d0) '(-1 0d0) '(1 1d0) '(0 0d0) (list *inf* 1d0)
+                                 (list (- *inf*) 0d0) (list (nan) 1d0 0d0))
+                           (list :g 1 0 '(2 1d0) '(-1 0d0) '(1 1d0) '(0 0d0) (list *inf* 1d0)
+                                 (list (- *inf*) 0d0) (list (nan) 1d0 0d0))
+                           (list :w3 3 1 '(7 2d0) '(2 2d0) '(1 1d0) '(-3 0d0) (list (nan) 0d0 1d0)))
+                do (loop for (sent want after-want) in cases
+                         do (multiple-value-bind (started before after)
+                                (start-and-event-values name param sent before-it)
+                              (is equal (list want (float before-it 1d0) (or after-want want))
+                                  (mapcar (lambda (values) (nth output values)) (list started before after))
+                                  "~A to ~A of ~A" sent param name)
+                              (is = (* 2 (second started)) (third started)))))
+        (is equal '() warnings)))
+    ;; A synthdef with nothing to clamp has no code for it.
+    (true (search "clamp_param" (at::emitted-source 'clamp-choices)))
+    (false (search "clamp_param" (at::emitted-source 'clamp-no-choices)))))
+
 (define-test clamp-off
   (at::with-scratch-synthdef-cache (cache)
     (nami:defparam-type clamp-raw :range (0 1) :default 1 :clamp nil)
@@ -777,8 +958,8 @@ FORM as the variable RESULT."
           in '(((x :clamp nil) "Parameter X" "no range" ":CLAMP")
                ((x :default 1 :clamp t) "Parameter X" "no range" ":CLAMP")
                ((x :type :int :clamp nil) "Parameter X" "no range" ":CLAMP")
-               ((x :type bool :clamp nil) "Parameter X" ":bool" "takes no :CLAMP")
-               ((x :type (:enum :a :b) :clamp t) "Parameter X" ":enum" "takes no :CLAMP")
+               ((x :type bool :clamp nil) "Parameter X" ":bool" "takes no :CLAMP" "always clamped to 0 or 1")
+               ((x :type (:enum :a :b) :clamp t) "Parameter X" ":enum" "takes no :CLAMP" "always clamped to its members' indices")
                ((x :type (array :max 4) :clamp nil) "Parameter X" "array" "no :CLAMP")
                ((x :range (0 1) :clamp :off) "Parameter X" ":CLAMP must be T or NIL, not :OFF")
                ((x :range (0 1) :clamp nil :clamp t) "Parameter X" ":CLAMP" "twice"))
@@ -1261,13 +1442,14 @@ FORM as the variable RESULT."
             (is equalp (list :sent (vector 1d0 double)) (outcome :freqs single))
             (is eq :refused (outcome :notes single) "~S in an i32 array" single)))))))
 
-;; An infinity, single or double, sent to a parameter that isn't clamped arrives
-;; in the synth as that infinity, from PLAY and from SET-PARAM; one sent to a
-;; parameter that is arrives as the end of its range.
+;; An infinity, single or double, sent to a parameter that isn't clamped, or has no
+;; range, arrives in the synth as that infinity, from PLAY and from SET-PARAM; one
+;; sent to a parameter that is clamped arrives as the end of its range.
 (define-test infinity-arrives
   (at::with-scratch-synthdef-cache (cache)
-    (nami::define-synthdef 'param-inf '((x :range (-3 4) :default 1 :clamp nil) (y :range (-3 4) :default 1))
-      '((out 0 (list x y))))
+    (nami::define-synthdef 'param-inf '((x :range (-3 4) :default 1 :clamp nil) (y :range (-3 4) :default 1)
+                                        (z 1))
+      '((out 0 (list x y z))))
     (let ((wav (at::scratch-wav "param-inf")))
       (loop for (sent arrives) in (list (list sb-ext:single-float-positive-infinity
                                               sb-ext:double-float-positive-infinity)
@@ -1279,13 +1461,13 @@ FORM as the variable RESULT."
                     (progn
                       (nami:render-offline
                        (lambda ()
-                         (let ((node (nami:play 'param-inf :at (nami:samples 0) :args (list :x sent :y sent))))
-                           (dolist (param '(:x :y))
+                         (let ((node (nami:play 'param-inf :at (nami:samples 0) :args (list :x sent :y sent :z sent))))
+                           (dolist (param '(:x :y :z))
                              (nami:set-param node param 2 :at (nami:samples 64))
                              (nami:set-param node param sent :at (nami:samples 128)))))
                        wav :duration (nami:samples 192))
                       (loop for out in (at::read-wav wav)
-                            for want in (list arrives (if (plusp arrives) 4d0 -3d0))
+                            for want in (list arrives (if (plusp arrives) 4d0 -3d0) arrives)
                             do (is equal (list want 2d0 want)
                                    (list (aref out 0) (aref out 64) (aref out 128)) "~S" sent)))
                  (uiop:delete-file-if-exists wav))))))

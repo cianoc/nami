@@ -592,7 +592,7 @@ Examples:
 
 ### open-synthdef-library
 
-`(path &key (sample-rate 48000) block-size hash)`
+`(path &key (sample-rate 48000) block-size hash name)`
 
 Opens the synthdef library at PATH in the harness: every synthdef's
 shared data is built and `load` called at SAMPLE-RATE. BLOCK-SIZE, required,
@@ -601,11 +601,14 @@ power of two: `load` is given it in Load_Env.block_size, it is recorded, and
 RUN-SYNTHDEF refuses any other. HASH, a synthdef's content hash
 (BUILD-SYNTHDEF's second value), chooses the synthdef that runs when no :DEF
 is given: a library built in a batch (BUILD-SYNTHDEFS) holds several, and
-without HASH running it needs :DEF. Warns (NAMI:DEFAULT-CLAMPED), for that synthdef
-or without HASH for each, of a declared default that SAMPLE-RATE clamps, if the
-synthdef was built or hashed in this Lisp. Returns a HARNESS-LIBRARY. Signals
-HARNESS-ERROR for a missing or invalid BLOCK-SIZE or SAMPLE-RATE, a library
-the harness cannot open, or one without a synthdef of HASH.
+without HASH running it needs :DEF. Once the library is open, warns
+(NAMI:DEFAULT-CLAMPED), for that synthdef or without HASH for each, of a declared
+default that SAMPLE-RATE clamps, if the synthdef was built or hashed in this Lisp.
+Synthdefs with the same body share a hash: NAME, a symbol, says which one is meant.
+Without it, when several were hashed, the warning names none, and is only of
+defaults that all of them declare. Returns a HARNESS-LIBRARY. Signals HARNESS-ERROR
+for a missing or invalid BLOCK-SIZE or SAMPLE-RATE, a library the harness cannot
+open, or one without a synthdef of HASH.
 
 Examples:
 

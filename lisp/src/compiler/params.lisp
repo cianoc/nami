@@ -30,8 +30,9 @@
 ;;;;
 ;;;; An f64 or :int parameter with a range is clamped, unless it or its type says
 ;;;; :clamp nil: a (:param-range index lo hi) node names its bounds at the engine's
-;;;; rate, and the code that writes its value holds it between them (emit.lisp).
-;;;; No other parameter has that node.
+;;;; rate, and the code that writes its value holds it between them (emit.lisp). A
+;;;; :bool, between 0 and 1, and an :enum, between its members' indices, always is,
+;;;; and takes no :clamp. No other parameter has that node.
 ;;;;
 ;;;; An array parameter, (name :type (array :max n [:element e]) [:default
 ;;;; #(...)]), holds up to N values (1 to MAX-ARRAY-LENGTH), f64 or of the
@@ -186,6 +187,7 @@ Calls FAIL with a format control and arguments otherwise."
 doubles form), the bounds as doubles, at their widest when they use the sample
 rate, and then RANGE, as FORM (CHECK-RATE-RANGE); else FORM is NIL. NIL for NIL."
   (when range
+    (check-finite-bounds range fail)
     (unless (and (consp range) (proper-list-p range) (= (length range) 2)
                  (or (notevery #'realp range) (<= (first range) (second range))))
       (funcall fail "The range must be (lo hi) of numbers with lo <= hi, not ~S." range))
@@ -204,8 +206,8 @@ rate, and then RANGE, as FORM (CHECK-RATE-RANGE); else FORM is NIL. NIL for NIL.
   "Checks CLAMP, given as the :clamp of a parameter or type of KIND with RANGE."
   (when (member kind '(:bool :enum))
     (funcall fail "A ~(~S~) takes no :CLAMP: ~A." kind
-             (if (eq kind :bool) "PLAY and SET-PARAM take only T or NIL for it"
-                 "PLAY and SET-PARAM take only its members")))
+             (if (eq kind :bool) "it is always clamped to 0 or 1"
+                 "it is always clamped to its members' indices")))
   (unless (member clamp '(t nil))
     (funcall fail ":CLAMP must be T or NIL, not ~S." clamp))
   (unless range
@@ -223,6 +225,13 @@ range's bounds and its form, as NORMALIZE-PARAM-RANGE gives them."
                (and type (param-type-name type))
                (if form (prin1-to-string form) (format nil "(~{~F~^ ~})" range)) form type))))
 
+(defun default-in-range (default range)
+  "DEFAULT, a double or an integer nobody declared for its parameter, or the nearer
+end of RANGE, (lo hi) in doubles or NIL, when it is outside it."
+  (cond ((null range) default)
+        ((integerp default) (max (round (first range)) (min (round (second range)) default)))
+        (t (max (first range) (min (second range) default)))))
+
 (defun normalize-param-default (default default-p kind members range fail)
   "DEFAULT checked for KIND: a double for :f64, an integer for :int, T or NIL
 for :bool, a member for :enum. Without one (DEFAULT-P false): 0 for :f64
@@ -235,14 +244,12 @@ the first member for :enum."
                  (handler-case (real-to-double default)
                    (arithmetic-error ()
                      (funcall fail "The default ~S does not fit in a double-float." default))))
-                (range (max (first range) (min (second range) 0d0)))
-                (t 0d0)))
+                (t (default-in-range 0d0 range))))
     (:int (cond (default-p
                  (unless (integerp default)
                    (funcall fail "The default of an :int must be an integer, not ~S." default))
                  default)
-                (range (max (round (first range)) (min (round (second range)) 0)))
-                (t 0)))
+                (t (default-in-range 0 range))))
     (:bool (when (and default-p (not (member default '(t nil))))
              (funcall fail "The default of a :bool must be T or NIL, not ~S." default))
            default)
@@ -340,16 +347,18 @@ all or nothing (PROPAGATE-PARAM-TYPE-CHANGE). Returns NAME."
   "Defines the parameter type NAME, for defsynth parameters written (param
 :type NAME ...). Its arguments are not evaluated. BASE is :f64 (the
 default), :int, :bool or (:enum key ...), keywords; RANGE is (lo hi), lo <=
-hi (integers for :int; none for :bool and :enum), each bound a number or an
-expression of numbers and (sample-rate) that follows the sample rate (see
+hi (integers for :int; none for :bool and :enum), each bound a finite number or
+an expression of numbers and (sample-rate) that follows the sample rate (see
 RANGE-AT); CLAMP, only with a RANGE, is T (the default), for parameters that the
 synth clamps to their range (see DEFSYNTH), or NIL for ones it takes as sent;
 CURVE is :lin, :exp or :db; UNITS and DESCRIPTION are strings; DEFAULT is a
-number for :f64, an integer for :int, T or NIL for :bool, a member for :enum (without one: 0, or
-the nearer end of RANGE when 0 is outside it, for :f64 and :int; NIL for
-:bool; the first member for :enum). The same rule gives a defsynth parameter
-without a default, and without a type to take one from, its default. A number
-outside RANGE at every supported sample rate is an error (see DEFSYNTH).
+number for :f64, an integer for :int, T or NIL for :bool, a member for :enum
+(without one: 0, or the nearer end of RANGE when 0 is outside it, for :f64 and
+:int; NIL for :bool; the first member for :enum). The same rule gives a defsynth
+parameter without a default, and without a type to take one from, its default. A
+number outside RANGE at every supported sample rate is an error (see DEFSYNTH).
+A parameter with a RANGE of its own takes the type's default too: one declared
+here is checked against that range in the same way, one that isn't is held in it.
 CONVERT designates a ugen of one input, as 'db->amp or #'db->amp: a
 parameter of this type is that ugen applied to the value sent, inlined at
 the parameter, so it runs when the parameter changes rather than every
@@ -536,9 +545,13 @@ the default, which is then 0 held in the range at its widest."
                                    (t t)))
                       (type-default (and ptype (not default-p) (param-type-default-declared ptype)))
                       (declared (or default-p type-default))
-                      (default (if type-default
-                                   (param-type-default ptype)
-                                   (normalize-param-default default default-p kind members range #'fail)))
+                      (default (cond (type-default (param-type-default ptype))
+                                     ;; The type's, which nobody declared: held in the
+                                     ;; parameter's own range.
+                                     ((and ptype (not default-p))
+                                      (default-in-range (param-type-default ptype) range))
+                                     (t (normalize-param-default default default-p kind members range
+                                                                 #'fail))))
                       (curve (if curve-p curve (and ptype (param-type-curve ptype))))
                       (units (if units-p units (and ptype (param-type-units ptype))))
                       (description (if description-p description

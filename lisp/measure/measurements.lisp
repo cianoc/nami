@@ -1585,7 +1585,8 @@ library and the start arguments; closes it after."
             (t (measurement-error "~(~A~): ~S is neither a ugen spec (ugen-name :param value ...) nor a synthdef name."
                                   who spec)))
     (let ((lib (open-synthdef-library path :sample-rate (positive-rate sample-rate who)
-                                           :block-size block-size :hash hash)))
+                                           :block-size block-size :hash hash
+                                           :name (and (symbolp spec) spec))))
       (unwind-protect (funcall fn lib args)
         (close-synthdef-library lib)))))
 

@@ -1021,6 +1021,9 @@ input with :one-of is NORMALIZE-LITERAL-INPUT's."
       (unless (valid-variable-p name)
         (error "defugen ~S: input name ~S is not a symbol." ugen-name name))
       (when range
+        (check-finite-bounds range
+                             (lambda (control &rest args)
+                               (error "defugen ~S: input ~S: ~?" ugen-name name control args)))
         (unless (and (consp range) (proper-list-p range) (= (length range) 2)
                      (or (notevery #'realp range) (<= (first range) (second range))))
           (error "defugen ~S: input ~S has range ~S; expected (lo hi), lo <= hi."

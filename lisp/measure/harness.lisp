@@ -315,7 +315,7 @@ without HASH, 0 for a library of one, else NIL. PATH names it in errors."
                   (harness-error "open-synthdef-library: ~A holds no synthdef of hash ~A." path hash)))
         ((= 1 (length defs)) 0)))
 
-(defun open-synthdef-library (path &key (sample-rate 48000) block-size hash)
+(defun open-synthdef-library (path &key (sample-rate 48000) block-size hash name)
   "Opens the synthdef library at PATH in the harness: every synthdef's
 shared data is built and `load` called at SAMPLE-RATE. BLOCK-SIZE, required,
 is the block size the library was built for (BUILD-SYNTHDEF's :BLOCK-SIZE), a
@@ -323,11 +323,14 @@ power of two: `load` is given it in Load_Env.block_size, it is recorded, and
 RUN-SYNTHDEF refuses any other. HASH, a synthdef's content hash
 (BUILD-SYNTHDEF's second value), chooses the synthdef that runs when no :DEF
 is given: a library built in a batch (BUILD-SYNTHDEFS) holds several, and
-without HASH running it needs :DEF. Warns (NAMI:DEFAULT-CLAMPED), for that synthdef
-or without HASH for each, of a declared default that SAMPLE-RATE clamps, if the
-synthdef was built or hashed in this Lisp. Returns a HARNESS-LIBRARY. Signals
-HARNESS-ERROR for a missing or invalid BLOCK-SIZE or SAMPLE-RATE, a library
-the harness cannot open, or one without a synthdef of HASH.
+without HASH running it needs :DEF. Once the library is open, warns
+(NAMI:DEFAULT-CLAMPED), for that synthdef or without HASH for each, of a declared
+default that SAMPLE-RATE clamps, if the synthdef was built or hashed in this Lisp.
+Synthdefs with the same body share a hash: NAME, a symbol, says which one is meant.
+Without it, when several were hashed, the warning names none, and is only of
+defaults that all of them declare. Returns a HARNESS-LIBRARY. Signals HARNESS-ERROR
+for a missing or invalid BLOCK-SIZE or SAMPLE-RATE, a library the harness cannot
+open, or one without a synthdef of HASH.
 
 Examples:
 (nami:defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
@@ -358,16 +361,23 @@ Examples:
                                      :int32 block-size :pointer)))
     (when (cffi:null-pointer-p pointer)
       (harness-error "open-synthdef-library: ~A" (last-error)))
-    (handler-bind ((error (lambda (e) (declare (ignore e)) (ah-call "ah_close" :pointer pointer :void))))
-      (let ((defs (coerce (loop for i below (ah-call "ah_num_defs" :pointer pointer :int32)
-                                collect (read-def-info pointer i))
-                          'vector)))
-        (loop for name in (if hash (list hash) (map 'list #'synthdef-info-name defs))
-              for (synthdef . checks) = (gethash name nami::*default-checks*)
-              do (nami::warn-clamped-defaults synthdef checks sample-rate))
-        (make-instance 'harness-library
-                       :pointer pointer :path native :sample-rate sample-rate :block-size block-size
-                       :defs defs :default-def (choose-default-def defs hash native))))))
+    (let ((opened nil))
+      (unwind-protect
+           (let* ((defs (coerce (loop for i below (ah-call "ah_num_defs" :pointer pointer :int32)
+                                      collect (read-def-info pointer i))
+                                'vector))
+                  (library (make-instance 'harness-library
+                                          :pointer pointer :path native
+                                          :sample-rate sample-rate :block-size block-size
+                                          :defs defs :default-def (choose-default-def defs hash native))))
+             ;; Last: only the warnings' handlers can still leave.
+             (dolist (def-hash (if hash (list hash) (map 'list #'synthdef-info-name defs)))
+               (multiple-value-bind (synthdef checks) (nami::default-checks-of def-hash name)
+                 (nami::warn-clamped-defaults synthdef checks sample-rate)))
+             (setf opened t)
+             library)
+        (unless opened
+          (ah-call "ah_close" :pointer pointer :void))))))
 
 (defun close-synthdef-library (lib)
   "Closes LIB and returns NIL. Safe to call more than once; LIB cannot be
@@ -942,7 +952,7 @@ Examples:
                        (multiple-value-bind (path hash)
                            (nami:build-synthdef lib :block-size block-size :simd simd)
                          (open-synthdef-library path :sample-rate sample-rate :block-size block-size
-                                                     :hash hash)))))
+                                                     :hash hash :name lib)))))
         (unwind-protect
              (apply #'%run-synthdef opened (remove-keys keys '(:simd :sample-rate)))
           (close-synthdef-library opened)))))

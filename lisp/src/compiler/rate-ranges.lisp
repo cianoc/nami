@@ -126,6 +126,13 @@ hold the values between."
 (defun uses-sample-rate-p (tree)
   (if (consp tree) (some #'uses-sample-rate-p (rest tree)) (eq tree :sample-rate)))
 
+(defun check-finite-bounds (range fail)
+  "Calls FAIL when a bound of RANGE, as written, is an infinity or a NaN. (One
+inside an expression is refused by BOUND-TREE.)"
+  (when (and (proper-list-p range)
+             (some (lambda (bound) (and (realp bound) (not (finite-number-p bound)))) range))
+    (funcall fail "The range must be (lo hi) of finite numbers, not ~S." range)))
+
 (defun check-rate-range (range fail)
   "RANGE, (lo hi) with an expression for a bound, checked: (values widest form),
 WIDEST its bounds at their widest over the supported sample rates, two doubles,
@@ -219,13 +226,15 @@ a low bound that doesn't)."
   "Whether the number DEFAULT, as a double, is outside RANGE, a range as written:
 :ALWAYS when it is at every one of *CHECKED-SAMPLE-RATES*, :SOMETIMES when at some,
 NIL at none. When RANGE does not follow the rate (FOLLOWS-RATE false), it is the
-same at every one."
-  (let ((outside (loop with x = (real-to-double default)
-                       for rate in (if follows-rate *checked-sample-rates* (list +min-sample-rate+))
-                       collect (multiple-value-bind (lo hi) (range-at range rate)
-                                 (not (<= lo x hi))))))
-    (cond ((notany #'null outside) :always)
-          ((some #'identity outside) :sometimes))))
+same at every one. An infinity or a NaN is outside any range."
+  (if (finite-number-p default)
+      (let ((outside (loop with x = (real-to-double default)
+                           for rate in (if follows-rate *checked-sample-rates* (list +min-sample-rate+))
+                           collect (multiple-value-bind (lo hi) (range-at range rate)
+                                     (not (<= lo x hi))))))
+        (cond ((notany #'null outside) :always)
+              ((some #'identity outside) :sometimes)))
+      :always))
 
 (defun default-held-p (default range)
   "Whether DEFAULT is held in RANGE, a range as written, in the synth: when it is
@@ -248,12 +257,16 @@ range, else NIL."
          (make-default-check :ugen (ugen-name ugen) :parameter (input-name input)
                              :default default :range (input-range-form input)))))
 
+(defun same-default-p (a b)
+  "Whether the DEFAULT-CHECKs A and B are of the same default: of a ugen's input or a
+parameter of the same name."
+  (and (string= (default-check-ugen a) (default-check-ugen b))
+       (string= (default-check-parameter a) (default-check-parameter b))))
+
 (defun note-held-default (check)
-  "Adds CHECK to *HELD-DEFAULTS*, once for each ugen's input."
-  (pushnew check *held-defaults*
-           :test (lambda (a b)
-                   (and (eq (default-check-ugen a) (default-check-ugen b))
-                        (eq (default-check-parameter a) (default-check-parameter b))))))
+  "Adds CHECK to *HELD-DEFAULTS*, once for each ugen's input. A call counts even when
+nothing uses its value, so Lisp may warn of a default that the synth never reads."
+  (pushnew check *held-defaults* :test #'same-default-p))
 
 (define-condition default-clamped (warning)
   ((synthdef :initarg :synthdef :reader default-clamped-synthdef)
@@ -269,7 +282,9 @@ range, which follows the rate: the synth uses the nearer end of the range. Once
 for each such default and load. A default outside its range at every supported
 rate is a compile error (see DEFSYNTH and DEFUGEN). DEFAULT-CLAMPED-SYNTHDEF,
 -UGEN (NIL for a parameter of the synthdef), -PARAMETER, -SAMPLE-RATE, -DEFAULT
-and -VALUE read the names, the rate, the default and the value used.
+and -VALUE read the names, the rate, the default and the value used. The harness
+opens a library by its path, and synthdefs with the same body share one: when it
+can't tell which was meant, DEFAULT-CLAMPED-SYNTHDEF is NIL.
 
 Examples:
 (princ-to-string (make-condition 'default-clamped :synthdef 'voice :parameter 'cutoff
@@ -277,7 +292,8 @@ Examples:
 => \"Synthdef VOICE: the default of parameter CUTOFF, 5000.0, is outside its range at 8000 Hz; 3920.0 is used.\"")
   (:report (lambda (c s)
              (let ((*print-pretty* nil))
-               (format s "Synthdef ~S: the default of ~:[parameter~;~:*input ~S of the ugen~] ~S, ~
+               (format s "~:[One of several synthdefs with the same library~;~:*Synthdef ~S~]: ~
+                          the default of ~:[parameter~;~:*input ~S of the ugen~] ~S, ~
                           ~F, is outside its range at ~A Hz; ~F is used."
                        (default-clamped-synthdef c)
                        (and (default-clamped-ugen c) (default-clamped-parameter c))
@@ -291,8 +307,8 @@ Examples:
     (if (zerop fraction) (format nil "~D" whole) (format nil "~F" rate))))
 
 (setf (documentation 'default-clamped-synthdef 'function)
-      "Returns the name of the synthdef loaded, a symbol, from the DEFAULT-CLAMPED
-condition C.
+      "Returns the name of the synthdef loaded, a symbol, or NIL when several share the
+library and the harness can't tell which, from the DEFAULT-CLAMPED condition C.
 
 Examples:
 (default-clamped-synthdef (make-condition 'default-clamped :synthdef 'voice))
@@ -335,7 +351,8 @@ Examples:
 
 (defun warn-clamped-defaults (synthdef-name checks sample-rate)
   "Signals a DEFAULT-CLAMPED warning for each of CHECKS (DEFAULT-CHECKs of the
-synthdef SYNTHDEF-NAME) whose default is outside its range at SAMPLE-RATE."
+synthdef SYNTHDEF-NAME, NIL when it isn't known) whose default is outside its range
+at SAMPLE-RATE."
   (dolist (check checks)
     (let ((default (default-check-default check)))
       (multiple-value-bind (lo hi) (range-at (default-check-range check) sample-rate)

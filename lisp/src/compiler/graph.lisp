@@ -1230,7 +1230,7 @@ if it has one. INTERNAL allows the internal op (%INPUT k)."
                         (when (default-held-p default (list lo hi))
                           (add-range-nodes graph index (list lo hi) :default-only t)
                           (when check (note-held-default check)))))
-                     ((getf info :clamp)
+                     ((or (getf info :clamp) (member (getf info :kind) '(:bool :enum)))
                       (add-range-nodes graph index (or (getf info :range-form) (getf info :range))))
                      ;; Nobody wrote this default, so it is in the range at any rate.
                      ((and (getf info :range-form) (not (getf info :default-declared)))

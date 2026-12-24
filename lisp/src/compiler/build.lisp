@@ -483,19 +483,33 @@ instead of signalling PRINT-NOT-READABLE."
                :target (target-string)))))))
 
 (defvar *default-checks* (make-hash-table :test 'equal :synchronized t)
-  "The name and DEFAULT-CHECKs of the synthdef last hashed, by its hash, for a
-synthdef that has any: what the harness, which opens a library by its path, warns
-with.")
+  "By hash, the synthdefs hashed in this Lisp, ((name . DEFAULT-CHECKs) ...): what
+the harness, which opens a library by its path, warns with. Several names can have
+one hash, and not the same checks: it doesn't tell a declared default from the same
+one undeclared.")
+
+(defun note-default-checks (hash name checks)
+  (sb-ext:with-locked-hash-table (*default-checks*)
+    (setf (gethash hash *default-checks*)
+          (acons name checks (remove name (gethash hash *default-checks*) :key #'car)))))
+
+(defun default-checks-of (hash name)
+  "The synthdef of HASH and the DEFAULT-CHECKs to warn of: (values name checks), those
+of NAME if it was hashed as HASH. Else those of the one synthdef that was, or, when
+there are several, NIL and the checks that all of them have."
+  (let* ((entries (gethash hash *default-checks*))
+         (entry (or (assoc name entries) (and (null (rest entries)) (first entries)))))
+    (if entry
+        (values (car entry) (cdr entry))
+        (values nil (reduce (lambda (a b) (intersection a b :test #'same-default-p))
+                            entries :key #'cdr)))))
 
 (defun compute-synthdef-hash (synthdef block-size env)
   "The content hash of SYNTHDEF for BLOCK-SIZE under the build environment snapshot
 ENV; notes its DEFAULT-CHECKs under it (*DEFAULT-CHECKS*)."
   (let* ((synthdef (find-synthdef synthdef))
-         (hash (sha-256-hex (synthdef-hash-input synthdef block-size env)))
-         (checks (%synthdef-default-checks synthdef)))
-    (if checks
-        (setf (gethash hash *default-checks*) (cons (%synthdef-name synthdef) checks))
-        (remhash hash *default-checks*))
+         (hash (sha-256-hex (synthdef-hash-input synthdef block-size env))))
+    (note-default-checks hash (%synthdef-name synthdef) (%synthdef-default-checks synthdef))
     hash))
 
 (defun synthdef-hash (name block-size)

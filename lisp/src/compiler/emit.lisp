@@ -21,10 +21,11 @@
 ;;;;
 ;;;; Every value written to a scalar parameter, in LOAD, in START and at an
 ;;;; event, goes through clamp_param when any parameter of the synthdef is clamped
-;;;; (:param-range, graph.lisp): so inside the synth such a parameter is always
-;;;; within its range, as range analysis takes it to be. For one that isn't clamped,
-;;;; LOAD alone holds the default in the range when it has to be (:param-default).
-;;;; Without either the code is what it was before parameters were clamped.
+;;;; (:param-range, graph.lisp), as every :bool and :enum is: so inside the synth
+;;;; such a parameter is always within its range, as range analysis takes it to be.
+;;;; For one that isn't clamped, LOAD alone holds the default in the range when it
+;;;; has to be (:param-default). Without either the code is what it was before
+;;;; parameters were clamped.
 ;;;;
 ;;;; UPDATE recomputes the block values, kept in the state, after an event for
 ;;;; a parameter they depend on; PROCESS splits

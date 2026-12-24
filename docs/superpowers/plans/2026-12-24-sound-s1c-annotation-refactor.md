@@ -33,6 +33,10 @@
   - *Answer:* fix it in Task 5 and turn those three skips back into normal checks there. That is the only edit to the model file this plan makes.
 - **Q6. Which of two tied loop copies keeps its name** (Appendix C). Found while rerunning the baseline on `bb579c7`; the model from before the fix gives the same. Two whole copies of a loop start at the same frame, both split off once, and both come from the same channel of a merge. The rules decide by start, then standing, then channel, so they don't settle this. The model keeps the name on the copy that had it before the merge. The code gives it to the copy with the lower number, and so misses a warning one edit later.
   - *Answer:* the copy that had the name before the merge keeps it, because a merge never moves a name between copies already on one channel. It counts as known. Task 5 fixes it, with Appendix C's recipe as a test, and adds the rule to the code's docstring and the spec's Loops paragraph. In Task 6 the maintainer session adds the same line to the model's rules.
+- **Q7, open: which side a merged sliver is on** (Appendix D). Found by Task 1's new mix chains. A mix makes alike slivers of two channels into one, but they can be on different sides of a cut. The model keeps the lower channel's side. The code keeps that of whichever is first in its list, so another copy's sliver can be dropped and two regions become one. The rules don't say which.
+  - *Recommendation:* the model is right: the lower channel decides here as it does elsewhere. Count it as known and fix it in Task 4. Needed before Task 4.
+- **Q8, open: memory for the default suite.** It passes with a 1,000 MB heap and dies at 960; SBCL's default here is 1,024. Later tasks add tests.
+  - *Recommendation:* `lisp/sound/test.sh` asks for 2 GB, in all its modes.
 - **Added: cut speed.** Try to recover S1a's speed for one cut (11.3 ms on 16,000 copies, now 29–30 ms), and report absolute times at every stage. See D8.
 
 Two notes:
@@ -115,6 +119,11 @@ Each check runs at the end of every task from Task 2 on.
 - **E3. Against the old code:** `test.sh stress log SEED FILE` writes a line for each version made. It is run once on `8c6b4ce`, exported with `git archive` to the scratchpad, and once on the branch, with the same seeds; then the two files are compared. E3 sees what the model can't: order, spans, cut-off loop parts, copies, names, metadata and segment maps. Each differing line must be one where the old code disagrees with the model and the new code agrees. Any other difference stops the task. Both sides use the corrected model file, since the generators live in it.
 
 The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand-off`, case 3, the chain in Q3, the loop put together again after a join (`step-that-changes-nothing-tests`), and the tied loop copies in Q6. The chain in Q1 isn't on it: the model is corrected. Each log line ends with the model's verdict, so the comparison applies this rule itself. Each report says how many the old code got wrong on those seeds and how many are left.
+
+**What the old code gets wrong in the stress run** (seed 1, 98,700 chains): 26 chains. Scratch patches found the causes:
+- 23 loop chains: the loop named after the wrong part (Task 5, step 4).
+- 3 region chains: alike slivers at a mix, for two reasons: the k-th isn't matched with the k-th (Q3), and the wrong side is kept (Q7). Both patches are needed; with both, 6,700 more mix chains have no mismatch, where the old code has one in about 450.
+- Three loop chains from other seeds aren't explained yet; Task 5 names them.
 
 ## Expected size
 
@@ -229,6 +238,7 @@ Per-task review: **yes**. Channel masks and mixes; two known mismatches are fixe
 - [ ] **Step 1: Write the failing tests** in `segment-map-tests.lisp`. Each fails now and passes after step 3:
   - Case 3 (`:1312`): remove the `skip`; it already expects `((:r 0 2 nil))`.
   - `regions-mixed-after-scaling-tests`: the recipe of `region-scaled-then-channels-mixed` (`reference-model-tests.lisp:1763-1770`) gives `((0 1) (1 2))` on both sides; the recipe in Appendix B has `(26 29)` on both sides, where the code now has `(26 30)`, and agrees with the model for every version made inside it.
+  - `mixed-slivers-keep-the-lower-channels-side-tests` (Q7): Appendix D's recipe gives `((0 1) (0 10) (1 3) (3 10))` on both sides; now `((0 3) (0 10) (3 10))`.
 - [ ] **Step 2: Write tests that must hold before and after.**
   - `regions-at-one-frame-keep-their-order-tests`: three regions added in the order `:b`, `:a`, `:c`, all starting at 2, stay in that order after a cut, a reverse, a mix and a region function.
   - `three-channel-mix-tests`: three mono channels, 1 and 2 scaled alike and 0 differently, merged and then mixed with rows `(0 1 1)` and `(1 1 1)`. Compared with the model through `ref-merge` and `ref-separate-channels`.
@@ -247,10 +257,11 @@ Per-task review: **yes**. Identity, warnings and what is written to files.
 
 - [ ] **Step 1: Write the failing tests.**
   - `loop-copies-separated-before-hand-off-tests`: the recipe at `reference-model-tests.lisp:1771-1777` gives loops `((0 1) (1 2))`; now `((1 2))`.
+  - The three unexplained chains: `pieces-in-functions-2-deep` 1005/511, `channels-in-functions-2-deep` 1000/415 and 5004/598 (seed/trial). The last two have a top-level merge, so perhaps the cause is the one above. Find each cause first. If one isn't on the list, stop and report it.
   - `merge-keeps-a-loops-name-on-its-copy-tests`: Appendix C's recipe gives the warning "Loop [0, 8) did not survive edit and was dropped." once, as the model does; now none.
 - [ ] **Step 2: Write a test that must hold before and after,** `step-that-changes-nothing-keeps-lost-loops-tests`: the chain in Q1, with and without the extra trim, gives loops `((0 2))` and the warning for [2, 4) once.
-- [ ] **Step 3:** Move loops over. Cut-off parts, and slivers without a heard part, stay on the settled sound for later edits. Origin intervals are clipped as `%clip-origin-intervals` does (`segments.lisp:213`), mirrored when reversed.
-- [ ] **Step 4: Names after a join.** Today a part joined from two loops is named after the first for all its frames (`run-first-object`), so what a trim leaves of it can have the wrong name. Each origin interval therefore keeps the name of its own loop, and a loop is named after its first interval in playing order. In `step-that-changes-nothing-tests`, show the three `:code-differs` checks failing on the old code, then make them normal checks: remove the skip, `:code-differs` and the lines of the comment that say the code differs. Nothing else in that file changes.
+- [ ] **Step 3:** Move loops over. Cut-off parts, and slivers without a heard part, stay on the settled sound for later edits. Origin intervals are clipped as `%clip-origin-intervals` does (`segments.lisp:213`), mirrored when reversed. Mirroring gets a test of its own: the stress run barely notices when it is left out.
+- [ ] **Step 4: Names after a join.** Today a part joined from two loops is named after the first for all its frames (`run-first-object`), so what a trim leaves of it can have the wrong name. Each origin interval therefore keeps the name of its own loop, and a loop is named after its first interval in playing order, which after a reversal isn't the first in the list. Cut-off parts keep these names once settled, for later edits. A scaled span takes the name of its first frame in the source, also when reversed; a part that takes on a sliver is named after the first of the two for its first frame only. In `step-that-changes-nothing-tests`, show the three `:code-differs` checks failing on the old code, then make them normal checks: remove the skip, `:code-differs` and the lines of the comment that say the code differs. Nothing else in that file changes.
 - [ ] **Step 5: Identity.** Settled loops are sorted by start, then by copy number. New copies are numbered in order of layer, then of lowest channel, so the original comes before mixed-in copies and the lower channel decides between equals. Check with `loop-identity-tests` (`reference-model-tests.lisp:1714`).
   Copies that still tie, because they start at one frame, have been split off equally often and were on one channel before a merge, go in the order they had there, so the one with the name keeps it (Q6). A copy number alone doesn't say this: the merge gives the copy that had the name a new, higher number.
 
@@ -333,3 +344,16 @@ S has 4 stereo frames with a loop on [2, 4). In the result of the region functio
    (:merge (1 4) ())))
  s 1 1)
 ```
+
+## Appendix D: a merged sliver's side (Q7)
+
+S has 10 stereo frames, all in one region. The model has regions at (0 1), (0 10), (1 3) and (3 10), the code at (0 3), (0 10) and (3 10).
+
+```lisp
+(:edit-region s nil nil nil
+ ((:edit-region (0) (1 5 (1) ((:insert (0 0) (1)) (:scale (1) (4)))))
+  (:edit-region (1) (1 10 (0) ((:swap (0) ()) (:scale (1) (1)) (:scale (2) (9)))))
+  (:blend (2) ())))
+```
+
+Before the mix, channel 0 has a sliver at frame 1, after the cut there. Channel 1 has two like it, one before the cut and one after. The mix makes channel 0's sliver and the first of channel 1's into one, and the other goes to channel 1's own copy, after the cut. If the merged one is before the cut, the other is on the wrong side and is dropped.

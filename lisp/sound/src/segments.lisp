@@ -234,12 +234,13 @@ frames [A, B) of OBJ (starting at ITEM-START) to OUT-LEN output frames."
                   (list (list 0 out-len all-origs))
                   (nreverse clipped))))))
 
-(defun %cut-sliver-side (side dir first-dir cut-side)
-  "Appends CUT-SIDE (flipped if DIR differs from FIRST-DIR) to SIDE."
-  (let ((s (cond ((= dir first-dir) cut-side)
-                 ((eq cut-side :before) :after)
-                 (t :before))))
-    (append side (list s))))
+(defun %cut-side (dir heard-side)
+  "The side of a cut, :BEFORE or :AFTER, that a sliver playing in direction DIR
+is on in its own direction, if it's heard on HEARD-SIDE. Reversing the sliver
+changes both DIR and the side as heard, so this side stays the same."
+  (cond ((plusp dir) heard-side)
+        ((eq heard-side :before) :after)
+        (t :before)))
 
 (defun %item-pieces (item seg mask)
   "The pieces of ITEM that SEG carries (including zero-length pieces when a
@@ -277,9 +278,10 @@ chains of coprime region stretches; this is accepted for now."
                                         :before))))
                   (loop for span in (item-spans item)
                         for (nil nil dir cov-start cov-end) = span
-                        for origin = (or (item-origin item) (cons (item-object item) dir))
+                        ;; Only a settled loop part has no origin yet: it's its own.
+                        for origin = (or (item-origin item) (item-object item))
                         for side = (if cut-side
-                                       (%cut-sliver-side (item-side item) dir (cdr origin) cut-side)
+                                       (append (item-side item) (list (%cut-side dir cut-side)))
                                        (item-side item))
                         for origs = (when (loop-track-p (item-object item))
                                       (%loop-origins (item-object item)))
@@ -696,7 +698,7 @@ don't double labels or loops. Returns a list of (COPY RUN)."
     (or (null split) (>= split (min (length s1) (length s2))))))
 
 (defun %name-new-slivers (buckets order channels)
-  "Gives every newly created sliver (with ORIGIN NIL) a fresh (ID . DIR) origin.
+  "Gives every newly created sliver (with ORIGIN NIL) an origin, a fresh ID.
 Matching slivers at the same output boundary on different channels share one
 origin so later swaps or mixes treat them as the same sliver."
   (let ((by-pos (make-hash-table)))
@@ -722,8 +724,7 @@ origin so later swaps or mixes treat them as the same sliver."
                                (if existing
                                    (unless (piece-origin p)
                                      (setf (piece-origin p) existing))
-                                   (let ((orig (or (piece-origin p)
-                                                   (cons (%next-annotation-id) (piece-dir p)))))
+                                   (let ((orig (or (piece-origin p) (%next-annotation-id))))
                                      (setf (piece-origin p) orig
                                            (gethash nkey named) orig))))))))))))
              by-pos)))
@@ -739,10 +740,10 @@ same output boundary even across different copies."
         (let ((kept (make-hash-table :test #'eq)))
           (dolist (p ordered)
             (when (logbitp c (piece-mask p))
-              (let ((oid (car (piece-origin p)))
+              (let ((origin (piece-origin p))
                     (side (piece-side p)))
-                (if (every (lambda (other) (%same-side-p side other)) (gethash oid kept))
-                    (pushnew side (gethash oid kept) :test #'equal)
+                (if (every (lambda (other) (%same-side-p side other)) (gethash origin kept))
+                    (pushnew side (gethash origin kept) :test #'equal)
                     (setf (piece-mask p) (logandc2 (piece-mask p) (ash 1 c)))))))))
       (dolist (key order)
         (setf (gethash key buckets)
@@ -1280,9 +1281,8 @@ and labels; only DITHER passes EXACT-BITS or NONE-BITS."
                                       (when found
                                         (setf (gethash cp (pending-loops-origin-intervals *pending-loops*)) ivs)))
                                     (when (= (loop-track-start tr) (loop-track-end tr))
-                                      (let* ((dir (or (third (first (loop-track-spans tr))) 1))
-                                             (meta (or (gethash tr (pending-loops-sliver-meta *pending-loops*))
-                                                       (cons (cons tr dir) nil))))
+                                      (let ((meta (or (gethash tr (pending-loops-sliver-meta *pending-loops*))
+                                                      (cons tr nil)))) ; its own origin, no sides
                                         (setf (gethash tr (pending-loops-sliver-meta *pending-loops*)) meta
                                               (gethash cp (pending-loops-sliver-meta *pending-loops*)) meta))))
                                collect cp)

@@ -253,7 +253,9 @@ It is also the wrong answer for an input that carries the sound as well as
 controlling it, such as either channel of a stereo look-ahead limiter: delay
 compensation would leave the sound itself out of line. Delay the sound by the
 look-ahead and declare that as `:latency`. Check 1 then passes, with a note
-that each channel acts earlier through the other, by the gain they share.
+that each channel acts earlier through the other, by the gain they share. If
+the input's own sound can get through early, as an undelayed dry signal in a
+dry/wet mix can, that note points to a mistake.
 
 So `my-lowpass` passes with its NaN notes: NaN in gives NaN out, which the
 engine handles by muting the node. It skips check 8, since it declares no

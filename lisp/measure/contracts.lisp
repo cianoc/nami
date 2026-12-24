@@ -547,12 +547,13 @@ delay or a filter that its parameters can make immediate is no latency. The
 onset with the other audio inputs silent, the input's own response, decides
 when it is the latency; an earlier one with something in the others is then a
 note, as when both inputs of a limiter share its gain. Otherwise the earliest
-of all decides. An input declared :ALIGN NIL is not checked, which is noted; its impulse only
-shows which output channels it reaches. An output channel that no input
-reaches fails if it is silent, and is a note if it has a signal without the
-impulse (noise, say). Non-finite output with the default parameters fails.
-An audio channel that reaches no output is a note, and so is an onset later
-than the latency on one path of several (crossfeed through a delay, say)."
+of all decides. An input declared :ALIGN NIL is not checked, which is noted;
+its impulse only shows which output channels it reaches. An output channel
+that no input reaches fails if it is silent, and is a note if it has a signal
+without the impulse (noise, say). Non-finite output with the default
+parameters fails. An audio channel that reaches no output is a note, and so
+is an onset later than the latency on one path of several (crossfeed through
+a delay, say)."
   (let* ((latency (nami::ugen-latency (nami::find-ugen ugen)))
          (impulse-at (+ latency +latency-settling+))
          (inputs (audio-channel-inputs ugen input-widths))

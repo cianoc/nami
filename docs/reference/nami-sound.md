@@ -840,8 +840,11 @@ Examples:
 `(sound &key (ceiling -1.0d0) (lookahead 0.005d0) (release 0.05d0) region (crossfade *default-crossfade*))`
 
 Applies a stereo/multi-channel linked true-peak look-ahead brickwall limiter
-to SOUND (or REGION) using 8x oversampled true-peak detection so true peaks stay
-at or below CEILING (dBTP, default -1.0). LOOKAHEAD (default 5 ms) and RELEASE
+to SOUND (or REGION) so true peaks stay at or below CEILING (dBTP, default
+-1.0). Peak detection takes the maximum of an 8x 32-tap Kaiser-windowed sinc
+detector and the standard 4x 16-tap BS.1770 true-peak detector (the same filter
+used by TRUE-PEAK), keeping output compliant on standard 4x meters and close to
+ideal band-limited reconstruction. LOOKAHEAD (default 5 ms) and RELEASE
 (default 50 ms) may be seconds or NAMI:SAMPLES. Signals below CEILING pass
 unchanged (gain 1.0). Evaluated as :ANALYSE-LOCAL; exactness is dropped.
 

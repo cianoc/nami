@@ -1,0 +1,311 @@
+(in-package #:nami-sound)
+
+;;;; Time-stretching (TIME-STRETCH) and pitch-shifting (PITCH-SHIFT).
+;;;; Good method: :RUBBERBAND (offline two-pass R3 Finer with R2 Faster fallback).
+;;;; Characterful bad methods: :GRANULAR, :OLA, :DROP-REPEAT, and :ZERO-ORDER.
+
+(defun %pitch-amount->ratio (amount unit)
+  "Converts pitch AMOUNT in UNIT (:SEMITONES, :CENTS, or :RATIO) to a positive
+double-float frequency ratio."
+  (check-type amount real)
+  (ecase unit
+    (:semitones (expt 2.0d0 (/ (float amount 1.0d0) 12.0d0)))
+    (:cents     (expt 2.0d0 (/ (float amount 1.0d0) 1200.0d0)))
+    (:ratio
+     (unless (plusp amount)
+       (error 'sound-error
+              :message (format nil "pitch-shift: :RATIO amount must be positive, got ~S." amount)))
+     (float amount 1.0d0))))
+
+(defun %hann-window (n)
+  (let ((w (make-array n :element-type 'double-float)))
+    (if (<= n 1)
+        (when (= n 1) (setf (aref w 0) 1.0d0))
+        (dotimes (i n)
+          (setf (aref w i)
+                (* 0.5d0 (- 1.0d0 (cos (/ (* 2.0d0 pi i) (float (1- n) 1.0d0))))))))
+    w))
+
+(defun %ola-or-granular-channels (in-channels out-frames grain-frames jitter-frames
+                                  pitch-scale seed &optional cancel-check)
+  "Deterministic Hann overlap-add stretcher/pitch-shifter.
+When JITTER-FRAMES = 0, performs plain unaligned OLA (smears and phases);
+when JITTER-FRAMES > 0, performs deterministic granular synthesis with audible
+grain scatter keyed by SEED. PITCH-SCALE != 1.0 resamples inside each grain."
+  (let* ((nch (length in-channels))
+         (in-frames (if (plusp nch) (length (aref in-channels 0)) 0))
+         (out (allocate-f64-channels nch out-frames)))
+    (when (or (zerop nch) (zerop in-frames) (zerop out-frames))
+      (return-from %ola-or-granular-channels out))
+    (let* ((g (max 16 (min grain-frames (max 16 in-frames) (max 16 out-frames))))
+           (hop-out (max 1 (floor g 2)))
+           (win (%hann-window g))
+           (norm (make-array out-frames :element-type 'double-float :initial-element 0.0d0))
+           (seed64 (logand (if (integerp seed) seed 20261220) #xFFFFFFFFFFFFFFFF))
+           (ps (float pitch-scale 1.0d0))
+           (max-src-start (max 0 (- in-frames (ceiling (* g ps)))))
+           (last-in (1- in-frames)))
+      (declare (type (simple-array double-float (*)) win norm)
+               (type double-float ps))
+      (loop for out-start from 0 below out-frames by hop-out
+            for grain-idx from 0
+            do (%check-cancel cancel-check)
+               (when (zerop (logand grain-idx 15))
+                 (%report-progress (/ (float out-start 1.0d0) (float (max 1 out-frames) 1.0d0))))
+               (let* ((base-src (if (<= out-frames 1)
+                                    0.0d0
+                                    (* (/ (float out-start 1.0d0) (float out-frames 1.0d0))
+                                       (float in-frames 1.0d0))))
+                      (jit (if (plusp jitter-frames)
+                               (* (float jitter-frames 1.0d0)
+                                  (- (* 2.0d0 (%u64->unit-double
+                                               (%splitmix64
+                                                (logand (logxor seed64
+                                                                (logand (* grain-idx #x9E3779B97F4A7C15)
+                                                                        #xFFFFFFFFFFFFFFFF))
+                                                        #xFFFFFFFFFFFFFFFF))))
+                                     1.0d0))
+                               0.0d0))
+                      (src-start (max 0.0d0 (min (float max-src-start 1.0d0)
+                                                 (+ base-src jit))))
+                      (span (min g (- out-frames out-start))))
+                 (dotimes (i span)
+                   (let* ((wi (aref win i))
+                          (oi (+ out-start i))
+                          (spos (+ src-start (* (float i 1.0d0) ps)))
+                          (i0 (min last-in (max 0 (floor spos))))
+                          (i1 (min last-in (1+ i0)))
+                          (frac (- spos (float i0 1.0d0))))
+                     (incf (aref norm oi) wi)
+                     (dotimes (c nch)
+                       (let* ((src (aref in-channels c))
+                              (dst (aref out c))
+                              (val (+ (aref src i0) (* frac (- (aref src i1) (aref src i0))))))
+                         (declare (type (simple-array double-float (*)) src dst))
+                         (incf (aref dst oi) (* val wi))))))))
+      ;; Normalise by accumulated Hann window sum
+      (dotimes (i out-frames out)
+        (let ((wsum (aref norm i)))
+          (when (> wsum 1.0d-9)
+            (let ((inv (/ 1.0d0 wsum)))
+              (dotimes (c nch)
+                (setf (aref (the (simple-array double-float (*)) (aref out c)) i)
+                      (* (aref (the (simple-array double-float (*)) (aref out c)) i) inv))))))))))
+
+(defun %drop-repeat-stretch-channels (in-channels out-frames block-frames &optional cancel-check)
+  "Crudest digital time-stretch: drops or repeats whole blocks of BLOCK-FRAMES
+samples with no crossfading or interpolation."
+  (let* ((nch (length in-channels))
+         (in-frames (if (plusp nch) (length (aref in-channels 0)) 0))
+         (out (allocate-f64-channels nch out-frames)))
+    (when (or (zerop nch) (zerop in-frames) (zerop out-frames))
+      (return-from %drop-repeat-stretch-channels out))
+    (let* ((blk (max 1 (min block-frames in-frames)))
+           (n-out-blks (ceiling out-frames blk))
+           (n-in-blks (max 1 (ceiling in-frames blk))))
+      (dotimes (b n-out-blks out)
+        (%check-cancel cancel-check)
+        (when (zerop (logand b 15))
+          (%report-progress (/ (float b 1.0d0) (float (max 1 n-out-blks) 1.0d0))))
+        (let* ((out-off (* b blk))
+               (in-blk (min (1- n-in-blks) (floor (* b n-in-blks) (max 1 n-out-blks))))
+               (in-off (min (- in-frames blk) (* in-blk blk)))
+               (len (min blk (- out-frames out-off) (- in-frames in-off))))
+          (when (plusp len)
+            (dotimes (c nch)
+              (let ((src (aref in-channels c))
+                    (dst (aref out c)))
+                (declare (type (simple-array double-float (*)) src dst))
+                (replace dst src :start1 out-off :end1 (+ out-off len)
+                                 :start2 in-off :end2 (+ in-off len))))))))))
+
+(defun %zero-order-stretch-channels (in-channels out-frames &optional cancel-check)
+  "Zero-order sample drop/repeat with no interpolation at all."
+  (let* ((nch (length in-channels))
+         (in-frames (if (plusp nch) (length (aref in-channels 0)) 0))
+         (out (allocate-f64-channels nch out-frames)))
+    (when (or (zerop nch) (zerop in-frames) (zerop out-frames))
+      (return-from %zero-order-stretch-channels out))
+    (let ((last-in (1- in-frames))
+          (total (float (max 1 (* nch out-frames)) 1.0d0)))
+      (dotimes (c nch out)
+        (%check-cancel cancel-check)
+        (let ((src (aref in-channels c))
+              (dst (aref out c))
+              (base (* c out-frames)))
+          (declare (type (simple-array double-float (*)) src dst))
+          (dotimes (i out-frames)
+            (when (zerop (logand i 8191))
+              (%check-cancel cancel-check)
+              (%report-progress (/ (float (+ base i) 1.0d0) total)))
+            (let ((idx (min last-in (floor (* i in-frames) out-frames))))
+              (setf (aref dst i) (aref src idx)))))
+        (%report-progress (/ (float (* (1+ c) out-frames) 1.0d0) total))))))
+
+(defun %zero-order-pitch-channels (in-channels pitch-scale out-frames block-frames &optional cancel-check)
+  "Zero-order hold pitch shift (no interpolation at all): stretches via crude
+block drop/repeat by PITCH-SCALE then resamples back to OUT-FRAMES with
+zero-order hold."
+  (let* ((in-frames (if (plusp (length in-channels)) (length (aref in-channels 0)) 0))
+         (mid-frames (max 1 (round (* in-frames (float pitch-scale 1.0d0)))))
+         (stretched (%drop-repeat-stretch-channels in-channels mid-frames block-frames cancel-check)))
+    (%zero-order-stretch-channels stretched out-frames cancel-check)))
+
+(defun time-stretch (sound ratio &key (method :rubberband) (grain-size 0.05d0) (jitter 0.01d0)
+                                      (block-size 0.015d0) (seed 20261220)
+                                      region (crossfade *default-crossfade*))
+  "Changes the duration of SOUND (or REGION) by RATIO without changing pitch,
+returning a new lazy SOUND version. RATIO > 1 lengthens; 0 < RATIO < 1 shortens.
+METHOD selects the algorithm:
+- :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback
+  (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
+  slightly from later ones);
+- :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
+- :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
+- :DROP-REPEAT — drops or repeats whole blocks (:BLOCK-SIZE, default 15 ms);
+- :ZERO-ORDER — zero-order sample drop/repeat with no interpolation.
+
+Regions, marks, labels, and loops scale with the length change; regions
+straddling a :REGION-scoped stretch continue across its boundaries. Exactness
+is dropped.
+
+Examples:
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (st (time-stretch s 1.5d0)))
+  (sound-frames st))
+=> 7200"
+  (check-type sound sound)
+  (unless (and (realp ratio) (plusp ratio))
+    (error 'sound-error
+           :message (format nil "time-stretch: RATIO must be a positive real number, got ~S." ratio)))
+  (unless (member method '(:rubberband :granular :ola :drop-repeat :zero-order))
+    (error 'sound-error
+           :message (format nil "Unknown time-stretch method ~S; expected :RUBBERBAND, :GRANULAR, :OLA, :DROP-REPEAT, or :ZERO-ORDER."
+                            method)))
+  (if region
+      (apply-to-region sound region
+                       (lambda (sub)
+                         (time-stretch sub ratio :method method
+                                                 :grain-size grain-size :jitter jitter
+                                                 :block-size block-size :seed seed))
+                       :crossfade crossfade)
+      (let* ((in-frames (sound-frames sound))
+             (sr (sound-rate sound))
+             (ratio-r (rational ratio))
+             (out-frames (if (zerop in-frames)
+                             0
+                             (max 1 (round (* in-frames ratio-r)))))
+             (g-frames (max 16 (time->frames grain-size sr)))
+             (j-frames (max 0 (time->frames jitter sr)))
+             (b-frames (max 1 (time->frames block-size sr)))
+             (engine (when (eq method :rubberband) (rubberband-engine-version)))
+             (alg-name (ecase method
+                         (:rubberband  (if (eq engine :r3) "rubberband:r3" "rubberband:r2"))
+                         (:granular    "nami:granular")
+                         (:ola         "nami:ola")
+                         (:drop-repeat "nami:drop-repeat")
+                         (:zero-order  "nami:zero-order")))
+             (map (scaled-map sound out-frames))
+             (extra (if engine
+                        (list :stretch-algorithm alg-name :rubberband-engine engine)
+                        (list :stretch-algorithm alg-name))))
+        (make-whole-buffer-sound
+         sound
+         (list :time-stretch (float ratio 1.0d0) :method method :algorithm alg-name)
+         map
+         (lambda (parent cancel-check)
+           (let ((in (pull-frames parent 0 (sound-frames parent))))
+             (ecase method
+               (:rubberband
+                (%rubberband-process-channels in sr ratio 1.0d0 out-frames
+                                              :formants :shift :engine engine :cancel-check cancel-check))
+               (:granular
+                (%ola-or-granular-channels in out-frames g-frames j-frames 1.0d0 seed cancel-check))
+               (:ola
+                (%ola-or-granular-channels in out-frames g-frames 0 1.0d0 seed cancel-check))
+               (:drop-repeat
+                (%drop-repeat-stretch-channels in out-frames b-frames cancel-check))
+               (:zero-order
+                (%zero-order-stretch-channels in out-frames cancel-check)))))
+         :frames out-frames
+         :extra-metadata extra))))
+
+(defun pitch-shift (sound amount &key (unit :semitones) (method :rubberband)
+                                      (formants :shift) (grain-size 0.05d0) (jitter 0.01d0)
+                                      (block-size 0.015d0) (seed 20261220)
+                                      region (crossfade *default-crossfade*))
+  "Shifts the pitch of SOUND (or REGION) by AMOUNT in UNIT (:SEMITONES default,
+:CENTS, or :RATIO) without changing duration, returning a new lazy SOUND
+version. METHOD selects the algorithm:
+- :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback
+  (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
+  slightly from later ones);
+- :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
+- :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
+- :DROP-REPEAT — block drop/repeat stretch + zero-order resample (:BLOCK-SIZE);
+- :ZERO-ORDER — zero-order pitch shift with no interpolation at all.
+FORMANTS is :SHIFT (default) or :KEEP (for :RUBBERBAND).
+
+Duration, regions, marks, labels, and loops stay in place. Exactness is dropped.
+
+Examples:
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (ps (pitch-shift s 7 :unit :semitones)))
+  (sound-frames ps))
+=> 4800"
+  (check-type sound sound)
+  (unless (member unit '(:semitones :cents :ratio))
+    (error 'sound-error
+           :message (format nil "pitch-shift: UNIT must be :SEMITONES, :CENTS, or :RATIO, got ~S." unit)))
+  (unless (member formants '(:shift :keep))
+    (error 'sound-error
+           :message (format nil "pitch-shift: FORMANTS must be :SHIFT or :KEEP, got ~S." formants)))
+  (unless (member method '(:rubberband :granular :ola :drop-repeat :zero-order))
+    (error 'sound-error
+           :message (format nil "Unknown pitch-shift method ~S; expected :RUBBERBAND, :GRANULAR, :OLA, :DROP-REPEAT, or :ZERO-ORDER."
+                            method)))
+  (let ((pitch-scale (%pitch-amount->ratio amount unit)))
+    (if region
+        (apply-to-region sound region
+                         (lambda (sub)
+                           (pitch-shift sub amount :unit unit :method method
+                                                   :formants formants
+                                                   :grain-size grain-size :jitter jitter
+                                                   :block-size block-size :seed seed))
+                         :crossfade crossfade)
+        (let* ((frames (sound-frames sound))
+               (sr (sound-rate sound))
+               (g-frames (max 16 (time->frames grain-size sr)))
+               (j-frames (max 0 (time->frames jitter sr)))
+               (b-frames (max 1 (time->frames block-size sr)))
+               (engine (when (eq method :rubberband) (rubberband-engine-version)))
+               (alg-name (ecase method
+                           (:rubberband  (if (eq engine :r3) "rubberband:r3" "rubberband:r2"))
+                           (:granular    "nami:granular")
+                           (:ola         "nami:ola")
+                           (:drop-repeat "nami:drop-repeat")
+                           (:zero-order  "nami:zero-order")))
+               (extra (if engine
+                          (list :pitch-algorithm alg-name :rubberband-engine engine :formants formants)
+                          (list :pitch-algorithm alg-name))))
+          (make-whole-buffer-sound
+           sound
+           (list :pitch-shift (float amount 1.0d0) :unit unit :method method
+                 :formants formants :algorithm alg-name)
+           (identity-map sound)
+           (lambda (parent cancel-check)
+             (let ((in (pull-frames parent 0 (sound-frames parent))))
+               (ecase method
+                 (:rubberband
+                  (%rubberband-process-channels in sr 1.0d0 pitch-scale frames
+                                                :formants formants :engine engine :cancel-check cancel-check))
+                 (:granular
+                  (%ola-or-granular-channels in frames g-frames j-frames pitch-scale seed cancel-check))
+                 (:ola
+                  (%ola-or-granular-channels in frames g-frames 0 pitch-scale seed cancel-check))
+                 (:drop-repeat
+                  (%zero-order-pitch-channels in pitch-scale frames b-frames cancel-check))
+                 (:zero-order
+                  (%zero-order-pitch-channels in pitch-scale frames (max 1 (floor b-frames 2)) cancel-check)))))
+           :frames frames
+           :extra-metadata extra)))))

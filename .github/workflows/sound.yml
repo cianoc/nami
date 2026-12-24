@@ -2,7 +2,7 @@ name: sound
 
 on:
   push:
-    branches: [main, 'sound-*']
+    branches: [main]
     paths: ['lisp/sound/**', 'lisp/patterns/**', 'lisp/nami-engine.asd', 'lisp/src/**', 'lisp/measure/**', 'lisp/tools/**', 'engine/**', 'harness/**', 'client/**', 'Makefile', 'tools/odin-version', 'tools/sbcl-version', 'docs/guides/sound.md', 'docs/reference/nami-sound.md', '.github/workflows/sound.yml']
   pull_request:
     paths: ['lisp/sound/**', 'lisp/patterns/**', 'lisp/nami-engine.asd', 'lisp/src/**', 'lisp/measure/**', 'lisp/tools/**', 'engine/**', 'harness/**', 'client/**', 'Makefile', 'tools/odin-version', 'tools/sbcl-version', 'docs/guides/sound.md', 'docs/reference/nami-sound.md', '.github/workflows/sound.yml']
@@ -15,7 +15,7 @@ jobs:
       - name: Install native audio libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsndfile1
+          sudo apt-get install -y libsndfile1 libsamplerate0 librubberband3
       - name: Read the pinned SBCL and Odin versions
         id: pins
         run: |

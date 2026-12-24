@@ -242,6 +242,57 @@ windows through the harness:
 => 2
 ```
 
+## Mastering: loudness, true-peak limiting and noise-shaped dither
+
+`loudness` measures EBU R128 integrated loudness (LUFS), momentary and
+short-term series, loudness range (LRA), and 4× oversampled true peak (dBTP).
+`normalize-loudness` targets integrated loudness, `limit-true-peak` applies a
+look-ahead true-peak limiter (8× oversampled detection), and `dither` supports
+5th-order F-weighted noise shaping (`:method :noise-shaped`) alongside TPDF:
+
+```lisp
+(defparameter *master*
+  (dither
+    (limit-true-peak
+      (normalize-loudness *v2* :target-lufs -14.0d0)
+      :ceiling -1.0d0)
+    :bits 16 :method :noise-shaped))
+(<= (true-peak *master*) -0.95d0)
+=> T
+```
+
+## Sample-rate conversion, varispeed, time-stretch and pitch-shift
+
+`resample` converts sample rate using `libsamplerate` (`:best`, `:medium`,
+`:fastest`) or pure-Lisp crude modes (`:linear`, `:drop` / `:zero-order`),
+scaling annotations and BWF time references automatically. `varispeed` changes
+speed and pitch together (`:resample`, `:tape`, `:zero-order`):
+
+```lisp
+(sound-rate (resample *v2* 44100 :method :best))
+=> 44100
+```
+
+```lisp
+(sound-frames (varispeed *v2* 2.0d0 :method :tape))
+=> 12000
+```
+
+`time-stretch` and `pitch-shift` decouple duration and pitch via `librubberband`
+(the default `:rubberband`, with `:formants :keep` to preserve vocal/timbral
+resonances or `:formants :shift` to scale them with pitch), and also provide
+characterful lo-fi methods (`:granular`, `:ola`, `:drop-repeat`, `:zero-order`):
+
+```lisp
+(sound-frames (time-stretch *v2* 1.5d0 :method :rubberband))
+=> 36000
+```
+
+```lisp
+(sound-frames (pitch-shift *v2* 7 :unit :semitones :formants :keep))
+=> 24000
+```
+
 ## Stream processes and auditioning
 
 `apply-synth` runs any Nami ugen or synthdef offline through the harness,

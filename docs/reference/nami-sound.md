@@ -105,7 +105,8 @@ applies FN to the whole SOUND.
 
 Whatever FN does counts as one edit. A file loop survives if it's whole in the
 result, even if a step in FN cut into it; otherwise it's dropped with one
-warning.
+warning. Edit grouping is dynamic per thread, so steps run in another thread
+inside FN settle early as separate edits.
 
 Examples:
 
@@ -300,14 +301,15 @@ Examples:
 `(sound &key (method :tpdf) (bits 16) (seed 20261220))`
 
 Applies dithering to SOUND for target bit depth BITS (default 16).
-METHOD must be :TPDF (default; :NOISE-SHAPED arrives in S1b) or :NONE
-(explicitly opts out of dithering for BITS-bit writes and records :DITHER :NONE
-in the version history and SOUND-METADATA). :TPDF marks the version as exact at
-BITS; :NONE records a depth-specific opt-out at BITS (so writing at a higher
-depth still dithers unless already exact). Exactness and the opt-out both
-survive any edit that doesn't change sample values, such as TRIM, REVERSE-SOUND,
-JOIN-SOUNDS with another exact sound, annotation edits, and TO-STEREO of a mono
-sound. Silence is exact at every depth.
+METHOD must be :TPDF (default), :NOISE-SHAPED (5th-order F-weighted error
+feedback), or :NONE (explicitly opts out of dithering for BITS-bit writes and
+records :DITHER :NONE in the version history and SOUND-METADATA). :TPDF and
+:NOISE-SHAPED mark the version as exact at BITS; :NONE records a depth-specific
+opt-out at BITS (so writing at a higher depth still dithers unless already
+exact). Exactness and the opt-out both survive any edit that doesn't change
+sample values, such as TRIM, REVERSE-SOUND, JOIN-SOUNDS with another exact
+sound, annotation edits, and TO-STEREO of a mono sound. Silence is exact at
+every depth.
 
 Examples:
 
@@ -315,6 +317,25 @@ Examples:
 (let ((s (make-sound-from-arrays #(0.0d0 0.5d0) :format :f64)))
   (sound-frames (dither s :method :tpdf :bits 16)))
 => 2
+```
+
+### dither-noise-shaped
+
+`(sound &key (bits 16) (seed 20261220))`
+
+Returns a new SOUND version with deterministic 5th-order F-weighted
+psychoacoustic noise-shaped dither applied for quantisation to BITS-bit signed
+PCM (8, 16, 24, or 32). Pushes quantisation noise energy out of the sensitive
+midband toward high frequencies, and marks the version as exact at BITS so
+WRITE-SOUND at that depth skips re-dithering.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0d0 0.25d0 -0.25d0) :format :f64))
+       (d (dither-noise-shaped s :bits 16)))
+  (list (sound-frames d) (second (member :method (sound-operation d)))))
+=> (3 :NOISE-SHAPED)
 ```
 
 ### dither-tpdf
@@ -814,6 +835,29 @@ Examples:
 => "downbeat"
 ```
 
+### limit-true-peak
+
+`(sound &key (ceiling -1.0d0) (lookahead 0.005d0) (release 0.05d0) region (crossfade *default-crossfade*))`
+
+Applies a stereo/multi-channel linked look-ahead brickwall limiter to SOUND
+(or REGION) using the maximum of an 8x 32-tap Kaiser-windowed sinc detector and
+the standard 4x 16-tap BS.1770 true-peak detector (the same filter used by
+TRUE-PEAK). Keeps BS.1770 4x true-peak within CEILING (dBTP, default -1.0); an
+ideal reconstruction can still go up to about 0.4 dB over on material with
+strong high frequencies (more for full-band noise), so a ceiling such as
+-1 dBTP leaves sensible headroom. LOOKAHEAD (default 5 ms) and RELEASE (default
+50 ms) may be seconds or NAMI:SAMPLES. Signals below CEILING pass unchanged
+(gain 1.0). Evaluated as :ANALYSE-LOCAL; exactness is dropped.
+
+Examples:
+
+```lisp
+(let* ((s (make-silence 0.05d0 :sample-rate 48000 :format :f64))
+       (l (limit-true-peak s :ceiling -1.0d0)))
+  (aref (aref (sound-samples l) 0) 0))
+=> 0.0d0
+```
+
 ### list-sounds
 
 `nil`
@@ -824,6 +868,38 @@ Examples:
 
 ```lisp
 (listp (list-sounds))
+=> T
+```
+
+### load-rubberband-library
+
+`nil`
+
+Loads librubberband lazily and resolves its C symbols, returning the loaded
+path or soname string. Thread-safe. Respects *LIBRUBBERBAND-PATH* when non-NIL;
+otherwise searches standard platform paths. Signals NATIVE-LIBRARY-NOT-FOUND
+with a USE-LIBRARY-PATH restart if librubberband cannot be loaded.
+
+Examples:
+
+```lisp
+(stringp (load-rubberband-library))
+=> T
+```
+
+### load-samplerate-library
+
+`nil`
+
+Loads libsamplerate lazily and resolves its C symbols, returning the loaded
+path or soname string. Thread-safe. Respects *LIBSAMPLERATE-PATH* when non-NIL;
+otherwise searches standard platform paths. Signals NATIVE-LIBRARY-NOT-FOUND
+with a USE-LIBRARY-PATH restart if libsamplerate cannot be loaded.
+
+Examples:
+
+```lisp
+(stringp (load-samplerate-library))
 => T
 ```
 
@@ -855,6 +931,31 @@ Examples:
 (let ((s (make-sound-from-arrays #(1.0d0 2.0d0 3.0d0) :format :f64)))
   (aref (sound-samples (loop-sound s (nami:samples 5))) 0))
 => #(1.0d0 2.0d0 3.0d0 1.0d0 2.0d0)
+```
+
+### loudness
+
+`(sound &key region)`
+
+Computes EBU R128 / ITU-R BS.1770-4 loudness metrics for SOUND (or REGION).
+Returns a property list with keys:
+- :INTEGRATED     — gated integrated loudness in LUFS, or NIL if shorter than
+                    400 ms or all blocks fall below the -70 LUFS absolute gate;
+- :MOMENTARY-MAX  — maximum 400 ms momentary loudness in LUFS, or NIL;
+- :SHORT-TERM-MAX — maximum 3 s short-term loudness in LUFS, or NIL if shorter
+                    than 3 s or silent;
+- :MOMENTARY      — vector of 400 ms momentary loudness values (100 ms hop,
+                    NIL for silent blocks);
+- :SHORT-TERM     — vector of 3 s short-term loudness values (100 ms hop,
+                    NIL for silent blocks);
+- :TRUE-PEAK      — 4x oversampled true peak in dBTP, or NIL if silent/empty;
+- :LRA            — loudness range in LU (EBU Tech 3342), or NIL.
+
+Examples:
+
+```lisp
+(getf (loudness (make-silence 1.0d0 :sample-rate 48000 :format :f64)) :integrated)
+=> NIL
 ```
 
 ### make-envelope
@@ -1044,6 +1145,24 @@ Examples:
 => #(0.75d0 0.25d0)
 ```
 
+### normalize-loudness
+
+`(sound &key (target-lufs -23.0d0) region (crossfade *default-crossfade*))`
+
+Loudness-normalises SOUND (or REGION) so its EBU R128 integrated loudness
+equals TARGET-LUFS (default -23.0 LUFS). Sounds whose integrated loudness is
+undefined (silent, shorter than 400 ms, or below the -70 LUFS absolute gate)
+are left unchanged. Evaluated as :ANALYSE-LOCAL.
+
+Examples:
+
+```lisp
+(let* ((s (make-silence 1.0d0 :sample-rate 48000 :format :f64))
+       (n (normalize-loudness s :target-lufs -14.0d0)))
+  (aref (aref (sound-samples n) 0) 0))
+=> 0.0d0
+```
+
 ### normalize-peak
 
 `(sound &key (target-db 0.0d0) region (crossfade *default-crossfade*))`
@@ -1147,6 +1266,33 @@ Examples:
        (ov (peak-overview s :bins 2)))
   (list (getf ov :bins) (aref (aref (getf ov :max) 0) 0) (aref (aref (getf ov :min) 0) 1)))
 => (2 1.0d0 -0.5d0)
+```
+
+### pitch-shift
+
+`(sound amount &key (unit :semitones) (method :rubberband) (formants :shift) (grain-size 0.05d0) (jitter 0.01d0) (block-size 0.015d0) (seed 20261220) region (crossfade *default-crossfade*))`
+
+Shifts the pitch of SOUND (or REGION) by AMOUNT in UNIT (:SEMITONES default,
+:CENTS, or :RATIO) without changing duration, returning a new lazy SOUND
+version. METHOD selects the algorithm:
+- :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback
+  (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
+  slightly from later ones);
+- :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
+- :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
+- :DROP-REPEAT — block drop/repeat stretch + zero-order resample (:BLOCK-SIZE);
+- :ZERO-ORDER — zero-order pitch shift with no interpolation at all.
+FORMANTS is :SHIFT (default) or :KEEP (for :RUBBERBAND).
+
+Duration, regions, marks, labels, and loops stay in place. Exactness is dropped.
+
+Examples:
+
+```lisp
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (ps (pitch-shift s 7 :unit :semitones)))
+  (sound-frames ps))
+=> 4800
 ```
 
 ### read-file-info
@@ -1479,6 +1625,29 @@ Examples:
 => #(1.0d0 2.0d0 1.0d0 2.0d0 1.0d0 2.0d0)
 ```
 
+### resample
+
+`(sound target-rate &key (method :best))`
+
+Converts SOUND to TARGET-RATE Hz, returning a new lazy SOUND version.
+METHOD chooses the algorithm:
+- :BEST (default), :MEDIUM, :FASTEST — libsamplerate sinc converters;
+- :LINEAR — pure-Lisp linear interpolation (no anti-aliasing);
+- :DROP or :ZERO-ORDER — pure-Lisp zero-order hold / sample dropping (aliased).
+
+Regions, marks, labels, loops, and BWF :TIME-REFERENCE scale with the rate
+change. The algorithm used is recorded under :RESAMPLE-ALGORITHM in
+SOUND-METADATA and in SOUND-OPERATION. Exactness is dropped.
+
+Examples:
+
+```lisp
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (r (resample s 44100 :method :linear)))
+  (list (sound-rate r) (sound-frames r)))
+=> (44100 4410)
+```
+
 ### resolve-region
 
 `(sound region-spec)`
@@ -1514,6 +1683,36 @@ Examples:
 (let ((s (make-sound-from-arrays #(1.0d0 2.0d0 3.0d0) :format :f64)))
   (aref (sound-samples (reverse-sound s)) 0))
 => #(3.0d0 2.0d0 1.0d0)
+```
+
+### rubberband-engine-version
+
+`nil`
+
+Returns the Rubber Band engine keyword used by the loaded librubberband:
+:R3 (Finer) when supported (Rubber Band 3.0+), or :R2 (Faster) fallback.
+Note: on macOS, R2's first stretch in a process can differ slightly from later
+ones; R3 repeats exactly.
+
+Examples:
+
+```lisp
+(member (rubberband-engine-version) '(:r3 :r2))
+=> (:R3 :R2)
+```
+
+### samplerate-version
+
+`nil`
+
+Returns the version string reported by the loaded libsamplerate library
+(e.g. "libsamplerate-0.2.2 ...").
+
+Examples:
+
+```lisp
+(stringp (samplerate-version))
+=> T
 ```
 
 ### selection-channels
@@ -1912,6 +2111,34 @@ Examples:
 => 123
 ```
 
+### time-stretch
+
+`(sound ratio &key (method :rubberband) (grain-size 0.05d0) (jitter 0.01d0) (block-size 0.015d0) (seed 20261220) region (crossfade *default-crossfade*))`
+
+Changes the duration of SOUND (or REGION) by RATIO without changing pitch,
+returning a new lazy SOUND version. RATIO > 1 lengthens; 0 < RATIO < 1 shortens.
+METHOD selects the algorithm:
+- :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback
+  (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
+  slightly from later ones);
+- :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
+- :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
+- :DROP-REPEAT — drops or repeats whole blocks (:BLOCK-SIZE, default 15 ms);
+- :ZERO-ORDER — zero-order sample drop/repeat with no interpolation.
+
+Regions, marks, labels, and loops scale with the length change; regions
+straddling a :REGION-scoped stretch continue across its boundaries. Exactness
+is dropped.
+
+Examples:
+
+```lisp
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (st (time-stretch s 1.5d0)))
+  (sound-frames st))
+=> 7200
+```
+
 ### to-mono
 
 `(sound &key (method :average))`
@@ -1974,6 +2201,24 @@ Examples:
 => 4
 ```
 
+### true-peak
+
+`(sound &key region)`
+
+Computes the 4x oversampled true peak of SOUND (or REGION) using a 64-tap
+Kaiser-windowed sinc polyphase FIR filter. Returns two values: the true peak in
+dBTP (or NIL for silent/empty audio) and the linear true peak (0.0d0 for
+silent/empty audio).
+
+Examples:
+
+```lisp
+(multiple-value-bind (db lin)
+    (true-peak (make-silence (nami:samples 100) :sample-rate 48000 :format :f64))
+  (list db lin))
+=> (NIL 0.0d0)
+```
+
 ### truncate-silence
 
 `(sound &key (threshold-db -50.0d0) (min-duration 0.2d0) (keep 0.05d0))`
@@ -2006,6 +2251,34 @@ Examples:
 (let* ((s0 (make-sound-from-arrays #(0 1)))
        (s1 (snapshot s0 :v1)))
   (eq (undo s1) s0))
+=> T
+```
+
+### unload-rubberband-library
+
+`nil`
+
+Unloads librubberband if currently loaded and clears cached foreign pointers.
+Safe to call when not loaded. Returns NIL.
+
+Examples:
+
+```lisp
+(progn (unload-rubberband-library) (stringp (load-rubberband-library)))
+=> T
+```
+
+### unload-samplerate-library
+
+`nil`
+
+Unloads libsamplerate if currently loaded and clears cached foreign pointers.
+Safe to call when not loaded. Returns NIL.
+
+Examples:
+
+```lisp
+(progn (unload-samplerate-library) (stringp (load-samplerate-library)))
 => T
 ```
 
@@ -2053,6 +2326,31 @@ Examples:
   (restart-case (error 'sound-error :message "missing")
     (use-library-path (p) p)))
 => "/opt/lib/libsndfile.dylib"
+```
+
+### varispeed
+
+`(sound ratio &key (method :resample) region (crossfade *default-crossfade*))`
+
+Changes both playback speed and pitch of SOUND (or REGION) together by RATIO
+(like tape speed), keeping SOUND-RATE unchanged. RATIO > 1 speeds up and raises
+pitch (length scales by 1/RATIO); 0 < RATIO < 1 slows down and lowers pitch.
+METHOD selects the algorithm:
+- :RESAMPLE (default) — libsamplerate best-quality sinc (clean, anti-aliased);
+- :TAPE — cheap linear interpolation with aliasing;
+- :ZERO-ORDER — zero-order hold with no interpolation at all.
+
+Regions, marks, labels, and loops scale with the length change; regions
+straddling a :REGION-scoped varispeed continue across its boundaries. Exactness
+is dropped.
+
+Examples:
+
+```lisp
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (v (varispeed s 2.0d0 :method :tape)))
+  (list (sound-rate v) (sound-frames v)))
+=> (48000 2400)
 ```
 
 ### warp-envelope
@@ -2362,6 +2660,36 @@ Examples:
 ```lisp
 (= *default-crossfade* 0.01d0)
 => T
+```
+
+### *librubberband-path*
+
+Explicit path or soname for librubberband loaded by LOAD-RUBBERBAND-LIBRARY.
+When NIL, standard platform locations are searched (/opt/homebrew/lib and
+/usr/local/lib on macOS; librubberband.so.2 on Linux).
+
+Examples:
+
+```lisp
+(let ((*librubberband-path* "/nonexistent/librubberband.dylib"))
+  (handler-case (load-rubberband-library)
+    (native-library-not-found (c) (native-library-name c))))
+=> "librubberband"
+```
+
+### *libsamplerate-path*
+
+Explicit path or soname for libsamplerate loaded by LOAD-SAMPLERATE-LIBRARY.
+When NIL, standard platform locations are searched (/opt/homebrew/lib and
+/usr/local/lib on macOS; libsamplerate.so.0 on Linux).
+
+Examples:
+
+```lisp
+(let ((*libsamplerate-path* "/nonexistent/libsamplerate.dylib"))
+  (handler-case (load-samplerate-library)
+    (native-library-not-found (c) (native-library-name c))))
+=> "libsamplerate"
 ```
 
 ### *libsndfile-path*

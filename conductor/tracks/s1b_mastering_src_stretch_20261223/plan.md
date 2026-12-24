@@ -28,11 +28,11 @@ Approved by Cian on 2026-12-23. **Medium tier**: direct TDD implementation, **Cl
 
 ## Phase 3: Sample-Rate Conversion & Varispeed
 
-- [ ] Task 5: `libsamplerate` CFFI loader & `resample` (+ crude methods)
-  - [ ] Write failing tests (lazy loader, `*libsamplerate-path*`, `use-library-path` restart, `:best`/`:medium`/`:fastest`/`:linear`/`:drop`/`:zero-order`, metadata algorithm recording, BWF `:time-reference` scaling, random-chain property test additions).
-  - [ ] Implement `ffi-samplerate.lisp` and `resample`; add `libsamplerate0` to `.github/workflows/sound.yml`.
-  - [ ] Measure passband flatness, SNR, stopband aliasing (`:best` vs `:drop`) and propose final bounds to Cian.
-  - [ ] **Listening check 2 (wait for Cian):** SRC `:best` vs `:drop`.
+- [x] Task 5: `libsamplerate` CFFI loader & `resample` (+ crude methods)
+  - [x] Write failing tests (lazy loader, `*libsamplerate-path*`, `use-library-path` restart, `:best`/`:medium`/`:fastest`/`:linear`/`:drop`/`:zero-order`, metadata algorithm recording, BWF `:time-reference` scaling, random-chain property test additions).
+  - [x] Implement `ffi-samplerate.lisp` and `resample`; add `libsamplerate0` to `.github/workflows/sound.yml`.
+  - [x] Measure passband flatness, SNR, stopband aliasing (`:best` vs `:drop`) and propose final bounds to Cian.
+  - [x] **Listening check 2 (wait for Cian):** SRC `:best` vs `:drop`.
 - [ ] Task 6: `varispeed`
   - [ ] Write failing tests (`:resample`, `:tape`, `:zero-order`, `:region`, random-chain property test additions).
   - [ ] Implement `varispeed`.

@@ -14,8 +14,8 @@
 ;;;;              inlined ugen's state variable): computed every sample, in
 ;;;;              SEGMENT
 ;;;;
-;;;; (:out nodes have none.) :pack and :chan nodes compute nothing (they name
-;;;; channels of other nodes): they get the fastest class of their operands,
+;;;; (:out and :param-range nodes have none.) :pack and :chan nodes compute
+;;;; nothing (they name channels of other nodes): they get the fastest class of their operands,
 ;;;; :constant included, and no phase computes them. A ugen is inlined
 ;;;; (defugen.lisp), so its coefficients are ordinary nodes: init-rate ones are
 ;;;; computed in LOAD and kept in Shared, block-rate ones in UPDATE and kept in
@@ -69,7 +69,7 @@ loop (LOOP-OUTER-READS); a :loop-final node reads its loop."
     (case op
       ((:arg :const :param :param-elt :param-len :input :sample-rate :fb-var :lfb-var :rng-seed) '())
       (:chan (list (first operands)))
-      (:out (rest operands))
+      ((:out :param-range :param-default) (rest operands))
       ((:loop-reduce :loop-collect :loop-do) (loop-outer-reads node))
       (:loop-final (list (second operands)))
       (t (node-operand-ids op operands)))))
@@ -153,13 +153,14 @@ a runtime loop (its :loop or run node) inside another's body, else NIL."
           #'<)))
 
 (defun live-nodes (ir)
-  "By id, whether each node of IR can reach an output: an :out node, a node
-one reads, a state variable's init, and the store into a state variable
-that is live."
+  "By id, whether each node of IR can reach an output or a parameter's range:
+an :out or :param-range node, a node one reads, a state variable's init, and
+the store into a state variable that is live."
   ;; The roots are the :out nodes, the only ops with an effect beyond their
-  ;; value. Any future op with a side effect (a write to a buffer or bus, a
-  ;; send, a random generator's draw that others observe) must be added as
-  ;; a root here, or SEGMENT will drop it when nothing reads its value.
+  ;; value, and the :param-range nodes, whose bounds are kept. Any future op
+  ;; with a side effect (a write to a buffer or bus, a send, a random
+  ;; generator's draw that others observe) must be added as a root here,
+  ;; or SEGMENT will drop it when nothing reads its value.
   (let* ((nodes (coerce ir 'vector))
          (live (make-array (length nodes) :initial-element nil))
          (changed t))
@@ -167,7 +168,7 @@ that is live."
              (unless (aref live id)
                (setf (aref live id) t changed t))))
       (loop for node across nodes
-            when (eq (second node) :out) do (mark (first node)))
+            when (member (second node) '(:out :param-range :param-default)) do (mark (first node)))
       (loop while changed
             do (setf changed nil)
                (loop for node across nodes
@@ -182,7 +183,7 @@ that is live."
 
 (defun node-rate-classes (ir)
   "A vector of the rate class of each node of IR, by id: :constant, :init,
-:block or :sample (NIL for :out), or :loop for a member of a runtime loop's
+:block or :sample (NIL for :out and :param-range), or :loop for a member of a runtime loop's
 body (computed by the node that runs the loop)."
   (let* ((rates (make-array (length ir)))
          (members (ir-loop-members ir))
@@ -210,7 +211,7 @@ body (computed by the node that runs the loop)."
                       ;; Set in START, from the node's seed.
                       ((eq op :rng-seed) :block)
                       ((eq op :input) :sample)
-                      ((eq op :out) nil)
+                      ((member op '(:out :param-range :param-default)) nil)
                       ((alias-op-p op)
                        (reduce (lambda (a b) (if (slower-rate-p a b) b a)) (input-rates)))
                       ((feedback-op-p op) :sample)
@@ -459,12 +460,16 @@ a list that is never read), the others in IR order."
                                          #'< :key (lambda (g) (length (first g))))
                     :segment (nreverse segment))))
           (setf (loop-ir-members lir) (ir-loop-members ir))
-          ;; Init values read outside LOAD are kept in Shared.
+          ;; Init values read outside LOAD, and the bounds of parameters, are
+          ;; kept in Shared.
           (setf (loop-ir-shared-values lir)
                 (sort (remove-duplicates
                        (remove-if-not (lambda (i) (eq (aref rates i) :init))
                                       (append (loop for step in (loop-ir-update-steps lir)
                                                     append (step-reads lir step))
+                                              (loop for node in ir
+                                                    when (eq (second node) :param-range)
+                                                      append (node-inputs node))
                                               (loop-ir-segment-reads lir))))
                       #'<))
           (setf (loop-ir-regions lir) (find-regions lir))
@@ -648,7 +653,7 @@ region of width 2 or more across its channels (see *SIMD*). A region with
 a local-feedback has :CHUNKS T beside the others.
 
 Examples:
-(defsynth doc-pair ((freq 220)) (out 0 (list (saw freq) (z1 (saw freq)))))
+(defsynth doc-pair ((freq 220)) (out 0 (list (lf-saw freq) (z1 (lf-saw freq)))))
 (mapcar (lambda (region) (list (getf region :kind) (getf region :width)))
         (synthdef-regions 'doc-pair))
 => ((:PER-SAMPLE 1))

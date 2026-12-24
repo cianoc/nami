@@ -146,11 +146,11 @@ shift counts -70 to 70, each rotated by ROTATE frames."
          (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (min a b)) :int)
    (list "max" (lambda (a b n ty) (declare (ignore n ty)) `(max ,a ,b))
          (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (max a b)) :int)
-   (list "if" (lambda (a b n ty) (declare (ignore n ty)) `(if (< ,a ,b) ,b ,a))
+   (list "select" (lambda (a b n ty) (declare (ignore n ty)) `(select (< ,a ,b) ,b ,a))
          (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (if (< a b) b a)) :int)
-   (list "if int test" (lambda (a b n ty) (declare (ignore n ty)) `(if ,a ,b 0))
+   (list "select int test" (lambda (a b n ty) (declare (ignore n ty)) `(select ,a ,b 0))
          (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (if (/= a 0) b 0)) :int)
-   (list "if f64 branches" (lambda (a b n ty) (declare (ignore b n ty)) `(if ,a 1.5d0 -2d0))
+   (list "select f64 values" (lambda (a b n ty) (declare (ignore b n ty)) `(select ,a 1.5d0 -2d0))
          (lambda (a b n type fa fb) (declare (ignore b n type fa fb)) (if (/= a 0) 1.5d0 -2d0)) :f64)
    (list "<" (lambda (a b n ty) (declare (ignore n ty)) `(< ,a ,b))
          (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (if (< a b) 1d0 0d0)) :f64)
@@ -421,6 +421,68 @@ channels). Returns the number of outputs per op, in order."
           (true (every (lambda (v) (= (f64-bits v) (f64-bits 0d0))) got)
                 "~:[scalar~;SIMD~]: ~S" simd got))))))
 
+;;; While a ugen's body is checked at its definition, a 0 stands for the value
+;;; of a call, or of a CHAN, that only a wider :expand nil input makes valid.
+;;; It is not a literal 0: dividing by it is no error (3b3 Task 3).
+
+(define-test placeholder-divisor
+  (at::with-scratch-ugens (pd-four pd-div pd-mod pd-rem pd-idiv pd-list pd-chan pd-bad)
+    (at::with-scratch-synthdef-cache (cache)
+      (eval '(nami:defugen pd-four ((x :expand nil :width 4)) (- (chan x 3) (* 3 (chan x 0)))))
+      (eval '(nami:defugen pd-div ((y :expand nil)) (/ 1 (pd-four y))))
+      (eval '(nami:defugen pd-mod ((y :expand nil)) (mod (i32 1) (i32 (pd-four y)))))
+      (eval '(nami:defugen pd-rem ((y :expand nil)) (rem (i32 7) (i32 (pd-four y)))))
+      (eval '(nami:defugen pd-idiv ((y :expand nil)) (/ (i32 7) (i32 (pd-four y)))))
+      (eval '(nami:defugen pd-list ((y :expand nil)) (/ 1 (list 3 (pd-four y)))))
+      (eval '(nami:defugen pd-chan ((y :expand nil)) (/ 1 (chan y 2))))
+      (let* ((names '(pd-div pd-mod pd-rem pd-idiv pd-list pd-chan))
+             (synthdefs (loop for name in names
+                              for synthdef = (intern (format nil "~A-SYNTH" name) :nami-engine/measure-tests)
+                              do (nami::define-synthdef synthdef '()
+                                   `((out 0 (,name (list (%input 0) (%input 1) (%input 2) (%input 3)))))
+                                   :internal t)
+                              collect synthdef))
+             (inputs (loop for seed from 1 to 4
+                           collect (map '(simple-array double-float (*)) (lambda (v) (* 5 v))
+                                        (am:white-noise 64 :seed seed)))))
+        (nami:build-synthdefs synthdefs :block-size 64)
+        (flet ((check (synthdef &rest references)
+                 (let ((got (am:run-synthdef synthdef :frames 64 :inputs inputs)))
+                   (is = (length references) (length got))
+                   (loop for reference in references
+                         for channel in got
+                         do (true (loop for i below 64
+                                        for (x0 nil x2 x3) = (mapcar (lambda (v) (aref v i)) inputs)
+                                        ;; A bus turns -0.0 into 0.0.
+                                        always (= (f64-bits (aref channel i))
+                                                  (f64-bits (+ 0d0 (funcall reference (- x3 (* 3 x0)) x2)))))
+                                  "~A differs from its reference" synthdef)))))
+          (destructuring-bind (div mod rem idiv list chan) synthdefs
+            (flet ((integer-op (function)
+                     (lambda (four x2)
+                       (declare (ignore x2))
+                       (let ((b (truncate four)))
+                         (if (zerop b) 0d0 (coerce (funcall function b) 'double-float))))))
+              (check div (lambda (four x2) (declare (ignore x2)) (/ 1 four)))
+              (check mod (integer-op (lambda (b) (mod 1 b))))
+              (check rem (integer-op (lambda (b) (rem 7 b))))
+              (check idiv (integer-op (lambda (b) (values (truncate 7 b)))))
+              (check list (constantly (/ 1d0 3)) (lambda (four x2) (declare (ignore x2)) (/ 1 four)))
+              (check chan (lambda (four x2) (declare (ignore four)) (/ 1 x2)))))))
+      ;; A literal 0 is still an error, beside the stand-in too.
+      (loop for (body word) in '(((/ 1 0) "Division")
+                                 ((/ 1 (list 1 0)) "Division")
+                                 ((/ (pd-four y) 0) "Division")
+                                 ((/ 1 (list (pd-four y) 0)) "Division")
+                                 ((+ (chan y 2) (/ 1 0)) "Division")
+                                 ((mod (i32 (pd-four y)) 0) "MOD")
+                                 ((rem (i32 (pd-four y)) (list (i32 1) 0)) "REM"))
+            do (let ((c (handler-case (progn (eval `(nami:defugen pd-bad ((y :expand nil)) ,body)) nil)
+                          (nami:synth-compile-error (c) c))))
+                 (true (and c (eql 0 (search (format nil "~A by zero in " word)
+                                             (nami:synth-compile-error-message c))))
+                       "~S: ~A" body c))))))
+
 ;;; A let-bound literal shadowed by FB's variable, or by a parallel LET, is
 ;;; no longer the literal; a parallel LET's init forms still see the outer
 ;;; binding (3b2 Task 3, [18]).
@@ -566,15 +628,29 @@ channels). Returns the number of outputs per op, in order."
                       (and m (aref (third inputs) (first m)))
                       (second m) (third m))))))
 
+(defun numbered-name (base &rest parts)
+  "The symbol BASE-PART-PART..., a name for each synthdef of a batch."
+  (intern (format nil "~A~{-~A~}" base parts) '#:nami-engine/measure-tests))
+
+(defun prebuild-simd-and-scalar (names)
+  "Builds the synthdefs NAMES in two batches, with SIMD and without."
+  (dolist (simd '(t nil))
+    (nami-engine/contract-tests::prebuild-synthdefs names :block-size 64 :simd simd)))
+
 (define-test int-reference
   (at::with-scratch-synthdef-cache (cache)
     (let* ((n (length (int-test-values)))
            (frames (* n n))
            (inputs (pair-inputs frames)))
-      (dolist (type *int-types*)
-        (define-int-synth 'int-reference (first type))
-        (check-int-synth 'int-reference (first type) inputs frames :simd t)
-        (check-int-synth 'int-reference (first type) inputs frames :simd nil)))))
+      (prebuild-simd-and-scalar
+       (loop for (type) in *int-types*
+             for name = (numbered-name 'int-reference type)
+             do (define-int-synth name type)
+             collect name))
+      (loop for (type) in *int-types*
+            for name = (numbered-name 'int-reference type)
+            do (check-int-synth name type inputs frames :simd t)
+               (check-int-synth name type inputs frames :simd nil)))))
 
 ;;; The same synth across 2, 3 and 4 channels (SIMD across channels) equals
 ;;; its scalar build bit for bit.
@@ -583,17 +659,23 @@ channels). Returns the number of outputs per op, in order."
   (at::with-scratch-synthdef-cache (cache)
     (let* ((n (length (int-test-values)))
            (frames (* n n)))
+      (prebuild-simd-and-scalar
+       (loop for (type) in *int-types*
+             append (loop for width in '(2 3 4)
+                          for name = (numbered-name 'int-simd type width)
+                          do (define-int-synth name type :width width)
+                          collect name)))
       (dolist (type *int-types*)
         (dolist (width '(2 3 4))
-          (define-int-synth 'int-simd (first type) :width width)
           (true (find-if (lambda (r) (and (eq (getf r :kind) :per-sample) (= (getf r :width) width)))
-                         (nami:synthdef-regions 'int-simd))
+                         (nami:synthdef-regions (numbered-name 'int-simd (first type) width)))
                 "~A width ~D: no SIMD region" (first type) width)
-          (let* ((per-channel (loop for c below width collect (pair-inputs frames :rotate (* 97 c))))
+          (let* ((name (numbered-name 'int-simd (first type) width))
+                 (per-channel (loop for c below width collect (pair-inputs frames :rotate (* 97 c))))
                  (inputs (loop for k below 3
                                append (loop for c below width collect (nth k (nth c per-channel)))))
-                 (simd (am:run-synthdef 'int-simd :frames frames :inputs inputs :simd t))
-                 (scalar (am:run-synthdef 'int-simd :frames frames :inputs inputs :simd nil)))
+                 (simd (am:run-synthdef name :frames frames :inputs inputs :simd t))
+                 (scalar (am:run-synthdef name :frames frames :inputs inputs :simd nil)))
             (is = (length scalar) (length simd))
             (loop for s in simd
                   for c in scalar
@@ -641,24 +723,31 @@ channels). Returns the number of outputs per op, in order."
   (at::with-scratch-synthdef-cache (cache)
     (let* ((n (length (int-test-values)))
            (frames (* n n))
-           (inputs (pair-inputs frames)))
-      (loop for (source . targets) in '((i8 u16 u32 u64) (i16 u32 u64) (i32 u64))
-            do (dolist (target targets)
-                 (dolist (form '(:direct :via-i64 :plus-1))
-                   (let ((*int-ops* (list (signed-to-unsigned-op source target form))))
-                     (define-int-synth 'int-signed-to-unsigned source)
-                     (dolist (simd '(t nil))
-                       (let ((got (first (am:run-synthdef 'int-signed-to-unsigned
-                                                          :frames frames :simd simd
-                                                          ;; A and B only.
-                                                          :inputs (subseq inputs 0 2))))
-                             (want (first (int-expected source inputs frames))))
-                         (let ((m (first-mismatch got want)))
-                           (false m "~A~:[ scalar~; SIMD~]: frame ~D (a ~A, b ~A) got ~A want ~A"
-                                  (first (first *int-ops*)) simd (first m)
-                                  (and m (aref (first inputs) (first m)))
-                                  (and m (aref (second inputs) (first m)))
-                                  (second m) (third m))))))))))))
+           (inputs (pair-inputs frames))
+           (cases (loop for (source . targets) in '((i8 u16 u32 u64) (i16 u32 u64) (i32 u64))
+                        append (loop for target in targets
+                                     append (loop for form in '(:direct :via-i64 :plus-1)
+                                                  collect (list source target form))))))
+      (prebuild-simd-and-scalar
+       (loop for (source target form) in cases
+             for name = (numbered-name 'int-convert source target form)
+             do (let ((*int-ops* (list (signed-to-unsigned-op source target form))))
+                  (define-int-synth name source))
+             collect name))
+      (loop for (source target form) in cases
+            do (let ((*int-ops* (list (signed-to-unsigned-op source target form))))
+                 (dolist (simd '(t nil))
+                   (let ((got (first (am:run-synthdef (numbered-name 'int-convert source target form)
+                                                      :frames frames :simd simd
+                                                      ;; A and B only.
+                                                      :inputs (subseq inputs 0 2))))
+                         (want (first (int-expected source inputs frames))))
+                     (let ((m (first-mismatch got want)))
+                       (false m "~A~:[ scalar~; SIMD~]: frame ~D (a ~A, b ~A) got ~A want ~A"
+                              (first (first *int-ops*)) simd (first m)
+                              (and m (aref (first inputs) (first m)))
+                              (and m (aref (second inputs) (first m)))
+                              (second m) (third m))))))))))
 
 ;;; Integer state in a defugen.
 
@@ -704,9 +793,12 @@ channels). Returns the number of outputs per op, in order."
                                                  (logand (logxor (ash s -16) (ash s -13)) 1))))))
              (false (first-mismatch got want))
              ;; Period 2^17 - 1: every state once, then again.
+             ;; Keyed by integers: whole doubles hash to few values, and the
+             ;; table takes seconds to fill.
              (let ((seen (make-hash-table)))
+               (true (every (lambda (x) (= x (round x))) got) "a state is not a whole number")
                (dotimes (i period)
-                 (setf (gethash (aref got i) seen) t))
+                 (setf (gethash (round (aref got i)) seen) t))
                (is = period (hash-table-count seen)))
              (true (loop for i below 16 always (= (aref got i) (aref got (+ i period)))))))
       (remhash "INT-LFSR" nami::*ugens*))))
@@ -761,12 +853,12 @@ returns their names."
     '((out 0 (fb (y) (+ (* 0.5d0 y) (list (%input 0) (%input 1))))))
     :internal t)
   (nami::define-synthdef 'pin-splay '((freq 220d0))
-    '((out 0 (splay (list (saw freq) (sin-osc freq) (pulse freq))))))
+    '((out 0 (splay (list (lf-saw freq) (sin-osc freq) (lf-pulse freq))))))
   (nami::define-synthdef 'pin-vector '((k 0.25d0))
     '((out 0 (let ((x (%input 0)))
-               (if (< x 0d0)
-                   (min x (abs (sin x)))
-                   (max (sqrt x) (- (floor (* k x)) (/ x 3d0) (/ x))))))
+               (select (< x 0d0)
+                       (min x (abs (sin x)))
+                       (max (sqrt x) (- (floor (* k x)) (/ x 3d0) (/ x))))))
       (out 1 (z1 (exp (cos (log (tan (%input 1))))))))
     :internal t)
   (nami::define-synthdef 'pin-wide '((cutoff 1000d0))
@@ -774,10 +866,18 @@ returns their names."
       (out 5 (mix (hpf (list (%input 0) (%input 1) (%input 2)) (list 200d0 300d0 400d0))))
       (out 6 (bpf (onepole (%input 0) 300d0) 900d0 2d0)))
     :internal t)
-  (append '(at::test-tone pin-fb-stereo pin-splay pin-vector pin-wide)
-          (loop for u in '(saw sin-osc pulse lpf hpf bpf onepole)
-                collect (nami:ugen-test-synthdef u)
-                collect (nami:ugen-test-synthdef u :width 3))))
+  (let ((wrappers (loop for u in '(lf-saw sin-osc lf-pulse lpf hpf bpf onepole)
+                        collect (nami::define-ugen-test-synthdef u)
+                        collect (nami::define-ugen-test-synthdef u :width 3))))
+    (nami-engine/contract-tests::prebuild-synthdefs wrappers)
+    (append '(at::test-tone pin-fb-stereo pin-splay pin-vector pin-wide)
+            (mapcar #'nami::%synthdef-name wrappers))))
+
+(defun f64-ir-digest (ir fingerprints)
+  (nami::sha-256-hex
+   (with-standard-io-syntax
+     (let ((*print-readably* nil))
+       (prin1-to-string (list :ir ir :ugens fingerprints))))))
 
 (defun f64-pin (name)
   "(name ir-digest source-digest-simd source-digest-scalar): SHA-256 of the
@@ -789,73 +889,69 @@ without SIMD."
                  (nami:*simd* simd))
              (nami::sha-256-hex (at::emitted-source name)))))
     (list (symbol-name name)
-          (nami::sha-256-hex
-           (with-standard-io-syntax
-             (let ((*print-readably* nil))
-               (prin1-to-string
-                (list :ir (nami:synthdef-ir name)
-                      :ugens (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name)))))))
+          (f64-ir-digest (nami:synthdef-ir name)
+                         (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name)))
           (source t)
           (source nil))))
 
 (defparameter *f64-pins*
-  '(("TEST-TONE" "86968d95440172a4590c058eeb9088d0db31a29b3ec35b0d85db7874ca812100"
+  '(("TEST-TONE" "27ab26ecff38dde9b79e0c437ce5617c710c8fe511965007fbaf817bbf2ff182"
      "dc80aa0519d1091fe860a58e49ec153b9c382485c23b60d9a1d4513b5d38c580"
      "dc80aa0519d1091fe860a58e49ec153b9c382485c23b60d9a1d4513b5d38c580")
     ("PIN-FB-STEREO" "dde25adad787b903d8b43dad6d8856b013957f6201cbccb4c0b2b63a5e42c6e2"
      "f7450c10f861962d5425a564032a8a0a1f5c8c531270cd28ff70500c0ed8faf1"
      "158f687b4ca52d64f94cca5fbad2b6a3380eee22a50cccf0b6a32c7e35be374a")
-    ("PIN-SPLAY" "3c3534853f1d0a60f5f5e7bb5bb59c1efd00a120ff7f3ed87fec91c6dcec2762"
+    ("PIN-SPLAY" "c4c14a27e03f883f61c91c7200d15606f35d7c2070e547f798ee1aa61f5026f2"
      "40eb2be66f2803ec0a4e2b8e02b714bc6c0f2246a5c1fa9152815c08b1c2c77e"
      "8fe38fe0e4b592ad99e0c137c86b257b73d911baa59da1b831dc25f9d983aaa5")
     ("PIN-VECTOR" "248949557624113beba8c52a45c6685326e91e88db8449ad70d19c78c0450e9d"
      "f99f20d497ef2f6e2c5da147ddd47eb354e943fa4fd74eb938a6e33b28bd39a7"
      "9a9d7717fc115f95bac88145c86ff823d868f8b0fe42072e3a5eef15e12aae7b")
-    ("PIN-WIDE" "3b10ece9c9a7bd2912469fea1aea3fba0e659c5b0ad037d3ccaf50d9ad32cd40"
+    ("PIN-WIDE" "795bea37d4abbb163a7b9044a6f51c26ec2bf9fa781fff2e6c8342f4178f36d5"
      "dc83eb884f40b1717282d1ee5fa55c0cb9effee4f0ba556c0ca14e60aaa7a17a"
      "828d7ff131e14998bd374c7f82d2971e6382feb4aeef842526461d7a34d84484")
-    ("UGEN-TEST/SAW" "9d1b392959320400031b5e2984c4b7c99791e1085fdb1c75827fc2877eae9eae"
-     "6befd5c2660eda5826d4f6e0a4361c9dfd6ac219ddda5f2f7e9bc053037d1966"
-     "6befd5c2660eda5826d4f6e0a4361c9dfd6ac219ddda5f2f7e9bc053037d1966")
-    ("UGEN-TEST/SAW/3" "1cc6ad93c73a0c5c50a821e6439b2742cf7dbdc8faa54295af337281f7df179c"
-     "854c89563ed1bb054178e1788901553a702700576dc55e42d07f074cf95cde8e"
-     "9a0e6cb2cf0c565a66d9d24f7ab0450d32112f435fb275f534475a1e54114d7f")
-    ("UGEN-TEST/SIN-OSC" "30a589ee24e952e78153a4aa0857196fb315c6e500b08f8811dfdb029f96d4f8"
-     "9fe66cd20eede1a2490373d4ccb25740bccb6e43b6df2b6c436521d2496ade33"
-     "9fe66cd20eede1a2490373d4ccb25740bccb6e43b6df2b6c436521d2496ade33")
-    ("UGEN-TEST/SIN-OSC/3" "31f8c1405f9fe6d40073fce482a8b594096442fee94276da5d8ee8ad9fabad5c"
-     "229470bf5ab350bb2c207e46420e5a1a6b8f2d1c60501801adbb37186ed012c7"
-     "0f04b1941ba45498903581287ab1405e8baa569af0ebb9a236e00f8e8111bb45")
-    ("UGEN-TEST/PULSE" "ecac4467c34f0345fb3bc1ccb3b4d1f1479f097b444a4ed17119e5add7f4f544"
-     "6653f2ded35c0fe9de8c1e09e778ded036599ba71b080de8f69267412d0047de"
-     "6653f2ded35c0fe9de8c1e09e778ded036599ba71b080de8f69267412d0047de")
-    ("UGEN-TEST/PULSE/3" "c4827d6ffd4b84a45c59623c800cccb1749b13c6d9699a4a26372182c30430de"
-     "808149a21d6d6162b6abed3cc8597f02f2ff5277bbf72fc15b6b3175b9e6bd70"
-     "8e23d9572eb3862f1f127e7324652a6e3deffcf3c54151f3700f8e7c488ef40e")
-    ("UGEN-TEST/LPF" "6496a33bbdd9cde202ead568beb20f239d00ed00918f674f406b7798f9e4d7f1"
-     "4962ce3bbd0d5c9579234862ac349ca71a14367079b556f15db0b45a6bf21428"
-     "4962ce3bbd0d5c9579234862ac349ca71a14367079b556f15db0b45a6bf21428")
-    ("UGEN-TEST/LPF/3" "356736a8140351821e824dc48625f56c8e754d312bdab140ae88bf8fc905d274"
-     "8d7f19fb06f18e0919f6c7e9c2f8b4c71779da907ea569db1654189ea8e972a1"
-     "648c6a4cfdda7f02c86743d7b9e9b1cbbb3470d2d4408fa2ef66cab175df7a6d")
-    ("UGEN-TEST/HPF" "48273c4a76fb4e3ad94dc4106c6313cc63cacbde5e12d82b7e6b9d69538be8df"
-     "e5617db5852c911415dcaf063795904361f6d45b69e90c0f178b684f6ef16f27"
-     "e5617db5852c911415dcaf063795904361f6d45b69e90c0f178b684f6ef16f27")
-    ("UGEN-TEST/HPF/3" "a7d8ad1b1e1a044a097095b944077534f6bb1ffc9a014ac1bda1ee8229a80c92"
-     "7e68c835602573dd21a725e6ccb8dd0dc355b86a90a70b9b418b87773e9fc175"
-     "673ceae4e52dda4e386021ae6aa06c72650825076ec9246bc881836ceed95d80")
-    ("UGEN-TEST/BPF" "e1d0f49f16daf20e6fd8960ff91206ec23d4dce575ef350238708ddb88cee4ef"
-     "0684fae464540dd27169e64721dabe1cfdf7c752acaa91cbe3d0a388fcd23e90"
-     "0684fae464540dd27169e64721dabe1cfdf7c752acaa91cbe3d0a388fcd23e90")
-    ("UGEN-TEST/BPF/3" "7e79ed07f81066d9ab9ed4fe0d1e36d806765f41dee63e3f2c79ff22fb9920c1"
-     "e9728dfd72a10c9cd28ca7e3de8d26978d1d8b2d437d93abe0dc69632a874e5f"
-     "dc2b3acdbf88d09f295c887a3471c4ccd2996b64c4e3b9e0f91dfc212c62d85b")
-    ("UGEN-TEST/ONEPOLE" "15addc8fc009a0f6520f51364ab3d6fb26c53cbd1eb4d9e5d103d31ba6cd4225"
-     "7ab3f6f9dbbbea0c44a99362384bc79f41e4cfa52074ad6b14b8ca40d59094e6"
-     "7ab3f6f9dbbbea0c44a99362384bc79f41e4cfa52074ad6b14b8ca40d59094e6")
-    ("UGEN-TEST/ONEPOLE/3" "422e13bb0f91618b0a0996451d6d3c49cad143a7eedefa548a0fd13f7664e6e3"
-     "789b6735b947a21b1d5920266e02ae080980bed1c4f890e1ffef4e84c3677049"
-     "72a670eed936bcc3a56cdb374c2f9d250fca378adb79d44d447b5f27b348af7c"))
+    ("UGEN-TEST/LF-SAW" "158941114dc940cfc60d2704c0fcbf79bd43fe205a1518bdb1ace249c45f0edb"
+     "4673afec0c86536cff130d6e0ec053e9244f00249e21ca42d5094d63737e7931"
+     "4673afec0c86536cff130d6e0ec053e9244f00249e21ca42d5094d63737e7931")
+    ("UGEN-TEST/LF-SAW/3" "77e2a192e59791ce5674c8ecf9e06a4bfc27cdcd1e813a89f808222e32212255"
+     "64d8f60d4f924f8d7019c01f4da3ac23a9c1aae650d09e7f8a36a22f5cd2063f"
+     "557702c5d8d92e2a8d5b9b335f3258bbfa84ec6a858b696dd413a877ed635ecd")
+    ("UGEN-TEST/SIN-OSC" "a738e54ceccba3a74bea7b01a1097810eee8fae8720ff636697464843cb62bae"
+     "18da35eb339fc48853429b1733ed333bd63f50739933f5abe412c2b47d5cf538"
+     "18da35eb339fc48853429b1733ed333bd63f50739933f5abe412c2b47d5cf538")
+    ("UGEN-TEST/SIN-OSC/3" "80f06a9d6e05743cd1e83952d75cb938bb6cd0327d7afa3c98eeec3f50d4b9ec"
+     "141308c18109585905f66aca7a1208c193873f1c09e7d6d033c4816a72fdc27f"
+     "cb6acf41871d93ca65c921565efb9ddcd49fc02596842959264c4d42107466de")
+    ("UGEN-TEST/LF-PULSE" "3eaaa236024b0844cb391488f81cd0b6acd0689ecac9a0719f53a22db5084803"
+     "ff520aef274aafe7e86d97c3957d5d7306475a1e2bdc845def9dd122a8afe19a"
+     "ff520aef274aafe7e86d97c3957d5d7306475a1e2bdc845def9dd122a8afe19a")
+    ("UGEN-TEST/LF-PULSE/3" "f5d504802efda1d63c3c92f85397289204d3b10cab016c5a253d0f593f69d842"
+     "882a9bc4da8d2b97f5d2d3e962dbdaa9d22f2edf155e01ebf1d2c348f3ea7ea9"
+     "ea0514c9f741556a6dbe25b679d9051b68c18e1114989198aaff682506cc34b1")
+    ("UGEN-TEST/LPF" "5e80e75a2fb775fce8a12831e3b5d0e83d6f83229db666936e1f3281df7b7583"
+     "1f200299d2c128061a6dcf9f8447e9b52c4fdb4b8988d7daef7944ee737cd863"
+     "1f200299d2c128061a6dcf9f8447e9b52c4fdb4b8988d7daef7944ee737cd863")
+    ("UGEN-TEST/LPF/3" "d5882fca72b74a919bcb480675c8d1541300ab78b78ea3d7dea31f0d91f817fe"
+     "9483d83597ea228d156b71e3bbf95d4fb01bb79317794956af7370bf17957fcc"
+     "af233e27d0a9532170fcef5ba5860809291b16aefd345d56b137464080a3bc35")
+    ("UGEN-TEST/HPF" "7dca29b5577f34d438f0fb1ec2bddfa58a83d70c7dd077bee2d8d1d6611aaca5"
+     "4e529af7bf322909b497edf499b60c3007fc11e70a975cc48d50a6689279089c"
+     "4e529af7bf322909b497edf499b60c3007fc11e70a975cc48d50a6689279089c")
+    ("UGEN-TEST/HPF/3" "03930cf5f11a27fb596822c111f8054591afdc1b47c82ceb69e97235fcf37ca7"
+     "7b1bdb486be2a824814b4ea69ec2f885522a7e7156890af18638c94f32a7b394"
+     "50aeff23a17607506ca7c2d99e89fd3ae583202a4283be72540bed557a166556")
+    ("UGEN-TEST/BPF" "1c15f8ac4e1b8bc4f46fff5ab790d3ab90b54028cc8899ab4f9abfedeef80cd8"
+     "83e6b7479bae4772e2e736efb50e025a76974fe4756ff265e21796cb833f717d"
+     "83e6b7479bae4772e2e736efb50e025a76974fe4756ff265e21796cb833f717d")
+    ("UGEN-TEST/BPF/3" "b75462456ce806b6550a399d7c9ba3cbf708b9790b751c83c11d21652d57c508"
+     "5f9a3969d3057e02cf88e75bf3997ad809327e6f1be7b92f093d34c070a105e1"
+     "3a7180cf0bd26103513745ee109879c209960f0c5a9f243bc79a7174927865ef")
+    ("UGEN-TEST/ONEPOLE" "7adafb42abfa883e57c4d57dc311599a2548be0449552b9fa83c2a564198e33a"
+     "eee0b4b0a318224418d24e662c23424856090af225b05ddc2e2baeab8c2f2b8f"
+     "eee0b4b0a318224418d24e662c23424856090af225b05ddc2e2baeab8c2f2b8f")
+    ("UGEN-TEST/ONEPOLE/3" "7e76fe579bf28369b49d56bb851eda8d75cc47a0bee5c7319ea7de6bbcbc2498"
+     "4cb973eea4bd81d5c2d8092df1b4b5cf5c7fe58e9ab22099de245d4db8c75b70"
+     "e6cc3ef07052e03da5f763d2404d5b2e22526f79fadb64a10167428072345121"))
   "F64-PIN of each synthdef of DEFINE-F64-PIN-SYNTHDEFS, recorded with
 compiler 0.17.0 (before numeric types). The source digests were recorded
 again for protocol v6 (plan 3b, Task 5), whose EVENT_PARAM payload moved a
@@ -865,7 +961,23 @@ checks the old digests). The IR digests are the ones recorded first, except
 those of the 8 synthdefs using saw, sin-osc or pulse, recorded again in plan
 3b Task 8 (compiler 0.24.0) with the user's approval: those ugens'
 fingerprints gained their :output-range; the emitted source was compared
-byte for byte with the one before and is identical.")
+byte for byte with the one before and is identical. Those of PIN-SPLAY,
+UGEN-TEST/PULSE and UGEN-TEST/PULSE/3 were recorded again in plan 3b3 Task 5,
+with the user's approval, only because PULSE's body now uses SELECT instead of
+IF; no generated code changed: all 38 source digests are unchanged. 45 were
+recorded again in plan 3b3 Task 8 (compiler 0.28.0), with the user's approval:
+17 IR digests and the 28 source digests of the test wrappers. The upper bound of
+the FREQ inputs now follows the sample rate, so the text of their range, the
+bounds LOAD computes and the maximum published in Param_Desc changed;
+F64-PINS-TRANSITION and F64-PINS-RATE-RANGES-TRANSITION map them back and check
+the old digests. The 42 of the test wrappers were recorded again in plan 3b3
+Task 9 (compiler 0.29.0), as the user approved: their parameters are not clamped,
+and those bounds, which LOAD now computes only for clamping, are gone from their
+IR and source. F64-PINS-CLAMPING-TRANSITION puts them back and checks the digests
+from before. 14 were recorded again in plan 3b3 Task 10 (compiler 0.30.0), with the
+user's approval: the naive SAW and PULSE that these synthdefs use are now named LF-SAW
+and LF-PULSE, and only names changed. F64-PINS-LF-NAMES-TRANSITION puts the old names
+back and checks the digests from before.")
 
 (define-test f64-unchanged
   (at::with-scratch-synthdef-cache (cache)
@@ -875,6 +987,62 @@ byte for byte with the one before and is identical.")
       (loop for name in names
             for want in *f64-pins*
             do (is equal want (f64-pin name) "~A changed" (symbol-name name))))))
+
+;;; Plan 3b3 Task 10: SAW and PULSE became band-limited. The pinned synthdefs use
+;;; the naive ugens, now named LF-SAW and LF-PULSE. Their bodies are as they were:
+;;; only names changed, in the fingerprints and in the wrappers' source.
+
+(defparameter *f64-pins-before-lf-names*
+  '(("TEST-TONE" "527bca9452fda89c0e3d45e0c05cabb3329105939484db2dba807adcbda6fe47"
+     "dc80aa0519d1091fe860a58e49ec153b9c382485c23b60d9a1d4513b5d38c580"
+     "dc80aa0519d1091fe860a58e49ec153b9c382485c23b60d9a1d4513b5d38c580")
+    ("PIN-SPLAY" "a4cbb0caebe9a5148f4d1df019ca69ee00d6f0ef23ee38b8cfdd317c8e384b3b"
+     "40eb2be66f2803ec0a4e2b8e02b714bc6c0f2246a5c1fa9152815c08b1c2c77e"
+     "8fe38fe0e4b592ad99e0c137c86b257b73d911baa59da1b831dc25f9d983aaa5")
+    ("UGEN-TEST/SAW" "fa52ac8b80020e87d50cea56bdd3d0aa34e7b48ee0eadd8a6477cd8956ebc7db"
+     "6cb10817e2b652461a9b8061f0e191b6907091d8f1c8a68eacbd598bbeb21941"
+     "6cb10817e2b652461a9b8061f0e191b6907091d8f1c8a68eacbd598bbeb21941")
+    ("UGEN-TEST/SAW/3" "9e3240f93e18bc4f26cedca817703233e38a520f69616d525646c3778743ac2e"
+     "65b9650154beaa8d4a1f89c8aec46f12f96df42ed8b0a7bbbfe15096da4a2236"
+     "6a522fb6fd2deac32d2e354d2d178390ed6477ff84d2d1c99dc02bcd2c48fcb9")
+    ("UGEN-TEST/PULSE" "d0aa68121b23fd5d1059697b4fc405a78d32f990710fd874c33e783e2142c098"
+     "451cd2da1564139b06b5bdb473bb15a83ddafd79641a72a84052bf75168f7da3"
+     "451cd2da1564139b06b5bdb473bb15a83ddafd79641a72a84052bf75168f7da3")
+    ("UGEN-TEST/PULSE/3" "afb2acafc8d731783a45b456a56a4ed980865677730ac4da0fc2325a16155549"
+     "80704768d7baa91238356062e6cbc27a887fbd3f5d33044b42c06d55a4774282"
+     "5678e347a4ba0267137755ff7e9638ddc77c8bf0e67c5297b20e382c306e611e"))
+  "The entries of *F64-PINS* that plan 3b3 Task 10 is about, as they were before it.")
+
+(defun before-lf-names (text)
+  "TEXT, a ugen's or a test wrapper's name or emitted code, with SAW for LF-SAW and
+PULSE for LF-PULSE, also as emitted code spells them."
+  (loop for (new old) in '(("LF-SAW" "SAW") ("lf-saw" "saw") ("lf_saw" "saw")
+                           ("LF-PULSE" "PULSE") ("lf-pulse" "pulse") ("lf_pulse" "pulse"))
+        do (setf text (uiop:frob-substrings text (list new) old)))
+  text)
+
+(defun fingerprints-before-lf-names (fingerprints)
+  "FINGERPRINTS (%SYNTHDEF-UGEN-FINGERPRINTS), which are in the order of the
+ugens' names, with the old names."
+  (sort (loop for (name . rest) in fingerprints collect (cons (before-lf-names name) rest))
+        #'string< :key #'first))
+
+(define-test f64-pins-lf-names-transition
+  ;; With the old names every digest is the one from before Task 10.
+  (at::with-scratch-synthdef-cache (cache)
+    (is = 6 (length *f64-pins-before-lf-names*))
+    (dolist (name (define-f64-pin-synthdefs))
+      (let ((old-name (before-lf-names (symbol-name name))))
+        (is equal (or (assoc old-name *f64-pins-before-lf-names* :test #'string=)
+                      (assoc old-name *f64-pins* :test #'string=))
+            (let ((nami:*compiler-version* "0.17.0"))
+              (list* old-name
+                     (f64-ir-digest (nami:synthdef-ir name)
+                                    (fingerprints-before-lf-names
+                                     (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name))))
+                     (loop for nami:*simd* in '(t nil)
+                           collect (nami::sha-256-hex (before-lf-names (at::emitted-source name))))))
+            "~A" name)))))
 
 (defparameter *f64-pins-before-arrays*
   '(("TEST-TONE" "5007e18124f5963c1384b18422b895c83c2ee9d8e05d56a8b7d3c4cfe2bd6263"
@@ -931,20 +1099,291 @@ parameter event mapped back to their form before EVENT_PARAM gained a count."
 
 (define-test f64-pins-transition
   ;; The re-recorded source digests differ from the first ones only in how
-  ;; PROCESS reads a parameter event: mapping those lines back gives the old
-  ;; digests, for every pin synthdef, with and without SIMD.
+  ;; PROCESS reads a parameter event, and in the bounds that follow the sample
+  ;; rate (SOURCE-BEFORE-RATE-RANGES): mapping those lines back gives the old
+  ;; digests, for every pin synthdef, with and without SIMD. The wrappers no
+  ;; longer have those bounds, so they are put back first.
   (at::with-scratch-synthdef-cache (cache)
     (let ((names (define-f64-pin-synthdefs)))
       (is = (length *f64-pins-before-arrays*) (length names))
       (loop for name in names
             for (want-name want-simd want-scalar) in *f64-pins-before-arrays*
-            do (is string= want-name (symbol-name name))
+            do (is string= want-name (before-lf-names (symbol-name name)))
+               (define-with-rate-bounds name)
                (flet ((old (simd)
                         (let ((nami:*compiler-version* "0.17.0")
                               (nami:*simd* simd))
-                          (nami::sha-256-hex (source-before-arrays (at::emitted-source name))))))
+                          (nami::sha-256-hex
+                           (source-before-arrays
+                            (source-before-rate-ranges
+                             name (source-before-clamping
+                                   (before-lf-names (at::emitted-source name)))))))))
                  (is string= want-simd (old t) "~A (SIMD)" want-name)
                  (is string= want-scalar (old nil) "~A (scalar)" want-name))))))
+
+;;; Plan 3b3 Task 8: the FREQ inputs' ranges, up to 24000, became
+;;; (:nyquist 1). A synthdef's IR digest covers the text of its ugens' inputs;
+;;; and a test wrapper's parameters took bounds that LOAD computes, in its IR and
+;;; its emitted source.
+
+(defun bound-nodes-start (ir)
+  "The id of the first node that IR has only for its parameters' bounds, which
+follow the body's last :out."
+  (1+ (first (find :out ir :key #'second :from-end t))))
+
+(defun ir-before-rate-ranges (ir)
+  "IR without its parameters' bounds, each such parameter up to 24000 again."
+  (let ((bounded (loop for (nil op index) in ir when (eq op :param-range) collect index)))
+    (loop for node in (subseq ir 0 (bound-nodes-start ir))
+          collect (if (and (eq (second node) :param) (member (third node) bounded))
+                      (substitute 24000d0 96000d0 node)
+                      node))))
+
+(defun fingerprints-before-rate-ranges (fingerprints)
+  "FINGERPRINTS (%SYNTHDEF-UGEN-FINGERPRINTS) with the old text of the inputs'
+ranges: 24000 for 96000, and no :range-form."
+  (labels ((input (spec)
+             (destructuring-bind (name . keys) spec
+               (cons name (loop for (key value) on keys by #'cddr
+                                unless (eq key :range-form)
+                                  append (list key (if (eq key :range) (substitute 24000d0 96000d0 value) value))))))
+           (walk (x)
+             (cond ((atom x) x)
+                   ((eq (car x) :inputs) (list* :inputs (mapcar #'input (second x)) (cddr x)))
+                   (t (cons (walk (car x)) (walk (cdr x)))))))
+    (walk fingerprints)))
+
+(defun maxima-before-rate-ranges (text)
+  "TEXT, emitted code, with 24000 for each parameter's max of 96000."
+  (uiop:frob-substrings text (list (format nil "max = ~A" (nami::odin-f64 96000d0)))
+                        (format nil "max = ~A" (nami::odin-f64 24000d0))))
+
+(defun source-before-rate-ranges (name source)
+  "SOURCE, synthdef NAME's emitted code, without the lines its parameters'
+bounds added, each only where it belongs: the constants, beside the others; the
+fields of Shared; and in LOAD, what computes and stores a node of theirs, and
+what loads one of the body's constants when nothing else in LOAD reads it. Each
+parameter's max is 24000 for 96000. Nothing else is changed."
+  (let* ((ir (nami:synthdef-ir name))
+         (start (bound-nodes-start ir))
+         (own (loop for id from start below (length ir) collect id))
+         (lines (uiop:split-string source :separator '(#\Newline))))
+    (labels ((begins-p (line control ids)
+               (some (lambda (id) (uiop:string-prefix-p (format nil control id) line)) ids))
+             (without (controls ids lines)
+               (remove-if (lambda (line) (some (lambda (control) (begins-p line control ids)) controls)) lines))
+             (in-block (header function lines)
+               ;; LINES, those of the block that starts with HEADER through FUNCTION.
+               (let* ((from (position-if (lambda (line) (uiop:string-prefix-p header line)) lines))
+                      (to (position "}" lines :test #'string= :start from)))
+                 (append (subseq lines 0 from) (funcall function (subseq lines from to)) (nthcdr to lines))))
+             (read-p (id lines)
+               ;; More than its own line names nID.
+               (< 1 (count-if (lambda (line)
+                                (member (format nil "n~D" id)
+                                        (uiop:split-string
+                                         (substitute-if #\Space (complement #'alphanumericp) line))
+                                        :test #'string=))
+                              lines)))
+             (load-before (lines)
+               (let ((lines (without '("	n~D := " "	sh.n~D = ") own lines)))
+                 (without '("	n~D := opaque(")
+                          (loop for (id op) in ir
+                                when (and (eq op :const) (< id start) (not (read-p id lines))) collect id)
+                          lines)))
+             (params-before (lines)
+               (mapcar #'maxima-before-rate-ranges lines)))
+      (if (null own)
+          source
+          (format nil "~{~A~^~%~}"
+                  (in-block "load :: proc" #'load-before
+                            (in-block "Shared :: struct"
+                                      (lambda (lines) (without '("	n~D: f64,") own lines))
+                                      (in-block "params := " #'params-before
+                                                (without '("c~D ::") own lines)))))))))
+
+(define-test bounds-only-in-load
+  ;; A line of a bound outside LOAD stays, so that F64-PINS-TRANSITION fails.
+  (at::with-scratch-synthdef-cache (cache)
+    (let* ((name (nami::%synthdef-name (nami::define-ugen-test-synthdef 'lf-saw)))
+           (source (progn (define-with-rate-bounds name)
+                          (source-before-clamping (at::emitted-source name))))
+           (line (find-if (lambda (line) (search " := ieee_min(" line))
+                          (uiop:split-string source :separator '(#\Newline))))
+           (update "update :: proc \"contextless\" (s: ^State, sh: ^Shared, changed: int) {")
+           (moved (uiop:frob-substrings source (list update) (format nil "~A~%~A" update line))))
+      (true line)
+      (false (string= source moved))
+      (false (string= (source-before-rate-ranges name source) (source-before-rate-ranges name moved))))))
+
+(defparameter *f64-ir-pins-before-rate-ranges*
+  '(("TEST-TONE" "86968d95440172a4590c058eeb9088d0db31a29b3ec35b0d85db7874ca812100")
+    ("PIN-SPLAY" "5d097cfb257dd2d79627a860dd309d1384e579e1564119bc39d7c616f23983c4")
+    ("PIN-WIDE" "3b10ece9c9a7bd2912469fea1aea3fba0e659c5b0ad037d3ccaf50d9ad32cd40")
+    ("UGEN-TEST/SAW" "9d1b392959320400031b5e2984c4b7c99791e1085fdb1c75827fc2877eae9eae")
+    ("UGEN-TEST/SAW/3" "1cc6ad93c73a0c5c50a821e6439b2742cf7dbdc8faa54295af337281f7df179c")
+    ("UGEN-TEST/SIN-OSC" "30a589ee24e952e78153a4aa0857196fb315c6e500b08f8811dfdb029f96d4f8")
+    ("UGEN-TEST/SIN-OSC/3" "31f8c1405f9fe6d40073fce482a8b594096442fee94276da5d8ee8ad9fabad5c")
+    ("UGEN-TEST/PULSE" "03bd09c0959c1968515576e0aff0eb007c86a174182a601c417d6da6572a0779")
+    ("UGEN-TEST/PULSE/3" "9c78d43adfeb62c396eb294cc0e52596edf5ecec6f2889c4c8c226f4b8eb8e7b")
+    ("UGEN-TEST/LPF" "6496a33bbdd9cde202ead568beb20f239d00ed00918f674f406b7798f9e4d7f1")
+    ("UGEN-TEST/LPF/3" "356736a8140351821e824dc48625f56c8e754d312bdab140ae88bf8fc905d274")
+    ("UGEN-TEST/HPF" "48273c4a76fb4e3ad94dc4106c6313cc63cacbde5e12d82b7e6b9d69538be8df")
+    ("UGEN-TEST/HPF/3" "a7d8ad1b1e1a044a097095b944077534f6bb1ffc9a014ac1bda1ee8229a80c92")
+    ("UGEN-TEST/BPF" "e1d0f49f16daf20e6fd8960ff91206ec23d4dce575ef350238708ddb88cee4ef")
+    ("UGEN-TEST/BPF/3" "7e79ed07f81066d9ab9ed4fe0d1e36d806765f41dee63e3f2c79ff22fb9920c1")
+    ("UGEN-TEST/ONEPOLE" "15addc8fc009a0f6520f51364ab3d6fb26c53cbd1eb4d9e5d103d31ba6cd4225")
+    ("UGEN-TEST/ONEPOLE/3" "422e13bb0f91618b0a0996451d6d3c49cad143a7eedefa548a0fd13f7664e6e3"))
+  "The IR digests of *F64-PINS* that plan 3b3 Task 8 changed, as they were
+before it; it left the other two alone.")
+
+(define-test f64-pins-rate-ranges-transition
+  ;; With the old text of the ranges and without the bounds, each IR digest is
+  ;; the old one. (F64-PINS-TRANSITION maps the emitted source back.)
+  (at::with-scratch-synthdef-cache (cache)
+    (dolist (name (define-f64-pin-synthdefs))
+      (define-with-rate-bounds name)
+      (let ((synthdef (nami::find-synthdef name))
+            (want (second (loop with old-name = (before-lf-names (symbol-name name))
+                                for pins in (list *f64-ir-pins-before-rate-ranges* *f64-pins-before-lf-names* *f64-pins*)
+                                  thereis (assoc old-name pins :test #'string=)))))
+        (is string= want
+            (f64-ir-digest (ir-before-rate-ranges (nami:synthdef-ir name))
+                           (fingerprints-before-rate-ranges
+                            (fingerprints-before-lf-names (nami::%synthdef-ugen-fingerprints synthdef))))
+            "~A" name)))))
+
+;;; Plan 3b3 Task 9: a parameter with a range is clamped to it in the synth. The
+;;; parameters of a test wrapper are not, so its bounds that follow the sample
+;;; rate, which only clamping reads, are gone.
+
+(defparameter *f64-pins-before-clamping*
+  '(("UGEN-TEST/SAW" "199cd49ffdc9db41115737f9c396863cd33c8bbce5e37b999d08ade284838328"
+     "adb069ef2757836be419bc5f2446a40e5731bdb984c1638817e6f097cff85309"
+     "adb069ef2757836be419bc5f2446a40e5731bdb984c1638817e6f097cff85309")
+    ("UGEN-TEST/SAW/3" "4c79e729a6116530bda77ca0d0bc51622199f99c2dec99c2eed13d644891981d"
+     "ae2bfa76ee895ad8f6aa2cb1e3721680a5d65ea3b9e45237004b25b28f99f588"
+     "e7a66b9557269b2f001d3c0b3eb608bf26aaaded94357a79591a148ab4a0c2bf")
+    ("UGEN-TEST/SIN-OSC" "dfea271b69ed540f14a24c9e4776825a7631d1f51f368bcf1c49ff58e95e3541"
+     "e7f387d2fe0e58c8d9c21c651a493b386fd9571b6cf1e77c6fa173c0f2c5b5f3"
+     "e7f387d2fe0e58c8d9c21c651a493b386fd9571b6cf1e77c6fa173c0f2c5b5f3")
+    ("UGEN-TEST/SIN-OSC/3" "e0b725c7a647dc9e639a74b4fa8accdc34715d9d714956d53254d3d176cac196"
+     "14b9859aa07c77ea03c482b057bbcef1a24d849488c89ff8cd42fe2c738a5706"
+     "3bdc282486881c1ee158adad1964bdae0dfb98791bb565c3cb92395d4153258f")
+    ("UGEN-TEST/PULSE" "572b608ffd00eab7704af08b29dce0fa40c5ecf3601680a690415fa7acd6ba6d"
+     "bda9f06f8c519109a841b2dac019b03f8ab68027fb1f56f49cd2a076c288f81e"
+     "bda9f06f8c519109a841b2dac019b03f8ab68027fb1f56f49cd2a076c288f81e")
+    ("UGEN-TEST/PULSE/3" "ccda96ea435f47dab75c94666c1a429162f1f03e4ce1f1e253db78e4497ffefe"
+     "4c663f9f334464f3611ab732b227760b3e26db03113c4ae145cd33431d3bb525"
+     "783cf235d67e8ac3d2787c59239abec4447a80701c03a367505d20117c114b2a")
+    ("UGEN-TEST/LPF" "38e8d6b07a586440897dcd38ffd5051bb1a9c72e39046d45dbfb6e62364ca276"
+     "94143f024b51486e42e6f7105d9e038c19744ac4fc5679c6a07503e57fb777c2"
+     "94143f024b51486e42e6f7105d9e038c19744ac4fc5679c6a07503e57fb777c2")
+    ("UGEN-TEST/LPF/3" "f24bbefd9eac49b64b46a26a638127a7e20b7b347d1268239732d46a60c09b80"
+     "f00c8a0e0f9230329277708339d10973bfff5ee2555e18fcc0b6da215b697f8f"
+     "5a50712168f35db8de7e4fa158c8421e82e05983d4fea45a564c18356a2f3e40")
+    ("UGEN-TEST/HPF" "4b0766217a8553395894178d8e7255f6b9750a5cb4324d60613ec94ef9d1e4ad"
+     "6a82e61417aef6eeb83e1fe1ea858b20907ba2941e65b83979f827892212e0e8"
+     "6a82e61417aef6eeb83e1fe1ea858b20907ba2941e65b83979f827892212e0e8")
+    ("UGEN-TEST/HPF/3" "eecc7c0ef5021826770ccb6d19ad925fcb260f3ba4046ef48637b2f40bbbd12d"
+     "c9fc7e41fde47086739b10cecbeea8c76be63302496a5480acd8883cbb994a0b"
+     "b77f0257932871552feeac8f74999032dfec7ceb39ed92014e5949b322fb4689")
+    ("UGEN-TEST/BPF" "d77b68a860ccf7d4a880e4c90c2375554ef5593aa7e4e32390be3a481d1048ba"
+     "56afe0efd1a44b4f58bb6b8da6ec6b9ab29559dc1ff4bd06d42247999a3f1d4d"
+     "56afe0efd1a44b4f58bb6b8da6ec6b9ab29559dc1ff4bd06d42247999a3f1d4d")
+    ("UGEN-TEST/BPF/3" "fbdd6aaf6666f68c9e575e2c58772ca78a0f648e97974c83920b893d07289012"
+     "8c142a8a6167a9cb63d4d93225aabab6914b6fddbeeb4451dd735e3c854d0ebd"
+     "44a41b30bf2809424549ea57de4a561ce7fe6d9b56e1149aefdd72a33deba3cd")
+    ("UGEN-TEST/ONEPOLE" "d186fc45758e765237c74e3574dc60d023ee30894d348c5be16562c279380c6c"
+     "402b760d0844c2bc42e49c2eee5ae397703756d299b12d53134780fb73b516c3"
+     "402b760d0844c2bc42e49c2eee5ae397703756d299b12d53134780fb73b516c3")
+    ("UGEN-TEST/ONEPOLE/3" "1afbfb0d56bb1638cc287a30ecb0864a4ba051a74d948b3d3533c87f10945771"
+     "45a9c4183deb7d93aae126b9029087671a5fc7ef41778aa326055916a53275e0"
+     "e1962b5a7eb4151ed75800a274795bbb28b0ba0e09656121e626dd25f6d44338"))
+  "The digests of *F64-PINS* that plan 3b3 Task 9 changed, as they were before
+it: those of the test wrappers.")
+
+(defun define-with-rate-bounds (name)
+  "Defines the synthdef NAME again with its parameters whose internal range
+follows the sample rate declared with that range, which clamps them: so with the
+bounds that LOAD computed for a test wrapper before Task 9. Any other synthdef is
+left as it is."
+  (destructuring-bind (params body &key param-ranges internal)
+      (nami::%synthdef-source (nami::find-synthdef name))
+    (flet ((bounded-p (entry)
+             (nth-value 1 (nami::normalize-param-range (rest entry) :f64 #'error))))
+      (let ((bounded (remove-if-not #'bounded-p param-ranges)))
+        (when bounded
+          (nami::define-synthdef name
+              (loop for param in params
+                    for entry = (assoc (first param) bounded)
+                    collect (if entry
+                                (list (first param) :default (second param) :range (rest entry))
+                                param))
+            body :param-ranges (remove-if #'bounded-p param-ranges) :internal internal :test-wrapper t))))))
+
+(defun source-before-clamping (source)
+  "SOURCE (emitted code of a synthdef without arrays) without what clamping its
+parameters added: CLAMP_PARAM, LOAD's call of it, and START's and PROCESS's, whose
+lines are as they were. Each of those must be there once. SOURCE itself when it has
+no CLAMP_PARAM."
+  (let ((start (search "// What parameter i becomes" source)))
+    (if (null start)
+        source
+        (let* ((close (format nil "~%}~%~%"))
+               (end (+ (search close source :start2 start) (length close)))
+               (source (concatenate 'string (subseq source 0 start) (subseq source end))))
+          (loop for (new old)
+                  in `((,(format nil "	for i in 0 ..< NUM_PARAMS {sh.image.p[i] = clamp_param(sh, i, sh.image.p[i], sh.image.p[i])}~%")
+                        "")
+                       (,(format nil "	sh := (^Shared)(shared)~%	if args != nil {~%") ,(format nil "	if args != nil {~%"))
+                       ("s.p[idx] = clamp_param(sh, idx, args.values[i], s.p[idx])" "s.p[idx] = args.values[i]")
+                       ("transmute(u64)sh.image.p[i] {update(s, sh, i)}"
+                        "transmute(u64)params[i].default_value {update(s, (^Shared)(shared), i)}")
+                       ("s.p[h.port] = clamp_param(sh, int(h.port), abi.param_event_values(pe)[0], s.p[int(h.port)])"
+                        "s.p[h.port] = abi.param_event_values(pe)[0]"))
+                for at = (search new source)
+                do (unless (and at (null (search new source :start2 (1+ at))))
+                     (error "The emitted code should have this once:~%~A" new))
+                   (setf source (concatenate 'string (subseq source 0 at) old (subseq source (+ at (length new))))))
+          source))))
+
+(define-test f64-pins-clamping-transition
+  ;; Before Task 9 a wrapper had the bounds of its parameters that follow the
+  ;; sample rate. With them again, and without the code that clamps, its digests
+  ;; are the old ones; and what it has today is that without the bounds.
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((names (define-f64-pin-synthdefs))
+          (nami:*compiler-version* "0.17.0")
+          (nami:*simd* t))
+      (is = 14 (length *f64-pins-before-clamping*))
+      (dolist (name names)
+        (let ((want (assoc (before-lf-names (symbol-name name)) *f64-pins-before-clamping* :test #'string=))
+              (today (nami:synthdef-ir name)))
+          (flet ((sources ()
+                   (loop for nami:*simd* in '(t nil) collect (at::emitted-source name))))
+            (let ((today-sources (sources)))
+              ;; No parameter of a pinned synthdef is clamped.
+              (false (find :param-range today :key #'second))
+              (false (some (lambda (source) (search "clamp_param" source)) today-sources))
+              (define-with-rate-bounds name)
+              (let* ((ir (nami:synthdef-ir name))
+                     (sources (mapcar #'source-before-clamping (sources))))
+                (cond (want
+                       (is equal (rest want)
+                           (cons (f64-ir-digest ir (fingerprints-before-lf-names
+                                                    (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name))))
+                                 (loop for source in sources
+                                       collect (nami::sha-256-hex (before-lf-names source))))
+                           "~A" name)
+                       (is equal today (subseq ir 0 (bound-nodes-start ir)))
+                       (loop for source in sources
+                             for today-source in today-sources
+                             do (is string= (maxima-before-rate-ranges today-source)
+                                    (source-before-rate-ranges name source))))
+                      (t
+                       (is equal today ir)
+                       (is equal today-sources sources)))))))))))
 
 ;;; Arrays (docs/spec.md, "Arrays"; plan 3b D3): a vector literal is one
 ;;; constant array and never expands; AREF clamps its index; LENGTH is i64;
@@ -953,52 +1392,54 @@ parameter event mapped back to their form before EVENT_PARAM gained a count."
 
 (define-test array-literal-no-expand
   (at::with-scratch-synthdef-cache (cache)
-    (flet ((run (body &optional (frames 2))
-             (nami::define-synthdef 'arr '() body :internal t)
-             (loop for simd in '(t nil)
-                   collect (mapcar (lambda (v) (aref v 0))
-                                   (am:run-synthdef 'arr :frames frames :simd simd)))))
-      ;; A literal index is clamped to [0, length - 1].
-      (is equal '((3d0) (3d0)) (run '((out 0 (aref #(1 2 3) 5)))))
-      (is equal '((1d0) (1d0)) (run '((out 0 (aref #(1 2 3) -1)))))
-      (is equal '((2d0) (2d0)) (run '((out 0 (aref #(1 2 3) 1)))))
-      ;; An empty array gives 0.
-      (is equal '((0d0) (0d0)) (run '((out 0 (aref #() 2)))))
-      ;; LENGTH is an i64 (shown here as f64 at OUT); CHANNELS a flat value.
-      (is equal '((3d0) (3d0)) (run '((out 0 (length #(4 5 6))))))
-      (is equal '((4d0 5d0 6d0) (4d0 5d0 6d0)) (run '((out 0 (channels #(4 5 6))))))
-      ;; Bound by LET, an array is still one value; a list still expands.
-      (is equal '((6d0 3d0) (6d0 3d0))
-          (run '((out 0 (let ((a #(4 5 6))) (list (aref a 9) (length a)))))))
-      (is equal '((4d0 8d0) (4d0 8d0)) (run '((out 0 (* (list 1 2) (aref #(4 5 6) 0))))))
-      ;; An integer index computed at run time (an i64 counter) is clamped too.
-      (unwind-protect
-           (progn
-             (nami::register-ugen 'arr-counter '()
-                                  '((state (n -1 :type i64))
-                                    (let ((y n)) (setf n (+ n 1)) y)))
-             (is equal '((10d0 10d0 20d0 30d0 30d0) (10d0 10d0 20d0 30d0 30d0))
-                 (loop for simd in '(t nil)
-                       collect (progn
-                                 (nami::define-synthdef 'arr '()
-                                   '((out 0 (list (aref #(10 20 30) (arr-counter)))))
-                                   :internal t)
-                                 (coerce (first (am:run-synthdef 'arr :frames 5 :simd simd)) 'list)))))
-        (remhash "ARR-COUNTER" nami::*ugens*))
-      ;; A u64 index at run time is clamped as a u64: 2^63, 2^64 - 1 and 2^40
-      ;; select the last element (they do not wrap to a negative i64), 1 the
-      ;; second.
-      (unwind-protect
-           (dolist (case (list (list (expt 2 63) 30d0) (list (1- (expt 2 64)) 30d0)
-                               (list (expt 2 40) 30d0) (list 1 20d0)))
-             (destructuring-bind (index want) case
-               (nami::register-ugen 'arr-u64 '()
-                                    `((state (n ,index :type u64))
-                                      n))
-               (is equal (list (list want) (list want))
-                   (run '((out 0 (aref #(10 20 30) (arr-u64)))))
-                   "index ~D" index)))
-        (remhash "ARR-U64" nami::*ugens*)))
+    (at::with-scratch-ugens (arr-counter arr-u64-0 arr-u64-1 arr-u64-2 arr-u64-3)
+      (nami::register-ugen 'arr-counter '()
+                           '((state (n -1 :type i64))
+                             (let ((y n)) (setf n (+ n 1)) y)))
+      (loop for name in '(arr-u64-0 arr-u64-1 arr-u64-2 arr-u64-3)
+            for index in (list (expt 2 63) (1- (expt 2 64)) (expt 2 40) 1)
+            do (nami::register-ugen name '() `((state (n ,index :type u64)) n)))
+      ;; A form, and the outputs it gives at the first sample.
+      (let ((cases '(;; A literal index is clamped to [0, length - 1].
+                     ((aref #(1 2 3) 5) (3d0))
+                     ((aref #(1 2 3) -1) (1d0))
+                     ((aref #(1 2 3) 1) (2d0))
+                     ;; An empty array gives 0.
+                     ((aref #() 2) (0d0))
+                     ;; LENGTH is an i64 (shown here as f64 at OUT); CHANNELS a
+                     ;; flat value.
+                     ((length #(4 5 6)) (3d0))
+                     ((channels #(4 5 6)) (4d0 5d0 6d0))
+                     ;; Bound by LET, an array is still one value; a list
+                     ;; still expands.
+                     ((let ((a #(4 5 6))) (list (aref a 9) (length a))) (6d0 3d0))
+                     ((* (list 1 2) (aref #(4 5 6) 0)) (4d0 8d0))
+                     ;; A u64 index at run time is clamped as a u64: 2^63,
+                     ;; 2^64 - 1 and 2^40 select the last element (they do not
+                     ;; wrap to a negative i64), 1 the second.
+                     ((aref #(10 20 30) (arr-u64-0)) (30d0))
+                     ((aref #(10 20 30) (arr-u64-1)) (30d0))
+                     ((aref #(10 20 30) (arr-u64-2)) (30d0))
+                     ((aref #(10 20 30) (arr-u64-3)) (20d0)))))
+        (loop for (form) in cases
+              for k from 0
+              do (nami::define-synthdef (numbered-name 'arr k) '() `((out 0 ,form)) :internal t))
+        ;; An integer index computed at run time (an i64 counter).
+        (nami::define-synthdef 'arr-counted '() '((out 0 (list (aref #(10 20 30) (arr-counter)))))
+          :internal t)
+        (prebuild-simd-and-scalar
+         (cons 'arr-counted (loop for k below (length cases) collect (numbered-name 'arr k))))
+        (loop for (form want) in cases
+              for k from 0
+              do (is equal (list want want)
+                     (loop for simd in '(t nil)
+                           collect (mapcar (lambda (v) (aref v 0))
+                                           (am:run-synthdef (numbered-name 'arr k) :frames 2 :simd simd)))
+                     "~S" form))
+        ;; It is clamped too.
+        (is equal '((10d0 10d0 20d0 30d0 30d0) (10d0 10d0 20d0 30d0 30d0))
+            (loop for simd in '(t nil)
+                  collect (coerce (first (am:run-synthdef 'arr-counted :frames 5 :simd simd)) 'list)))))
     ;; An array is never expanded over a ugen input: an error naming the
     ;; ugen and the input.
     (flet ((message-has (body &rest parts)

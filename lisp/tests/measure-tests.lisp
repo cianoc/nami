@@ -1,6 +1,6 @@
 (defpackage #:nami-engine/measure-tests
   (:use #:cl #:parachute)
-  (:local-nicknames (#:am #:nami-engine/measure) (#:at #:nami-engine/tests)))
+  (:local-nicknames (#:am #:nami-engine/measure) (#:at #:nami-engine/tests) (#:bt2 #:bordeaux-threads-2)))
 
 (in-package #:nami-engine/measure-tests)
 
@@ -110,6 +110,12 @@
   "0d0, from a call SBCL cannot fold, so (/ 1d0 (fp-zero)) divides at run time."
   0d0)
 
+(declaim (notinline fp-square))
+(defun fp-square (x)
+  "X squared, by a call SBCL cannot fold or leave out."
+  (declare (double-float x))
+  (* x x))
+
 (defun lisp-traps-division-by-zero-p ()
   "True when (/ 1d0 0d0) computed in Lisp now signals DIVISION-BY-ZERO."
   (handler-case (progn (/ 1d0 (fp-zero)) nil)
@@ -134,6 +140,38 @@
       (let ((out (run 'trap-body)))
         (true (every #'sb-ext:float-nan-p out) "sqrt of -1 is not NaN on every sample"))))
   (true (lisp-traps-division-by-zero-p) "Lisp's divide-by-zero trap is off after the harness calls"))
+
+(define-test overflow-and-nan-in-harness
+  ;; The same for the :overflow trap: 1e200 * 1e200 is +inf at init, block and
+  ;; sample rate. An infinity less itself is NaN, and a NaN sent to a
+  ;; parameter or an input comes out as NaN.
+  (flet ((lisp-traps-overflow-p ()
+           (handler-case (progn (fp-square 1d200) nil)
+             (floating-point-overflow () t)))
+         (all-p (predicate out) (every predicate out))
+         (inf-p (v) (= v sb-ext:double-float-positive-infinity)))
+    (true (lisp-traps-overflow-p) "Lisp's overflow trap is not enabled to begin with")
+    (at::with-scratch-synthdef-cache (cache)
+      (nami::define-synthdef 'trap-overflow '((x 1d200) (y 0))
+        '((out 0 (let ((big (* 1d200 (/ (sample-rate) (sample-rate))))) (* big big)))
+          (out 1 (* x x))
+          (out 2 (* (%input 0) (%input 0)))
+          (out 3 (- (* x x) (* x x)))
+          (out 4 y)
+          (out 5 (%input 1)))
+        :internal t)
+      (let* ((nan (sb-kernel:make-double-float #x7FF80000 0))
+             (outs (am:run-synthdef 'trap-overflow :frames 64 :args (list :y nan)
+                                                   :inputs (list (am::make-signal 64 1d200)
+                                                                 (am::make-signal 64 nan)))))
+        (loop for out in outs
+              for (predicate what) in (list (list #'inf-p "+inf at init") (list #'inf-p "+inf at block rate")
+                                            (list #'inf-p "+inf at sample rate")
+                                            (list #'sb-ext:float-nan-p "inf - inf, NaN")
+                                            (list #'sb-ext:float-nan-p "a NaN parameter")
+                                            (list #'sb-ext:float-nan-p "a NaN input"))
+              do (true (all-p predicate out) "not ~A on every sample: ~S" what (aref out 0)))))
+    (true (lisp-traps-overflow-p) "Lisp's overflow trap is off after the harness calls")))
 
 (define-test traps-restored-after-error
   ;; Review Focus 4: ah_start and ah_run fail (the instance started twice; run
@@ -328,6 +366,8 @@
 (define-test sin-osc-matches-reference (check-ugen-matches-reference 'sin-osc))
 (define-test saw-matches-reference (check-ugen-matches-reference 'saw))
 (define-test pulse-matches-reference (check-ugen-matches-reference 'pulse))
+(define-test lf-saw-matches-reference (check-ugen-matches-reference 'lf-saw))
+(define-test lf-pulse-matches-reference (check-ugen-matches-reference 'lf-pulse))
 (define-test lpf-matches-reference (check-ugen-matches-reference 'lpf))
 (define-test hpf-matches-reference (check-ugen-matches-reference 'hpf))
 (define-test bpf-matches-reference (check-ugen-matches-reference 'bpf))
@@ -377,21 +417,21 @@ float operation may set."
   ;; each ugen's output with FTZ on and with FTZ forced off is bit-equal to its
   ;; Lisp reference, hence to each other. The engine-side MATCHES-REFERENCE and
   ;; MATCHES-GOLDEN run with the engine's FTZ threads.
-  (dolist (ugen '(sin-osc saw pulse lpf hpf bpf onepole))
+  (dolist (ugen '(sin-osc saw pulse lf-saw lf-pulse lpf hpf bpf onepole))
     (check-ugen-matches-reference ugen :ftz t)
     (check-ugen-matches-reference ugen :ftz nil)))
 
 (define-test subtraction-and-division-match
-  ;; Audio-rate (saw) and control-rate operands, n-ary -, and / by a parameter.
+  ;; Audio-rate (lf-saw) and control-rate operands, n-ary -, and / by a parameter.
   (at::with-scratch-synthdef-cache (cache)
     (nami:defsynth at::arith-run ((freq 300d0) (d 3d0) (c 0.25d0))
-      (out 0 (list (- (saw freq) c 0.125d0) (/ (saw freq) d) (- d c) (/ c d))))
+      (out 0 (list (- (lf-saw freq) c 0.125d0) (/ (lf-saw freq) d) (- d c) (/ c d))))
     (let ((lib (am:open-synthdef-library (nami:build-synthdef 'at::arith-run :block-size 64)
                                          :block-size 64)))
       (unwind-protect
            (let* ((frames 1000)
                   (outs (am:run-synthdef lib :frames frames :events '((500 :d 7d0))))
-                  (saw (funcall (getf (nami:ugen-metadata 'saw) :reference) 48000d0)))
+                  (saw (funcall (getf (nami:ugen-metadata 'lf-saw) :reference) 48000d0)))
              (is = 4 (length outs))
              (let ((mismatches '()))
                (dotimes (i frames)
@@ -792,9 +832,9 @@ FREQ/sr)."
     (flet ((osc (ugen freq)
              (am:ugen-output (list ugen :freq freq) 65536 :sample-rate 48000)))
       (let ((sin (am:alias-energy (osc 'sin-osc 1000) 48000 1000))
-            (saw (am:alias-energy (osc 'saw 5000) 48000 5000)))
+            (saw (am:alias-energy (osc 'lf-saw 5000) 48000 5000)))
         (true (< sin -120) "sin-osc alias energy ~A dB" sin)
-        (true (> saw -40) "saw alias energy ~A dB" saw)))))
+        (true (> saw -40) "lf-saw alias energy ~A dB" saw)))))
 
 (defun error-message (thunk)
   (handler-case (progn (funcall thunk) nil)
@@ -902,7 +942,7 @@ breakage such as a debug build or the wrong library."
   ;; (P^2 + 2) / (3 P^2): 10 log10(3 / (P^2 + 2)) dB, -39.31 dB for P = 160
   ;; (300 Hz at 48 kHz) and -35.23 dB for P = 100 (441 Hz at 44.1 kHz).
   ;;
-  ;; The saw ugen's output is periodic from its first period on, but its
+  ;; The lf-saw ugen's output is periodic from its first period on, but its
   ;; first period may differ: at 300 Hz its phase reaches 0.99999999999999745,
   ;; not 1, after 160 steps and wraps a sample later, so x_0 = -1 where the
   ;; steady state has +1 (at 441 Hz, 44.1 kHz it wraps exactly). That
@@ -921,11 +961,11 @@ breakage such as a debug build or the wrong library."
     (loop for (sr p) in '((48000 160) (44100 100))
           do (let* ((n 65536)
                     (f0 (/ sr p))
-                    (x (am:ugen-output (list 'saw :freq f0) n :sample-rate sr))
+                    (x (am:ugen-output (list 'lf-saw :freq f0) n :sample-rate sr))
                     (first-period (loop for i below p sum (expt (- (aref x i) (aref x (+ i p))) 2)))
                     (want (* 10 (log (/ (+ (/ n (* p p)) first-period) (energy x)) 10)))
                     (got (am:alias-energy x sr f0)))
-               (true (<= (abs (- got want)) 0.1d0) "saw ugen at ~A Hz, ~A Hz: ~A dB, want ~A (E1 ~A)"
+               (true (<= (abs (- got want)) 0.1d0) "lf-saw ugen at ~A Hz, ~A Hz: ~A dB, want ~A (E1 ~A)"
                      f0 sr got want first-period))))
   ;; A pure sine at 300 Hz still measures clean.
   (let* ((n 65536)
@@ -984,18 +1024,18 @@ from sample 8192 on, ~,4F and ~,4F dB~%"
       (flet ((reading (spec &rest keys)
                (apply #'am:sweep-alias-energy spec :from 2000 :seconds 1/2 keys))
              (from-sample (start &rest keys)
-               ;; The saw is exact: SWEEP-ALIAS-PHASE-MATCHES-OSCILLATORS.
+               ;; LF-SAW is exact: SWEEP-ALIAS-PHASE-MATCHES-OSCILLATORS.
                (apply #'am::sweep-alias-energy-of-signal
                       (map '(simple-array double-float (*)) (lambda (v) (- (* 2 v) 1)) (subseq p start))
                       (subseq f start) (subseq p start) 48000d0 keys)))
         ;; Counted from the first sample at 0, else from the sample SETTLE
         ;; gives, in the residual, the total and every frame; one FRAME by default.
-        (is = (from-sample 0) (reading '(saw) :settle 0))
-        (is = (from-sample 8192) (reading '(saw)))
-        (is = (from-sample 4096 :frame 4096 :hop 1024) (reading '(saw) :frame 4096 :hop 1024))
-        (is = (from-sample 4800) (reading '(saw) :settle 1/10))
+        (is = (from-sample 0) (reading '(lf-saw) :settle 0))
+        (is = (from-sample 8192) (reading '(lf-saw)))
+        (is = (from-sample 4096 :frame 4096 :hop 1024) (reading '(lf-saw) :frame 4096 :hop 1024))
+        (is = (from-sample 4800) (reading '(lf-saw) :settle 1/10))
         ;; To the nearest sample.
-        (is = (from-sample 4800) (reading '(saw) :settle 0.10001d0)))
+        (is = (from-sample 4800) (reading '(lf-saw) :settle 0.10001d0)))
       (unwind-protect
            (progn
              (eval '(nami:defugen settle-late (in)
@@ -1055,7 +1095,7 @@ from sample 8192 on, ~,4F and ~,4F dB~%"
       (multiple-value-bind (f p) (sweep-parts 1000 10000 48000 48000)
         (flet ((bits= (a b) (and (= (length a) (length b))
                                  (every (lambda (x y) (= (nami::double-bits x) (nami::double-bits y))) a b))))
-          (multiple-value-bind (saw ramp) (am::swept-output '(saw) :freq 1000d0 ratio 48000 48000d0 'test)
+          (multiple-value-bind (saw ramp) (am::swept-output '(lf-saw) :freq 1000d0 ratio 48000 48000d0 'test)
             (true (bits= f ramp))
             (true (bits= saw (map 'vector (lambda (v) (- (* 2 v) 1)) p))))
           (true (bits= (am::swept-output '(sin-osc :simd nil) :freq 1000d0 ratio 48000 48000d0 'test)
@@ -1073,9 +1113,9 @@ from sample 8192 on, ~,4F and ~,4F dB~%"
            (flet ((reading (spec &rest keys)
                     (apply #'am:sweep-alias-energy spec :from 2000 :seconds 1/2 keys)))
              ;; A naive oscillator aliases, a sine does not.
-             (true (> (reading '(saw)) (reading '(sin-osc))))
-             (is = (reading '(saw)) (reading '(saw) :param :freq))
-             (is = (reading '(saw)) (reading '(saw :simd nil)))
+             (true (> (reading '(lf-saw)) (reading '(sin-osc))))
+             (is = (reading '(lf-saw)) (reading '(lf-saw) :param :freq))
+             (is = (reading '(lf-saw)) (reading '(lf-saw :simd nil)))
              ;; A waveshaper on its second audio input; driven harder it aliases more.
              (true (> (reading '(sweep-clip :drive 8) :input :in) (reading '(sweep-clip) :input :in)))
              ;; :LEVEL is the sine's amplitude: 1 by default, 4 like a drive of 4.
@@ -1109,7 +1149,19 @@ from sample 8192 on, ~,4F and ~,4F dB~%"
       (dolist (from '(0 -1 :a)) (check (format nil ":from ~S is not a positive frequency" from) '(saw) :from from))
       (dolist (to '(100 50 nil)) (check (format nil ":to ~S is not a frequency above :from" to) '(saw) :to to))
       (check "is not below Nyquist, 24000.0 Hz" '(saw) :to 24000)
-      (check "leaves the range of :FREQ of SAW, 0.0 to 24000.0" '(saw) :to 30000 :sample-rate 96000)
+      ;; The range at the sweep's rate: SAW's goes up to Nyquist.
+      (unwind-protect
+           (progn
+             (eval '(nami:defugen sweep-half ((freq :range (0 (:nyquist 1/2)))) (saw freq)))
+             (eval '(nami:defugen sweep-fixed ((freq :range (0 24000))) (saw freq)))
+             (check "leaves the range of :FREQ of SWEEP-HALF, 0.0 to 24000.0" '(sweep-half)
+                    :to 30000 :sample-rate 96000)
+             (check "leaves the range of :FREQ of SWEEP-FIXED, 0.0 to 24000.0" '(sweep-fixed)
+                    :to 30000 :sample-rate 96000))
+        (remhash "SWEEP-HALF" nami::*ugens*)
+        (remhash "SWEEP-FIXED" nami::*ugens*))
+      (true (finite-p (am:sweep-alias-energy '(saw) :from 2000 :to 30000 :sample-rate 96000
+                                                    :seconds 8192/96000 :settle 0)))
       (check ":seconds 0 is not a positive number" '(saw) :seconds 0)
       (check ":order -1 is not an integer" '(saw) :order -1)
       (check ":hop 8193 is not an integer from 1 to :frame, 8192" '(saw) :hop 8193)
@@ -1146,6 +1198,482 @@ from sample 8192 on, ~,4F and ~,4F dB~%"
         (setf (aref x 8191) (sb-kernel:make-double-float #x7ff80000 0))
         (fail (am::sweep-alias-energy-of-signal x f p 48000d0) am:measurement-error)))))
 
+;;; The band-limited oscillators, SAW and PULSE (ugen-library-blep.lisp), and the
+;;; naive LF-SAW and LF-PULSE. M1 to M5 and M8 of plan 3b3 are printed,
+;;; and asserted against the limits approved there.
+
+(define-test lf-names
+  ;; LF-SAW and LF-PULSE are the SAW and PULSE of before plan 3b3's Task 10: the
+  ;; SHA-256 of these runs' bits were taken from commit 629a66d.
+  (with-measurement-cache
+    (dolist (width '(1 3))
+      (dolist (nami:*simd* '(t nil))
+        (nami:build-synthdefs (loop for ugen in '(lf-saw lf-pulse)
+                                    collect (nami::define-ugen-test-synthdef ugen :width width))
+                              :block-size 64)))
+    (loop for (ugen want) in '((lf-saw "ff46f0354ff92226675057f1983b36cbcd00fd98220fdc6dbd249275340ecfcf")
+                               (lf-pulse "390b80d13552a466b6e681a5373f06b53cbd55cebf6a521ac82947c5f8e5a07e"))
+          do (is string= want (oscillator-digest ugen) "~A" ugen))))
+
+(defun oscillator-digest (ugen)
+  "The SHA-256 of the output bits of UGEN's test wrappers, one and three lanes
+wide, with and without SIMD, at three sample rates; the parameters move at sample 1000."
+  (nami::sha-256-hex
+   (with-output-to-string (bits)
+     (dolist (width '(1 3))
+       (dolist (simd '(t nil))
+         (dolist (sr '(44100 48000 96000))
+           (let ((lib (am::open-ugen-wrapper ugen 64 sr :width width :simd simd)))
+             (unwind-protect
+                  (flet ((values-at (freqs widths)
+                           (loop with freqs = (copy-list freqs) and widths = (copy-list widths)
+                                 for (name) in (am:synthdef-info-params (am::library-default-info lib))
+                                 collect (list (intern (string-upcase name) :keyword)
+                                               (if (search "width" name) (pop widths) (pop freqs))))))
+                    (dolist (out (am:run-synthdef
+                                  lib :frames 4096
+                                      :args (apply #'append (values-at '(440 157.3d0 9876.5d0) '(0.5d0 0.23d0 0.03d0)))
+                                      :events (loop for value in (values-at '(5000.5d0 0 55.3d0) '(0.9d0 1 0))
+                                                    collect (cons 1000 value))))
+                      (loop for y across out do (format bits "~16,'0X" (nami::double-bits y)))))
+               (am:close-synthdef-library lib)))))))))
+
+(defun load-blep-script ()
+  (load (merge-pathnames "tools/blep-coefficients.lisp" (nami:repository-root))))
+
+(define-test blep-coefficients-current
+  ;; tools/blep-coefficients.lisp computes the numbers that are checked in, on macOS.
+  ;; It uses log, exp, sin and cos, whose last bits differ from one platform's libm to
+  ;; another's, and the fit enlarges that: on Linux arm64 to 2.6e-12.
+  (load-blep-script)
+  (let ((rows (uiop:symbol-call '#:nami-blep '#:coefficients)))
+    (is equal (mapcar #'length nami::*blep-coefficients*) (mapcar #'length rows))
+    (let ((worst (loop for row in rows
+                       for checked-in in nami::*blep-coefficients*
+                       maximize (loop for x in row
+                                      for y in checked-in
+                                      maximize (abs (- x y))))))
+      (format t "~&blep-coefficients-current: at most ~,2E from the script's~%" worst)
+      (true (<= worst 1d-10)))))
+
+(defun blep-kernel ()
+  "The oscillators' kernel as the script computes it, 512 points a sample."
+  (load-blep-script)
+  (uiop:symbol-call '#:nami-blep '#:kernel))
+
+(defparameter *blep-specs* '((saw) (pulse :width 1/2) (pulse :width 0.23d0))
+  "What M1 and M2 measure.")
+
+(defun kernel-spectrum ()
+  "The spectrum of the oscillators' kernel, from the kernel itself and not from the
+polynomials: a function of a frequency, from 0 to 1/2 of the sample rate, to a complex
+number, 1 at 0."
+  (let* ((kernel (blep-kernel))
+         (step 8)                       ; of the kernel's 512 points a sample
+         (size 4096)
+         (table (make-array (+ size 2) :element-type '(complex double-float))))
+    (declare (type (simple-array double-float (*)) kernel))
+    (dotimes (i (length table))
+      (let ((turn (/ (* -2 pi step i) (* 512 2 size))))
+        (setf (aref table i) (loop for j below (length kernel) by step
+                                   for k of-type fixnum from 0
+                                   sum (* (aref kernel j) (cis (* turn k))) of-type (complex double-float)))))
+    (let ((dc (aref table 0)))
+      (lambda (f)
+        (multiple-value-bind (i part) (floor (* f 2 size))
+          (/ (+ (* (- 1 part) (aref table i)) (* part (aref table (1+ i)))) dc))))))
+
+(defparameter *blep-sweep* '(:from 400 :to 10000 :order 5 :frame 2048 :hop 1024)
+  "The settings of M1 and M3, those of docs/spec.md's SAW-ALIASING.")
+
+(define-test sweep-floor
+  ;; M3: a clean saw, built from its harmonics below Nyquist with the kernel's
+  ;; spectrum, at the settings of SAW-PULSE-ALIAS-SWEEP. That starts 2048 samples in.
+  (multiple-value-bind (f p) (sweep-parts 400 10000 96000 48000)
+    (let ((spectrum (kernel-spectrum))
+          (x (make-array 96000 :element-type 'double-float :initial-element 0d0)))
+      (dotimes (i 96000)
+        (setf (aref x i)
+              (loop with relative = (/ (aref f i) 48000)
+                    for k from 1
+                    while (< (* k relative) 1/2)
+                    sum (/ (imagpart (* (funcall spectrum (* k relative)) (cis (* -2 pi k (aref p i)))))
+                           k))))
+      (let ((reading (am::sweep-alias-energy-of-signal (subseq x 2048) (subseq f 2048) (subseq p 2048) 48000d0
+                                                       :order 5 :frame 2048 :hop 1024)))
+        (format t "~&sweep-floor (M3): ~,2F dB~%" reading)
+        (true (<= reading -100) "~,2F dB" reading)))))
+
+(define-test saw-pulse-alias-sweep
+  ;; M1: the aliasing of a sweep from 400 Hz to 10 kHz.
+  (with-measurement-cache
+    (nami:build-synthdefs (loop for name in '(saw pulse)
+                                for ugen = (nami::find-ugen name)
+                                collect (am::define-sweep-synthdef ugen (am::named-input ugen :freq)))
+                          :block-size 64)
+    (dolist (spec *blep-specs*)
+      (let ((reading (apply #'am:sweep-alias-energy spec *blep-sweep*)))
+        (format t "~&saw-pulse-alias-sweep (M1): ~A ~,2F dB~%" spec reading)
+        (true (<= reading -90) "~A: ~,2F dB" spec reading)))))
+
+(defun prebuild-oscillators ()
+  "Builds the one-lane test wrappers of the four oscillators, in one library."
+  (nami:build-synthdefs (mapcar #'nami::define-ugen-test-synthdef '(saw pulse lf-saw lf-pulse)) :block-size 64))
+
+(define-test saw-pulse-alias-fixed
+  ;; M2: the aliasing of held notes, none on a bin.
+  (with-measurement-cache
+    (prebuild-oscillators)
+    (let ((freqs '(55.3d0 110.37d0 437.91d0 997.3d0 2093.7d0 4186.3d0 9876.5d0))
+          (specs (append *blep-specs* '((pulse :width 0.03d0)))))
+      ;; The fits take nearly all the time: a thread for each spec.
+      (loop for spec in specs
+            for thread in (loop for spec in specs
+                                collect (let ((outputs (loop for freq in freqs
+                                                             collect (am:ugen-output `(,@spec :freq ,freq) 34816))))
+                                          (bt2:make-thread
+                                           (lambda ()
+                                             (loop for x in outputs
+                                                   for freq in freqs
+                                                   collect (am:alias-energy (subseq x 2048) 48000 freq))))))
+            for readings = (bt2:join-thread thread)
+            do (format t "~&saw-pulse-alias-fixed (M2): ~A~{ ~,2F~} dB~%" spec readings)
+               (loop for reading in readings
+                     for freq in freqs
+                     do (true (<= reading -90) "~A at ~A Hz: ~,2F dB" spec freq reading))))))
+
+(defun harmonic-amplitude (x frequency)
+  "The amplitude of the component of X at FREQUENCY (cycles a sample), under a
+Blackman-Harris window."
+  (let ((sum 0) (weights 0) (n (length x)))
+    (dotimes (i n (/ (* 2 (abs sum)) weights))
+      (let* ((a (/ (* 2 pi (+ i 1/2)) n))
+             (w (+ 0.35875d0 (* -0.48829d0 (cos a)) (* 0.14128d0 (cos (* 2 a))) (* -0.01168d0 (cos (* 3 a))))))
+        (incf weights w)
+        (incf sum (* w (aref x i) (cis (* -2 pi frequency i))))))))
+
+(define-test saw-spectrum
+  ;; M4: the harmonics of SAW up to 15 kHz are an ideal saw's, 2 / (pi k).
+  (with-measurement-cache
+    (prebuild-oscillators)
+    (let* ((freq 437.91d0)
+           (x (subseq (am:ugen-output `(saw :freq ,freq) 52096) 4096))
+           (errors (loop for k from 1 while (<= (* k freq) 15000)
+                         collect (db (/ (harmonic-amplitude x (/ (* k freq) 48000)) (/ 2 (* pi k))))))
+           (worst (reduce #'max errors :key #'abs)))
+      (format t "~&saw-spectrum (M4): ~D harmonics, at most ~,5F dB off~%" (length errors) worst)
+      (true (<= (abs worst) 0.1d0) "~,5F dB off" worst))))
+
+(defun samples-since-edges (x)
+  "For each sample of X, a naive oscillator's output, how many samples ago the last
+jump of more than 1/2 was, or NIL before the first."
+  (let ((since nil))
+    (loop for i below (length x)
+          do (cond ((and (plusp i) (< 1/2 (abs (- (aref x i) (aref x (1- i)))))) (setf since 0))
+                   (since (incf since)))
+          collect since)))
+
+(define-test saw-shape
+  ;; M5: between edges SAW is LF-SAW, late by the kernel's mean delay, 2.9728 samples:
+  ;; the centre of the script's kernel, and the mean of the library's polynomials.
+  (with-measurement-cache
+    (prebuild-oscillators)
+    (let* ((freq 100.3d0)
+           (saw (am:ugen-output `(saw :freq ,freq) 48000))
+           (naive (am:ugen-output `(lf-saw :freq ,freq) 48000))
+           (kernel (blep-kernel))
+           (from-kernel (flet ((area (value)   ; by trapezoids, as the library's step
+                                 (loop with last = (1- (length kernel))
+                                       for h across kernel
+                                       for i from 0
+                                       sum (* (if (< 0 i last) 1 1/2) (funcall value i) h))))
+                          (/ (area #'identity) 512 (area (constantly 1)))))
+           (from-library (loop for row in nami::*blep-coefficients*
+                               for power from 1
+                               sum (/ (reduce #'+ row) power))))
+      (flet ((worst (delay)
+               (loop with lag = (/ (* 2 delay freq) 48000)
+                     for since in (samples-since-edges naive)
+                     for i from 0
+                     when (and since (>= since 32))
+                       maximize (abs (- (aref saw i) (- (aref naive i) lag))))))
+        (format t "~&saw-shape (M5): ~,3E off with the kernel's delay, ~,8F samples; ~
+                   ~,3E with the polynomials', ~,8F~%"
+                (worst from-kernel) from-kernel (worst from-library) from-library)
+        (true (<= (worst from-kernel) 1d-12) "~,3E off" (worst from-kernel))))))
+
+(define-test pulse-flat
+  ;; Between edges PULSE is exactly 1 or -1, LF-PULSE's.
+  (with-measurement-cache
+    (prebuild-oscillators)
+    (dolist (width '(1/2 0.23d0))
+      (let ((pulse (am:ugen-output `(pulse :freq 100.3d0 :width ,width) 48000))
+            (naive (am:ugen-output `(lf-pulse :freq 100.3d0 :width ,width) 48000))
+            (compared 0) (different 0))
+        (loop for since in (samples-since-edges naive)
+              for i from 0
+              when (or (null since) (>= since 32))
+                do (incf compared)
+                   (unless (= (aref pulse i) (aref naive i)) (incf different)))
+        (true (< 30000 compared) "only ~D samples compared" compared)
+        (is = 0 different "~D of ~D samples differ at width ~A" different compared width)))))
+
+(define-test pulse-edges
+  (with-measurement-cache
+    (prebuild-oscillators)
+    (let ((lib (am::open-ugen-wrapper 'pulse 64 48000)))
+      (unwind-protect
+           (flet ((run (frames args &optional events)
+                    (first (am:run-synthdef lib :frames frames :args args :events events)))
+                  (inside-p (x)
+                    (every (lambda (y) (and (finite-p y) (<= -2.4d0 y 2.4d0))) x)))
+             ;; At width 0 and 1, and beyond, it is constant from the first sample.
+             (loop for (width level) in '((0 -1) (1 1) (-1/2 -1) (3/2 1))
+                   do (dolist (freq '(100.3d0 9876.5d0))
+                        (true (every (lambda (y) (= y level)) (run 4800 (list :freq freq :width width)))
+                              "width ~A at ~A Hz is not constant" width freq)))
+             ;; It starts at its level: the first sample is no edge.
+             (is equalp #(1d0 1d0 1d0 1d0) (run 4 '(:freq 100.3d0 :width 1/2)))
+             ;; At 0 Hz it stays there; at Nyquist it is finite and in its range.
+             (true (every (lambda (y) (= y 1)) (run 4800 '(:freq 0 :width 1/2))))
+             (dolist (width '(1/2 0.03d0 0.97d0))
+               (true (inside-p (run 4800 (list :freq 24000 :width width))) "width ~A at Nyquist" width))
+             ;; A width moved in mid-cycle, down past the phase and back up over it:
+             ;; 32 samples after each jump the output is at its new level. The phase is
+             ;; 0.0896 at sample 1000 and 0.1732 at sample 1040.
+             (let ((x (run 3000 '(:freq 100.3d0 :width 1/2) '((1000 :width 0.05d0) (1040 :width 1/2)))))
+               (true (inside-p x))
+               (is = 1 (aref x 999))
+               (is = -1 (aref x 1039))
+               (is = 1 (aref x 1100)))
+             ;; The same standing still, on the phase itself: width 0 at phase 0.
+             (let ((x (run 3000 '(:freq 0 :width 1/2) '((1000 :width 0) (1040 :width 1/2)))))
+               (is = 1 (aref x 999))
+               (is = -1 (aref x 1039))
+               (is = 1 (aref x 1100)))
+             ;; Moved every few samples, it stays finite and in its range.
+             (true (inside-p (run 9600 '(:freq 3000)
+                                  (loop for u across (am:white-noise 1900 :seed 7)
+                                        for at from 5 by 5
+                                        collect (list at :width (/ (+ 1 u) 2)))))))
+        (am:close-synthdef-library lib)))))
+
+;;; PULSE with a moving WIDTH. An exact pulse to compare it with, built from the
+;;; definition: phase and width move in straight lines between samples, and the level
+;;; is phase < width at every instant. Nothing in it comes from the library.
+
+(defun exact-pulse-edges (steps widths)
+  "The level at sample 0 (1 or -1) and the edges, a list of (time . height), of the
+pulse whose phase starts at 0 and rises by (aref STEPS i), 0 to 1/2, from sample i to
+the next, and whose width is (aref WIDTHS i), 0 to 1, at sample i. Each edge is found
+by bisection."
+  (let ((edges '()) (phase 0) (high (< 0 (aref widths 0))))
+    (dotimes (i (1- (length steps)) (values (if (< 0 (aref widths 0)) 1 -1) (nreverse edges)))
+      (let* ((step (aref steps i))
+             (wrap (and (>= (+ phase step) 1) (/ (- 1 phase) step))))
+        (labels ((high-p (at turns)
+                   (< (- (+ phase (* at step)) turns)
+                      (+ (aref widths i) (* at (- (aref widths (1+ i)) (aref widths i))))))
+                 (edge (at now)
+                   (push (cons (+ i at) (if now 2 -2)) edges)
+                   (setf high now))
+                 (search-piece (from to turns)
+                   ;; Phase and width are straight lines there: at most one crossing.
+                   (unless (eq (high-p from turns) high) (edge from (not high)))
+                   (unless (eq (high-p to turns) high)
+                     (loop with now = (not high) and low = from and up = to
+                           repeat 60
+                           do (let ((middle (/ (+ low up) 2)))
+                                (if (eq (high-p middle turns) now) (setf up middle) (setf low middle)))
+                           finally (edge up now)))))
+          (cond (wrap (search-piece 0d0 wrap 0) (search-piece wrap 1d0 1))
+                (t (search-piece 0d0 1d0 0))))
+        (incf phase step)
+        (when wrap (decf phase 1))))))
+
+(defun render-edges (level edges frames kernel points)
+  "FRAMES samples of the signal that starts at LEVEL and has EDGES, each a step
+band-limited by KERNEL, which has POINTS points a sample and is a straight line between
+them: its integral is exact."
+  (let* ((last (1- (length kernel)))
+         (sums (make-array (1+ last) :initial-element 0d0))
+         (y (make-array frames :element-type 'double-float :initial-element (float level 1d0))))
+    (declare (type (simple-array double-float (*)) y))
+    (dotimes (i last)
+      (setf (aref sums (1+ i)) (+ (aref sums i) (/ (+ (aref kernel i) (aref kernel (1+ i))) 2))))
+    (flet ((response (time)
+             (multiple-value-bind (i part) (floor (* time points))
+               (if (>= i last)
+                   1
+                   (/ (+ (aref sums i) (* part (aref kernel i))
+                         (* 1/2 part part (- (aref kernel (1+ i)) (aref kernel i))))
+                      (aref sums last))))))
+      ;; JUMPS holds each edge once its step is complete.
+      (loop with jumps = (make-array (+ frames 40) :initial-element 0)
+            for (time . height) in edges
+            for start = (ceiling time)
+            do (loop for n from start below (min frames (+ start 33))
+                     do (incf (aref y n) (* height (response (- n time)))))
+               (incf (aref jumps (+ start 33)) height)
+            finally (loop for n below frames
+                          sum (aref jumps n) into level-now
+                          do (incf (aref y n) level-now)))
+      y)))
+
+(defun difference-db (got want)
+  "The energy of GOT - WANT, relative to that of WANT without its mean."
+  (let ((mean (/ (reduce #'+ want) (length want))))
+    (am::power-db (/ (loop for g across got for w across want sum (expt (- g w) 2))
+                     (loop for w across want sum (expt (- w mean) 2))))))
+
+(define-test pulse-moving-width
+  ;; M8: what PULSE with a moving WIDTH differs by from EXACT-PULSE-EDGES's signal. That
+  ;; signal's own error, the floor, is estimated: straight lines between the kernel's
+  ;; points are off by the square of their distance, so with every second point only the
+  ;; error is 4 times as large, and the signal changes by 3 times the floor.
+  (at::with-scratch-synthdef-cache (cache)
+    (nami::define-synthdef 'pwm-test '() '((out 0 (pulse (%input 0) (%input 1)))) :internal t)
+    (let* ((frames 48000)
+           (kernel (blep-kernel))
+           (half (coerce (loop for i below (length kernel) by 2 collect (aref kernel i)) 'vector))
+           (lib (multiple-value-bind (path hash) (nami:build-synthdef 'pwm-test :block-size 64)
+                  (am:open-synthdef-library path :block-size 64 :hash hash))))
+      (flet ((signal-of (fn)
+               (let ((x (make-array frames :element-type 'double-float)))
+                 (dotimes (i frames x) (setf (aref x i) (float (funcall fn i) 1d0)))))
+             (check (what limit freqs widths)
+               ;; LIMIT: in dB, or NIL to print the reading only.
+               (let ((got (first (am:run-synthdef lib :frames frames :inputs (list freqs widths)))))
+                 (multiple-value-bind (level edges)
+                     (exact-pulse-edges (map 'vector (lambda (f) (min 1/2 (max 0 (/ f 48000)))) freqs)
+                                        (map 'vector (lambda (w) (min 1 (max 0 w))) widths))
+                   (let* ((want (render-edges level edges frames kernel 512))
+                          (reading (difference-db got want))
+                          (floor (- (difference-db (render-edges level edges frames half 256) want)
+                                    (* 20 (log 3d0 10)))))
+                     (format t "~&pulse-moving-width (M8): ~A: ~,2F dB; the floor about ~,2F dB, ~D edges~%"
+                             what reading floor (length edges))
+                     (if limit
+                         (true (<= reading limit) "~A: ~,2F dB" what reading)
+                         (true (finite-p reading)))
+                     reading)))))
+        (unwind-protect
+             (let ((worst (loop for freq in '(55.3d0 220.7d0 437.91d0 997.3d0)
+                                maximize (loop for rate in '(1 5 331.7d0)
+                                               maximize (check (format nil "~A Hz, width at ~A Hz" freq rate)
+                                                               -110
+                                                               (signal-of (constantly freq))
+                                                               (signal-of (lambda (i)
+                                                                            (+ 0.5d0 (* 0.4d0 (sin (/ (* 2 pi rate i) 48000)))))))))))
+               (check "437.91 Hz, width 0.5" nil (signal-of (constantly 437.91d0)) (signal-of (constantly 0.5d0)))
+               (loop for freq in '(0 24000)
+                     do (check (format nil "~D Hz, width at 331.7 Hz, held at 0 and 1" freq)
+                               nil
+                               (signal-of (constantly freq))
+                               (signal-of (lambda (i) (+ 0.5d0 (* 0.6d0 (sin (/ (* 2 pi 331.7d0 i) 48000))))))))
+               (check "random frequency and width" nil
+                      (scaled 24000 (map 'vector #'abs (noise-input frames 41)))
+                      (map '(simple-array double-float (*)) (lambda (u) (+ 0.5d0 (* 0.6d0 u))) (noise-input frames 42)))
+               (format t "~&pulse-moving-width (M8): worst with a sine as width ~,2F dB~%" worst))
+          (am:close-synthdef-library lib))))))
+
+(define-test pulse-moving-width-edges
+  ;; Edges at known distances, in binary fractions: the output is the level and the
+  ;; polynomials r_k at them, bit for bit.
+  (with-measurement-cache
+    (prebuild-oscillators)
+    (let ((lib (am::open-ugen-wrapper 'pulse 64 48000)))
+      (unwind-protect
+           (flet ((check (what x at frames level falls rises)
+                    (let ((want (make-array frames)))
+                      (dotimes (k frames)
+                        (setf (aref want k)
+                              (+ level
+                                 (loop with sum = 0d0
+                                       for row in nami::*blep-coefficients*
+                                       for j from 0
+                                       do (flet ((total (distances) (loop for d in distances sum (expt-by-products d j))))
+                                            (incf sum (* 2 (- (total falls) (total rises)) (elt row k))))
+                                       finally (return sum)))))
+                      (is equalp want (subseq x at (+ at frames)) what)))
+                  (run (args events) (first (am:run-synthdef lib :frames 128 :args args :events events))))
+             ;; The phase stands still at 1/4 from sample 4 on. WIDTH falls from 1/2 to 1/8
+             ;; at sample 40, past the phase 1/3 of a sample before it, and rises again at
+             ;; sample 80, 2/3 before it.
+             (let ((x (run '(:freq 3000 :width 1/2) '((4 :freq 0) (40 :width 0.125d0) (80 :width 0.5d0)))))
+               (is = 1 (aref x 39))
+               (check "down" x 40 32 -1 (list (/ 1d0 3)) '())
+               (is = -1 (aref x 79))
+               (check "up" x 80 32 1 '() (list (/ 2d0 3))))
+             ;; Both move, to 1/4 and 1/8, from 3/16 and 1/2.
+             (check "down, the phase moving" (run '(:freq 3000 :width 1/2) '((4 :width 0.125d0)))
+                    4 12 -1 (list (/ 2d0 7)) '())
+             ;; Three edges between samples 14 and 15: the phase goes from 7/8 past 1 to
+             ;; 5/16, and WIDTH from 1 to 1/16.
+             (check "down, up at the wrap, down"
+                    (run '(:freq 3000 :width 1) '((14 :freq 21000) (15 :freq 0) (15 :width 0.0625d0)))
+                    15 32 -1 (list (/ 10d0 11) (/ 2d0 11)) (list (/ 5d0 7))))
+        (am:close-synthdef-library lib)))))
+
+(defun expt-by-products (x n)
+  "X^N as the library multiplies it (EXPT may go through libm's pow)."
+  (loop with y = 1d0 repeat n do (setf y (* y x)) finally (return y)))
+
+(define-test oscillators-match-references-moving
+  ;; FREQ and WIDTH move at every sample, also beyond what the ugens hold them to: the
+  ;; references' bits, inside the output range.
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((frames 16384))
+      (flet ((signal-of (fn)
+               (let ((x (make-array frames :element-type 'double-float)))
+                 (dotimes (i frames x) (setf (aref x i) (float (funcall fn i) 1d0)))))
+             (sine (rate i) (sin (/ (* 2 pi rate i) 48000))))
+        (let ((random-freq (scaled 30000 (noise-input frames 31)))
+              (fm (signal-of (lambda (i) (+ 440 (* 900 (sine 317.3d0 i))))))
+              (random-width (map '(simple-array double-float (*)) (lambda (u) (+ 0.5d0 (* 0.6d0 u)))
+                                 (noise-input frames 32)))
+              (pwm (signal-of (lambda (i) (+ 0.5d0 (* 0.6d0 (sine 1234.5d0 i))))))
+              (still (signal-of (constantly 0)))
+              (nyquist (signal-of (constantly 24000))))
+          (dolist (nami:*simd* '(t nil))
+            (loop for (f g v w) in (list (list random-freq fm random-width pwm)
+                                         (list random-freq fm pwm random-width)
+                                         (list still nyquist random-width pwm)
+                                         (list still nyquist pwm random-width))
+                  do (let ((outs (run-unary-synthdef 'moving-test '()
+                                                     '((out 0 (saw (%input 0)))
+                                                       (out 1 (pulse (list (%input 0) (%input 1))
+                                                                     (list (%input 2) (%input 3)))))
+                                                     :inputs (list f g v w) :frames frames)))
+                       (check-outputs outs
+                                      (list (reference-run 'saw frames (lambda (i) (list (aref f i))))
+                                            (reference-run 'pulse frames (lambda (i) (list (aref f i) (aref v i))))
+                                            (reference-run 'pulse frames (lambda (i) (list (aref g i) (aref w i)))))
+                                      (format nil "SIMD ~A" nami:*simd*))
+                       (dolist (x outs)
+                         (true (every (lambda (y) (and (finite-p y) (<= -2.4d0 y 2.4d0))) x)))))))))))
+
+(define-test oscillators-wrap-on-a-sample
+  ;; At 3000 Hz the phase reaches 1 exactly, every 16 samples: that is a wrap too.
+  (with-measurement-cache
+    (prebuild-oscillators)
+    (check-bit-equal (am:ugen-output '(saw :freq 3000) 512)
+                     (reference-run 'saw 512 (constantly '(3000d0)))
+                     "saw")
+    (check-bit-equal (am:ugen-output '(pulse :freq 3000 :width 1/4) 512)
+                     (reference-run 'pulse 512 (constantly '(3000d0 0.25d0)))
+                     "pulse")))
+
+(define-test oscillators-hold-their-frequency
+  ;; SAW and PULSE hold FREQ between 0 and Nyquist, so that their :output-range
+  ;; is true of any finite input: beyond it they are bit for bit what they are there.
+  (with-measurement-cache
+    (prebuild-oscillators)
+    (dolist (ugen '(saw pulse))
+      (loop for (beyond held) in '((-100 0) (-1d9 0) (24001 24000) (1d9 24000))
+            do (is equalp (am:ugen-output (list ugen :freq held) 4800) (am:ugen-output (list ugen :freq beyond) 4800)
+                   "~A at ~A Hz" ugen beyond)))))
+
 ;;; An offset is in neither energy: the readings below are compared with the
 ;;; same signal's without one, to 1e-6 dB (rounding only).
 
@@ -1172,7 +1700,7 @@ from sample 8192 on, ~,4F and ~,4F dB~%"
     (unwind-protect
          (progn
            (eval '(nami:defugen offset-saw ((freq :range (0 24000) :default 440) (offset :range (0 10) :default 0))
-                   (+ (saw freq) offset)))
+                   (+ (lf-saw freq) offset)))
            (flet ((reading (offset)
                     (am:sweep-alias-energy (list 'offset-saw :offset offset) :from 2000 :seconds 1/2)))
              (dolist (offset '(1 10))
@@ -1210,6 +1738,293 @@ from sample 8192 on, ~,4F and ~,4F dB~%"
            (let ((m (error-message (lambda () (am:sweep-alias-energy '(offset-only) :input :in :from 2000 :seconds 1/2)))))
              (true (and m (search "nothing but an offset" m)) "~S" m)))
       (remhash "OFFSET-ONLY" nami::*ugens*))))
+
+;;; INTERMODULATION. What it reads on known tones is M6 of plan 3b3.
+
+(defun tones (n sr &rest amplitudes-and-frequencies)
+  "N samples at SR of the sines given by amplitude and frequency in Hz, in turn,
+each starting at a phase of its own."
+  (let ((x (make-array n :element-type 'double-float :initial-element 0d0)))
+    (loop for (amp hz) on amplitudes-and-frequencies by #'cddr
+          for phase from 0.3d0 by 1.1d0
+          do (dotimes (i n)
+               (incf (aref x i) (* amp (sin (+ phase (/ (* 2 pi hz i) sr)))))))
+    x))
+
+(define-test imd-known-answer
+  ;; Tones of amplitude 1/2 at 1013.7 and 1187.3 Hz, off the bins of one second
+  ;; at 48 kHz: alone; with products of 0.005 at f2 - f1 and 0.002 at 2 f1 - f2;
+  ;; and as x + x^2/100, whose products come by hand: 2 (1/2 sin a) (1/2 sin b) / 100
+  ;; is cos(a - b) / 400 - cos(a + b) / 400, two of amplitude 0.0025.
+  (let* ((f1 1013.7d0) (f2 1187.3d0)
+         (alone (tones 48000 48000 1/2 f1 1/2 f2))
+         (with-products (tones 48000 48000 1/2 f1 1/2 f2 0.005d0 (- f2 f1) 0.002d0 (- (* 2 f1) f2)))
+         (squared (map '(simple-array double-float (*)) (lambda (v) (+ v (* 0.01d0 v v))) alone))
+         (readings (loop for x in (list with-products squared alone)
+                         collect (am:intermodulation x 48000 f1 f2))))
+    (format t "~&imd-known-answer (M6): ~,4F dB with two products, want ~,4F; ~,4F dB for x + x^2/100, want ~,4F; ~
+~,2F dB for the tones alone~%"
+            (first readings) (* 10 (log (/ (+ (expt 0.005d0 2) (expt 0.002d0 2)) (* 2 (expt 0.5d0 2))) 10))
+            (second readings) (* 10 (log (/ (* 2 (expt 0.0025d0 2)) (* 2 (expt 0.5d0 2))) 10))
+            (third readings))
+    (true (every #'finite-p readings))
+    ;; The limits of M6.
+    (loop for got in readings
+          for want in (list (* 10 (log (/ (+ (expt 0.005d0 2) (expt 0.002d0 2)) (* 2 (expt 0.5d0 2))) 10))
+                            (* 10 (log (/ (* 2 (expt 0.0025d0 2)) (* 2 (expt 0.5d0 2))) 10)))
+          do (true (<= (abs (- got want)) 0.1d0) "~,4F dB, want ~,4F" got want))
+    (true (<= (third readings) -140) "~,2F dB for the tones alone" (third readings))
+    (true (< (third readings) (second readings) (first readings)))))
+
+(define-test imd-products-that-count
+  (flet ((products (f1 f2 &rest keys)
+           ;; ((m n) Hz to 0.01), N below 0 for a difference, by frequency.
+           (sort (loop for (m n hz) in (getf (nth-value 1 (apply #'am:intermodulation (tones 48000 48000 1/2 f1 1/4 f2)
+                                                                 48000 f1 f2 keys))
+                                             :products)
+                       collect (list (list m n) (/ (round hz 1/100) 100)))
+                 #'< :key #'second)))
+    (is equalp '(((1 -1) 1736/10) ((1 1) 2201)) (products 1013.7d0 1187.3d0 :order 2))
+    ;; Order 3 is the default.
+    (let ((third '(((1 -1) 1736/10) ((2 -1) 8401/10) ((1 -2) 13609/10) ((1 1) 2201) ((2 1) 32147/10) ((1 2) 33883/10))))
+      (is equalp third (products 1013.7d0 1187.3d0))
+      (is equalp third (products 1013.7d0 1187.3d0 :order 3)))
+    (is = 12 (length (products 1013.7d0 1187.3d0 :order 4)))
+    ;; 1000 and 1500 Hz: 2 f1 - f2 is f2 - f1 again, 2 f2 - f1 is 2 f1 and
+    ;; 2 f2 + f1 is 4 f1.
+    (is equalp '(((1 -1) 500) ((1 1) 2500) ((2 1) 3500)) (products 1000 1500))
+    ;; What reaches Nyquist is left out, and so is what falls on 0 Hz, here 3 f1 - 2 f2
+    ;; of 1000 and 1500 Hz.
+    (is equalp '(((1 -1) 3000) ((2 -1) 7000) ((1 -2) 16000) ((1 1) 23000)) (products 10000 13000))
+    (is equalp '(((1 -1) 500) ((1 1) 2500) ((2 1) 3500) ((1 3) 5500) ((2 3) 6500)) (products 1000 1500 :order 5))
+    ;; A single float is the double of its decimal, as everywhere.
+    (is equalp (products 1013.7d0 1187.3d0) (products 1013.7 1187.3))))
+
+(define-test imd-errors
+  (let ((x (tones 48000 48000 1/2 1013.7d0 1/2 1187.3d0)))
+    (flet ((check (part &rest args)
+             (let ((msg (error-message (lambda () (apply #'am:intermodulation args)))))
+               (true (and msg (search "intermodulation: " msg) (search part msg))
+                     "~S: ~S does not say ~S" (rest args) msg part))))
+      (dolist (bad '(0 -1 24000 :a))
+        (check (format nil "f1 = ~S Hz is not between 0 and 24000.0 Hz (Nyquist)" bad) x 48000 bad 1187.3d0)
+        (check (format nil "f2 = ~S Hz is not between 0 and 24000.0 Hz (Nyquist)" bad) x 48000 1013.7d0 bad))
+      (dolist (bad '(1 0 2.5 nil))
+        (check (format nil ":order ~S is not an integer of at least 2" bad) x 48000 1013.7d0 1187.3d0 :order bad))
+      (check "sample rate 0" x 0 1013.7d0 1187.3d0)
+      (check "is not a vector of reals" '(:a) 48000 1013.7d0 1187.3d0)
+      (check "f1 and f2 are both 1000.0 Hz" x 48000 1000 1000)
+      ;; Every product on f1, f2 or a harmonic, or on 0 Hz.
+      (check "no product" x 48000 1000 2000)
+      ;; Two frequencies less than sr / samples, 1 Hz here, apart, named with the length they need.
+      (check "f1 (1000.0 Hz) and f2 (1000.5 Hz) are 0.5 Hz apart: 48000 samples are too few to separate them, at least 96000"
+             x 48000 1000 1000.5d0)
+      (check "f1 (1000.0 Hz) and f2 - f1 (1000.25 Hz)" x 48000 1000 2000.25d0 :order 2)
+      (check "2 f1 (2000.0 Hz) and 2 f2 - f1 (2000.25 Hz)" x 48000 1000 1500.125d0)
+      (check "48000 samples are less than one period of f1, 0.5 Hz: at least 96000 are needed" x 48000 0.5 1000)
+      (check "f1 + f2 (23999.5 Hz) and Nyquist (24000.0 Hz)" x 48000 10000 13999.5d0 :order 2)
+      ;; A tone that is not there.
+      (check "at f1, 1013.7 Hz" (tones 48000 48000 1/2 1187.3d0) 48000 1013.7d0 1187.3d0)
+      (check "at f2, 1200.3 Hz" x 48000 1013.7d0 1200.3d0)
+      (check "at f1, 1013.7 Hz" (am:silence 48000) 48000 1013.7d0 1187.3d0)
+      (let ((bad (copy-seq x)))
+        (setf (aref bad 100) (sb-kernel:make-double-float #x7ff80000 0))
+        (check "not finite" bad 48000 1013.7d0 1187.3d0)))))
+
+;;; ZIPPER-NOISE. What it reads on a gain is M7 of plan 3b3.
+
+(defun zipper-reference (stepped ramped input at cutoff sr)
+  "The reading of ZIPPER-NOISE from its two outputs and its input, by its
+docstring alone, with a transform of its own: the energy of the 8192-point
+spectrum summed bin by bin, by definition."
+  (let ((d (make-array 4800 :element-type 'double-float)) (sum 0d0))
+    (dotimes (k 4800)
+      (let ((v (if (< k 3840) 1d0 (- 1 (/ (+ (- k 3840) 0.5d0) 960)))))
+        (setf (aref d k) (* (- (aref stepped (+ at k)) (aref ramped (+ at k)))
+                            (- (* 10 (expt v 3)) (* 15 (expt v 4)) (* -6 (expt v 5)))))))
+    (loop for bin from 1 to 4096
+          when (> (/ (* bin sr) 8192) cutoff)
+            do (let ((turn (cis (/ (* -2 pi bin) 8192))) (z #c(1d0 0d0)) (bin-sum #c(0d0 0d0)))
+                 (declare (type (complex double-float) turn z bin-sum))
+                 (dotimes (k 4800)
+                   (incf bin-sum (* (aref d k) z))
+                   (setf z (* z turn)))
+                 (incf sum (* (if (= bin 4096) 1 2) (expt (abs bin-sum) 2)))))
+    (* 10 (log (/ (/ sum 8192) (loop for k below 4800 sum (expt (aref input (+ at k)) 2))) 10))))
+
+(defmacro with-zipper-ugens (&body body)
+  "Runs BODY with the ugens of the zipper tests, their wrappers built together."
+  `(with-measurement-cache
+     (unwind-protect
+          (progn
+            (eval '(nami:defugen zip-gain (in (gain :range (0 2) :default 1)) (* in gain)))
+            ;; A gain that moves by at most 1/4800 a sample.
+            (eval '(nami:defugen zip-slope (in (gain :range (0 1) :default 0))
+                    (state (z 0))
+                    (let ((g (+ z (max (/ -1 4800) (min (/ 1 4800) (- gain z))))))
+                      (setf z g)
+                      (* in g))))
+            ;; The mean of the last N values of X.
+            (eval '(nami:defugen zip-average (x (n :one-of (4800 2400)))
+                    (state (sum 0))
+                    (let ((s (+ sum (- x (delay-n x (/ n (sample-rate)) :max 0.11d0)))))
+                      (setf sum s)
+                      (/ s n))))
+            ;; Gains that take 4800 samples to follow a jump: along a line, whose
+            ;; ends are corners, and along a smooth curve.
+            (eval '(nami:defugen zip-line (in (gain :range (0 1) :default 0))
+                    (* in (zip-average gain :n 4800))))
+            (eval '(nami:defugen zip-curve (in (gain :range (0 1) :default 0))
+                    (* in (zip-average (zip-average gain :n 2400) :n 2400))))
+            (eval '(nami:defugen zip-late (in (gain :range (0 2) :default 1))
+                    :latency 16
+                    (delay-n (zip-gain in gain) (/ 16 (sample-rate)) :max 0.001d0)))
+            (nami:build-synthdefs (mapcar #'nami::define-ugen-test-synthdef
+                                          '(zip-gain zip-slope zip-line zip-curve zip-late))
+                                  :block-size 64)
+            ,@body)
+       (dolist (name '("ZIP-GAIN" "ZIP-SLOPE" "ZIP-AVERAGE" "ZIP-LINE" "ZIP-CURVE" "ZIP-LATE"))
+         (remhash name nami::*ugens*)))))
+
+(defun zipper-input (frames at sr &optional (phase 0))
+  "1 kHz at amplitude 1, PHASE radians past its peak at sample AT."
+  (let ((x (make-array frames :element-type 'double-float)))
+    (dotimes (i frames x)
+      (setf (aref x i) (cos (+ phase (/ (* 2 pi 1000 (- i at)) sr)))))))
+
+(define-test zipper-known-answer
+  ;; Both outputs computed in Lisp, and the reading from them.
+  (with-zipper-ugens
+    (flet ((want (from at sr cutoff stepped ramped &optional (phase 0))
+             ;; The gains of the two runs at sample AT + K are functions of K.
+             (let ((in (zipper-input (+ at 4800) at sr phase)))
+               (flet ((output (gain)
+                        (let ((y (copy-seq in)))
+                          (dotimes (i (length y) y)
+                            (setf (aref y i) (* (aref in i) (if (< i at) from (funcall gain (- i at)))))))))
+                 (zipper-reference (output stepped) (output ramped) in at cutoff sr)))))
+      ;; A bare gain; the last with the sine at a zero crossing at sample AT.
+      (loop for (from to at sr cutoff phase) in `((0 1 4800 48000 4000 0) (1 0 1001 44100 2500.7d0 0)
+                                                  (0.25d0 0.75d0 777 96000 4000 0) (0 1 4800 48000 4000 ,(/ pi 2)))
+            for want = (want from at sr cutoff
+                             (constantly to) (lambda (k) (+ from (* (- to from) (/ (1+ k) 4800d0))))
+                             phase)
+            for got = (am:zipper-noise '(zip-gain) :param :gain :from from :to to :at at :frames (+ at 4800)
+                                                   :cutoff cutoff :sample-rate sr :phase phase)
+            do (format t "~&zipper-known-answer (M7): gain ~A to ~A at sample ~D, ~D Hz, above ~A Hz, phase ~,2F: ~,4F dB, want ~,4F~%"
+                       from to at sr cutoff phase got want)
+               (true (<= (abs (- got want)) 0.1d0) "~,4F dB, want ~,4F" got want))
+      (destructuring-bind (line curve slope gain)
+          (loop for name in '(zip-line zip-curve zip-slope zip-gain)
+                collect (am:zipper-noise (list name) :param :gain :from 0 :to 1 :frames 9600))
+        ;; A gain that averages 4800 values: the jump becomes the ramp, and the
+        ;; ramp its running sum. They still differ by 1/2 at the segment's end.
+        (let ((want (want 0 4800 48000 4000 (lambda (k) (/ (1+ k) 4800d0))
+                          (lambda (k) (/ (* (+ k 1d0) (+ k 2)) (* 2 4800 4800))))))
+          (format t "~&zipper-known-answer (M7): a gain averaged over 4800 samples: ~,4F dB, want ~,4F~%" line want)
+          (true (<= (abs (- line want)) 0.1d0) "~,4F dB, want ~,4F" line want))
+        (format t "~&zipper-known-answer (M7): averaged twice over 2400: ~,2F dB; of limited slope: ~,2F dB~%" curve slope)
+        (true (<= curve -140) "~,2F dB for a gain on a smooth curve" curve)
+        ;; Its two runs are the same if the ramp starts at sample AT.
+        (true (<= slope -140) "~,2F dB for a gain of limited slope" slope)
+        (true (< slope curve line gain))))))
+
+(define-test zipper-runs
+  (with-zipper-ugens
+    (flet ((bits= (a b) (and (= (length a) (length b))
+                             (every (lambda (x y) (= (nami::double-bits x) (nami::double-bits y))) a b))))
+      ;; The sine is at its peak at sample AT, whatever the rate.
+      (loop for (at sr) in '((4800 48000) (4800 44100) (0 96000) (1234 22050))
+            do (is = 1 (aref (am::zipper-sine 5000 at (float sr 1d0)) at)))
+      ;; PHASE is what the sine is past it: 2 pi reads as 0 does.
+      (is = (cos 1d0) (aref (am::zipper-sine 5000 1234 48000d0 1d0) 1234))
+      (let ((peak (am:zipper-noise '(zip-gain) :param :gain :from 0 :to 1 :frames 9600)))
+        (is = peak (am:zipper-noise '(zip-gain) :param :gain :from 0 :to 1 :frames 9600 :phase 0))
+        (true (<= (abs (- peak (am:zipper-noise '(zip-gain) :param :gain :from 0 :to 1 :frames 9600 :phase (* 2 pi))))
+                  1d-6)))
+      ;; PARAM is FROM before sample AT. From there it is TO in one run; in the
+      ;; other it moves by a 4800th at AT itself and is TO at AT + 4799.
+      (multiple-value-bind (stepped ramped sine)
+          (am::zipper-outputs '(zip-gain) :gain 1/4 3/4 100 5000 48000d0 'test)
+        (flet ((gains (fn)
+                 (let ((y (copy-seq sine)))
+                   (dotimes (i 5000 y)
+                     (setf (aref y i) (* (aref sine i) (float (if (< i 100) 1/4 (funcall fn (- i 100))) 1d0)))))))
+          (is = 5000 (length stepped))
+          (true (bits= stepped (gains (constantly 3/4))))
+          (true (bits= ramped (gains (lambda (k) (if (< k 4800) (+ 1/4 (/ (1+ k) 9600)) 3/4)))))
+          ;; The step is what a single event, as SET-PARAM sends, gives.
+          (true (bits= stepped (first (am:run-synthdef (nth-value 0 (nami:ugen-test-synthdef 'zip-gain))
+                                                       :frames 5000 :inputs (list sine) :args '(:gain 1/4)
+                                                       :events '((100 :gain 3/4))))))))
+      ;; Only the difference counts: none before AT, nor after 4800 samples.
+      (is = (am:zipper-noise '(zip-gain) :param :gain :from 0 :to 1 :frames 9600)
+          (am:zipper-noise '(zip-gain) :param :gain :from 0 :to 1))
+      ;; The same reading by name in any package, and scalar.
+      (is = (am:zipper-noise '(zip-gain) :param :gain :from 0 :to 1 :frames 9600)
+          (am:zipper-noise '(zip-gain) :param 'gain :from 0 :to 1 :frames 9600))
+      ;; A declared latency changes nothing.
+      (is = (am:zipper-noise '(zip-gain) :param :gain :from 0 :to 1 :frames 9600)
+          (am:zipper-noise '(zip-late) :param :gain :from 0 :to 1 :frames 9600)))))
+
+(define-test zipper-errors
+  (with-measurement-cache
+    (unwind-protect
+         (progn
+           (eval '(nami:defugen zip-all (in (gain :range (0 (:nyquist 1/24000)) :default 0) (mode :one-of (:a :b))
+                                         (gains :type (array :max 2)) (pair :range (0 1) :expand nil :width 2)
+                                         (offset :default 1))
+                   (+ offset (* in gain (chan pair 0) (aref gains 0) (if (eq mode :a) 1 2)))))
+           (eval '(nami:defugen zip-two (a b (gain :range (0 1) :default 0)) (* gain (+ a b))))
+           (eval '(nami:defugen zip-optional (in (mul :default 2) (gain :range (0 1) :default 0)) (* in mul gain)))
+           (eval '(nami:defugen zip-doubled (in (gain :range (0 1) :default 0)) (* in 2 gain)))
+           (eval '(nami:defugen zip-infinite (in (gain :range (0 1) :default 0)) (/ in gain)))
+           (flet ((check (part spec &rest keys)
+                    (let ((msg (error-message
+                                (lambda () (apply #'am:zipper-noise spec
+                                                  (append keys '(:param :gain :from 0 :to 1)))))))
+                      (true (and msg (search "zipper-noise: " msg) (search part msg))
+                            "~S ~S: ~S does not say ~S" spec keys msg part))))
+             (check "no ugen named NO-SUCH-UGEN" '(no-such-ugen))
+             ;; PARAM.
+             (check "has no parameter NIL" '(zip-all) :param nil)
+             (check "ZIP-ALL has no parameter :NOPE; its inputs are in gain mode gains pair offset" '(zip-all) :param :nope)
+             (check ":IN of ZIP-ALL is an audio input, not a parameter" '(zip-all) :param :in)
+             (check ":OFFSET of ZIP-ALL is an audio input, not a parameter" '(zip-all) :param :offset)
+             (check ":MODE of ZIP-ALL is a literal input: it cannot change while the ugen runs" '(zip-all) :param :mode)
+             (check ":GAINS of ZIP-ALL is an array input" '(zip-all) :param :gains)
+             (check ":PAIR of ZIP-ALL is 2 channels wide" '(zip-all) :param :pair)
+             (check "gives :GAIN a value" '(zip-all :gain 1))
+             ;; FROM and TO; GAIN's range is 0 to half the rate over 24000.
+             (check ":from NIL is not a number" '(zip-all) :from nil)
+             (check ":to :A is not a number" '(zip-all) :to :a)
+             (check ":to 1.5 is outside the range of :GAIN of ZIP-ALL, 0.0 to 1.0" '(zip-all) :to 1.5)
+             (check ":from -1 is outside the range of :GAIN of ZIP-ALL, 0.0 to 1.0" '(zip-all) :from -1)
+             (check "0.0 to 0.5" '(zip-all) :sample-rate 24000)
+             (check ":from and :to are both 1" '(zip-all) :from 1)
+             (dolist (bad *not-finite*)
+               (check ":from " '(zip-all) :from bad)
+               (check ":to " '(zip-all) :to bad)
+               (check ":cutoff " '(zip-all) :cutoff bad)
+               (check ":phase " '(zip-all) :phase bad))
+             (dolist (phase '(nil :a #c(1 1)))
+               (check (format nil ":phase ~S is not a finite number of radians" phase) '(zip-all) :phase phase))
+             ;; The segment.
+             (dolist (at '(-1 1/2 nil)) (check (format nil ":at ~S is not a sample" at) '(zip-all) :at at))
+             (check ":frames 9599 is too short: at least 9600 are needed" '(zip-all) :frames 9599)
+             (check ":frames :A" '(zip-all) :frames :a)
+             (dolist (cutoff '(0 -1 24000 nil))
+               (check (format nil ":cutoff ~S is not between 0 and 24000.0 Hz (Nyquist)" cutoff) '(zip-all) :cutoff cutoff))
+             (check "sample rate 2000" '(zip-all) :sample-rate 2000 :cutoff 500 :to 1/100)
+             ;; The ugen.
+             (check "LF-SAW has no audio input" '(lf-saw) :param :freq :from 100 :to 200)
+             (check "ZIP-TWO has 2 audio inputs, a b" '(zip-two))
+             (check "not finite" '(zip-infinite))
+             ;; An audio input with a default is held at it.
+             (is = (am:zipper-noise '(zip-doubled) :param :gain :from 0 :to 1 :frames 9600)
+                 (am:zipper-noise '(zip-optional) :param :gain :from 0 :to 1 :frames 9600))))
+      (dolist (name '("ZIP-ALL" "ZIP-TWO" "ZIP-OPTIONAL" "ZIP-DOUBLED" "ZIP-INFINITE"))
+        (remhash name nami::*ugens*)))))
 
 ;;; Several synthdefs in one library (%BUILD-BATCH, BUILD-SYNTHDEFS's batch
 ;;; builder).
@@ -1281,9 +2096,9 @@ more. Returns their names."
   (append (define-batch-synthdefs)
           (progn
             (nami:defsynth batch-pulse ((freq 300d0) (amp 0.2d0))
-              (out 0 (* amp (pulse freq 0.3d0))))
+              (out 0 (* amp (lf-pulse freq 0.3d0))))
             (nami:defsynth batch-hpf ((freq 110d0) (cutoff 600d0) (q 1d0))
-              (out 0 (list (* 0.3d0 (hpf (saw freq) cutoff q)) (* 0.2d0 (sin-osc cutoff)))))
+              (out 0 (list (* 0.3d0 (hpf (lf-saw freq) cutoff q)) (* 0.2d0 (sin-osc cutoff)))))
             (list 'batch-pulse 'batch-hpf))))
 
 (defparameter *batch-five-events*
@@ -1391,6 +2206,51 @@ of it in a cache of its own (under CACHE), and not silently."
       (is = 0 (- (getf (nami:build-statistics) :builds) before) "odin build ran ~D times"
           (- (getf (nami:build-statistics) :builds) before)))))
 
+(define-test batched-synthdefs-run-by-name
+  ;; A synthdef built in a batch shares its library with the others: by name,
+  ;; as a ugen spec, in a contract test's wrapper and in a cost measurement it
+  ;; is still the one that runs. Nothing is built again.
+  (at::with-scratch-synthdef-cache (cache)
+    ;; BATCH-FIVE is 5 exactly, with an oscillator's cost for MEASURE-COST to time.
+    (loop for (name value) in '((batch-three 3d0) (batch-five (+ 5d0 (* 0d0 (sin-osc 1000))))
+                                (batch-seven 7d0))
+          do (nami::define-synthdef name '() `((out 0 ,value)) :internal t))
+    (let ((saw (nami:ugen-test-synthdef 'lf-saw :block-size 64))
+          (other-cache (merge-pathnames "batched/" cache)))
+      (let* ((nami:*synthdef-cache-directory* other-cache)
+             (results (nami:build-synthdefs (list 'batch-three 'batch-five saw 'batch-seven) :block-size 64))
+             (library (first (first results)))
+             (before (nami::odin-build-count)))
+        (is = 1 (length (remove-duplicates (mapcar #'first results) :test #'equal)))
+        (loop for (name value) in '((batch-three 3d0) (batch-five 5d0) (batch-seven 7d0))
+              do (is equalp (list (vector value value)) (am:run-synthdef name :frames 2) "~A" name))
+        (check-bit-equal (am:ugen-output '(lf-saw :freq 1000) 64)
+                         (reference-run 'lf-saw 64 (constantly '(1000d0)))
+                         "a ugen spec")
+        (am::with-wrapper (lib 'lf-saw :block-size 64)
+          (check-bit-equal (first (am:run-synthdef lib :frames 64 :args '(:freq 1000)))
+                           (reference-run 'lf-saw 64 (constantly '(1000d0)))
+                           "a contract test's wrapper"))
+        (true (plusp (getf (am:measure-cost 'batch-five :block-size 64) :ns-per-sample)))
+        (true (every (lambda (x) (= x 5d0))
+                     (first (getf (am::cost-data 'batch-five :frames 480000 :block-size 64
+                                                             :sample-rate 48000)
+                                  :block-outputs)))
+              "a cost measurement ran another synthdef")
+        (is = 0 (- (nami::odin-build-count) before) "built again")
+        ;; A library opened by path: the hash chooses; without it a library of
+        ;; several refuses to guess.
+        (let ((lib (am:open-synthdef-library library :block-size 64 :hash (second (second results)))))
+          (unwind-protect
+               (progn
+                 (is equalp '(#(5d0)) (am:run-synthdef lib :frames 1))
+                 (is equalp '(#(7d0)) (am:run-synthdef lib :frames 1 :def 3)))
+            (am:close-synthdef-library lib)))
+        (with-harness-library (lib library)
+          (is equalp '(#(3d0)) (am:run-synthdef lib :frames 1 :def 0))
+          (fail (am:run-synthdef lib :frames 1) am:harness-error))
+        (fail (am:open-synthdef-library library :block-size 64 :hash "no such hash") am:harness-error)))))
+
 (defun broken-source-hook (name)
   "Test only (NAMI::*SYNTHDEF-SOURCE-HOOK*): BATCH-BROKEN's Odin does not
 compile (an undeclared identifier)."
@@ -1404,7 +2264,7 @@ compile (an undeclared identifier)."
                 (good (subseq (define-batch-five) 1)) ; four: test-tone left out
                 (names (progn
                          (nami::define-synthdef 'batch-broken '((freq 200d0))
-                                              '((out 0 (* 0.125d0 (saw freq))))
+                                              '((out 0 (* 0.125d0 (lf-saw freq))))
                                               :internal t)
                          (append (subseq good 0 2) '(batch-broken) (subseq good 2))))
                 (before (getf (nami:build-statistics) :builds))
@@ -1441,7 +2301,8 @@ compile (an undeclared identifier)."
 (defun run-unary-synthdef (name params body &key inputs args events (frames 64) (start-offset 0))
   "Defines the internal synthdef NAME, builds it and runs it in the harness."
   (nami::define-synthdef name params body :internal t)
-  (let ((lib (am:open-synthdef-library (nami:build-synthdef name :block-size 64) :block-size 64)))
+  (let ((lib (multiple-value-bind (path hash) (nami:build-synthdef name :block-size 64)
+               (am:open-synthdef-library path :block-size 64 :hash hash))))
     (unwind-protect (am:run-synthdef lib :frames frames :inputs inputs :args args :events events
                                          :start-offset start-offset)
       (am:close-synthdef-library lib))))
@@ -1549,6 +2410,12 @@ compile (an undeclared identifier)."
     (= 2 ,(lambda (a b) (bool-double (= a b))))
     (/= 2 ,(lambda (a b) (bool-double (/= a b))))))
 
+(defun operator-synth (name arity)
+  "The name and body of the synthdef that applies the operator NAME to its
+ARITY inputs."
+  (values (intern (format nil "EXPR-~A" name) :nami-engine/tests)
+          `((out 0 (,name ,@(loop for i below arity collect `(%input ,i)))))))
+
 (defun check-expression-operator (name arity fn signals)
   (let* ((frames 4096)
          (sweep (sweep-signal frames))
@@ -1556,9 +2423,8 @@ compile (an undeclared identifier)."
          (inputs (cond ((eq signals :ramp) (list (ramp-signal frames)))
                        ((= arity 1) (list sweep))
                        (t (list sweep noise))))
-         (body `((out 0 (,name ,@(loop for i below arity collect `(%input ,i))))))
-         (synth (intern (format nil "EXPR-~A" name) :nami-engine/tests))
-         (outs (run-unary-synthdef synth '() body :inputs inputs :frames frames))
+         (outs (multiple-value-bind (synth body) (operator-synth name arity)
+                 (run-unary-synthdef synth '() body :inputs inputs :frames frames)))
          (mismatches '()))
     (dotimes (i frames)
       (let ((want (+ 0d0 (sb-int:with-float-traps-masked (:divide-by-zero :invalid :overflow :inexact)
@@ -1570,8 +2436,8 @@ compile (an undeclared identifier)."
           (car (last mismatches)))
     ;; Binary operators also on a signal against itself (equal operands).
     (when (and (= arity 2) (not (eq signals :ramp)))
-      (let* ((outs (run-unary-synthdef synth '() `((out 0 (,name (%input 0) (%input 1))))
-                                       :inputs (list sweep sweep) :frames frames)))
+      (let* ((outs (multiple-value-bind (synth body) (operator-synth name arity)
+                     (run-unary-synthdef synth '() body :inputs (list sweep sweep) :frames frames))))
         (dotimes (i frames)
           (is = (nami::double-bits (+ 0d0 (funcall fn (aref sweep i) (aref sweep i))))
               (nami::double-bits (aref (first outs) i))
@@ -1579,6 +2445,12 @@ compile (an undeclared identifier)."
 
 (define-test expression-operators-match-lisp
   (at::with-scratch-synthdef-cache (cache)
+    (nami:build-synthdefs
+     (loop for (name arity) in *operator-reference-table*
+           collect (multiple-value-bind (synth body) (operator-synth name arity)
+                     (nami::define-synthdef synth '() body :internal t)
+                     synth))
+     :block-size 64)
     (loop for (name arity fn signals) in *operator-reference-table*
           do (check-expression-operator name arity fn signals))))
 
@@ -1588,7 +2460,7 @@ compile (an undeclared identifier)."
   (at::with-scratch-synthdef-cache (cache)
     (let ((outs (run-unary-synthdef 'expr-control '((a 0.3d0) (b -1.25d0))
                                     '((out 0 (list (sin a) (min a b) (< b a) (floor b)
-                                                   (log a) (if (> a b) a b) (sample-rate))))
+                                                   (log a) (select (> a b) a b) (sample-rate))))
                                     :args '(:a 0.3d0 :b -1.25d0))))
       (flet ((is-bits (want out)
                (is = (nami::double-bits want) (nami::double-bits (aref out 10)))))
@@ -1601,7 +2473,7 @@ compile (an undeclared identifier)."
         (is-bits 48000d0 (seventh outs))))
     (let ((outs (run-unary-synthdef 'expr-consts '()
                                     '((out 0 (list (exp 1d0) (sqrt 2d0) (max -1d0 pi) (>= 2d0 2d0)
-                                                   (if 0d0 1d0 7d0) (if -0d0 1d0 7d0)
+                                                   (select 0d0 1d0 7d0) (select -0d0 1d0 7d0)
                                                    (+ pi 1d0)))))))
       (flet ((is-bits (want out)
                (is = (nami::double-bits want) (nami::double-bits (aref out 3)))))
@@ -1628,23 +2500,154 @@ compile (an undeclared identifier)."
       (is = 6d0 (aref (third outs) 0))
       (is = 3d0 (aref (fourth outs) 0)))))
 
-(define-test if-selects-per-sample
+(defun signal-of (values frames)
+  "VALUES (reals) as doubles, repeated to FRAMES samples."
+  (let ((x (make-array frames :element-type 'double-float)))
+    (dotimes (i frames x)
+      (setf (aref x i) (coerce (nth (mod i (length values)) values) 'double-float)))))
+
+(defun define-sel-counter ()
+  "SEL-COUNTER, START + the samples it has run."
+  (eval '(nami:defugen sel-counter ((start))
+          (state (n 0d0))
+          (let ((y (+ start n))) (setf n (+ n 1d0)) y))))
+
+(defun check-selection (name inputs want &key args events)
+  "Runs the synthdef NAME on INPUTS (with RUN-SYNTHDEF's ARGS and EVENTS) with
+SIMD and without; both outputs must be WANT (a list of values per channel)
+bit for bit."
+  (dolist (simd '(t nil))
+    (let ((outs (am:run-synthdef name :frames (length (first want)) :inputs inputs
+                                      :args args :events events :simd simd)))
+      (is = (length want) (length outs))
+      (loop for out in outs
+            for channel in want
+            for c from 0
+            do (is equal (mapcar #'nami::double-bits channel) (map 'list #'nami::double-bits out)
+                   "~A, channel ~D, ~:[scalar~;SIMD~]: ~S, want ~S" name c simd out channel)))))
+
+(define-test select-per-sample
+  ;; (select c a b) is a where c is not 0, NaN included, else b, where c is 0
+  ;; or -0. Counters in both places count every sample, selected or not.
+  (at::with-scratch-ugens (sel-counter)
+    (at::with-scratch-synthdef-cache (cache)
+      (define-sel-counter)
+      (let* ((nan (sb-kernel:make-double-float -524288 0))
+             (frames 14)
+             (tests (list 1 -1 1/2 nan 0 -0d0 0))
+             (picks '(t t t t nil nil nil))
+             ;; The same tests on three channels, each starting further on.
+             (turned (loop for c below 3
+                           collect (append (nthcdr (* 2 c) tests) (subseq tests 0 (* 2 c)))))
+             (turned-picks (loop for c below 3
+                                 collect (append (nthcdr (* 2 c) picks) (subseq picks 0 (* 2 c))))))
+        (nami::define-synthdef 'select-1 '()
+          '((out 0 (list (select (%input 0) 5d0 -7d0)
+                         (select (%input 0) (sel-counter 100d0) (sel-counter 200d0)))))
+          :internal t)
+        (nami::define-synthdef 'select-3 '()
+          '((out 0 (select (list (%input 0) (%input 1) (%input 2))
+                           (sel-counter (list 100d0 200d0 300d0))
+                           (sel-counter (list 400d0 500d0 600d0)))))
+          :internal t)
+        (prebuild-simd-and-scalar '(select-1 select-3))
+        (check-selection 'select-1 (list (signal-of tests frames))
+                         (list (loop for i below frames collect (if (nth (mod i 7) picks) 5d0 -7d0))
+                               (loop for i below frames
+                                     collect (+ i (if (nth (mod i 7) picks) 100d0 200d0)))))
+        (check-selection 'select-3 (loop for c in turned collect (signal-of c frames))
+                         (loop for c below 3
+                               collect (loop for i below frames
+                                             collect (+ i (* 100d0 (+ c (if (nth (mod i 7) (nth c turned-picks))
+                                                                            1 4)))))))))))
+
+(define-test select-nth-index
+  ;; The index is truncated toward 0 and clamped to the values given; NaN is
+  ;; 0. Every value is computed: the counters count every sample.
+  (at::with-scratch-ugens (sel-counter)
+    (at::with-scratch-synthdef-cache (cache)
+      (define-sel-counter)
+      (let* ((nan (sb-kernel:make-double-float -524288 0))
+             (inf sb-ext:double-float-positive-infinity)
+             (indices (list -3 0 0.9d0 1 2 7 nan -0.9d0 1.9d0 inf (- inf) 1d300))
+             (picks '(0 0 0 1 2 2 0 0 1 2 0 2))
+             ;; And of 2 - the index: 5 2 1.1 1 0 -5 NaN 2.9 0.1 -inf inf -1e300.
+             (minus-picks '(2 2 1 1 0 0 0 2 0 0 2 0))
+             (frames (length indices))
+             (inputs (list (signal-of indices frames))))
+        (flet ((define (name form)
+                 (nami::define-synthdef name '() `((out 0 ,form)) :internal t)
+                 name)
+               (picked (&rest values)
+                 (loop for p in picks collect (nth p values))))
+          (prebuild-simd-and-scalar
+           (list (define 'nth-f64 '(select-nth (%input 0) 10d0 20d0 30d0))
+                 (define 'nth-int '(select-nth (i32 (%input 0)) 10d0 20d0 30d0))
+                 ;; A u64 is clamped as a u64: 2^64 - 1 does not become -1.
+                 (define 'nth-u64 '(select-nth (u64 (%input 0)) 10d0 20d0 30d0))
+                 ;; Integer values: the literals take their type.
+                 (define 'nth-values '(select-nth (%input 0) 1 2 (i32 (* 3.5d0 (%input 1)))))
+                 (define 'nth-counters '(select-nth (%input 0) (sel-counter 100d0) (sel-counter 200d0)
+                                         (sel-counter 300d0)))
+                 ;; An index per channel, and state on every channel.
+                 (define 'nth-wide '(select-nth (list (%input 0) 1d0 (- 2d0 (%input 0)))
+                                     (sel-counter (list 100d0 200d0 300d0))
+                                     (list 1d0 2d0 3d0)
+                                     (sel-counter 400d0)))
+                 ;; The widest value has 6 channels; channel c of the others is
+                 ;; their channel c mod 2 and c mod 3, wherever they are in the
+                 ;; chain.
+                 (define 'nth-wrapped '(select-nth (%input 0) (list 1d0 2d0 3d0 4d0 5d0 6d0)
+                                        (list 10d0 20d0) (list 30d0 40d0 50d0)))
+                 ;; A wide integer index, and integer values of 3 and 2
+                 ;; channels: with a literal, all i32 (channels 0 to 2); with an
+                 ;; f64, all f64 (3 to 5).
+                 (define 'nth-mixed '(let ((i (u64 (list (%input 0) 1d0 (- 2d0 (%input 0)))))
+                                           (a (i32 (list 10.7d0 20.7d0 30.7d0)))
+                                           (c (i32 (list -40.7d0 -50.7d0))))
+                                      (list (chan (select-nth i a 5 c) 0) (chan (select-nth i a 5 c) 1)
+                                            (chan (select-nth i a 5 c) 2) (chan (select-nth i a 5.5d0 c) 0)
+                                            (chan (select-nth i a 5.5d0 c) 1) (chan (select-nth i a 5.5d0 c) 2))))
+                 ;; A literal index, inside the values given and past them.
+                 (define 'nth-literal '(list (select-nth 1 10d0 20d0 30d0) (select-nth 9 10d0 20d0 30d0)
+                                        (select-nth -1 10d0 20d0 30d0)))
+                 ;; A parameter as the index.
+                 (progn (nami::define-synthdef 'nth-param '((p 1d0))
+                          '((out 0 (select-nth p 10d0 20d0 30d0))))
+                        'nth-param)
+                 ;; A nested value expands the call.
+                 (define 'nth-nested '(chan (select-nth (%input 0) (list (list 1d0 2d0) 3d0) 20d0 30d0) 0))))
+          (dolist (name '(nth-f64 nth-int nth-u64))
+            (check-selection name inputs (list (picked 10d0 20d0 30d0))))
+          (check-selection 'nth-values (list (first inputs) (signal-of '(3) frames))
+                           (list (picked 1d0 2d0 10d0)))
+          (check-selection 'nth-counters inputs
+                           (list (loop for i from 0 for v in (picked 100d0 200d0 300d0) collect (+ i v))))
+          (check-selection 'nth-wide inputs
+                           (list (loop for i from 0 for p in picks
+                                       collect (ecase p (0 (+ 100d0 i)) (1 1d0) (2 (+ 400d0 i))))
+                                 (loop repeat frames collect 2d0)
+                                 (loop for i from 0 for p in minus-picks
+                                       collect (ecase p (0 (+ 300d0 i)) (1 3d0) (2 (+ 400d0 i))))))
+          (check-selection 'nth-wrapped inputs
+                           (loop for c below 6
+                                 collect (picked (+ c 1d0) (* 10d0 (1+ (mod c 2))) (* 10d0 (+ 3 (mod c 3))))))
+          (check-selection 'nth-mixed inputs
+                           (loop for middle in '(5d0 5.5d0)
+                                 append (loop for ps in (list picks (make-list frames :initial-element 1)
+                                                              minus-picks)
+                                              for a in '(10d0 20d0 30d0)
+                                              for c in '(-40d0 -50d0 -40d0)
+                                              collect (loop for p in ps collect (nth p (list a middle c))))))
+          (check-selection 'nth-literal '() '((20d0 20d0) (30d0 30d0) (10d0 10d0)))
+          (check-selection 'nth-param '() '((20d0 20d0 10d0 10d0 30d0 30d0))
+                           :events (list '(2 :p 0.9d0) '(4 :p 7d0)))
+          (check-selection 'nth-param '() '((30d0 30d0 10d0)) :args '(:p 2.5d0)
+                           :events (list (list 2 :p nan)))
+          (check-selection 'nth-nested inputs (list (picked 1d0 20d0 30d0) (picked 2d0 20d0 30d0))))))))
+
+(define-test comparisons-with-nan
   (at::with-scratch-synthdef-cache (cache)
-    (let* ((nan (sb-kernel:make-double-float -524288 0))
-           (cond-in (make-array 64 :element-type 'double-float :initial-element 0d0))
-           (a (make-array 64 :element-type 'double-float :initial-element 1d0))
-           (b (make-array 64 :element-type 'double-float :initial-element 2d0)))
-      (setf (aref cond-in 1) 1d0 (aref cond-in 2) -3d0 (aref cond-in 3) nan
-            (aref cond-in 4) -0d0)
-      (let ((out (first (run-unary-synthdef 'if-per-sample '()
-                                            '((out 0 (if (%input 0) (%input 1) (%input 2))))
-                                            :inputs (list cond-in a b)))))
-        ;; 0 -> b; 1, -3 -> a; NaN != 0 -> a; -0 -> b.
-        (is = 2d0 (aref out 0))
-        (is = 1d0 (aref out 1))
-        (is = 1d0 (aref out 2))
-        (is = 1d0 (aref out 3))
-        (is = 2d0 (aref out 4))))
     ;; Ordered comparisons on NaN are false; /= is true.
     (let* ((nan (sb-kernel:make-double-float -524288 0))
            (n (make-array 64 :element-type 'double-float :initial-element nan))
@@ -1656,16 +2659,16 @@ compile (an undeclared identifier)."
                                      :inputs (list n one))))
       (is equal '(0d0 0d0 0d0 0d0 0d0 1d0) (mapcar (lambda (o) (aref o 0)) outs)))))
 
-(defun check-untaken-branch (name gate-at &optional (saw 'saw))
-  "Renders (if gate (SAW 100) 0) with gate 0 until sample GATE-AT, then 1.
-Checks it against a saw run from sample 0 (SAW's reference) and returns the
+(defun check-unselected-saw (name gate-at &optional (saw 'lf-saw))
+  "Renders (select gate (SAW 100) 0) with gate 0 until sample GATE-AT, then 1.
+Checks it against a saw run from sample 0 (LF-SAW's reference) and returns the
 output."
   (let* ((frames 9600)
          (out (first (run-unary-synthdef name '((gate 0d0))
-                                         `((out 0 (if gate (,saw 100d0) 0d0)))
+                                         `((out 0 (select gate (,saw 100d0) 0d0)))
                                          :frames frames
                                          :events (list (list gate-at :gate 1d0)))))
-         (ref (funcall (getf (nami:ugen-metadata 'saw) :reference) 48000d0))
+         (ref (funcall (getf (nami:ugen-metadata 'lf-saw) :reference) 48000d0))
          (mismatches '()))
     (true (nami:ugen-metadata saw))
     (dotimes (i frames)
@@ -1677,15 +2680,15 @@ output."
           (car (last mismatches)))
     out))
 
-(define-test if-untaken-branch-advances
-  ;; Both branches run every sample (SuperCollider semantics): with the gate
+(define-test select-unselected-advances
+  ;; Both values are computed every sample (as SuperCollider's Select): with the gate
   ;; at 0 the saw's phase still advances, so from the gate sample on the
   ;; output is a saw that has run since sample 0, not one starting at phase 0.
   (at::with-scratch-synthdef-cache (cache)
-    (check-untaken-branch 'if-saw-4800 4800)
+    (check-unselected-saw 'select-saw-4800 4800)
     ;; At sample 4850 the saw has run 4850 * 100 / 48000 periods: its phase is
     ;; about 0.104, so its output is about -0.79, not the -1 of a fresh saw.
-    (let ((out (check-untaken-branch 'if-saw-4850 4850)))
+    (let ((out (check-unselected-saw 'select-saw-4850 4850)))
       (true (> (aref out 4850) -0.9d0) "the saw restarted at phase 0: ~S" (aref out 4850)))))
 
 (define-test min-max-are-ieee-minimum-maximum
@@ -1759,7 +2762,7 @@ output."
   ;; 3b2 Task 4 (S9): a synthdef with delay lines (a delay, or local
   ;; feedback through a line) keeps them after the state, outside the image,
   ;; so STATE-EQUALS-IMAGE-P refuses it with a HARNESS-ERROR naming the
-  ;; synthdef and plan 3b3, rather than answering wrongly. One without
+  ;; synthdef and plan 3b4, rather than answering wrongly. One without
   ;; lines still compares.
   (at::with-scratch-synthdef-cache (cache)
     (unwind-protect
@@ -1782,7 +2785,7 @@ output."
                         (when c
                           (let ((m (princ-to-string c)))
                             (true (and (search (string-downcase (symbol-name name)) m)
-                                       (search "delay lines" m) (search "3b3" m))
+                                       (search "delay lines" m) (search "3b4" m))
                                   "~A" m)))))
                  (am:close-synthdef-library lib))))
            (let ((lib (am:open-synthdef-library (nami:build-synthdef 'sei-plain :block-size 64)
@@ -1841,7 +2844,7 @@ output."
 then a and b from ARGS (else their defaults), set by EVENTS (position a
 sample from the start of the run, after START-OFFSET)."
   (let ((want (make-array frames :element-type 'double-float :initial-element 0d0))
-        (saw (funcall (getf (nami:ugen-metadata 'saw) :reference) 48000d0))
+        (saw (funcall (getf (nami:ugen-metadata 'lf-saw) :reference) 48000d0))
         (lpf (funcall (getf (nami:ugen-metadata 'lpf) :reference) 48000d0))
         (a (getf args :a 100d0))
         (b (getf args :b 200d0)))
@@ -1861,7 +2864,7 @@ sample from the start of the run, after START-OFFSET)."
          (am:close-synthdef-library ,lib)))))
 
 (define-test update-groups-through-events
-  ;; (lpf (saw (* a 2)) (+ (* a 3) b) 0.5): the {a} group feeds the {a, b}
+  ;; (lpf (lf-saw (* a 2)) (+ (* a 3) b) 0.5): the {a} group feeds the {a, b}
   ;; group. Events on each parameter, against the ugens' Lisp references.
   (with-two-group-probe (lib)
     (let* ((frames 6000)
@@ -2034,10 +3037,10 @@ sample from the start of the run, after START-OFFSET)."
                      "expand-ugen, flat beside nested"))
     ;; Oscillators: independent phases.
     (let* ((frames 2048)
-           (outs (run-unary-synthdef 'expand-saw '() '((out 0 (saw (list 100d0 157d0))))
+           (outs (run-unary-synthdef 'expand-saw '() '((out 0 (lf-saw (list 100d0 157d0))))
                                      :frames frames)))
-      (check-outputs outs (list (reference-run 'saw frames (constantly '(100d0)))
-                                (reference-run 'saw frames (constantly '(157d0))))
+      (check-outputs outs (list (reference-run 'lf-saw frames (constantly '(100d0)))
+                                (reference-run 'lf-saw frames (constantly '(157d0))))
                      "expand-saw"))))
 
 (define-test mix-and-splay
@@ -2050,11 +3053,11 @@ sample from the start of the run, after START-OFFSET)."
                                          :inputs (subseq inputs 0 3) :frames frames)
                      (list (at::reference-mix (subseq inputs 0 3)))
                      "mix of 3")
-      (check-outputs (run-unary-synthdef 'mix-osc '() '((out 0 (mix (saw (list 100d0 157d0 210d0)))))
+      (check-outputs (run-unary-synthdef 'mix-osc '() '((out 0 (mix (lf-saw (list 100d0 157d0 210d0)))))
                                          :frames frames)
                      (list (at::reference-mix
                             (loop for f in '(100d0 157d0 210d0)
-                                  collect (reference-run 'saw frames (constantly (list f))))))
+                                  collect (reference-run 'lf-saw frames (constantly (list f))))))
                      "mix of a width-3 saw")
       ;; SPLAY of 1, 2, 5 and 6 channels, at the defaults. (With 6, position 3
       ;; is 3 * (2 / 5) - 1, SuperCollider's order, which differs from
@@ -2420,8 +3423,8 @@ three gains are one non-expanding input: g0 x + g1 x[n-1] + g2 x[n-2]."
                    (is equal '(0.25d0 1.25d0 2.25d0 3.25d0) (coerce (first out) 'list)))))
           (am:close-synthdef-library lib))))))
 
-(define-test if-untaken-branch-advances-defugen
-  ;; The same with a user DEFUGEN oscillator in the branch: from the gate
+(define-test select-unselected-advances-defugen
+  ;; The same with a user DEFUGEN oscillator: from the gate
   ;; sample on, a saw that has run since sample 0.
   (at::with-scratch-ugens (my-saw)
     (at::with-scratch-synthdef-cache (cache)
@@ -2431,8 +3434,8 @@ three gains are one non-expanding input: g0 x + g1 x[n-1] + g2 x[n-2]."
                 (setf phase (+ phase (/ freq (sample-rate))))
                 (setf phase (- phase (floor phase)))
                 y)))
-      (check-untaken-branch 'if-my-saw-4800 4800 'my-saw)
-      (let ((out (check-untaken-branch 'if-my-saw-4850 4850 'my-saw)))
+      (check-unselected-saw 'select-my-saw-4800 4800 'my-saw)
+      (let ((out (check-unselected-saw 'select-my-saw-4850 4850 'my-saw)))
         (true (> (aref out 4850) -0.9d0) "the saw restarted at phase 0: ~S" (aref out 4850))))))
 
 ;;; SIMD across channels (Task 12): a :per-sample region of width N >= 2 is
@@ -2524,7 +3527,7 @@ channel by channel; returns the SIMD outputs."
            (events '((8 :f 2500d0) (70 :f 400d0) (131 :g 3d0))))
       (nami::define-synthdef 'simd-mid '((f 1000d0) (g 1d0))
                            '((out 0 (+ (lpf (* (list (%input 0) (%input 1)) g) (list f (* f 1.5d0)) 0.9d0)
-                                       (* 0.25d0 (saw (list 110d0 (* g 165d0)))))))
+                                       (* 0.25d0 (lf-saw (list 110d0 (* g 165d0)))))))
                            :internal t)
       (is equal '((:per-sample 2)) (mapcar (lambda (r) (list (getf r :kind) (getf r :width)))
                                             (nami:synthdef-regions 'simd-mid)))
@@ -2677,6 +3680,26 @@ channel by channel; returns the SIMD outputs."
     (fail (am:measure-cost '(lpf) :frames 0) am:measurement-error)
     (fail (am:measure-cost '(lpf :simd nil) :simd t) am:measurement-error)
     (fail (am:measure-cost 42) am:measurement-error)))
+
+(define-test cost-summary-slowest-block
+  ;; Made-up timings, in ns: 16 warm-up blocks, then the counted ones; and
+  ;; groups of 4 blocks of 64 frames.
+  (flet ((summary (counted group-ns)
+           (am::cost-summary (list :block-ns (coerce (append (loop repeat 16 collect 9000) counted) 'vector)
+                                   :group-blocks 4 :group-ns (coerce group-ns 'vector))
+                             64)))
+    ;; The grouped run was slower: one of the 4 blocks that took 3061 ns
+    ;; together took 766 or more.
+    (let ((cost (summary '(500 583 510 490) '(3060 3056 3061))))
+      (is eql 766 (getf cost :max-ns-per-block))
+      (is = 765 (getf cost :ns-per-block))
+      (is = 4 (getf cost :blocks))
+      (is = 3 (getf cost :groups)))
+    ;; The per-block run had the slowest block; the warm-up is not counted.
+    (is eql 1200 (getf (summary '(500 1200 510 490) '(3060 3056 3061)) :max-ns-per-block))
+    ;; All groups alike: the median is the slowest.
+    (let ((cost (summary '(500 500 500 500) '(3001 3001 3001))))
+      (true (<= (getf cost :ns-per-block) (getf cost :max-ns-per-block)) "~S" cost))))
 
 (define-test cost-groups-are-timed
   ;; test_run_grouped's guarantees through MEASURE-COST's runs: at least 32

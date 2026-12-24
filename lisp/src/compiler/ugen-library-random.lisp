@@ -45,30 +45,30 @@
   :output-range (0 1)
   (let ((u (* (f64 (ash (%random-bits) -11)) 1.1102230246251565d-16))
         (p (/ density (sample-rate))))
-    (if (< u p) (/ u p) 0d0)))
+    (select (< u p) (/ u p) 0d0)))
 
 ;;; Low-frequency noise: a new target x in [-1, 1) whenever the phase, which
 ;;; starts at 1 and advances by freq / sr, has reached 1 (so at sample 0).
 ;;; A number is drawn every sample; the others are not used.
 
-(defugen lf-noise0 ((freq :range (0d0 24000d0) :default 500d0 :units "Hz"))
+(defugen lf-noise0 ((freq :range (0 (:nyquist 1)) :default 500d0 :units "Hz"))
   :description "Steps: FREQ times a second, a new random level in [-1, 1), held until the next."
   :output-range (-1 1)
   (state (phase 1d0) (level 0d0))
   (let* ((x (- (* (* (f64 (ash (%random-bits) -11)) 1.1102230246251565d-16) 2d0) 1d0))
-         (y (if (>= phase 1d0) x level)))
+         (y (select (>= phase 1d0) x level)))
     (setf level y)
     (setf phase (+ (- phase (floor phase)) (/ freq (sample-rate))))
     y))
 
-(defugen lf-noise1 ((freq :range (0d0 24000d0) :default 500d0 :units "Hz"))
+(defugen lf-noise1 ((freq :range (0 (:nyquist 1)) :default 500d0 :units "Hz"))
   :description "Ramps: straight lines between random levels in [-1, 1), FREQ of them a second, starting from 0."
   :output-range (-1 1)
   (state (phase 1d0) (from 0d0) (to 0d0))
   (let* ((x (- (* (* (f64 (ash (%random-bits) -11)) 1.1102230246251565d-16) 2d0) 1d0))
          (new (>= phase 1d0))
-         (a (if new to from))
-         (b (if new x to))
+         (a (select new to from))
+         (b (select new x to))
          (p (- phase (floor phase))))
     (setf from a)
     (setf to b)

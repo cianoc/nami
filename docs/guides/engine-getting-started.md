@@ -263,7 +263,7 @@ with it.
   tests and measurements.
 - [`docs/reference/nami-engine.md`](../reference/nami-engine.md): every
   export of `nami`, including the full `defsynth` language (multichannel
-  expansion, `if`, one-sample feedback with `z1` and `fb`), `defugen`'s
+  expansion, `select`, compile-time `if`, one-sample feedback with `z1` and `fb`), `defugen`'s
   metadata options, `samples` for sample-exact times, and server profiles.
 - [`docs/reference/nami-engine-measure.md`](../reference/nami-engine-measure.md):
   THD, alias energy, latency, cost, and `deftest-ugen`.

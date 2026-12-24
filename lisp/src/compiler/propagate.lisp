@@ -7,17 +7,18 @@
 ;;;; through other ugens (their templates hold it inlined), and the
 ;;;; registered synthdefs that inline it (SYNTHDEF-DEPENDENCIES). A change is
 ;;;; staged in a copy of the ugen registry, bound to *UGENS* on the caller's
-;;;; thread, holding the new ugen and a fresh copy (with an empty template
-;;;; cache) of each dependent ugen: every dependent ugen is compiled again
-;;;; there, every dependent synthdef compiled again from its stored source,
-;;;; and the synthdefs built with BUILD-SYNTHDEFS (the uncached ones in one
-;;;; batch) for the block size of each server where any of them is loaded,
-;;;; else the default block size. Only if all of that succeeds are the ugens
-;;;; and synthdefs replaced in their registries, and then each server where
-;;;; any of the synthdefs is loaded gets one LOAD_SYNTHDEF with an entry for
-;;;; each of those (ENSURE-SYNTHDEFS-LOADED). Otherwise nothing changes, and
-;;;; UGEN-PROPAGATION-ERROR lists every failure. The engine keeps libraries
-;;;; by hash, so running nodes keep their code and new nodes get the new one.
+;;;; thread, holding the new ugen, a fresh copy (with an empty template
+;;;; cache) of each dependent ugen and a copy of every other one (with its
+;;;; templates; a synthdef may newly need another): every dependent ugen is
+;;;; compiled again there, every dependent synthdef compiled again from its
+;;;; stored source, and the synthdefs built with BUILD-SYNTHDEFS (the uncached
+;;;; ones in one batch) for the block size of each server where any of them is
+;;;; loaded, else the default block size. Only if all of that succeeds are the
+;;;; ugens and synthdefs replaced in their registries, and then each server
+;;;; where any of the synthdefs is loaded gets one LOAD_SYNTHDEF with an entry
+;;;; for each of those (ENSURE-SYNTHDEFS-LOADED). Otherwise nothing changes, and
+;;;; UGEN-PROPAGATION-ERROR lists every failure. The engine keeps libraries by
+;;;; hash, so running nodes keep their code and new nodes get the new one.
 ;;;;
 ;;;; The LOADs come after the switch, so they cannot be all or nothing with
 ;;;; it: every server is tried, and if any LOAD fails (rejected, timed out,
@@ -33,6 +34,15 @@
 ;;;; waits while another's builds run.
 
 (declaim (ftype function propagation-block-sizes reload-propagated-synthdefs)) ; nodes.lisp
+
+(defun print-propagation-failures (failures stream)
+  "Each of FAILURES (see PROPAGATION-ERROR), after a blank line: its kind,
+name, forms and error."
+  (dolist (f failures)
+    (let ((*package* (or (symbol-package (getf f :name)) *package*))
+          (*print-pretty* nil))         ; each form on one line
+      (format stream "~%~%~(~A~) ~S, at ~{~S~^, ~}:~%~A"
+              (getf f :kind) (getf f :name) (getf f :forms) (getf f :error)))))
 
 (define-condition propagation-error (error)
   ((failures :initarg :failures :initform '() :reader propagation-error-failures
@@ -54,7 +64,12 @@ Examples:
 (handler-case (defparam-type doc-level :base :bool)
   (propagation-error (c)
     (mapcar (lambda (f) (getf f :name)) (propagation-error-failures c))))
-=> (DOC-RANGED)"))
+=> (DOC-RANGED)")
+  (:report (lambda (c s)
+             (let ((failures (propagation-error-failures c)))
+               (format s "A changed definition breaks ~D dependent~:P, so nothing was changed (the ~
+old definitions stay):" (length failures))
+               (print-propagation-failures failures s)))))
 
 (define-condition ugen-propagation-error (propagation-error)
   ((ugen :initarg :ugen :reader ugen-propagation-error-ugen
@@ -78,14 +93,10 @@ Examples:
 (getf (ugen-metadata 'doc-twice) :inputs)
 => ((X :RANGE NIL :DEFAULT NIL :UNITS NIL :EXPAND T))")
   (:report (lambda (c s)
-             (let ((failures (ugen-propagation-error-failures c))
-                   (*print-pretty* nil))  ; each form on one line
+             (let ((failures (ugen-propagation-error-failures c)))
                (format s "Changing ugen ~S breaks ~D dependent~:P, so nothing was changed (the ~
 old definitions stay):" (ugen-propagation-error-ugen c) (length failures))
-               (dolist (f failures)
-                 (let ((*package* (or (symbol-package (getf f :name)) *package*)))
-                   (format s "~%~%~(~A~) ~S, at ~{~S~^, ~}:~%~A"
-                           (getf f :kind) (getf f :name) (getf f :forms) (getf f :error))))))))
+               (print-propagation-failures failures s)))))
 
 (define-condition param-type-propagation-error (propagation-error)
   ((param-type :initarg :param-type :reader param-type-propagation-error-type
@@ -112,10 +123,7 @@ Examples:
                (format s "defparam-type ~S: the change breaks ~D synthdef~:P that use~:[s~;~] it, so ~
 nothing was changed (the old definition stays):"
                        (param-type-propagation-error-type c) (length failures) (rest failures))
-               (dolist (f failures)
-                 (let ((*package* (or (symbol-package (getf f :name)) *package*)))
-                   (format s "~%~%synthdef ~S, at ~{~S~^, ~}:~%~A"
-                           (getf f :name) (getf f :forms) (getf f :error))))))))
+               (print-propagation-failures failures s)))))
 
 (define-condition propagation-load-failed (warning)
   ((ugen :initarg :ugen :reader propagation-load-failed-ugen
@@ -236,9 +244,21 @@ a symbol named by one of NAMES (strings)."
     (nreverse sites)))
 
 (defun fresh-ugen (ugen)
-  "A copy of UGEN with an empty template cache of its own."
+  "A copy of UGEN with an empty template cache of its own, and so no calls
+(UGEN-CALLS) yet."
   (let ((copy (copy-ugen ugen)))
-    (setf (ugen-templates copy) (make-hash-table :test 'equal))
+    (setf (ugen-templates copy) (make-hash-table :test 'equal)
+          (ugen-calls copy) '())
+    copy))
+
+(defun staged-ugen (ugen)
+  "A copy of UGEN with a template cache of its own that holds UGEN's
+templates: what is compiled for the copy doesn't reach UGEN."
+  (let ((copy (copy-ugen ugen))
+        (templates (make-hash-table :test 'equal)))
+    (loop for key being the hash-keys of (ugen-templates ugen) using (hash-value template)
+          do (setf (gethash key templates) template))
+    (setf (ugen-templates copy) templates)
     copy))
 
 (defun by-name (items key)
@@ -311,6 +331,10 @@ fails. The caller holds *DEFINITION-LOCK*."
                         collect d))
          (dependents (by-name (remove-if #'%synthdef-test-wrapper users) #'%synthdef-name))
          (wrappers (remove-if-not #'%synthdef-test-wrapper users))
+         (ugen (bt2:with-lock-held (*ugens-lock*) (staged-ugen ugen))) ; PROPAGATE-UGEN's is live
+         ;; Every ugen as it will be. A synthdef may now call one that does
+         ;; not use UGEN at a width where it does, so all are copies: a
+         ;; refused change leaves no template and no call behind.
          (staged (make-hash-table :test 'equal))
          (failures '()))
     (flet ((fail (kind symbol forms error)
@@ -319,7 +343,7 @@ fails. The caller holds *DEFINITION-LOCK*."
              (call-sites (second (%synthdef-source d)) changed)))
       (bt2:with-lock-held (*ugens-lock*)
         (loop for k being the hash-keys of *ugens* using (hash-value v)
-              do (setf (gethash k staged) v)))
+              do (setf (gethash k staged) (staged-ugen v))))
       (dolist (u (cons ugen dependent-ugens))
         (setf (gethash (symbol-name (ugen-name u)) staged) u))
       ;; Compiled again with the new ugen. Single-float literals warned at
@@ -344,6 +368,12 @@ fails. The caller holds *DEFINITION-LOCK*."
                                             (lambda (f) (getf f :name))))))
         ;; Every one compiled and built: switch them all.
         (install-ugens (cons ugen dependent-ugens))
+        ;; The others stay, without templates; what they were found to call
+        ;; is kept, for UGEN-USES.
+        (loop for k being the hash-keys of staged using (hash-value u)
+              for live = (gethash k *ugens*)
+              unless (eq live u)
+                do (note-calls live (ugen-calls u)))
         (let ((load-failures (install-staged-synthdefs compiled wrappers)))
           (when load-failures
             (warn 'propagation-load-failed :ugen (ugen-name ugen) :failures load-failures)))

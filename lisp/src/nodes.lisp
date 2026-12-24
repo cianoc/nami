@@ -135,20 +135,20 @@ single float counts as the number it prints as), that fits in an i64 and
 that a double holds exactly, since values travel as doubles (10^300, -10^300
 and 2^53 + 1 are refused; saturation applies only to arithmetic inside a
 synth). Outside the parameter's range, 200d0 for a 0 to 127 midinote, it is
-sent as the integer 200 is, unchanged. An :enum takes a member keyword, a
-:bool T or NIL, and an f64 a real that fits in a double-float (10^400 is
-refused); an f64 outside its range is sent as it is. An array parameter
-takes a vector of at most its :max reals (#(400 800), whole numbers for an
-integer element type, each fitting in a double-float); a number, a list
-or a longer vector is refused, as is a vector given to any other
-parameter. PARAM-TYPE-ERROR-PARAM is the
-parameter name given, -SYNTHDEF the synthdef's name, -VALUE the value and
--EXPECTED the kind: :f64, :int, :bool, (:enum key ...), or for an array
-(:array :max n), with :element e after it for an integer element type E.
+sent as the integer 200 is, unchanged, and clamped in the synth (see DEFSYNTH).
+An :enum takes a member keyword, a :bool T or NIL, and an f64 a real that fits
+in a double-float (10^400 is refused); an f64 outside its range is sent as it
+is, and clamped in the synth. An array parameter takes a vector of at most its
+:max reals (#(400 800), whole numbers for an integer element type, each fitting
+in a double-float); a number, a list or a longer vector is refused, as is a
+vector given to any other parameter. PARAM-TYPE-ERROR-PARAM is the parameter
+name given, -SYNTHDEF the synthdef's name, -VALUE the value and -EXPECTED the
+kind: :f64, :int, :bool, (:enum key ...), or for an array (:array :max n), with
+:element e after it for an integer element type E.
 
 Examples (engine):
 (defsynth doc-voice ((note :type midinote) (wave :type (:enum :sine :saw)) (gate :type bool))
-  (out 0 (* gate (if (= wave 0) (sin-osc note) (saw note)))))
+  (out 0 (* gate (select (= wave 0) (sin-osc note) (saw note)))))
 (boot :driver :null)
 (handler-case (play 'doc-voice :args '(:wave :tri))
   (param-type-error (c) (princ-to-string c)))
@@ -592,18 +592,24 @@ Examples (engine):
 (quit)"
   (send-command (current-server server) :load-synthdef entries))
 
-(defun load-built-synthdefs (server built names)
-  "Makes SERVER's engine bind each display name of NAMES to the hash of the
-matching (library hash) of BUILT, sending one LOAD_SYNTHDEF (and awaiting
+(defun load-built-synthdefs (server built synthdefs)
+  "Makes SERVER's engine bind the display name of each of SYNTHDEFS to the hash of
+the matching (library hash) of BUILT, sending one LOAD_SYNTHDEF (and awaiting
 the reply) with an entry for each name whose hash last sent on SERVER
 differs; a name given twice ends on its last entry, as in the engine. Then
-records the hashes sent. Synthdefs built in one batch share a path."
-  (let ((entries '()))
+records the hashes sent, and warns of the defaults that the engine's sample rate
+clamps in the synthdefs loaded (DEFAULT-CLAMPED). Synthdefs built in one batch
+share a path."
+  (let ((entries '())
+        (loaded '()))
     (loop for (library hash) in built
-          for name in names
-          do (setf entries (remove name entries :key #'third :test #'string=))
+          for synthdef in (mapcar #'find-synthdef synthdefs)
+          for name = (synthdef-library-name synthdef)
+          do (setf entries (remove name entries :key #'third :test #'string=)
+                   loaded (remove name loaded :key #'synthdef-library-name :test #'string=))
              (unless (equal hash (gethash name (server-def-hashes server)))
-               (push (list (uiop:native-namestring library) hash name) entries)))
+               (push (list (uiop:native-namestring library) hash name) entries)
+               (push synthdef loaded)))
     (when entries
       (setf entries (nreverse entries))
       ;; Forget the old bindings first: if the load fails, the engine's
@@ -617,7 +623,11 @@ records the hashes sent. Synthdefs built in one batch share a path."
           (t (error 'engine-error :kind :invalid-argument
                                   :message "LOAD failed by *LOAD-FAILURE-HOOK* (test only)"))))
       (await (load-synthdef-entries entries :server server) :timeout 60)
-      (dolist (e entries) (setf (gethash (third e) (server-def-hashes server)) (second e))))))
+      (dolist (e entries) (setf (gethash (third e) (server-def-hashes server)) (second e)))
+      (dolist (synthdef (reverse loaded))
+        (let ((checks (%synthdef-default-checks synthdef)))
+          (when checks
+            (warn-clamped-defaults (%synthdef-name synthdef) checks (server-sample-rate server))))))))
 
 (defun ensure-synthdef-loaded (server synthdef)
   "Makes sure the engine binds SYNTHDEF's display name (SYNTHDEF-LIBRARY-NAME)
@@ -646,7 +656,7 @@ first (see REFRESH-BUILD-ENVIRONMENT). Returns the hash."
           (let ((library (build-synthdef-1 synthdef block-size
                                            (resolve-compile-jobs (profile-setting :compile-jobs))
                                            :env env :hash hash)))
-            (load-built-synthdefs server (list (list library hash)) (list name))))))
+            (load-built-synthdefs server (list (list library hash)) (list synthdef))))))
     hash))
 
 (defun ensure-synthdefs-loaded (server synthdefs)
@@ -656,7 +666,7 @@ LOAD_SYNTHDEF with an entry for each that needs one. Records each hash sent,
 so a later PLAY of any of them sends no LOAD until its hash changes. The
 caller holds SERVER's load lock. Returns the libraries, in order."
   (let ((built (build-synthdefs synthdefs :block-size (server-block-size server))))
-    (load-built-synthdefs server built (mapcar #'synthdef-library-name synthdefs))
+    (load-built-synthdefs server built synthdefs)
     (mapcar #'first built)))
 
 ;;; Propagation (compiler/propagate.lisp)
@@ -866,17 +876,17 @@ a change to the environment takes effect). Signals UNKNOWN-PARAM, before
 anything is sent, for a name the synthdef does not have, and
 PARAM-TYPE-ERROR for a value its parameter's kind does not take: an :int
 takes an integer or a float with no fractional part that fits in an i64
-(60d0 is sent as 60; one outside the parameter's range is sent unchanged,
-as the same integer is), a :bool T or NIL (sent as 1 or 0), an :enum one of its
+(60d0 is sent as 60), a :bool T or NIL (sent as 1 or 0), an :enum one of its
 members (sent as its index), an array a vector of at most its :max reals
-(its current length becomes the vector's) and an f64 any real, in its range or not. If the LOAD fails,
-no node is started and nothing more is sent: it signals
-SYNTHDEF-LOAD-REFUSED if the engine rejected the LOAD, else the timeout
-(FUTURE-TIMEOUT) or connection error (ENGINE-GONE, ...). Either way no
-loaded version is recorded for the synthdef on SERVER, so the next PLAY
-sends the LOAD again: a node started by PLAY never runs a version the client
-has not successfully loaded on that server. Signals an error when no server
-is running.
+(its current length becomes the vector's) and an f64 any real. A number outside
+its parameter's range is sent unchanged, and the synth clamps it unless the
+parameter is :CLAMP NIL (see DEFSYNTH). If the LOAD fails, no node is started
+and nothing more is sent: it signals SYNTHDEF-LOAD-REFUSED if the engine
+rejected the LOAD, else the timeout (FUTURE-TIMEOUT) or connection error
+(ENGINE-GONE, ...). Either way no loaded version is recorded for the synthdef
+on SERVER, so the next PLAY sends the LOAD again: a node started by PLAY never
+runs a version the client has not successfully loaded on that server. Signals
+an error when no server is running.
 
 SEED, an (unsigned-byte 64), is the node's random seed, used as it is;
 with NIL (the default) the engine derives it from the global seed (see

@@ -131,11 +131,11 @@ NaN 0, then clamped to [0, MAX]."
                         "width ~D channel ~D: reference" width k))))))
 
 ;;; A ranged count with no :max: the range's upper bound is the maximum,
-;;; and a value above it is clamped to it at run time.
+;;; and a value above it, which :CLAMP NIL lets in, is clamped to it at run time.
 
 (define-test loop-ranged-count
   (at::with-scratch-synthdef-cache (cache)
-    (nami::define-synthdef 'loop-rc '((f 110) (n :range (0 8) :default 3))
+    (nami::define-synthdef 'loop-rc '((f 110) (n :range (0 8) :default 3 :clamp nil))
       '((out 0 (loop for i below n sum (/ (sin-osc (* f (+ i 1))) (+ i 1))))))
     (let ((source (at::emitted-source 'loop-rc)))
       (true (search "[8]f64" source))
@@ -148,7 +148,7 @@ NaN 0, then clamped to [0, MAX]."
                                  want)
                  "n ~A ~:[scalar~;SIMD~]" n simd))))
     ;; An :int parameter's range, and a block-rate loop (it runs in UPDATE).
-    (nami::define-synthdef 'loop-rb '((a 1/2) (n :type :int :range (0 6) :default 2))
+    (nami::define-synthdef 'loop-rb '((a 1/2) (n :type :int :range (0 6) :default 2 :clamp nil))
       '((out 0 (loop for i from 1 to n sum (* a i)))))
     (dolist (case '((2 1.5d0) (6 10.5d0) (9 10.5d0) (-1 0d0)))
       (destructuring-bind (n want) case

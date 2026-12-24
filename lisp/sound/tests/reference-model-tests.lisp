@@ -364,9 +364,19 @@ handed off yet: that takes the whole edit."
                                                      when (and (<= (span-start item) f) (< f (span-end item)))
                                                        collect (+ at u))))
                                     (if heard
-                                        (loop for i in heard
-                                              for cell in (ref-share-evenly (placed whole) (length heard))
-                                              do (setf (aref lane i) (ref-add-cells (aref lane i) (list cell))))
+                                        (let ((cells (ref-share-evenly (placed whole) (length heard))))
+                                          ;; Unscaled, each frame is still of the loops it was, and
+                                          ;; named as it was, whatever else its span plays.
+                                          (unless scaling
+                                            (loop for cell in cells
+                                                  for old in (if backward
+                                                                 (reverse (span-cells item))
+                                                                 (span-cells item))
+                                                  do (setf (cell-inst cell) (cell-inst old)
+                                                           (cell-name cell) (cell-name old))))
+                                          (loop for i in heard for cell in cells
+                                                do (setf (aref lane i)
+                                                         (ref-add-cells (aref lane i) (list cell)))))
                                         (place-sliver (boundary (if backward (span-end item) (span-start item)))
                                                       (placed whole)))))))))
                       (loop for p being the hash-keys of mine using (hash-value slivers)
@@ -1751,6 +1761,59 @@ them, half of the sounds are stereo instead of a quarter."
                 (:trim (1) (0 2)) (:insert-silence (7) (2 2))                      ; 8: channel 0
                 (:merge (8 6 1) ())))
              '((0 3) (0 4)) '(0 4) '(:merge s (:split s 0))))))
+
+;; S, 4 frames, has a loop on all of them, and T is S twice, with loops [0, 4) and [4, 8).
+;; Joined to itself, T's [2, 6) has the start of the second loop right before the end of
+;; the first, so those four frames are one span, but each is still of its own loop. A step
+;; that changes nothing must leave it so, whether it keeps everything or reverses twice.
+(define-test step-that-changes-nothing-tests
+  :parent nami-sound/tests
+  (let* ((s (make-sound-from-arrays (list (make-array 4 :initial-element 0.0d0))
+                                    :sample-rate 1000 :format :f64
+                                    :metadata '(:loops ((:mode :forward :start 0 :end 4 :count 0)))))
+         (original (make-version 's s (ref-add (ref-new 4) :loop :loop 0 4)))
+         (twice (apply-piece-edit :repeat (list original) '())))
+    (flet ((check (what loops dropped version lost warnings &key code-differs)
+             (is equal loops (ref-view (version-model version) :loop) "~A, the model's loops" what)
+             (is equal loops (loop-spans (version-sound version)) "~A, the code's loops" what)
+             (is equal dropped lost "~A, dropped by the model" what)
+             (let ((expected (mapcar (lambda (l) (apply #'loop-warning l)) dropped)))
+               (if code-differs
+                   (skip ("Known mismatch: ~A, dropped by the code" what)
+                     (is equal expected warnings))
+                   (is equal expected warnings "~A, dropped by the code" what)))))
+      ;; Each of NOTHING takes what the step before it made, number K, and changes nothing.
+      (loop for (name . nothing) in '(("no extra step")
+                                      ("a trim that keeps everything" (:trim (0 8)))
+                                      ("two reversals" (:reverse ()) (:reverse ())))
+            do (flet ((with-nothing (k)
+                        (loop for (op arguments) in nothing for from from k
+                              collect (list op (list from) arguments))))
+                 ;; The end of the first loop goes between its start and the end of the
+                 ;; second, so the second is lost.
+                 (multiple-value-bind (edited lost warnings)
+                     (apply-piece-edit :edit-region (list twice)
+                                       `(2 6 nil ((:join (0 0) ()) ,@(with-nothing 1)
+                                                  (:trim (,(1+ (length nothing))) (4 6)))))
+                   (check name '((0 4)) '((4 8)) edited lost warnings))
+                 ;; The first loop put together again from its end and its start, reversed, so
+                 ;; its end comes first and names it. It's still the first loop, S's own, so
+                 ;; when S replaces it, it isn't lost. The code, also without the extra step,
+                 ;; takes it for the second loop, whose start the join put before that end, and
+                 ;; warns. The model is right.
+                 (let ((k (+ 2 (length nothing))))
+                   (multiple-value-bind (reversed lost warnings)
+                       (apply-piece-edit :edit-region (list twice)
+                                         `(nil nil nil
+                                           ((:trim (0) (2 6)) (:join (1 1) ()) ,@(with-nothing 2)
+                                            (:trim (,k) (4 6)) (:reverse (,(+ k 1)) ())
+                                            (:trim (0) (0 2)) (:reverse (,(+ k 3)) ())
+                                            (:join (,(+ k 2) ,(+ k 4)) ()))))
+                     (check (format nil "~A, reversed" name) '((0 4)) '((4 8)) reversed lost warnings)
+                     (multiple-value-bind (replaced lost warnings)
+                         (apply-piece-edit :replace-region (list reversed original) '(0 4))
+                       (check (format nil "~A, reversed and replaced" name)
+                              '((0 4)) '() replaced lost warnings :code-differs t)))))))))
 
 ;;; Known mismatches
 ;;;

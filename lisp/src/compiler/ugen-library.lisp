@@ -9,9 +9,10 @@
 ;;;; UPDATE or every sample).
 
 ;;; Oscillators. The phase p starts at 0 and, after each sample's output, is
-;;; updated as p += freq / sr, then p -= floor(p).
+;;; updated as p += freq / sr, then p -= floor(p). The band-limited SAW and PULSE
+;;; are in ugen-library-blep.lisp.
 
-(defugen saw ((freq :range (0d0 24000d0) :default 440d0 :units "Hz"))
+(defugen lf-saw ((freq :range (0 (:nyquist 1)) :default 440d0 :units "Hz"))
   ;; Phase starts at 0. Each sample: y = 2*phase - 1, then phase += freq / sr,
   ;; then phase -= floor(phase).
   :reference (lambda (sr)
@@ -26,7 +27,7 @@
                      (decf phase (ffloor phase))
                      y))))
   :characteristic (:fundamental freq)
-  :description "Naive (aliasing) sawtooth from -1 to 1, rising."
+  :description "Naive (aliasing) sawtooth from -1 to 1, rising, for modulation; SAW is the band-limited one."
   :output-range (-1 1)
   (state (phase 0d0))
   (let ((y (- (* 2d0 phase) 1d0)))
@@ -34,7 +35,7 @@
     (setf phase (- phase (floor phase)))
     y))
 
-(defugen sin-osc ((freq :range (0d0 24000d0) :default 440d0 :units "Hz"))
+(defugen sin-osc ((freq :range (0 (:nyquist 1)) :default 440d0 :units "Hz"))
   ;; Each sample: y = sin((2*pi) * phase), then the phase update.
   :reference (lambda (sr)
                (let ((sr (coerce sr 'double-float))
@@ -56,8 +57,8 @@
     (setf phase (- phase (floor phase)))
     y))
 
-(defugen pulse ((freq :range (0d0 24000d0) :default 440d0 :units "Hz")
-                (width :range (0d0 1d0) :default 0.5d0))
+(defugen lf-pulse ((freq :range (0 (:nyquist 1)) :default 440d0 :units "Hz")
+                   (width :range (0d0 1d0) :default 0.5d0))
   ;; Each sample: y = 1 if phase < width else -1, then the phase update.
   :reference (lambda (sr)
                (let ((sr (coerce sr 'double-float))
@@ -73,10 +74,10 @@
                          (decf phase (ffloor phase))
                          y))))))
   :characteristic (:fundamental freq)
-  :description "Naive (aliasing) pulse wave: 1 for the first WIDTH of each period, else -1."
+  :description "Naive (aliasing) pulse wave, 1 for the first WIDTH of each period, else -1, for modulation; PULSE is the band-limited one."
   :output-range (-1 1)
   (state (phase 0d0))
-  (let ((y (if (< phase width) 1d0 -1d0)))
+  (let ((y (select (< phase width) 1d0 -1d0)))
     (setf phase (+ phase (/ freq (sample-rate))))
     (setf phase (- phase (floor phase)))
     y))
@@ -129,7 +130,7 @@ OUTPUT is (lambda (x k v1 v2) -> y)."
 of in, k, v1 and v2) and whose reference's output is REFERENCE-OUTPUT, a
 (lambda (x k v1 v2) -> y) form. OPTIONS are more DEFUGEN options."
   `(defugen ,name ((in)
-                   (freq :range (10d0 24000d0) :default 1000d0 :units "Hz")
+                   (freq :range (10 (:nyquist 1)) :default 1000d0 :units "Hz")
                    (q :range (0.1d0 40d0) :default 0.707d0))
      :reference (lambda (sr) (make-svf-reference sr ,reference-output))
      ,@options
@@ -173,7 +174,7 @@ of in, k, v1 and v2) and whose reference's output is REFERENCE-OUTPUT, a
 ;;; One-pole lowpass.
 
 (defugen onepole ((in)
-                  (freq :range (1d0 24000d0) :default 1000d0 :units "Hz"))
+                  (freq :range (1 (:nyquist 1)) :default 1000d0 :units "Hz"))
   ;; Coefficient: b = exp(((-2*pi) * min(freq, 0.49*sr)) / sr). Each sample:
   ;; y = (1 - b)*x + b*z, then z = y.
   :reference (lambda (sr)
@@ -205,7 +206,7 @@ of in, k, v1 and v2) and whose reference's output is REFERENCE-OUTPUT, a
 ;;; db->amp is 0 when db <= -90, else exp(db * c); amp->db is -90 when amp
 ;;; <= exp(-90 * c), the value db->amp's formula gives at -90 dB (before its
 ;;; floor to 0), else (20 / log(10)) * log(amp).
-;;; Both branches of an IF are computed (the unused one may be -inf or NaN);
+;;; Both values of a SELECT are computed (the unused one may be -inf or NaN);
 ;;; the references compute only the one chosen. Stateless: on a parameter
 ;;; (the db type's :convert) they run in UPDATE, when the parameter changes.
 
@@ -219,9 +220,9 @@ of in, k, v1 and v2) and whose reference's output is REFERENCE-OUTPUT, a
                        0d0
                        (exp (* db (/ (log 10d0) 20d0)))))))
   :description "Decibels to amplitude, 10^(db/20); exactly 0 at -90 dB and below."
-  (if (<= db -90d0)
-      0d0
-      (exp (* db (/ (log 10d0) 20d0)))))
+  (select (<= db -90d0)
+          0d0
+          (exp (* db (/ (log 10d0) 20d0)))))
 
 (defugen amp->db ((amp :range (0d0 16d0) :default 1d0))
   :reference (lambda (sr)
@@ -235,9 +236,9 @@ of in, k, v1 and v2) and whose reference's output is REFERENCE-OUTPUT, a
   :description "Amplitude to decibels, 20 log10(amp); -90 at and below exp(-90 log(10)/20), the
 value db->amp's formula gives at -90 dB before its floor to 0 (0 and negative amplitudes
 included)."
-  (if (<= amp (exp (* -90d0 (/ (log 10d0) 20d0))))
-      -90d0
-      (* (/ 20d0 (log 10d0)) (log amp))))
+  (select (<= amp (exp (* -90d0 (/ (log 10d0) 20d0))))
+          -90d0
+          (* (/ 20d0 (log 10d0)) (log amp))))
 
 ;;; Delay lines (delays.lisp): (delay-n in time &key max), delay-l and
 ;;; delay-c. TIME is in seconds, clamped at run time to [0, max] (NaN 0); the

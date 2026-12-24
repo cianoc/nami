@@ -43,6 +43,7 @@
    #:response-fft-size #:response-magnitude-db #:response-phase #:response-info
    #:magnitude-at #:phase-at #:group-delay-at
    #:thd #:thd+n #:snr #:dc-offset #:alias-energy #:sweep-alias-energy
+   #:intermodulation #:zipper-noise
    #:measured-latency #:onset-sample #:stable-p
    #:cost-ns-per-sample #:characteristic-frequency
    #:measure-cost #:simd-gain #:denormal-cost

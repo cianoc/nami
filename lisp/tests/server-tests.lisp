@@ -407,6 +407,46 @@
       (uiop:delete-file-if-exists copy)
       (uiop:delete-file-if-exists core))))
 
+;;; The repository directory is looked up once: asking ASDF reads the file
+;;; system, and every harness call needs the harness library's path.
+
+(defun count-source-directory-lookups (thunk)
+  "Calls THUNK; returns (values lookups value), LOOKUPS the calls of
+ASDF:SYSTEM-SOURCE-DIRECTORY it made."
+  (let ((lookups 0))
+    (sb-int:encapsulate 'asdf:system-source-directory 'count-lookups
+                        (lambda (function &rest args)
+                          (incf lookups)
+                          (apply function args)))
+    (unwind-protect (let ((value (funcall thunk))) (values lookups value))
+      (sb-int:unencapsulate 'asdf:system-source-directory 'count-lookups))))
+
+(define-test repository-root-cached
+  (let ((root (uiop:pathname-parent-directory-pathname
+               (asdf:system-source-directory "nami-engine"))))
+    (is equal root (nami:repository-root))
+    (multiple-value-bind (lookups last)
+        (count-source-directory-lookups
+         (lambda () (loop repeat 1000 for last = (nami:repository-root) finally (return last))))
+      (is = 0 lookups "~D lookups in 1000 calls" lookups)
+      (is equal root last))
+    ;; A saved image looks it up again when it starts: the init hook forgets
+    ;; it, and the next calls make one lookup.
+    (true (member 'nami::forget-repository-root sb-ext:*init-hooks*))
+    (multiple-value-bind (lookups last)
+        (count-source-directory-lookups
+         (lambda ()
+           (nami::forget-repository-root)
+           (nami:repository-root)
+           (nami:repository-root)))
+      (is = 1 lookups "~D lookups after the image starts" lookups)
+      (is equal root last))
+    ;; So does loading ffi.lisp again, as loading the system from another
+    ;; checkout does.
+    (let ((nami::*repository-root* #p"/nonexistent/"))
+      (load (asdf:output-file 'asdf:compile-op (asdf:find-component "nami-engine" '("ffi"))))
+      (is equal root (nami:repository-root)))))
+
 ;;; LOAD_SYNTHDEF entries (protocol v3). The fixture library
 ;;; build/fixtures/fixture.<ext> (make fixtures) holds two synthdefs,
 ;;; fixture_level and fixture_ramp.
@@ -495,7 +535,7 @@
                                  (nami:repository-root)))
          (nami:*synthdef-cache-directory* cache)
          (wav (scratch-wav "batch-load")))
-    (nami:defsynth batch-play-a ((freq 330d0)) (out 0 (* 0.2d0 (saw freq))))
+    (nami:defsynth batch-play-a ((freq 330d0)) (out 0 (* 0.2d0 (lf-saw freq))))
     (nami:defsynth batch-play-b ((freq 550d0)) (out 1 (* 0.3d0 (sin-osc freq))))
     (unwind-protect
          (with-null-server (s)
@@ -1390,13 +1430,13 @@ fewer), so a running engine cannot make it loop forever."
            (progn
              (let ((nami::*build-environment-read-hook* (lambda () (error "no odin here"))))
                (counting (lambda ()
-                           (nami:defsynth warn-once-a ((freq 330d0)) (out 0 (* 0.2d0 (saw freq))))
-                           (nami:defsynth warn-once-b ((freq 330d0)) (out 0 (* 0.2d0 (saw freq))))))
+                           (nami:defsynth warn-once-a ((freq 330d0)) (out 0 (* 0.2d0 (lf-saw freq))))
+                           (nami:defsynth warn-once-b ((freq 330d0)) (out 0 (* 0.2d0 (lf-saw freq))))))
                (is = 1 warnings "~D warnings" warnings))
              ;; A different message warns again.
              (let ((nami::*build-environment-read-hook* (lambda () (error "still no odin"))))
                (counting (lambda ()
-                           (nami:defsynth warn-once-c ((freq 330d0)) (out 0 (* 0.2d0 (saw freq))))))
+                           (nami:defsynth warn-once-c ((freq 330d0)) (out 0 (* 0.2d0 (lf-saw freq))))))
                (is = 2 warnings "~D warnings" warnings)
                (is = 2 (length nami::*build-environment-warned*)))
              ;; A successful refresh clears the list; the first message warns again.
@@ -1404,7 +1444,7 @@ fewer), so a running engine cannot make it loop forever."
              (is = 0 (length nami::*build-environment-warned*))
              (let ((nami::*build-environment-read-hook* (lambda () (error "no odin here"))))
                (counting (lambda ()
-                           (nami:defsynth warn-once-a ((freq 330d0)) (out 0 (* 0.2d0 (saw freq))))))
+                           (nami:defsynth warn-once-a ((freq 330d0)) (out 0 (* 0.2d0 (lf-saw freq))))))
                (is = 3 warnings "~D warnings" warnings)))
         (dolist (name '(warn-once-a warn-once-b warn-once-c))
           (remhash name nami::*synthdefs*))))))

@@ -164,10 +164,24 @@ GLOBAL, the node given :SEED SEED when SEED."
              (is = 5 (nami:server-seed :server s)))
         (nami:quit s)))))
 
+(defun check-seed-refused (thunk bad argument)
+  "Checks that THUNK signals the TYPE-ERROR of the explicit CHECK-TYPE of
+ARGUMENT (its symbol), whose value is BAD: its message names the argument, as
+a type-error from a foreign call does not."
+  (let ((c (handler-case (progn (funcall thunk) nil)
+             (type-error (c) c))))
+    (true c "~A ~S did not signal a type-error" argument bad)
+    (when c
+      (is eql bad (type-error-datum c))
+      (let* ((*print-pretty* nil)
+             (text (princ-to-string c)))
+        (true (search (format nil "The value of ~S is ~S" argument bad) text) "~A" text)))))
+
 (define-test seed-edges
   ;; Review focus 3: 0 and 2^64 - 1 round-trip through the wire and
   ;; SERVER-SEED; -1, 2^64 and 1.5 are a TYPE-ERROR naming the argument,
-  ;; and the server keeps its seed.
+  ;; from each function's own check, before it looks at the synthdef or ugen
+  ;; it is given, and the server keeps its seed.
   (let ((nami:*server* nil))
     (at::with-null-server (s)
       (dolist (n (list 0 (1- (expt 2 64))))
@@ -175,25 +189,22 @@ GLOBAL, the node given :SEED SEED when SEED."
         (is = n (nami:server-seed :server s)))
       (nami:set-random-seed 5 :server s)
       (dolist (bad (list -1 (expt 2 64) 1.5))
-        (let ((c (handler-case (progn (nami:set-random-seed bad :server s) nil)
-                   (type-error (c) c))))
-          (true c "set-random-seed ~S did not signal a type-error" bad)
-          (when c
-            (is eql bad (type-error-datum c))
-            (true (search "The value of N " (let ((*package* (find-package :nami))) (princ-to-string c)))
-                  "~A" c)))
+        (check-seed-refused (lambda () (nami:set-random-seed bad :server s)) bad 'nami::n)
         (is = 5 (nami:server-seed :server s))))
     (dolist (bad (list -1 (expt 2 64) 1.5))
-      (fail (nami:boot :driver :null :seed bad) 'type-error))
+      (check-seed-refused (lambda () (nami:boot :driver :null :seed bad)) bad 'nami::seed))
     (is eq nil nami:*server*)
     (at::with-scratch-synthdef-cache (cache)
       (nami:defsynth random-test-noise () (out 0 (white-noise)))
       (at::with-null-server (s)
         (dolist (bad (list -1 (expt 2 64) 1.5))
-          (fail (nami:play 'random-test-noise :seed bad) 'type-error)))
+          (check-seed-refused (lambda () (nami:play 'random-test-noise :seed bad)) bad 'nami::seed)
+          (check-seed-refused (lambda () (nami:play 'no-such-synthdef :seed bad)) bad 'nami::seed)))
       (dolist (bad (list -1 (expt 2 64) 1.5))
-        (fail (am:run-synthdef 'random-test-noise :frames 64 :seed bad) 'type-error)
-        (fail (am:ugen-output '(white-noise) 64 :seed bad) 'type-error))
+        (check-seed-refused (lambda () (am:run-synthdef 'random-test-noise :frames 64 :seed bad)) bad 'nami-engine/measure::seed)
+        (check-seed-refused (lambda () (am:run-synthdef 'no-such-synthdef :frames 64 :seed bad)) bad 'nami-engine/measure::seed)
+        (check-seed-refused (lambda () (am:ugen-output '(white-noise) 64 :seed bad)) bad 'nami-engine/measure::seed)
+        (check-seed-refused (lambda () (am:ugen-output '(no-such-ugen) 64 :seed bad)) bad 'nami-engine/measure::seed))
       ;; 2^64 - 1 reaches the engine: xoshiro-ref node 0xFFFFFFFFFFFFFFFF
       ;; 281474976710657 = 16451716595997072789.
       (let ((top (first (render-random 'random-test-noise :global (1- (expt 2 64))))))
@@ -282,35 +293,22 @@ GLOBAL, the node given :SEED SEED when SEED."
     (fail (eval '(nami:defsynth random-test-bits-outside () (out 0 (%random-bits))))
         'nami:synth-compile-error)))
 
-(defun run-quietly-with-skips (test)
-  "Runs TEST outside the current test; (values failed passed skipped), each
-a list of the results' descriptions. (A skip's reason is the description
-of the result that holds the skipped ones.)"
-  (let ((all '()))
-    (labels ((walk (r)
-               (pushnew r all)
-               (when (typep r 'org.shirakumo.parachute:parent-result)
-                 (loop for child across (results r) do (walk child)))))
-      (walk (let ((org.shirakumo.parachute::*parent* nil)
-                  (org.shirakumo.parachute::*context* nil))
-              (test test :report 'quiet))))
-    (flet ((with-status (status)
-             (loop for r in (reverse all)
-                   when (and (eq (status r) status) (not (typep r 'test-result))
-                             (or (description r)
-                                 (not (typep r 'org.shirakumo.parachute:parent-result))))
-                     collect (or (description r) ""))))
-      (values (with-status :failed) (with-status :passed) (with-status :skipped)))))
-
 (define-test random-contracts
-  ;; The contract tests of the random ugens pass. Check 5 compares SIMD and
-  ;; scalar for a random ugen with an expanding input, and skips comparing a
-  ;; lane with a width-1 run, saying why (plan 3b2 S6).
-  (dolist (ugen '(white-noise rand-uniform rand-bipolar irand dust lf-noise0 lf-noise1))
-    (let ((test (find-test (format nil "CONTRACT/~A" (symbol-name ugen)) :nami-engine/contract-tests)))
-      (true test "no contract test for ~A" ugen)
-      (when test
-        (multiple-value-bind (failed passed skipped) (run-quietly-with-skips test)
+  ;; The random ugens have contract tests, which the contract suite runs. Here
+  ;; only their check 5: it compares SIMD and scalar for a random ugen with an
+  ;; expanding input, and skips comparing a lane with a width-1 run, saying why
+  ;; (plan 3b2 S6).
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((ugens '(white-noise rand-uniform rand-bipolar irand dust lf-noise0 lf-noise1)))
+      (prebuild-simd-and-scalar
+       (loop for ugen in ugens
+             append (loop for width from 1 to 4
+                          collect (nami::define-ugen-test-synthdef ugen :width width))))
+      (dolist (ugen ugens)
+        (true (find-test (format nil "CONTRACT/~A" (symbol-name ugen)) :nami-engine/contract-tests)
+              "no contract test for ~A" ugen)
+        (multiple-value-bind (failed passed skipped)
+            (nami-engine/contract-tests::run-checks ugen '(am::check-simd))
           (is equal '() failed "~A failed: ~S" ugen failed)
           (when (member ugen '(lf-noise0 lf-noise1 rand-uniform irand dust))
             (dolist (width '(2 3 4))

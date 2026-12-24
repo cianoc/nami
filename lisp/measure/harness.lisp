@@ -238,7 +238,9 @@ Examples:
    (block-size :initarg :block-size :reader library-block-size
                :documentation "The block size the library was built for, as given to OPEN-SYNTHDEF-LIBRARY.")
    (defs :initarg :defs :reader library-defs
-         :documentation "A vector of SYNTHDEF-INFO, in descriptor order."))
+         :documentation "A vector of SYNTHDEF-INFO, in descriptor order.")
+   (default-def :initarg :default-def :reader library-default-def
+                :documentation "The index of the synthdef run when no :DEF is given, or NIL: none is."))
   (:documentation "A synthdef library opened in the harness by OPEN-SYNTHDEF-LIBRARY.
 LIBRARY-SAMPLE-RATE, LIBRARY-BLOCK-SIZE and LIBRARY-DEFS read how it was
 opened and its synthdefs. Close it with CLOSE-SYNTHDEF-LIBRARY.
@@ -306,14 +308,31 @@ Examples:
                                max-length))))
        num-in num-out latency))))
 
-(defun open-synthdef-library (path &key (sample-rate 48000) block-size)
+(defun choose-default-def (defs hash path)
+  "The index in DEFS (a vector of SYNTHDEF-INFO) of the synthdef named HASH;
+without HASH, 0 for a library of one, else NIL. PATH names it in errors."
+  (cond (hash (or (position hash defs :key #'synthdef-info-name :test #'string=)
+                  (harness-error "open-synthdef-library: ~A holds no synthdef of hash ~A." path hash)))
+        ((= 1 (length defs)) 0)))
+
+(defun open-synthdef-library (path &key (sample-rate 48000) block-size hash name)
   "Opens the synthdef library at PATH in the harness: every synthdef's
 shared data is built and `load` called at SAMPLE-RATE. BLOCK-SIZE, required,
 is the block size the library was built for (BUILD-SYNTHDEF's :BLOCK-SIZE), a
 power of two: `load` is given it in Load_Env.block_size, it is recorded, and
-RUN-SYNTHDEF refuses any other. Returns a HARNESS-LIBRARY. Signals
-HARNESS-ERROR for a missing or invalid BLOCK-SIZE or SAMPLE-RATE, or a
-library the harness cannot open.
+RUN-SYNTHDEF refuses any other. HASH, a synthdef's content hash
+(BUILD-SYNTHDEF's second value), chooses the synthdef that runs when no :DEF
+is given: a library built in a batch (BUILD-SYNTHDEFS) holds several, and
+without HASH running it needs :DEF. Once the library is open, warns
+(NAMI:DEFAULT-CLAMPED), for that synthdef or without HASH for each, of a declared
+default that SAMPLE-RATE clamps, if the synthdef was built or hashed in this Lisp.
+Synthdefs with the same body share a hash: NAME, a symbol, says which one is meant.
+Without it, or with a name that has no synthdef under the hash (which is no error),
+the hash alone tells: the warning names the one synthdef that was hashed as it, or,
+when several were, names none and is only of defaults that all of them declare.
+Returns a HARNESS-LIBRARY. Signals HARNESS-ERROR for a missing or invalid
+BLOCK-SIZE or SAMPLE-RATE, a library the harness cannot open, or one without a
+synthdef of HASH.
 
 Examples:
 (nami:defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
@@ -321,7 +340,15 @@ Examples:
                                   :block-size 64)))
   (unwind-protect (library-sample-rate lib)
     (close-synthdef-library lib)))
-=> 48000"
+=> 48000
+(nami:defsynth doc-quiet () (out 0 1/8))
+(destructuring-bind (tone (library hash))
+    (nami:build-synthdefs '(doc-tone doc-quiet) :block-size 64)
+  (declare (ignore tone))
+  (let ((lib (open-synthdef-library library :block-size 64 :hash hash)))
+    (unwind-protect (run-synthdef lib :frames 2)
+      (close-synthdef-library lib))))
+=> (#(0.125d0 0.125d0))"
   (unless (and (typep block-size '(integer 1 #.(1- (expt 2 31))))
                (zerop (logand block-size (1- block-size))))
     (harness-error "open-synthdef-library: :block-size is required, a power of two (the block size ~A was built for), got ~S."
@@ -336,12 +363,23 @@ Examples:
                                      :int32 block-size :pointer)))
     (when (cffi:null-pointer-p pointer)
       (harness-error "open-synthdef-library: ~A" (last-error)))
-    (handler-bind ((error (lambda (e) (declare (ignore e)) (ah-call "ah_close" :pointer pointer :void))))
-      (make-instance 'harness-library
-                     :pointer pointer :path native :sample-rate sample-rate :block-size block-size
-                     :defs (coerce (loop for i below (ah-call "ah_num_defs" :pointer pointer :int32)
-                                         collect (read-def-info pointer i))
-                                   'vector)))))
+    (let ((opened nil))
+      (unwind-protect
+           (let* ((defs (coerce (loop for i below (ah-call "ah_num_defs" :pointer pointer :int32)
+                                      collect (read-def-info pointer i))
+                                'vector))
+                  (library (make-instance 'harness-library
+                                          :pointer pointer :path native
+                                          :sample-rate sample-rate :block-size block-size
+                                          :defs defs :default-def (choose-default-def defs hash native))))
+             ;; Last: only the warnings' handlers can still leave.
+             (dolist (def-hash (if hash (list hash) (map 'list #'synthdef-info-name defs)))
+               (multiple-value-bind (synthdef checks) (nami::default-checks-of def-hash name)
+                 (nami::warn-clamped-defaults synthdef checks sample-rate)))
+             (setf opened t)
+             library)
+        (unless opened
+          (ah-call "ah_close" :pointer pointer :void))))))
 
 (defun close-synthdef-library (lib)
   "Closes LIB and returns NIL. Safe to call more than once; LIB cannot be
@@ -450,9 +488,16 @@ Examples:
 
 (defun library-def-info (lib def what)
   (let ((defs (library-defs lib)))
-    (if (and (integerp def) (< -1 def (length defs)))
-        (aref defs def)
-        (harness-error "~A: no synthdef ~S (the library has ~D)." what def (length defs)))))
+    (cond ((and (integerp def) (< -1 def (length defs)))
+           (aref defs def))
+          ((null def)
+           (harness-error "~A: the library holds ~D synthdefs: give :def, or open it with :hash."
+                          what (length defs)))
+          (t (harness-error "~A: no synthdef ~S (the library has ~D)." what def (length defs))))))
+
+(defun library-default-info (lib)
+  "The SYNTHDEF-INFO of the synthdef LIB runs when no :DEF is given."
+  (library-def-info lib (library-default-def lib) "library-default-info"))
 
 (defun parse-start-args (info args start-offset what)
   "ARGS (a plist) as a list of (index . doubles), DOUBLES a vector (one value,
@@ -526,8 +571,10 @@ Examples:
   (or (synthdef-instance-pointer inst)
       (harness-error "~A is freed." inst)))
 
-(defun new-synthdef-instance (lib &key (def 0) (ftz t))
-  "A new instance of synthdef DEF of LIB: zeroed state, then `prepare`.
+(defun new-synthdef-instance (lib &key (def (library-default-def lib)) (ftz t))
+  "A new instance of synthdef DEF of LIB (an index; default: the one
+OPEN-SYNTHDEF-LIBRARY's :HASH chose, or the only one): zeroed state, then
+`prepare`.
 FTZ is RUN-SYNTHDEF's, for its later START- and RENDER-SYNTHDEF-INSTANCE.
 Returns a SYNTHDEF-INSTANCE; free it with FREE-SYNTHDEF-INSTANCE.
 
@@ -793,8 +840,10 @@ state image (compiler-built synthdefs keep it at the start of Shared).
 Signals HARNESS-ERROR, naming the synthdef, when it has delay lines (a delay,
 or local feedback through a line, read from the IR of the registered
 synthdef whose hash the library names): their samples follow the state,
-outside the image, so the comparison would be wrong. Plan 3b3 Task 12
-covers them.
+outside the image, so the comparison would be wrong. A library built before
+its synthdef was redefined is not recognised, as its hash is no longer a
+registered synthdef's: with delay lines, the result is then wrong, or a
+HARNESS-ERROR that does not name the synthdef. Plan 3b4 covers delay lines.
 
 Examples:
 (nami:defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
@@ -812,8 +861,7 @@ Examples:
                                        (library-block-size lib))))
     (when symbol
       (harness-error "state-equals-image-p: synthdef ~(~S~) has delay lines, which lie outside ~
-                      the initial state image; comparing them is not supported until plan 3b3 ~
-                      Task 12."
+                      the initial state image; comparing them is not supported until plan 3b4."
                      symbol))
     (= 1 (check-status (ah-call "ah_state_equals_image" :pointer pointer :int32)
                        "ah_state_equals_image"))))
@@ -838,10 +886,11 @@ Examples:
   (getf (measure-cost '(onepole :freq 1000)) :blocks))
 => 3734")
 
-(defun run-synthdef (lib &rest keys &key (def 0) frames inputs args events (start-offset 0)
+(defun run-synthdef (lib &rest keys &key def frames inputs args events (start-offset 0)
                                         (block-size nil block-size-p) (ftz t) (seed 0)
                                         (simd t simd-p) (sample-rate *sample-rate* sample-rate-p))
-  "Runs synthdef DEF (an index) of LIB for FRAMES frames and returns its
+  "Runs synthdef DEF of LIB (an index; default: the one
+OPEN-SYNTHDEF-LIBRARY's :HASH chose, or the only one) for FRAMES frames and returns its
 outputs: a list of (simple-array double-float (FRAMES)), one per output
 channel; the second value is the wall time of `ah_run` in nanoseconds (by
 `ah_now_ns`). A new instance is made, prepared and started for each call.
@@ -902,8 +951,10 @@ Examples:
              (opened (progn
                        (unless (and lib (symbolp lib))
                          (harness-error "run-synthdef: ~S is not a harness library or a synthdef name." lib))
-                       (open-synthdef-library (nami:build-synthdef lib :block-size block-size :simd simd)
-                                              :sample-rate sample-rate :block-size block-size))))
+                       (multiple-value-bind (path hash)
+                           (nami:build-synthdef lib :block-size block-size :simd simd)
+                         (open-synthdef-library path :sample-rate sample-rate :block-size block-size
+                                                     :hash hash :name lib)))))
         (unwind-protect
              (apply #'%run-synthdef opened (remove-keys keys '(:simd :sample-rate)))
           (close-synthdef-library opened)))))
@@ -913,7 +964,7 @@ Examples:
   (loop for (k v) on plist by #'cddr
         unless (member k keys) append (list k v)))
 
-(defun %run-synthdef (lib &key (def 0) frames inputs args events (start-offset 0)
+(defun %run-synthdef (lib &key (def (library-default-def lib)) frames inputs args events (start-offset 0)
                             (block-size (library-block-size lib)) (ftz t) (seed 0))
   "RUN-SYNTHDEF on the harness library LIB."
   (let ((info (library-def-info lib def "run-synthdef")))

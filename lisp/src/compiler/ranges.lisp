@@ -8,7 +8,8 @@
 ;;;;
 ;;;; A RANGE is [lo, hi], whether NaN can occur, and the reason it is
 ;;;; unbounded. A range is bounded when its UNBOUNDED-SOURCE is NIL: then lo
-;;;; and hi are finite, every value lies in [lo, hi] and none is NaN. The
+;;;; and hi are finite, every value lies in [lo, hi] and none is NaN (in a
+;;;; body that uses the sample rate, at the supported ones, 8 to 192 kHz). The
 ;;;; bounds of an unbounded range are what the analysis derived and
 ;;;; guarantee nothing (a declared :output-range on an unbounded input keeps
 ;;;; its bounds, but the call may then give an infinity or NaN). An
@@ -16,7 +17,6 @@
 ;;;;
 ;;;;   (:param "name")          a parameter (or array element) with no range
 ;;;;   (:input k)               an audio input of an internal synthdef
-;;;;   (:sample-rate)           the sample rate, positive but not known here
 ;;;;   (:state ugen)            a state variable of a ugen call (the ugen
 ;;;;                            called in the synthdef body, which inlines the
 ;;;;                            ugens its own body calls)
@@ -33,7 +33,12 @@
 ;;;; and free of NaN.
 ;;;;
 ;;;; Rules: a constant is a point. A parameter takes its declared or type
-;;;; range (or PARAM-RANGES'); an array parameter's length is [0, max]. + - *
+;;;; range (or PARAM-RANGES'), one that uses the sample rate at its widest
+;;;; (rate-ranges.lisp): the synth clamps it to that range, unless it is :clamp
+;;;; nil, when a value outside it makes the ranges found here wrong for that
+;;;; synth. The sample rate itself is any supported one, 8 to 192
+;;;; kHz (outside them, delay lines and loops still clamp their times and counts
+;;;; to the maxima found here); an array parameter's length is [0, max]. + - *
 ;;;; and / take the hull of their corners, / only when the divisor excludes
 ;;;; 0. Every computed bound is rounded outward. The corners of + - * and /
 ;;;; are computed exactly, in rationals, and rounded to the nearest double on
@@ -48,8 +53,8 @@
 ;;;; instead of masking traps.) Constants, declared ranges and the
 ;;;; fixed [-1, 1] and [0, 1] stay as given. sqrt and log are bounded only on
 ;;;; a non-negative (positive, for log) interval, tan only inside [-1.5, 1.5].
-;;;; sin and cos give [-1, 1]; floor is monotone; IF is the union of its
-;;;; branches; z1 is its input's range with 0. A ugen call with a declared
+;;;; sin and cos give [-1, 1]; floor is monotone; SELECT is the union of its
+;;;; two values; z1 is its input's range with 0. A ugen call with a declared
 ;;;; :output-range takes it; otherwise its inlined body's range follows from
 ;;;; these rules, and a state variable is unbounded. Integer operations are
 ;;;; computed exactly and take their type's limits when they can wrap; a
@@ -78,8 +83,9 @@
 (defun range-lo (r)
   "Returns the lower bound of the RANGE R, a double-float. When
 RANGE-UNBOUNDED-SOURCE of R is NIL, every value of the node is at least
-this; otherwise it is only what the analysis derived (possibly negative
-infinity) and guarantees nothing: the node may take smaller values, an
+this (in a body that uses (SAMPLE-RATE), at a rate from +MIN-SAMPLE-RATE+ to
++MAX-SAMPLE-RATE+); otherwise it is only what the analysis derived (possibly
+negative infinity) and guarantees nothing: the node may take smaller values, an
 infinity or NaN.
 
 Examples:
@@ -91,8 +97,9 @@ Examples:
 (defun range-hi (r)
   "Returns the upper bound of the RANGE R, a double-float. When
 RANGE-UNBOUNDED-SOURCE of R is NIL, every value of the node is at most
-this; otherwise it is only what the analysis derived (possibly positive
-infinity) and guarantees nothing: the node may take larger values, an
+this (in a body that uses (SAMPLE-RATE), at a rate from +MIN-SAMPLE-RATE+ to
++MAX-SAMPLE-RATE+); otherwise it is only what the analysis derived (possibly
+positive infinity) and guarantees nothing: the node may take larger values, an
 infinity or NaN.
 
 Examples:
@@ -103,9 +110,10 @@ Examples:
 
 (defun range-unbounded-source (r)
   "Returns NIL when the RANGE R is bounded (its bounds are finite, every
-value of the node lies within them and none is NaN), else a plist naming
-why it is not: (:param name) for a parameter with no range, (:input k),
-(:sample-rate), (:state ugen) for a ugen's state, (:feedback form),
+value of the node lies within them and none is NaN; in a body that uses
+(SAMPLE-RATE), at a rate from +MIN-SAMPLE-RATE+ to +MAX-SAMPLE-RATE+), else a
+plist naming why it is not: (:param name) for a parameter with no range,
+(:input k), (:state ugen) for a ugen's state, (:feedback form),
 (:division form) for a division by a range holding 0, (:function f form)
 for sqrt, log or tan outside their bounded domain, or (:overflow form).
 FORM is the source form that made the node.
@@ -383,8 +391,8 @@ are its operands' ranges (NODE-OPERAND-IDS order)."
 ;;; The analysis
 
 (defun compute-ranges (ir param-ranges notes)
-  "A vector by node id of the RANGE of each node of IR (NIL for :out), with
-the parameter ranges PARAM-RANGES (see IR-RANGES) and the GRAPH-RANGE-NOTES
+  "A vector by node id of the RANGE of each node of IR (NIL for :out and
+:param-range), with the parameter ranges PARAM-RANGES (see IR-RANGES) and the GRAPH-RANGE-NOTES
 NOTES (or NIL)."
   (let* ((n (length ir))
          (nodes (coerce ir 'vector))
@@ -537,7 +545,7 @@ NOTES (or NIL)."
                  (:param-elt (param-range (first operands)))
                  (:param-len (make-range 0d0 (integer-up (nth 6 (gethash (first operands) params)))))
                  (:input (unbounded (list :input (first operands))))
-                 (:sample-rate (unbounded (list :sample-rate) least-positive-double-float +inf+ nil))
+                 (:sample-rate (make-range (float +min-sample-rate+ 1d0) (float +max-sample-rate+ 1d0)))
                  (:rng-seed (unbounded (list :seed) (integer-down 0) (integer-up (element-max :u64)) nil))
                  ((:< :<= :> :>= := :/=) (make-range 0d0 1d0))
                  (:if (hull id (list (r (second operands)) (r (third operands)))))
@@ -594,7 +602,7 @@ NOTES (or NIL)."
           (setf (gethash (third node) params) (cddr node))))
       (dolist (node ir)
         (destructuring-bind (id op &rest operands) node
-          (unless (eq op :out)
+          (unless (member op '(:out :param-range :param-default))
             (setf (aref ranges id) (declared-range id (node-range id op operands))))))
       ranges)))
 
@@ -639,7 +647,7 @@ Examples:
 (defsynth doc-ranged ((a :range (0 10)) (time 1)) (out 0 a))
 (multiple-value-list (synthdef-value-range 'doc-ranged '(* (+ a 1) 2)))
 => (2.0d0 22.0d0 NIL)
-(multiple-value-list (synthdef-value-range 'doc-ranged '(saw (* a 100))))
+(multiple-value-list (synthdef-value-range 'doc-ranged '(lf-saw (* a 100))))
 => (-1.0d0 1.0d0 NIL)
 (third (multiple-value-list (synthdef-value-range 'doc-ranged '(/ 1 a))))
 => (:DIVISION (/ 1 A))

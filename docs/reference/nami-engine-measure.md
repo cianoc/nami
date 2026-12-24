@@ -367,6 +367,57 @@ Examples:
 => 0
 ```
 
+### intermodulation
+
+`(signal sr f1 f2 &key (order 3))`
+
+The intermodulation of the tones F1 and F2 in SIGNAL (sample rate SR), in dB:
+the power at the products |m F1 + n F2| and |m F1 - n F2|, m and n at least 1 and
+m + n at most ORDER, relative to the power at F1 and F2. SIGNAL is what a ugen
+makes of the sum of two sines (UGEN-OUTPUT's :INPUTS), without its start-up. A
+linear ugen makes no products.
+
+A frequency counts once, however many m and n give it. Left out are products at
+0 Hz, those that fall on F1, F2 or a harmonic of either, where they cannot be
+told from harmonic distortion (THD), and those at Nyquist or above: what folds
+back from there is aliasing, which ALIAS-ENERGY measures. So choose tones of
+which neither is a simple multiple of the other or of their difference.
+
+Method: least squares on the whole of SIGNAL, of DC, F1, F2, all their harmonics
+up to one bin (SR / samples) below Nyquist, and the products, all in one fit, so
+that the tones do not leak into the products. Tones on no bin are measured as
+exactly as any. F1 and F2 are taken as given, not refined: a sine of 1000.01 Hz
+measured as one of 1000 Hz leaves a residue near it that reads as products.
+
+Returns (values dB info), info a plist :PRODUCTS, a list of (m n Hz dB) with n
+below 0 for a difference and dB relative to F1 and F2 as well; :RESIDUAL, the
+power that the fit leaves, in the same dB; and :SAMPLES. A reading far below
+:RESIDUAL may come from noise, a mistuned tone or products above ORDER.
+
+Signals MEASUREMENT-ERROR when F1 or F2 is not between 0 and Nyquist, or both
+are the same; when no product is left; when SIGNAL is shorter than a period of
+either; when a product, F1 or F2 is less than one bin from another of the
+frequencies or Nyquist, so that SIGNAL is too short to separate them (the error
+names both, and the length they need); when F1 or F2 is not in SIGNAL, its power
+being 10 dB or more below what the fit leaves; and for a SIGNAL that is not
+finite.
+
+Examples:
+
+```lisp
+(let ((x (multitone 48000 '(1013 1187))))   ; each of amplitude 1/2
+  (format nil "~,2F" (intermodulation (map 'vector (lambda (v) (+ v (* 1/100 v v))) x)
+                                     48000 1013 1187)))
+=> "-46.02"
+(let ((x (multitone 48000 '(1013 1187))))
+  (mapcar (lambda (p) (subseq p 0 3))
+          (getf (nth-value 1 (intermodulation x 48000 1013 1187 :order 2)) :products)))
+=> ((1 -1 174.0d0) (1 1 2200.0d0))
+(handler-case (intermodulation (multitone 48000 '(1000 2000)) 48000 1000 2000)
+  (measurement-error (c) (subseq (princ-to-string c) 0 48)))
+=> "intermodulation: there is no product to measure "
+```
+
 ### library-load-block-size
 
 `(lib)`
@@ -445,7 +496,7 @@ every audio input, the spec's parameters as start arguments, with
 flush-to-zero when FTZ (RUN-SYNTHDEF's :FTZ), twice on fresh instances. The
 first 16 blocks of each run are a warm-up and are not counted. The first run
 times each block's `process` call (ah_run_timed, monotonic clock); from it
-come :MAX-NS-PER-BLOCK and the group size: enough consecutive blocks to take
+comes the group size: enough consecutive blocks to take
 at least about 10 us on this machine (from the faster half of the blocks,
 enlarged once if the groups' median falls short). The second run times whole
 groups (ah_run_grouped: one clock read before and one after each group's
@@ -453,7 +504,9 @@ groups (ah_run_grouped: one clock read before and one after each group's
 :NS-PER-SAMPLE, the median over groups of group time / group frames (per
 frame: for a wrapper of several channels, all of them);
 :NS-PER-BLOCK, that times BLOCK-SIZE;
-:MAX-NS-PER-BLOCK, the slowest counted block (per block, not per group);
+:MAX-NS-PER-BLOCK, the slowest counted block of the first run, or, when that
+is more, the slowest group's average per block, rounded up: some block took at
+least so long, and it is never below :NS-PER-BLOCK;
 :BLOCKS, the number of blocks counted (FRAMES / BLOCK-SIZE - 16);
 :GROUPS, the number of groups timed (blocks after the last whole group are
 not run in the grouped run); :GROUP-BLOCKS, blocks per group.
@@ -537,9 +590,11 @@ Examples:
 
 ### new-synthdef-instance
 
-`(lib &key (def 0) (ftz t))`
+`(lib &key (def (library-default-def lib)) (ftz t))`
 
-A new instance of synthdef DEF of LIB: zeroed state, then `prepare`.
+A new instance of synthdef DEF of LIB (an index; default: the one
+OPEN-SYNTHDEF-LIBRARY's :HASH chose, or the only one): zeroed state, then
+`prepare`.
 FTZ is RUN-SYNTHDEF's, for its later START- and RENDER-SYNTHDEF-INSTANCE.
 Returns a SYNTHDEF-INSTANCE; free it with FREE-SYNTHDEF-INSTANCE.
 
@@ -588,15 +643,25 @@ Examples:
 
 ### open-synthdef-library
 
-`(path &key (sample-rate 48000) block-size)`
+`(path &key (sample-rate 48000) block-size hash name)`
 
 Opens the synthdef library at PATH in the harness: every synthdef's
 shared data is built and `load` called at SAMPLE-RATE. BLOCK-SIZE, required,
 is the block size the library was built for (BUILD-SYNTHDEF's :BLOCK-SIZE), a
 power of two: `load` is given it in Load_Env.block_size, it is recorded, and
-RUN-SYNTHDEF refuses any other. Returns a HARNESS-LIBRARY. Signals
-HARNESS-ERROR for a missing or invalid BLOCK-SIZE or SAMPLE-RATE, or a
-library the harness cannot open.
+RUN-SYNTHDEF refuses any other. HASH, a synthdef's content hash
+(BUILD-SYNTHDEF's second value), chooses the synthdef that runs when no :DEF
+is given: a library built in a batch (BUILD-SYNTHDEFS) holds several, and
+without HASH running it needs :DEF. Once the library is open, warns
+(NAMI:DEFAULT-CLAMPED), for that synthdef or without HASH for each, of a declared
+default that SAMPLE-RATE clamps, if the synthdef was built or hashed in this Lisp.
+Synthdefs with the same body share a hash: NAME, a symbol, says which one is meant.
+Without it, or with a name that has no synthdef under the hash (which is no error),
+the hash alone tells: the warning names the one synthdef that was hashed as it, or,
+when several were, names none and is only of defaults that all of them declare.
+Returns a HARNESS-LIBRARY. Signals HARNESS-ERROR for a missing or invalid
+BLOCK-SIZE or SAMPLE-RATE, a library the harness cannot open, or one without a
+synthdef of HASH.
 
 Examples:
 
@@ -607,6 +672,14 @@ Examples:
   (unwind-protect (library-sample-rate lib)
     (close-synthdef-library lib)))
 => 48000
+(nami:defsynth doc-quiet () (out 0 1/8))
+(destructuring-bind (tone (library hash))
+    (nami:build-synthdefs '(doc-tone doc-quiet) :block-size 64)
+  (declare (ignore tone))
+  (let ((lib (open-synthdef-library library :block-size 64 :hash hash)))
+    (unwind-protect (run-synthdef lib :frames 2)
+      (close-synthdef-library lib))))
+=> (#(0.125d0 0.125d0))
 ```
 
 ### param-ramp
@@ -797,9 +870,10 @@ Examples:
 
 ### run-synthdef
 
-`(lib &rest keys &key (def 0) frames inputs args events (start-offset 0) (block-size nil block-size-p) (ftz t) (seed 0) (simd t simd-p) (sample-rate *sample-rate* sample-rate-p))`
+`(lib &rest keys &key def frames inputs args events (start-offset 0) (block-size nil block-size-p) (ftz t) (seed 0) (simd t simd-p) (sample-rate *sample-rate* sample-rate-p))`
 
-Runs synthdef DEF (an index) of LIB for FRAMES frames and returns its
+Runs synthdef DEF of LIB (an index; default: the one
+OPEN-SYNTHDEF-LIBRARY's :HASH chose, or the only one) for FRAMES frames and returns its
 outputs: a list of (simple-array double-float (FRAMES)), one per output
 channel; the second value is the wall time of `ah_run` in nanoseconds (by
 `ah_now_ns`). A new instance is made, prepared and started for each call.
@@ -960,8 +1034,10 @@ state image (compiler-built synthdefs keep it at the start of Shared).
 Signals HARNESS-ERROR, naming the synthdef, when it has delay lines (a delay,
 or local feedback through a line, read from the IR of the registered
 synthdef whose hash the library names): their samples follow the state,
-outside the image, so the comparison would be wrong. Plan 3b3 Task 12
-covers them.
+outside the image, so the comparison would be wrong. A library built before
+its synthdef was redefined is not recognised, as its hash is no longer a
+registered synthdef's: with delay lines, the result is then wrong, or a
+HARNESS-ERROR that does not name the synthdef. Plan 3b4 covers delay lines.
 
 Examples:
 
@@ -1037,6 +1113,22 @@ For the sines each step of ORDER lowers the floor by 18 dB or more, and for the
 three SVF filters half the FRAME does by about 18 dB. The saw's hardly moves
 above ORDER 2: the filter rings on after each harmonic stops at Nyquist, and
 that is no harmonic.
+A saw's harmonics end one after the other at Nyquist, at full strength until they
+do, and in a fast sweep their amplitudes move much within a FRAME. So for a
+band-limited saw or pulse the defaults read far too high. What a clean saw with
+SAW's spectrum reads, swept from 400 Hz to 10 kHz with a HOP of half a FRAME or
+less:
+
+  seconds  order  frame  reading
+  2        2      8192    -25 dB (the defaults)
+  2        3      2048    -71 dB
+  2        4      2048    -88 dB
+  2        4      1536   -100 dB
+  2        5      2048   -106 dB
+  4        4      2048   -117 dB
+
+SETTLE hardly matters once it covers SAW's 32 samples of start-up. At order 5 a
+FRAME of 2048 allows no sweep from below about 283 Hz.
 A delay reads as aliasing unless the ugen declares it as its :latency, which is
 allowed for: a sine one sample late reads about -73 dB, 16 samples late about
 -15 dB. Aliasing that falls on a harmonic, or that the fit can imitate, is
@@ -1056,7 +1148,7 @@ silent, nothing but an offset, or not finite.
 Examples:
 
 ```lisp
-(> (sweep-alias-energy '(saw) :from 1000) (sweep-alias-energy '(sin-osc) :from 1000))
+(> (sweep-alias-energy '(lf-saw) :from 1000) (sweep-alias-energy '(sin-osc) :from 1000))
 => T
 (handler-case (sweep-alias-energy '(onepole :freq 1000) :input :in :to 24000)
   (measurement-error (c) (princ-to-string c)))
@@ -1217,14 +1309,19 @@ Examples:
 `(spec &optional (who (quote ugen-spec)))`
 
 Parses the ugen spec SPEC, (ugen-name :param value ...), e.g. (lpf :freq
-1000 :q 0.707): returns (values ugen-name plist simd), the values as
+1000 :q 0.707): returns (values ugen-name plist simd literals), the values as
 doubles (a single float as the double of the same decimal). The ugen is
-matched by name. :SIMD T or NIL (default T) is not a parameter: it chooses
-how the ugen's test wrapper is built (BUILD-SYNTHDEF's :SIMD), so the
-measurements of the spec run SIMD or scalar code. The key is reserved: an
-input named SIMD cannot be given through a spec. Signals MEASUREMENT-ERROR
-if SPEC is malformed or names no ugen. Inside DEFTEST-UGEN, (lpf :freq 1000
-:q 0.707) written as a form evaluates to such a spec.
+matched by name. A literal input (DEFUGEN's :ONE-OF) is given like any other,
+(my-shaper :mode :x4); it is no parameter, so it is not in PLIST but in
+LITERALS, a plist too, with the value as :ONE-OF has it. One that SPEC does not
+give has its default or, unlike in a call in a synth, where one without a
+default is required, its first value. :SIMD T or NIL (default T) is not a
+parameter: it chooses how the ugen's test wrapper is built (BUILD-SYNTHDEF's
+:SIMD), so the measurements of the spec run SIMD or scalar code. The key is
+reserved: an input named SIMD cannot be given through a spec. Signals
+MEASUREMENT-ERROR if SPEC is malformed, names no ugen or gives a literal input
+a value it does not take. Inside DEFTEST-UGEN, (lpf :freq 1000 :q 0.707)
+written as a form evaluates to such a spec.
 
 Examples:
 
@@ -1235,6 +1332,12 @@ Examples:
 => (:FREQ 1000.0d0 :Q 0.707d0)
 (nth-value 2 (ugen-spec '(lpf :freq 1000 :simd nil)))
 => NIL
+(nami:defugen doc-shaper (x (mode :one-of (:soft :hard) :default :soft))
+  (if (eq mode :soft) (/ x (+ 1 (abs x))) (max -1 (min 1 x))))
+(nth-value 3 (ugen-spec '(doc-shaper :mode :hard)))
+=> (:MODE :HARD)
+(ugen-output '(doc-shaper :mode :hard) 2 :inputs (list (dc 2 3)))
+=> #(1.0d0 1.0d0)
 ```
 
 ### white-noise
@@ -1350,6 +1453,80 @@ Examples:
 => 88
 ```
 
+### zipper-noise
+
+`(ugen-spec &key param from to (at 4800) (frames 48000) (cutoff 4000) (phase 0) (sample-rate *sample-rate*))`
+
+The noise that a jump of a ugen's parameter adds, in dB relative to the input's
+power: the clicks, or zipper noise, of a parameter that is not smoothed.
+UGEN-SPEC is (ugen-name . param-plist), as for UGEN-OUTPUT, without PARAM; channel
+0 of the output is measured. The ugen must have exactly one audio input, not
+counting those with a :default, which are held at it.
+
+It runs twice for FRAMES samples on a 1 kHz sine of amplitude 1. PARAM is FROM up
+to sample AT. In one run it is TO from sample AT on. In the other it ramps there
+over 4800 samples, linearly in the value sent: at sample AT + k, k from 0 to 4799,
+it is FROM + (TO - FROM) (k + 1) / 4800. The reading is the energy above CUTOFF Hz
+of the difference of the two outputs in the samples AT to AT + 4799, over the
+energy of the sine in the same samples. A declared latency is allowed for: the
+output's samples are taken that much later. Nothing after them counts, so FRAMES
+only has to be at least AT + 4800.
+
+How to read it. A bare gain that jumps from 0 to 1 reads -36 dB, and half the jump
+6 dB less. Smoothed, the same gain reads (at 48 kHz):
+
+  smoothing                              reading
+  ONEPOLE at 10 Hz                        -91 dB
+  the mean of the last 4800 values       -107 dB
+  two ONEPOLEs at 10 Hz                  -144 dB
+  the mean of 2400, twice                -157 dB
+
+The first two still leave a corner in the gain at AT, though no jump. The reading
+depends on FROM, TO and the ugen's other parameters, so test the jumps that will be
+played. It is a comparison with the ramped run: a ugen that gives the same output
+for both reads -300 dB or so, which says only that. With a CUTOFF near 1 kHz or
+below it, the changing level of the sine counts too.
+
+PHASE says where in its cycle the sine is at sample AT, in radians past its peak,
+at every sample rate. At 0, the default, it is at its peak, because the click of a
+gain is as high as the sine is when the gain jumps. At (/ pi 2) it crosses zero,
+and the bare gain reads 16 dB less, -52 dB. A filter's worst moment may be
+elsewhere: try several phases and take the highest reading.
+
+The details. The difference is exactly 0 before AT, so its start in the segment
+is real, and is not windowed. Its end may be cut off while it is still large,
+which would add a click, so its last 960 samples are tapered: sample 3840 + j is
+multiplied by 10 v^3 - 15 v^4 + 6 v^5 with v = 1 - (j + 1/2) / 960. A difference
+that is still as large as the sine there reads -164 dB with the default CUTOFF at
+48 kHz, -143 dB at 96 kHz and -122 dB at 192 kHz: a floor for such ugens. The 4800
+samples are then padded with zeros to 8192, and the energy is the sum over the
+spectrum's bins above CUTOFF of the squared magnitude over 8192, twice for each but
+the one at Nyquist.
+The parameter moves by events in both runs, one a sample, as SET-PARAM sends them.
+Both runs have the same random seed.
+
+Signals MEASUREMENT-ERROR for a PARAM that the ugen does not have, that is an
+audio, literal or array input or several channels wide, or that UGEN-SPEC gives a
+value; when FROM or TO is outside PARAM's range at SAMPLE-RATE, or both are the
+same; when AT + 4800 is above FRAMES; for a CUTOFF not between 0 and Nyquist, a
+PHASE that is not a finite number, a SAMPLE-RATE of 2000 or less, a ugen without
+exactly one audio input, and an output that is not finite.
+
+Examples:
+
+```lisp
+(nami:defugen doc-gain (in (gain :range (0 1) :default 1)) (* in gain))
+(format nil "~,1F" (zipper-noise '(doc-gain) :param :gain :from 0 :to 1))
+=> "-35.9"
+(nami:defugen doc-smooth-gain (in (gain :range (0 1) :default 1)) (* in (onepole gain 10)))
+(< (zipper-noise '(doc-smooth-gain) :param :gain :from 0 :to 1)
+   (zipper-noise '(doc-gain) :param :gain :from 0 :to 1))
+=> T
+(handler-case (zipper-noise '(doc-gain) :param :gain :from 0 :to 2)
+  (measurement-error (c) (princ-to-string c)))
+=> "zipper-noise: :to 2 is outside the range of :GAIN of DOC-GAIN, 0.0 to 1.0."
+```
+
 ## Macros
 
 ### define-contract-tests
@@ -1382,16 +1559,46 @@ INPUT-WIDTHS, not evaluated, gives a width to those that declare none: a list
 of (ugen-name :input width ...). An input with neither runs at one channel,
 and the test prints a note that says so.
 
+A ugen with literal inputs (:ONE-OF, see DEFUGEN) runs every check for each value
+of each of them, the others at their defaults; one that has no default is at its
+first value there. So a combination of two values that are not defaults is not
+run. The messages name the values, as in "contract 2 (bounded) shaper (:mode
+:x4)", and the :reference is given the value, as :ONE-OF has it, in the input's
+place.
+
 Every audio channel has noise of its own, seeded SEED, SEED + 1 and so on (in
 (5) the lanes too, by other seeds, which the message gives).
+
+Latency is measured with an impulse into each audio input (each channel of a
+wide one) in turn. The onset is the first change it makes from a run without
+it, counted from the impulse: the earliest of that with the other inputs
+silent, that with them at 1, as a factor of a product may show only there, and
+that with white noise in them (seeded 1, 2 and so on, by channel), as a gain
+that only a changing input opens shows only there. They start a second, and
+the declared latency, before the impulse. A path that needs one of them
+delayed by more, or that is open in none of the three, does not show: its
+input gets a note, if nothing else of it shows. The earliest onset each input
+causes, and the earliest in each output channel, must never be before the
+declared latency, with the default parameters, with every ranged one at its
+minimum or with every one at its maximum, and must be the latency in one of
+the three; a later one on a single path is a note. So a dry/wet mix whose dry
+signal is not delayed fails, even if it is fully wet by default. An input's
+own response, with the others silent, decides first: when that is early at
+any of the three it fails, and when it is the declared latency at one, an
+earlier onset with something in the other inputs, at any of the three, is a
+note. The same holds for an output channel. Output that is not finite at the
+minimum or the maximum is a note when the rest pass. So a limiter
+passes whose inputs, each delayed by its look-ahead, share a gain that each
+of them lowers at once. An input that reaches no output is a note; an output
+channel that no input reaches fails if it is silent, and is a note if it has
+a signal of its own. An input declared :ALIGN NIL (see DEFUGEN) is not
+checked, which is a note too. That is for an input whose timing against the
+others is part of the effect, such as a key, and wrong for one that also
+carries the sound: delay compensation would leave the sound out of line.
 
 Every check covers every output channel, and names the channel when the ugen
 has several. For a ugen with several output channels or an input several
 channels wide:
-- latency is measured with an impulse into each input channel in turn. The
-  earliest onset of each output channel, and the earliest each input channel
-  causes, must be the declared latency; a later one on a single path is a
-  note, and so is an input channel that reaches no output;
 - a :cutoff or :center frequency is measured from every input channel to
   every output channel it reaches, with the other parameters at their
   defaults, so every path must have the :characteristic; a ugen with one that
@@ -1399,9 +1606,13 @@ channels wide:
 - with no input that expands, or random numbers, (5) also compares SIMD and
   scalar at width 1.
 
-An array input gets the same full array, of all its :max elements, in every
-check, and the test prints a note that says so. No shorter array is checked: a
-reference is given the elements, not their number.
+An array input is full, with all its :max elements, but in (2), (7) and (8).
+In (7) there is a run from each of the lengths max, max - 1, 1 and 0, which
+moves to the next at sample 1000, and with several array inputs one more with
+lengths that differ; the reference is given a vector of the current elements.
+In (2) and (8) the draws take these lengths, then random ones from 0 to max;
+the special values of (2) sent through parameters meet full arrays. The
+messages give the lengths, and forms that return the elements.
 
 Examples:
 
@@ -1410,6 +1621,15 @@ Examples:
 => 1
 (nami:defugen doc-spread ((x :expand nil)) (- x (mix x)))
 (define-contract-tests :ugens (doc-spread) :input-widths ((doc-spread :x 5)))
+=> 1
+(nami:defugen doc-shape (x (mode :one-of (:plain :cubed) :default :plain))
+  :reference (lambda (sample-rate)
+               (declare (ignore sample-rate))
+               (lambda (inputs)
+                 (destructuring-bind (x mode) inputs
+                   (if (eq mode :plain) x (* x x x)))))
+  (if (eq mode :plain) x (* x x x)))
+(define-contract-tests :ugens (doc-shape))
 => 1
 ```
 

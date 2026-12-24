@@ -107,7 +107,7 @@ operands: all of them, but the element of :convert and the bit count of
 
 (defun node-element (op operands element-of)
   "The element type of the node (OP . OPERANDS), ELEMENT-OF giving that of
-an operand id; NIL for :out. A state variable (:fb-var w init) has its
+an operand id; NIL for :out and :param-range. A state variable (:fb-var w init) has its
 INIT's type; an fb form's variable, without init, is :f64."
   (flet ((of (id) (funcall element-of id)))
     (case op
@@ -117,7 +117,7 @@ INIT's type; an fb form's variable, without init, is :f64."
       (:rng-seed :u64)
       ;; An array input's length placeholder is (:arg i 1 :i64).
       (:arg (or (third operands) :f64))
-      (:out nil)
+      ((:out :param-range :param-default) nil)
       (:convert (first operands))
       ((:< :<= :> :>= := :/= :floor :sqrt :sin :cos :tan :exp :log) :f64)
       (:if (of (second operands)))
@@ -144,17 +144,43 @@ in the order of *ELEMENT-TYPES*."
 ;;; Compiling (graph.lisp calls these from COMPILE-FORM)
 
 (defun op-name (op)
-  (string-downcase (symbol-name op)))
+  "The name in the synth language of the IR op OP, for errors."
+  (if (eq op :if) "select" (string-downcase (symbol-name op))))
+
+(defun literal-number (graph form)
+  "The number FORM stands for as a literal, else NIL: FORM itself when it is a
+number, the one a variable FORM was bound to by LET or LET* or, for a literal
+input, by the call (see *LET-LITERALS*), or the one a conditional FORM chooses
+(CHOSEN-FORM), so that naming or choosing a constant never changes the
+arithmetic."
+  (cond ((realp form) form)
+        ((conditional-form-p form)
+         (let* ((*single-floats* *single-floats*) ; warned when FORM is compiled
+                (chosen (chosen-form graph form)))
+           (and (not (eq chosen form)) (literal-number graph chosen))))
+        ((and form (symbolp form))
+         (let* ((binding (assoc form (graph-params graph)))
+                (literal (and binding (cdr (assoc binding *let-literals* :test #'eq)))))
+           (note-choice (and literal (member binding *choice-bindings* :test #'eq)))
+           literal))))
 
 (defun literal-integer (graph form)
-  "The integer FORM stands for as a literal, else NIL: FORM itself when it is
-an integer literal, or the literal a variable FORM was bound to by LET or
-LET* (see *LET-LITERALS*), so that naming a constant never changes the
-arithmetic."
-  (cond ((integerp form) form)
-        ((and form (symbolp form))
-         (let ((binding (assoc form (graph-params graph))))
-           (and binding (cdr (assoc binding *let-literals* :test #'eq)))))))
+  "LITERAL-NUMBER of FORM when it is an integer, else NIL."
+  (let ((n (literal-number graph form)))
+    (and (integerp n) n)))
+
+(defun written-number (graph form)
+  "What FORM counts as where only a written number will do, such as the index of
+CHAN: its LITERAL-NUMBER, else FORM itself, which is none."
+  (or (literal-number graph form) form))
+
+(defun written-number-advice (graph form)
+  "What the error that FORM is no written number adds: CHOSEN-VALUE-ADVICE, or
+an empty string when FORM is no signal, such as a variable bound to a keyword."
+  (if (and *width-check* (or (conditional-form-p form) (assoc form (graph-params graph))))
+      (handler-case (chosen-value-advice graph (list (compile-value graph form)) nil)
+        (synth-compile-error () ""))
+      ""))
 
 (defun literal-integers (graph forms)
   "LITERAL-INTEGER of each of FORMS."
@@ -172,7 +198,7 @@ when N does not fit."
   "The flat value ID as ELEMENT: ID itself when it has that type, else a
 :convert node of its width."
   (if (eq (graph-element graph id) element)
-      id
+      (plain-signal graph id)
       (add-node graph :convert (list element id))))
 
 (defun value-to-f64 (graph value)
@@ -206,6 +232,17 @@ becomes a constant of the integer type it meets."
                              collect (if l (integer-literal-node graph form l e) v))
                        e))))))
 
+(defun chosen-value-advice (graph ids &optional (convertible t))
+  "What the error that an integer is required adds when one of IDS stands for
+the value that a conditional chooses by a call's width (STAND-IN-P), whose type
+the definition doesn't know; else an empty string. CONVERTIBLE: false where only
+a literal will do."
+  (if (some (lambda (id) (stand-in-p graph id)) ids)
+      (format nil " At the definition, where the input is one channel wide, no value is chosen: ~
+                   add a clause for one channel~:[~;, or convert it, as in (i32 (ecase ...))~]."
+              convertible)
+      ""))
+
 (defun require-integer (graph form op id &optional literal)
   "A compile error unless the flat value ID, an operand of OP, is an
 integer. LITERAL is the integer ID was written as, or NIL (see
@@ -213,8 +250,8 @@ LITERALS-ONLY-ERROR)."
   (unless (integer-element-p (graph-element graph id))
     (when literal
       (literals-only-error form op literal))
-    (compile-error form "~A takes an integer, not an f64; convert it, as in (i32 x)."
-                   (string-upcase (op-name op)))))
+    (compile-error form "~A takes an integer, not an f64; convert it, as in (i32 x).~A"
+                   (string-upcase (op-name op)) (chosen-value-advice graph (list id)))))
 
 (defun literals-only-error (form op literal)
   "The compile error of the integer operation OP when every operand is an
@@ -228,10 +265,13 @@ integer value (D2), so OP needs one operand given an integer type."
 (defun zero-divisor-check (graph form op divisor)
   "A compile error when a channel of DIVISOR, the divisor of OP (:/, :mod or
 :rem), is the constant 0: a literal 0 (f64 or integer), or for f64 a value
-folded to 0. A computed integer 0 gives 0 at run time instead."
+folded to 0. A computed integer 0 gives 0 at run time instead. The 0 that
+stands for a value whose width a call decides (*NARROW-ARGS*,
+COMPILE-WIDTH-ERROR) is no literal."
   (flet ((zero-constant-p (id)
            (let ((node (graph-node graph id)))
-             (and (eq (second node) :const) (zerop (third node))))))
+             (and (eq (second node) :const) (zerop (third node))
+                  (not (member id *narrow-args*))))))
     (let ((node (graph-node graph divisor)))
       (when (or (zero-constant-p divisor)
                 (and (eq (second node) :pack) (some #'zero-constant-p (cddr node))))
@@ -263,11 +303,13 @@ types."
            (let* ((n (cond (ln (integer-literal-node graph form ln :i64))
                            ((integer-element-p (graph-element graph n)) n)
                            (t (compile-error form "The shift count of ASH must be an integer, not ~
-                                                   an f64; convert it, as in (i32 n)."))))
+                                                   an f64; convert it, as in (i32 n).~A"
+                                             (chosen-value-advice graph (list n))))))
                   (x (cond ((and lx (not ln)) (integer-literal-node graph form lx (graph-element graph n)))
                            ((integer-element-p (graph-element graph x)) x)
                            (t (compile-error form "ASH shifts an integer, not an f64; convert it, ~
-                                                   as in (i32 x).")))))
+                                                   as in (i32 x).~A"
+                                             (chosen-value-advice graph (list x)))))))
              (call (list x n))))))
       (t
        (multiple-value-bind (operands element) (unify-operands graph form op flat literals)
@@ -275,8 +317,8 @@ types."
            (when (member op '(:mod :rem :logand :logior :logxor))
              (when (every #'identity literals)
                (literals-only-error form op (first literals)))
-             (compile-error form "~A takes integers, not f64 values; convert them, as in (i32 x)."
-                            (string-upcase (op-name op))))
+             (compile-error form "~A takes integers, not f64 values; convert them, as in (i32 x).~A"
+                            (string-upcase (op-name op)) (chosen-value-advice graph flat)))
            (when (eq op :/)
              (zero-divisor-check graph form op (second operands))))
          ;; An integer divisor that is a literal 0 is an error too.
@@ -321,10 +363,10 @@ arguments, folded left), LOGNOT or WRAP-BITS."
          (apply-op graph :lognot (compile-args) :form form :literals (literal-integers graph args)))
         (t                              ; WRAP-BITS
          (arity 2)
-         (let ((n (or (literal-integer graph (second args)) (second args))))
+         (let ((n (written-number graph (second args))))
            (unless (typep n '(integer 1 64))
              (compile-error form "The bit count of WRAP-BITS must be a literal integer from 1 to 64, ~
-                                  not ~S." n))
+                                  not ~S.~A" n (written-number-advice graph n)))
            (expand-call graph (list (compile-expression graph (first args))) '(t)
                         (lambda (flat)
                           (require-integer graph form :wrap-bits (first flat)

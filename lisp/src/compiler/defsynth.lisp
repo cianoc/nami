@@ -15,6 +15,7 @@
   (test-wrapper nil :read-only t)       ; true for UGEN-TEST-SYNTHDEF's wrappers, which
                                         ; propagation drops instead of compiling again
   (range-notes nil :read-only t)        ; GRAPH-RANGE-NOTES of its graph, for IR-RANGES
+  (default-checks '() :read-only t)     ; DEFAULT-CHECKs, for the warning when it is loaded
   (library-name nil))                   ; SYNTHDEF-LIBRARY-NAME, made at its first use
 
 (defvar *synthdefs* (make-hash-table :test 'eq :synchronized t)
@@ -30,14 +31,21 @@
 (defun compile-synthdef (name params body &key param-ranges internal test-wrapper)
   "Synthdef NAME compiled from its source with the ugens of *UGENS*, not
 registered. Signals SYNTH-COMPILE-ERROR (see BUILD-GRAPH)."
-  (multiple-value-bind (ir parsed-params num-outputs ugens range-notes)
+  (multiple-value-bind (ir parsed-params num-outputs ugens range-notes held)
       (build-graph name params body :param-ranges param-ranges :internal internal)
     (let ((ugens (mapcar (lambda (u) (gethash u *ugens*)) ugens)))
       (%make-synthdef :name name :ir ir :params parsed-params :num-outputs num-outputs
                       :ugen-fingerprints (mapcar #'ugen-fingerprint ugens)
                       :ugens (mapcar #'ugen-name ugens)
                       :source (list params body :param-ranges param-ranges :internal internal)
-                      :test-wrapper test-wrapper :range-notes range-notes))))
+                      :test-wrapper test-wrapper :range-notes range-notes
+                      :default-checks
+                      (append (loop for (symbol default info) in parsed-params
+                                    when (and (getf info :clamp) (getf info :range-form)
+                                              (getf info :default-declared))
+                                      collect (make-default-check :parameter symbol :default default
+                                                                  :range (getf info :range-form)))
+                              held)))))
 
 (declaim (ftype function read-build-environment-if-possible)) ; build.lisp
 
@@ -69,7 +77,7 @@ Examples:
 (defmacro defsynth (name (&rest params) &body body)
   "Defines synthdef NAME. PARAMS lists its parameters, numbered from 0 in the
 order written: (name default), a double-float without a range, or (name
-&key type default range curve units description), typed. TYPE is a
+&key type default range clamp curve units description), typed. TYPE is a
 parameter type (DEFPARAM-TYPE; built in: freq, db, amp, pan, midinote, ms,
 seconds, beats and bool) or a base: :f64, :int, :bool or (:enum key ...);
 the other keys override the type's (see DEFPARAM-TYPE for their values; a
@@ -77,10 +85,20 @@ parameter with no type is an f64). In the body an :int or :enum parameter
 is an i64, converted from the f64 sent (truncated toward zero, saturated,
 NaN 0; an enum value is its member's index), a :bool is 1 or 0, and a type's
 :convert ugen is applied to the value at the parameter, so the conversion
-runs when the parameter changes, not every sample. The engine gets each
-parameter's kind, range and default; the rest is kept in Lisp
-(SYNTHDEF-PARAM-INFO). PLAY and SET-PARAM check values by kind
-(PARAM-TYPE-ERROR). A buffer or bus type is a compile error until plan 3c.
+runs when the parameter changes, not every sample. An :f64 or :int parameter
+with a range is clamped to it where its value enters the synth, at the start and
+at every change, before any conversion; NaN is ignored (the parameter keeps the
+value it had, its default at the start). In the same way a :bool is always held
+between 0 and 1 and an :enum between its members' indices. A parameter without a
+default takes its type's.
+A default outside the range at every supported sample rate is a compile error;
+one outside it only at some rates is clamped when loaded at those rates, with a
+warning (DEFAULT-CLAMPED); one that neither the parameter nor its type declares
+is held in the range without either. With :CLAMP NIL, here or in the type,
+values arrive as sent, and the range is only metadata that also sizes delay
+lines and loops. The engine gets each parameter's kind, range and default; the
+rest is kept in Lisp (SYNTHDEF-PARAM-INFO). PLAY and SET-PARAM check values by
+kind (PARAM-TYPE-ERROR). A buffer or bus type is a compile error until plan 3c.
 An array parameter, (name :type (array :max n [:element type]) :default
 #(...)), holds up to N (1 to 1024) values, f64 or of an integer type; its
 current length is the length of the vector last sent.
@@ -99,17 +117,38 @@ error, as is a line above 2^22 samples (32 MB) at 192 kHz; at run time TIME
 is clamped to [0, max] (NaN gives 0); (+ a b ...), (- a b ...), (- a) (a sign flip), (* a b ...), (/ a b) and (/ a)
 (the reciprocal); (min a b), (max a b), (abs x), (floor x), (sqrt x), (sin x), (cos x),
 (tan x), (exp x), (log x); the comparisons (< a b), (<= a b), (> a b), (>= a b), (= a b)
-and (/= a b), giving 1 or 0; (if c a b), a where c is not 0 (NaN included) and b
-otherwise, chosen per sample with both branches evaluated every sample (as in
-SuperCollider, so stateful ugens in either branch keep advancing); pi and
-(sample-rate); and (let ((name value) ...) body ...) and let*, which name
-signals (no nodes are created for the names; a name shadows a parameter).
+and (/= a b), giving 1 or 0; (select c a b), a where c is not 0 (NaN included) and
+b otherwise, chosen per sample; (select-nth i a b ...), one of 2 to 64 values
+by index, I truncated to an integer and clamped to the values given (NaN is
+0): both compute every value on every sample, as SuperCollider's Select, so
+stateful ugens in any of them keep advancing; (if c a b), when, unless, cond,
+case and ecase, which choose as the body compiles (below); pi and
+(sample-rate); and
+(let ((name value) ...) body ...) and let*, which name signals (no nodes are
+created for the names; a name shadows a parameter).
+
+Choosing as the body compiles: (if c a [b]), (when c form ...), (unless c
+form ...), (cond (c form ...) ...), (case key (keys form ...) ...) and ecase
+choose like Lisp's, but when the definition is compiled: C must be known
+then, and only the chosen forms are compiled, so the others cost nothing and
+their errors are not reported. A condition is built from numbers, keywords, T
+and NIL, variables LET or LET* binds to such values, a ugen's literal inputs
+(:ONE-OF, see DEFUGEN), and (length x) of a fixed-size array or a flat signal,
+with =, /=, <, <=, >, >=, eq, eql, not, and, or, +, -, *, /, min, max, abs,
+mod, rem and floor, computed exactly, a float as the double it stands for. NIL
+is false, T and keywords are true, and a number as the condition, or as an
+argument that not, and or or tests (any but the last of and and or), is a
+compile error: compare it, as in (/= n 0). A condition that depends on a
+parameter, a signal or (sample-rate) is a compile error too; SELECT chooses by
+those. When no form is chosen, or a cond clause that has only a condition,
+there is no value, a compile error where one is used, and so is an ecase
+without a match.
 
 Numeric types: signals are f64 unless converted with (i8 x), (i16 x),
 (i32 x), (i64 x), (u8 x), (u16 x), (u32 x), (u64 x) or back with (f64 x).
 Integers wrap on overflow and take +, -, *, / (truncating), (mod a b) (the
-sign of b), (rem a b) (the sign of a), min, max, abs, the comparisons and
-if, (logand a b ...), (logior a b ...), (logxor a b ...), (lognot a),
+sign of b), (rem a b) (the sign of a), min, max, abs, the comparisons,
+select and select-nth, (logand a b ...), (logior a b ...), (logxor a b ...), (lognot a),
 (ash a n) (left for positive n, right for negative n; n an integer) and
 (wrap-bits a n) (the low N bits, N a literal from 1 to 64, sign-extended
 for a signed type). Division, mod and rem by a literal 0 are compile
@@ -156,6 +195,10 @@ channels, an i64 constant; (mix signal) sums the channels left to right;
 the channels across two, as SuperCollider's Splay.ar. OUT takes a flat
 signal only.
 
+Where a literal number is asked for (for instance :MAX of a delay line or a
+LOOP, the index of CHAN, the D of LOCAL-FEEDBACK), a variable that LET or LET*
+binds to one counts as that number.
+
 Arrays: a vector literal #(400 800 1200) is one constant array and never
 expands; so is an array parameter's name. An array is taken only by LET
 and LET* bindings, (aref a i) (I an integer literal or integer value,
@@ -180,6 +223,18 @@ Examples:
 (defsynth doc-stereo ((freq 220)) (out 0 (list (saw freq) (saw (* freq 3/2)))))
 (synthdef-num-outputs 'doc-stereo)
 => 2
+(defsynth doc-waves ((freq 220) (wave :type (:enum :sine :saw :pulse)))
+  (out 0 (select-nth wave (sin-osc freq) (saw freq) (pulse freq))))
+=> DOC-WAVES
+(defsynth doc-gate ((freq 220) (open :type :bool)) (out 0 (select open (saw freq) 0)))
+=> DOC-GATE
+(defsynth doc-thick ((freq 220))
+  (out 0 (let ((voices 2))
+           (if (> voices 1) (mix (saw (list freq (* 101/100 freq)))) (saw freq)))))
+=> DOC-THICK
+(handler-case (defsynth doc-no-if ((x 1)) (out 0 (if (> x 0) 1 2)))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> \"The condition (> X 0) of IF must be known when the body compiles, but it depends on X, which is known only as the synth runs. SELECT chooses per sample, computing every value: (SELECT c a b).\"
 (defsynth doc-crush ((x 1/3)) (out 0 (/ (f64 (i16 (* x 32767))) 32767)))
 => DOC-CRUSH
 (handler-case (defsynth doc-mixed ((x 1) (y 2)) (out 0 (+ (i32 x) (u8 y))))
@@ -192,6 +247,13 @@ Examples:
   (out 0 (* level (sin-osc freq) (list (- 1 pan) (+ 1 pan)))))
 (synthdef-params 'doc-pad)
 => ((\"freq\" 440.0d0) (\"level\" -12.0d0) (\"pan\" 0.0d0))
+(defsynth doc-loud ((level :type amp :default 1/2) (drive :range (1 10) :default 2 :clamp nil))
+  (out 0 (* level (sin (* drive (sin-osc 220))))))
+(synthdef-params 'doc-loud)
+=> ((\"level\" 0.5d0) (\"drive\" 2.0d0))
+(handler-case (defsynth doc-too-loud ((level :type amp :default 3)) (out 0 (sin-osc 220 level)))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> \"Parameter LEVEL: the default 3.0 is outside its range (0.0 1.0).\"
 (handler-case (defsynth doc-sampler ((buf :type buffer)) (out 0 buf))
   (synth-compile-error (c) (synth-compile-error-message c)))
 => \"Parameter BUF: buffer parameters arrive with plan 3c (buffers and buses are created there).\"
@@ -243,25 +305,31 @@ Examples:
 
 (defun synthdef-param-info (name)
   "Returns synthdef NAME's parameters in index order, each a plist (:name
-:index :kind :type :default :range :curve :units :description), with
-:members too for an :enum, and :max and :element for an :array. NAME is the
-library's parameter name (a lowercase string); KIND is :f64, :int, :bool,
+:index :kind :type :default :range :curve :units :description), with :clamp too
+for an :f64 or :int with a range, then :range-form for a range that uses the
+sample rate, :members for an :enum, and :max and :element for an :array. NAME
+is the library's parameter name (a lowercase string); KIND is :f64, :int, :bool,
 :enum or :array; TYPE is the parameter type's symbol (see DEFPARAM-TYPE), or
 NIL; DEFAULT is a double-float for :f64, an integer for :int, T or NIL for
-:bool, the member for :enum and a vector for :array (doubles, or integers
-for an integer element type); RANGE is (lo hi) in double-floats or NIL ((0
-1) for :bool, (0 n-1) for an :enum of n members, which are sent as their
-indices; NIL for :array). MAX is an array's most elements and ELEMENT its
-element type (:f64, or an integer type such as :i32). CURVE, UNITS and
-DESCRIPTION are the metadata that stays in Lisp.
+:bool, the member for :enum and a vector for :array (doubles, or integers for an
+integer element type); RANGE is (lo hi) in double-floats or NIL ((0 1) for
+:bool, (0 n-1) for an :enum of n members, which are sent as their indices; NIL
+for :array). A range that uses the sample rate is there at its widest over the
+supported rates, and RANGE-FORM is that range as written; for its bounds at a
+rate see RANGE-AT. For any other range the key is left out, so GETF gives NIL.
+CLAMP is T for a parameter that the synth clamps to its range, or NIL for one
+declared :CLAMP NIL; for any other parameter the key is left out (a :bool or an
+:enum has no choice: it is always clamped). MAX is an array's most elements and
+ELEMENT its element type (:f64, or an integer type such as :i32). CURVE, UNITS
+and DESCRIPTION are the metadata that stays in Lisp.
 
 Examples:
 (defsynth doc-pad ((freq :type freq) (level :type db :default -12) (wave :type (:enum :sine :saw)))
-  (out 0 (* level (if (= wave 0) (sin-osc freq) (saw freq)))))
+  (out 0 (* level (select (= wave 0) (sin-osc freq) (saw freq)))))
 (mapcar (lambda (p) (getf p :kind)) (synthdef-param-info 'doc-pad))
 => (:F64 :F64 :ENUM)
 (first (synthdef-param-info 'doc-pad))
-=> (:NAME \"freq\" :INDEX 0 :KIND :F64 :TYPE NAMI::FREQ :DEFAULT 440.0d0 :RANGE (20.0d0 20000.0d0) :CURVE :EXP :UNITS \"Hz\" :DESCRIPTION NIL)
+=> (:NAME \"freq\" :INDEX 0 :KIND :F64 :TYPE NAMI::FREQ :DEFAULT 440.0d0 :RANGE (20.0d0 20000.0d0) :CURVE :EXP :UNITS \"Hz\" :DESCRIPTION NIL :CLAMP T :RANGE-FORM (20 (MIN 20000 (:NYQUIST 0.98d0))))
 (getf (third (synthdef-param-info 'doc-pad)) :members)
 => (:SINE :SAW)
 (defsynth doc-chord ((freqs :type (array :max 16) :default #(400 800 1200)))
@@ -276,6 +344,8 @@ Examples:
                               :range (getf info :range)
                               :curve (getf info :curve) :units (getf info :units)
                               :description (getf info :description))
+                        (and (get-properties info '(:clamp)) (list :clamp (getf info :clamp)))
+                        (and (getf info :range-form) (list :range-form (getf info :range-form)))
                         (case (getf info :kind)
                           (:enum (list :members (getf info :members)))
                           (:array (list :max (getf info :max) :element (getf info :element)))))))

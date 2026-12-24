@@ -18,18 +18,19 @@
 ;;;; (range analysis, ranges.lisp; 0 when it is negative). A TIME whose range
 ;;;; is unbounded, without :MAX, is a compile error naming the range's source.
 ;;;; A line holds at most +MAX-DELAY-LINE-SAMPLES+ (2^22, 32 MB): the
-;;;; compiler checks the length at +DELAY-CHECK-SAMPLE-RATE+ (192 kHz) times
+;;;; compiler checks the length at +MAX-SAMPLE-RATE+ (192 kHz) times
 ;;;; k, exactly, and refuses a maximum that would exceed it; at a higher rate
 ;;;; the line is capped. The lines are allocated with the state, after it:
 ;;;; state_size(sample-rate) adds them (emit.lisp).
 ;;;;
 ;;;; Each sample, per channel: the input is written at the line's write
 ;;;; position p, then TIME is clamped, always, whatever its range promises
-;;;; (the engine does not clamp a parameter to its range): t = TIME if TIME >
-;;;; 0 else 0 (NaN gives 0), t = min(t, max-seconds), d = t x sample-rate,
-;;;; d = min(d, length - 1 - extra) (the line's actual length, capped or not),
-;;;; n = floor(d). Writing x[j] for the sample written j samples ago (x[0]
-;;;; the input just written), the output is
+;;;; (a :clamp nil parameter can be outside its range, and an engine's rate
+;;;; outside those the analysis covers): t = TIME if TIME > 0 else 0 (NaN gives
+;;;; 0), t = min(t, max-seconds), d = t x sample-rate, d = min(d, length - 1 -
+;;;; extra) (the line's actual length, capped or not), n = floor(d). Writing x[j]
+;;;; for the sample written j samples ago (x[0] the input just written), the
+;;;; output is
 ;;;;
 ;;;;   delay-n  x[n]
 ;;;;   delay-l  x[n] + f (x[n+1] - x[n]), f = d - n
@@ -53,10 +54,6 @@
 
 (defconstant +max-delay-line-samples+ (expt 2 22)
   "The most samples a delay line holds: 2^22 (32 MB of f64).")
-
-(defconstant +delay-check-sample-rate+ 192000
-  "The sample rate at which the compiler checks a delay line against
-+MAX-DELAY-LINE-SAMPLES+.")
 
 (defconstant +delay-oversampling+ 1
   "The oversampling factor k in a delay line's length: 1 until plan 4.")
@@ -148,7 +145,8 @@ given (NIL)."
 
 (defun compile-delay-call (graph form ugen)
   "The value of FORM, a call of the delay ugen UGEN: (name in time &key
-max); MAX, a literal positive number of seconds, sizes its line."
+max); MAX, a literal positive number of seconds (WRITTEN-NUMBER), sizes its
+line."
   (let ((args (rest form))
         (max nil))
     (unless (proper-list-p args)
@@ -159,21 +157,24 @@ max); MAX, a literal positive number of seconds, sizes its line."
             do (let ((key (pop args)))
                  (unless args
                    (compile-error form "~A: keyword ~S has no value." (symbol-name (ugen-name ugen)) key))
-                 (let ((value (pop args)))
+                 (let* ((arg (pop args))
+                        (value (if (eq key :max) (written-number graph arg) arg)))
                    (cond ((eq key :max)
                           (when max
                             (compile-error form "~A: :MAX is given twice." (symbol-name (ugen-name ugen))))
                           (unless (and (realp value) (plusp value))
-                            (compile-error form "~A: :MAX takes a literal positive number of seconds, not ~S."
-                                           (symbol-name (ugen-name ugen)) value))
-                          (setf max (literal-double value form)))
+                            (compile-error form "~A: :MAX takes a literal positive number of seconds, not ~S.~A"
+                                           (symbol-name (ugen-name ugen)) value
+                                           (written-number-advice graph value)))
+                          ;; A variable's single float warned where it was bound.
+                          (setf max (if (symbolp arg) (real-to-double value) (literal-double value form))))
                          (t (setf keys (append keys (list key value))))))))
       (compile-ugen-call graph (list* (first form) (append positional keys)) ugen :delay-max max))))
 
 (defun resolve-delay-maxima (graph)
   "Gives each :delay node of GRAPH (a synthdef's) its maximum in seconds:
 its own, else the upper bound of its time's range; checks every line
-against +MAX-DELAY-LINE-SAMPLES+ at +DELAY-CHECK-SAMPLE-RATE+, and that
+against +MAX-DELAY-LINE-SAMPLES+ at +MAX-SAMPLE-RATE+, and that
 none is in a runtime loop's body. Compile errors name the delay's form."
   ;; ranges.lisp, compiled after this file, proclaims these two inline: a
   ;; call compiled here before that would make it warn.
@@ -204,7 +205,7 @@ none is in a runtime loop's body. Compile errors name the delay's form."
                                      form (describe-unbounded source)))
                     (setf max (max 0d0 (range-hi r)))))
                 (let* ((k +delay-oversampling+)
-                       (rate (* +delay-check-sample-rate+ k))
+                       (rate (* +max-sample-rate+ k))
                        (extra (delay-extra kind))
                        (samples (+ (ceiling (* (rational max) rate)) 1 extra)))
                   (when (> samples +max-delay-line-samples+)
@@ -212,7 +213,7 @@ none is in a runtime loop's body. Compile errors name the delay's form."
                                          of ~F seconds~:[~; by its time's range~]), above ~D (2^22, ~
                                          32 MB), the most a delay line holds. Give it a :MAX of at most ~
                                          ~F seconds."
-                                   form samples (floor +delay-check-sample-rate+ 1000) max from-range
+                                   form samples (floor +max-sample-rate+ 1000) max from-range
                                    +max-delay-line-samples+
                                    (rational-down (/ (- +max-delay-line-samples+ 1 extra) rate)))))
                 (setf (aref nodes id) (list id :delay kind in time max))))))))))
@@ -249,11 +250,12 @@ none is in a runtime loop's body. Compile errors name the delay's form."
 ;;;; Spec note: local-feedback inside a runtime loop's body is a compile
 ;;;; error, lifted when first needed (as for delay lines).
 
-(defun local-feedback-delay (form option)
+(defun local-feedback-delay (graph form option)
   "The delay of the local-feedback FORM from its variable's OPTION list
-(the list after the variable): an integer of 1 or more, or :BLOCK."
+(the list after the variable): an integer of 1 or more (WRITTEN-NUMBER), or
+:BLOCK."
   (flet ((bad (control &rest args)
-           (apply #'compile-error form
+           (apply #'choice-error form
                   (concatenate 'string control " Write (LOCAL-FEEDBACK (y :DELAY d) body...), d a ~
                                                 literal positive integer of samples or (SAMPLES d), ~
                                                 or (LOCAL-FEEDBACK (y :BLOCK) body...).")
@@ -265,13 +267,12 @@ none is in a runtime loop's body. Compile errors name the delay's form."
            (bad "LOCAL-FEEDBACK needs :DELAY d or :BLOCK after its variable, not ~S." option))
           (t
            (let* ((d (second option))
-                  (n (if (and (consp d) (symbolp (first d)) (string= (symbol-name (first d)) "SAMPLES")
-                              (proper-list-p d) (= (length d) 2))
-                         (second d)
-                         d)))
+                  (samples (and (consp d) (symbolp (first d)) (string= (symbol-name (first d)) "SAMPLES")
+                                (proper-list-p d) (= (length d) 2)))
+                  (n (written-number graph (if samples (second d) d))))
              (unless (typep n '(integer 1))
                (bad "The delay of LOCAL-FEEDBACK must be a literal positive integer of samples, ~
-                     not ~S." d))
+                     not ~S.~A" (if samples (list (first d) n) n) (written-number-advice graph n)))
              (when (> n +max-delay-line-samples+)
                (compile-error form "The delay of LOCAL-FEEDBACK, ~D samples, is above ~D (2^22, ~
                                     32 MB), the most a line holds."
@@ -288,7 +289,7 @@ none is in a runtime loop's body. Compile errors name the delay's form."
   (destructuring-bind (variable &rest option) (second form)
     (unless (valid-variable-p variable)
       (compile-error form "The variable of LOCAL-FEEDBACK must be a symbol, not ~S." variable))
-    (let ((d (local-feedback-delay form option)))
+    (let ((d (local-feedback-delay graph form option)))
       (if (eql d 1)
           ;; One sample: fb.
           (compile-feedback graph form "LOCAL-FEEDBACK" variable (cddr form) :fb

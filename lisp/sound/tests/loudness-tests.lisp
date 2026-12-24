@@ -268,3 +268,56 @@
         (near tp0 0.1136d0 0.02d0)
         (near sp6 -9.0309d0 0.01d0)
         (near tp6 -5.9070d0 0.02d0)))))
+
+(define-test lra-measured-tests
+  :parent nami-sound/tests
+  ;; EBU Tech 3342 loudness range (LRA) measured tests (+/- 0.01 LU) and
+  ;; < 2 short-term blocks -> NIL.
+  (flet ((db->lin (db) (expt 10.0d0 (/ db 20.0d0)))
+         (near (actual expected tol)
+           (true (<= (abs (- actual expected)) tol))))
+    ;; Steady 10 s @ -23 LUFS -> 0.0 LU
+    (near (getf (loudness (make-sine-sound 997.0d0 10.0d0 :sample-rate 48000
+                                           :amplitude (db->lin -23.0d0) :channels 2))
+                :lra)
+          0.0d0 0.01d0)
+    ;; 10 LU range (48 kHz & 44.1 kHz)
+    (dolist (sr '(48000 44100))
+      (let ((a (make-sine-sound 997.0d0 20.0d0 :sample-rate sr :amplitude (db->lin -20.0d0) :channels 2))
+            (b (make-sine-sound 997.0d0 20.0d0 :sample-rate sr :amplitude (db->lin -30.0d0) :channels 2)))
+        (near (getf (loudness (join-sounds (list a b))) :lra) 10.0d0 0.01d0)))
+    ;; 5 LU range
+    (let ((a (make-sine-sound 997.0d0 20.0d0 :sample-rate 48000 :amplitude (db->lin -20.0d0) :channels 2))
+          (b (make-sine-sound 997.0d0 20.0d0 :sample-rate 48000 :amplitude (db->lin -25.0d0) :channels 2)))
+      (near (getf (loudness (join-sounds (list a b))) :lra) 5.0d0 0.01d0))
+    ;; Relative gate (-20 LU): -45 LUFS segment gated out -> 10.0 LU
+    (let ((a (make-sine-sound 997.0d0 20.0d0 :sample-rate 48000 :amplitude (db->lin -15.0d0) :channels 2))
+          (b (make-sine-sound 997.0d0 20.0d0 :sample-rate 48000 :amplitude (db->lin -25.0d0) :channels 2))
+          (c (make-sine-sound 997.0d0 20.0d0 :sample-rate 48000 :amplitude (db->lin -45.0d0) :channels 2)))
+      (near (getf (loudness (join-sounds (list a b c))) :lra) 10.0d0 0.01d0))
+    ;; Absolute gate (-70 LUFS): -75 LUFS segment gated out -> 5.0 LU
+    (let ((a (make-sine-sound 997.0d0 20.0d0 :sample-rate 48000 :amplitude (db->lin -20.0d0) :channels 2))
+          (b (make-sine-sound 997.0d0 20.0d0 :sample-rate 48000 :amplitude (db->lin -25.0d0) :channels 2))
+          (c (make-sine-sound 997.0d0 20.0d0 :sample-rate 48000 :amplitude (db->lin -75.0d0) :channels 2)))
+      (near (getf (loudness (join-sounds (list a b c))) :lra) 5.0d0 0.01d0))
+    ;; Percentile calculation: 60 s linear-dB ramp from -30 to -20 LUFS at 48 kHz.
+    ;; 571 short-term 3 s blocks span 57/60 * 10 = 9.5 LU linearly; all pass both gates;
+    ;; P95 - P10 = 0.85 * 9.5 = 8.0750 LU.
+    (let* ((sr 48000)
+           (dur 60.0d0)
+           (n (round (* dur sr)))
+           (omega (/ (* 2.0d0 pi 997.0d0) (float sr 1.0d0)))
+           (l (make-array n :element-type 'double-float))
+           (r (make-array n :element-type 'double-float)))
+      (dotimes (i n)
+        (let* ((t-sec (/ (float i 1.0d0) (float sr 1.0d0)))
+               (db (+ -30.0d0 (/ (* 10.0d0 t-sec) dur)))
+               (amp (db->lin db))
+               (v (* amp (sin (* omega i)))))
+          (setf (aref l i) v (aref r i) v)))
+      (near (getf (loudness (make-sound-from-arrays (list l r) :sample-rate sr :format :f64)) :lra)
+            8.0750d0 0.01d0))
+    ;; Fewer than 2 short-term blocks (exact 3.0 s = 1 block) -> NIL
+    (is eq nil (getf (loudness (make-sine-sound 997.0d0 3.0d0 :sample-rate 48000
+                                                :amplitude (db->lin -23.0d0) :channels 2))
+                     :lra))))

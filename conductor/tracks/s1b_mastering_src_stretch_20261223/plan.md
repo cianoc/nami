@@ -12,10 +12,10 @@ Approved by Cian on 2026-12-23. **Medium tier**: direct TDD implementation, **Cl
 
 ## Phase 2: Mastering Basics (R128, Limiter, Noise-Shaped Dither)
 
-- [ ] Task 2: EBU R128 loudness, 4× true-peak & `normalize-loudness`
-  - [ ] Write failing tests (including 44.1 kHz & 48 kHz K-weighting, EBU Tech 3341 gating/momentary/short-term, `fs/4` true-peak, silent/too-short audio returning `nil` / unchanged, `:region`).
-  - [ ] Implement `loudness`, `true-peak`, `normalize-loudness`.
-  - [ ] Measure numbers and propose final bounds to Cian before adding measured assertions.
+- [x] Task 2: EBU R128 loudness, 4× true-peak & `normalize-loudness`
+  - [x] Write failing tests (including 44.1 kHz & 48 kHz K-weighting, EBU Tech 3341 gating/momentary/short-term, `fs/4` true-peak, silent/too-short audio returning `nil` / unchanged, `:region`).
+  - [x] Implement `loudness`, `true-peak`, `normalize-loudness`.
+  - [x] Measure numbers and propose final bounds to Cian before adding measured assertions.
 - [ ] Task 3: True-peak look-ahead limiter (`limit-true-peak`)
   - [ ] Write failing tests (true-peak compliance on hot transients & `fs/4` peaks, transparency 3 dB below ceiling, stereo linking, `:region`, exactness dropped).
   - [ ] Implement `limit-true-peak`.

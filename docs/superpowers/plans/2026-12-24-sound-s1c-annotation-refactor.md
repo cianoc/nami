@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Status:** approved by Cian on 2026-12-24. Task 1 waits for the reference-model fix (Q1); nothing is implemented yet.
+**Status:** approved by Cian on 2026-12-24. The reference-model fix (Q1) is in as `bb579c7`; Task 1 starts on it.
 
 **Goal:** Make the code that carries regions, labels and loops through edits simpler, with no change in behaviour except that the known mismatches with the reference model go away.
 
@@ -19,7 +19,7 @@
 ## Cian's answers (approved 2026-12-24)
 
 - **Q1. The reference model has a fault.** A step that changes nothing makes the model forget a lost loop. S has 2 frames and a loop on all of them; `(:repeat s)` has loops [0, 2) and [2, 4). A region function on [1, 3) joins its input to itself and trims frame 2 to 3. The result has only loop [0, 2), so [2, 4) is lost. The model and the code both say so. Put `(:trim (1) (0 4))` between the join and the trim, which keeps everything, and the model reports nothing lost; the code still warns, correctly. Cause: `ref-arrange` (`reference-model-tests.lisp:368`) gives every frame of a span the loops of the whole span, even when nothing is scaled. It showed up once in about 66,000 chains of small pieces.
-  - *Answer:* a separate model-maintainer session checks Appendix A against the rules and applies it. **Task 1 starts on top of its commit, not before.**
+  - *Answer:* a separate model-maintainer session checks Appendix A against the rules and applies it. **Task 1 starts on top of its commit, not before.** Done in `bb579c7`: Appendix A was right but incomplete, since each frame must also keep the name of its own loop. Its test is `step-that-changes-nothing-tests`.
 - **Q2. `*known-mismatches*` is inside the model file.** Its entries count as skipped even once the code agrees.
   - *Answer:* the cases become normal tests in `segment-map-tests.lisp` (Tasks 4 and 5). The maintainer session moves the list entries in Task 6; tell Cian when it's time.
 - **Q3. One region mismatch isn't on the list** (Appendix B): a region runs one frame too far after a channel mix, for the same cause as `region-scaled-then-channels-mixed`.
@@ -29,6 +29,8 @@
 - **Q5. The stress run** is `lisp/sound/test.sh stress`, run by hand and not in CI, plus a slice of about 2 seconds in the default suite that splits and merges channels as separate edits.
   - *Answer:* approved, with its two assertions: 0 mismatches in 400 chains, and more than 60 merges.
 - **Runs worked out mid-edit at mixes** (D3) are fine.
+- **New known mismatch** (found with the model fix, and there before it): a join puts the start of loop B right before the end of loop A. When A is then put together again from its own frames, reversed, the code takes it for B, so replacing it with the original A gives a false "did not survive" warning. Three checks in `step-that-changes-nothing-tests` (`reference-model-tests.lisp`) are skipped for it.
+  - *Answer:* fix it in Task 5 and turn those three skips back into normal checks there. That is the only edit to the model file this plan makes.
 - **Added: cut speed.** Try to recover S1a's speed for one cut (11.3 ms on 16,000 copies, now 29–30 ms), and report absolute times at every stage. See D8.
 
 Two notes:
@@ -67,6 +69,8 @@ S1b made a cut about 2.5 times slower than S1a. The ratio guard can't see that, 
 
 ## Decisions
 
+Line numbers in `reference-model-tests.lisp` below are from before `bb579c7`; from line 370 on they are now 10 higher, and from `*known-mismatches*` on 63 higher.
+
 - **D1. Everything stays in `segments.lisp`.** Moving code to a new file would hide what changed.
 - **D2. Lanes are shared, not copied.** Channels fed by the same source lanes through the same segments get the same (`eq`) lane, and `%settled-layout` gives channels with the same annotations the same lanes, so a stereo sound with regions on both channels costs what it does today.
 - **D3. Mixing still needs runs mid-edit.** Your brief says to build runs only when an edit settles. The rules make one exception: where channels are mixed or merged, a run that isn't the same on both becomes a separate copy *as a whole*. That step reads runs with the same function settling uses, and keeps none of them.
@@ -79,7 +83,7 @@ S1b made a cut about 2.5 times slower than S1a. The ratio guard can't see that, 
 
 ## Global Constraints
 
-- `reference-model-tests.lisp` is the referee. Don't edit it; only the model-maintainer session does (Q1, Q2). If it seems wrong, stop and tell Cian with a recipe.
+- `reference-model-tests.lisp` is the referee. Don't edit it; only the model-maintainer session does (Q1, Q2). The one exception is the three skips Task 5 removes. If it seems wrong, stop and tell Cian with a recipe.
 - No behaviour change except the known mismatches. That includes the order of `sound-regions` and `sound-labels`, spans, loop identity, and the text and order of warnings.
 - Never weaken or skip a test. No new assertion on a measured number without Cian's approval.
 - The 16,000-copies guard (`segment-map-tests.lisp:560`, under 30x) and the moving-stretch guard (`:1557`, under 4x) stay as they are.
@@ -106,7 +110,7 @@ Each check runs at the end of every task from Task 2 on.
 - **E2. Against the model:** `test.sh stress model SEED`: about 50,000 chains in about a minute, with fresh seeds at every stage. Task 6 runs at least 500,000. Required: 0 mismatches outside the list below.
 - **E3. Against the old code:** `test.sh stress log SEED FILE` writes a line for each version made. It is run once on `8c6b4ce`, exported with `git archive` to the scratchpad, and once on the branch, with the same seeds; then the two files are compared. E3 sees what the model can't: order, spans, cut-off loop parts, copies, names, metadata and segment maps. Each differing line must be one where the old code disagrees with the model and the new code agrees. Any other difference stops the task. Both sides use the corrected model file, since the generators live in it.
 
-The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand-off`, case 3 and the chain in Q3. The chain in Q1 isn't on it: the model is corrected first. Each report says how many the old code got wrong on those seeds and how many are left.
+The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand-off`, case 3, the chain in Q3, and the loop put together again after a join (`step-that-changes-nothing-tests`). The chain in Q1 isn't on it: the model is corrected. Each log line ends with the model's verdict, so the comparison applies this rule itself. Each report says how many the old code got wrong on those seeds and how many are left.
 
 ## Expected size
 
@@ -135,12 +139,12 @@ Per-task review: **yes**. The other tasks rest on it. No change under `src/`.
 
 **Interfaces:**
 - Consumes, from the model file: `run-piece-chains`, `run-reference-chains`, `run-scale-heavy-chains`, `random-piece-edit`, `random-small-pair`, `apply-piece-edit`, `version-mismatches`; from `s1b-integration-tests.lisp`: `%random-real-s1b-step`.
-- Produces: `(run-channel-chains trials seed &key (region-functions 0))` → `(values mismatches statistics)`; `(version-log-line version warnings names)` → string; `test.sh stress model|log|timing ...`.
+- Produces: `(run-channel-chains trials seed &key (region-functions 0))` → `(values mismatches statistics)`; `(version-log-line version warnings names)` → string; `test.sh stress model|log|compare|timing ...`.
 
 - [ ] **Step 0: Start from the model fix.** The maintainer's commit is on this branch, and the suite passes on it. Run both chains in Q1: the model now reports [2, 4) lost in each. If the fix differs from Appendix A, repeat the baseline's piece chains before going on.
 - [ ] **Step 1: `run-channel-chains`.** Chains of 5 to 14 edits on stereo sounds of 3 to 16 frames, where versions may have one or two channels. Of the edits, 12% split off a channel, 8% scale a mono version to 1–4 frames, 16% merge two mono versions of equal length, 4% swap or blend, and the rest come from `random-piece-edit`. Skip the `:exactness` check for recipes with a top-level `:blend`, which `recipe-exactness` doesn't cover.
 - [ ] **Step 2: Default-suite slice.** `channel-chain-tests`: 400 chains, seed 20261230, no mismatches, and more than 60 merges. Confirm that it takes under 3 s.
-- [ ] **Step 3: `log` mode.** One line per version, including those made inside region functions and those `undo` gets back to: regions, labels and marks *in their own order* with channels, text and spans; loop tracks with spans, cut-off parts included; `:loops` metadata; warnings in order; exact and dither-none bits; the segment map without its sounds. Copies and loop names are numbered by first appearance in the chain. Only use accessors that `8c6b4ce` has.
+- [ ] **Step 3: `log` mode.** One line per version, including those made inside region functions and those `undo` gets back to: regions, labels and marks *in their own order* with channels, text and spans; loop tracks with spans, cut-off parts included; `:loops` metadata; warnings in order; exact and dither-none bits; the segment map without its sounds. Copies and loop names are numbered by first appearance in the chain. Only use accessors that `8c6b4ce` has. Raw sliver sides and origins stay out, since Task 2 changes how they are stored. Edits are drawn from the versions' sizes alone and a chain goes on after a mismatch, so both logs hold the same versions. Each line ends with the model's verdict: agrees, or the kinds that differ.
 - [ ] **Step 4: `model` mode.** Splits the seeds over 7 processes: piece chains at depths 0, 2 and 3, channel chains at 0 and 2, reference chains, scale-heavy chains, and the S1b real operations. Prints one total per generator, and the full recipe for each mismatch.
 - [ ] **Step 5: `timing` mode.** The rows of the baseline tables, plus one cut with 16,000 labels and one with 16,000 loops, and `zigzag` with 1,000 legs over 1,000 regions. Megabytes allocated are printed beside each time. One process, a full GC before each row, the fastest of 5.
 - [ ] **Step 6: Show that it catches faults.** In a scratch copy, plant each of these and record which check finds it:
@@ -152,7 +156,7 @@ Per-task review: **yes**. The other tasks rest on it. No change under `src/`.
   6. leave out a loop's origin intervals when reversing.
 
   All six must be caught. If one isn't, improve the generator before going on.
-- [ ] **Step 7: Old log.** Export `8c6b4ce` with `git archive` to the scratchpad, copy the stress files and the corrected model file in, and record the log for seeds 1–14 of each generator. Two runs must be identical.
+- [ ] **Step 7: Old log.** Export `8c6b4ce` with `git archive` to the scratchpad, copy the stress files and the corrected model file in, and record the log for seeds 1–14 of each generator. Two runs must be identical. `test.sh stress compare OLD NEW` counts the differing lines and fails on any where it isn't the case that the old code disagrees with the model and the new one agrees.
 - [ ] **Step 8:** E1, then commit: `sound: stress run against the reference model and the previous code`.
 
 ### Task 2: Sides in the sliver's own direction
@@ -182,7 +186,8 @@ Per-task review: **yes**. This is the core of the design.
   dir cov-start cov-end   ; direction, and what it covers of the original
   stretch                 ; which span of which scaling, during an edit, or NIL
   object                  ; the annotation it's from
-  origins                 ; loops: ((START END LOOPS) ...), relative to the part
+  origins                 ; loops: ((START END LOOP LOOPS) ...), relative to the part;
+                          ; LOOP is the one these frames are named after
   origin side seq)        ; slivers: identity, sides of its cuts, place in the output
 (defstruct lane id copy parts)  ; PARTS is a vector in playing order
 ;; A layout is a vector with, for each channel, the list of its lanes.
@@ -239,10 +244,11 @@ Per-task review: **yes**. Identity, warnings and what is written to files.
 - [ ] **Step 1: Write the failing test** `loop-copies-separated-before-hand-off-tests`: the recipe at `reference-model-tests.lisp:1771-1777` gives loops `((0 1) (1 2))`; now `((1 2))`.
 - [ ] **Step 2: Write a test that must hold before and after,** `step-that-changes-nothing-keeps-lost-loops-tests`: the chain in Q1, with and without the extra trim, gives loops `((0 2))` and the warning for [2, 4) once.
 - [ ] **Step 3:** Move loops over. Cut-off parts, and slivers without a heard part, stay on the settled sound for later edits. Origin intervals are clipped as `%clip-origin-intervals` does (`segments.lisp:213`), mirrored when reversed.
-- [ ] **Step 4: Identity.** Settled loops are sorted by start, then by copy number. New copies are numbered in order of layer, then of lowest channel, so the original comes before mixed-in copies and the lower channel decides between equals. Check with `loop-identity-tests` (`reference-model-tests.lisp:1714`).
-- [ ] **Step 5:** Change how `model3-regression-tests` case 5 gets its number (Q4). Show that the assertion still fails if intervals are appended instead of merged.
-- [ ] **Step 6:** Tests: `loops-survive-only-whole-tests` (`:254`), `scaled-segment-loops-tests` (`:684`), `model3-regression-tests` (`:1386`), `spread-and-origin-interval-tests` 4a–4c, `s1b-mixed-chain-annotation-tests` (`s1b-integration-tests.lisp:391`).
-- [ ] **Step 7:** E1, E2, E3, timings. Commit: `sound: follow loops as lanes; separate copies before hand-off`.
+- [ ] **Step 4: Names after a join.** Today a part joined from two loops is named after the first for all its frames (`run-first-object`), so what a trim leaves of it can have the wrong name. Each origin interval therefore keeps the name of its own loop, and a loop is named after its first interval in playing order. In `step-that-changes-nothing-tests`, show the three `:code-differs` checks failing on the old code, then make them normal checks: remove the skip, `:code-differs` and the lines of the comment that say the code differs. Nothing else in that file changes.
+- [ ] **Step 5: Identity.** Settled loops are sorted by start, then by copy number. New copies are numbered in order of layer, then of lowest channel, so the original comes before mixed-in copies and the lower channel decides between equals. Check with `loop-identity-tests` (`reference-model-tests.lisp:1714`).
+- [ ] **Step 6:** Change how `model3-regression-tests` case 5 gets its number (Q4). Show that the assertion still fails if intervals are appended instead of merged.
+- [ ] **Step 7:** Tests: `loops-survive-only-whole-tests` (`:254`), `scaled-segment-loops-tests` (`:684`), `model3-regression-tests` (`:1386`), `spread-and-origin-interval-tests` 4a–4c, `s1b-mixed-chain-annotation-tests` (`s1b-integration-tests.lisp:391`).
+- [ ] **Step 8:** E1, E2, E3, timings. Commit: `sound: follow loops as lanes; separate copies before hand-off`.
 
 ### Task 6: Delete the old path; one way to settle; full proof
 
@@ -269,6 +275,8 @@ Per-task review: no; the whole-branch review follows at once.
 A fresh agent on the most capable model, given the branch and this plan but not the implementers' reports. It uses its own seeds and its own planted faults, checks E3's explained differences one by one, and re-measures the timings. A squash message goes in the pull request when it is ready to merge.
 
 ## Appendix A: proposed correction to the model (Q1)
+
+Replaced by `bb579c7`, which also keeps each frame's own loop name.
 
 For the model-maintainer session to check against the rules and apply, in `ref-arrange`, `reference-model-tests.lisp:367-369`:
 

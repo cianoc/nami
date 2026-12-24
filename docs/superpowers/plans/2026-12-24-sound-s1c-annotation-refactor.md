@@ -250,16 +250,12 @@ Per-task review: **yes**. Channel masks and mixes; two known mismatches are fixe
   - The regions' case of `snapshot-in-an-edit-keeps-slivers-tests` (Task 3, step 7b).
   - `three-channel-mix-tests`: three mono channels, 1 and 2 scaled alike and 0 differently, merged and then mixed with rows `(0 1 1)` and `(1 1 1)`. Compared with the model through `ref-merge` and `ref-separate-channels`.
 - [ ] **Step 3:** Move regions over. Where a segment adds channels together, the source layout goes through `%separate-copies` first. Settled runs that are the same on several channels become one region; `%run-channels` still keeps a channel list as it was written.
-  Alike slivers that a mix makes into one keep the lower channel's side (Q7), and `sound-regions` keeps its order. In the old code one place in a list decides both the order and what the next step joins a sliver to, and scratch patches got only one of the two right:
-  - Merged sliver in the place of whichever came first: E3 rejects nothing, but `mixes-in-functions` seed 7 trial 18 step 6 keeps its `:REGION-SPANS` mismatch.
-  - Merged sliver in its own place: that mismatch goes, but E3 rejects 90 lines in 15 chains, all order or copy numbers.
-  - All slivers sorted by channel: 55,000 lines rejected.
-
-  So a region carries its place in the listing apart from its place in a lane. Both checks must pass, and order mustn't change. Cian sees a version that passes both before this task relies on it.
+  Alike slivers that a mix makes into one keep the lower channel's side (Q7), and `sound-regions` keeps its order. In the old code one place in a list decides both the order and what the next step joins a sliver to, so a region carries its place in the listing apart from its place in a lane, slivers included. A merged sliver takes the earlier of the two places in the listing.
+  A scratch version that does this (`region-fix-prototype.diff` in the ledger's folder) has no region mismatch left. Against the old code it changes only what was wrong, but for one swap, which Cian accepted: in `mixes-in-functions` seed 513 trial 82, two copies of a region with the same name, start, end and channels change places, because the k-th sliver now goes to its own copy (Q3). E3 rejects those two lines on seed 501; any other rejected region line stops the task.
   Add Q7's rule to the end of the "Regions follow edits" paragraph of the spec, in the same commit: "When a mix joins matching parts of a region that were compressed to zero frames on two channels, and they lie on different sides of a cut, the lower channel's side is kept."
 - [ ] **Step 4:** Tests: `overlapping-copies-stay-apart-tests` (`:50`), `channel-limited-regions-follow-their-channels-tests` (`:170`), `merge-channels-keeps-every-input-s-annotations-tests` (`:211`), `nested-region-function-regression-tests` (`:1137`), and both speed guards.
 - [ ] **Step 5: Cut speed (D8).** Measure one cut on 1,600 and 16,000 copies against 1.1 and 11.3 ms, and what it allocates against S1a's 11.7 MB on 16,000, with S1a (`aeeb15c`) re-measured in the same session. If it is slower or allocates more, profile it and improve the shared path; correctness checks run again after each change.
-- [ ] **Step 6:** E1, E2, E3, timings. Report how many region mismatches the old code had on these seeds and that none is left. Commit: `sound: follow regions as lanes; fix alike slivers at a channel mix`.
+- [ ] **Step 6:** E1, E2, E3 (also on seed 501), timings. Report how many region mismatches the old code had on these seeds and that none is left. Commit: `sound: follow regions as lanes; fix alike slivers at a channel mix`. The message's body names the accepted swap: two copies of a region that share name, start, end and channels can change places in `sound-regions`.
 
 ### Task 5: Loops
 

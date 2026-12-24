@@ -63,11 +63,22 @@
                (:file "s1b-integration-tests")
                (:file "analysis-tests")
                (:file "audition-tests")
-               (:file "doc-tests"))
+               (:file "doc-tests")
+               ;; Last, since it leaves much garbage, and LOUDNESS-TESTS needs most of a 1 GB heap.
+               (:file "channel-chain-tests"))
   :perform (test-op (o c)
              (let ((report (uiop:symbol-call :parachute :test :nami-sound/tests)))
                (unless (eq (uiop:symbol-call :parachute :status report) :passed)
                  (error "nami-sound/tests failed")))))
+
+;; Not part of any test run: lisp/sound/test.sh stress.
+(defsystem "nami-sound/stress"
+  :description "Long checks of nami-sound's segment maps, run by hand: random chains
+against the reference model, logs of two versions of the code to compare, and timings."
+  :license "GPL-3.0-or-later"
+  :depends-on ("nami-sound/tests" (:require "sb-md5"))
+  :pathname "tests/"
+  :components ((:file "stress")))
 
 (defsystem "nami-sound/engine-tests"
   :description "Parachute tests for nami-sound that use the engine harness or offline render."

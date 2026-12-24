@@ -78,6 +78,7 @@
    ;; Dither & file I/O (dither.lisp, io.lisp)
    #:dither
    #:dither-tpdf
+   #:dither-noise-shaped
    #:read-file-info
    #:read-sound
    #:write-sound

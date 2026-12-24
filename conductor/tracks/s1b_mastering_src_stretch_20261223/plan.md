@@ -16,14 +16,14 @@ Approved by Cian on 2026-12-23. **Medium tier**: direct TDD implementation, **Cl
   - [x] Write failing tests (including 44.1 kHz & 48 kHz K-weighting, EBU Tech 3341 gating/momentary/short-term, `fs/4` true-peak, silent/too-short audio returning `nil` / unchanged, `:region`).
   - [x] Implement `loudness`, `true-peak`, `normalize-loudness`.
   - [x] Measure numbers and propose final bounds to Cian before adding measured assertions.
-- [ ] Task 3: True-peak look-ahead limiter (`limit-true-peak`)
-  - [ ] Write failing tests (true-peak compliance on hot transients & `fs/4` peaks, transparency 3 dB below ceiling, stereo linking, `:region`, exactness dropped).
-  - [ ] Implement `limit-true-peak`.
-  - [ ] Measure numbers and propose final bounds to Cian.
-- [ ] Task 4: Noise-shaped dither
-  - [ ] Write failing tests (`dither :method :noise-shaped`, `dither-noise-shaped`, determinism, `:exact-bits` / `write-sound` skip-dither, in-band noise vs TPDF).
-  - [ ] Implement noise-shaped dither in `dither.lisp`.
-  - [ ] Measure in-band noise vs TPDF and propose final bounds to Cian.
+- [x] Task 3: True-peak look-ahead limiter (`limit-true-peak`)
+  - [x] Write failing tests (true-peak compliance on hot transients & `fs/4` peaks, transparency 3 dB below ceiling, stereo linking, `:region`, exactness dropped).
+  - [x] Implement `limit-true-peak`.
+  - [x] Measure numbers and propose final bounds to Cian.
+- [~] Task 4: Noise-shaped dither
+  - [x] Write failing tests (`dither :method :noise-shaped`, `dither-noise-shaped`, determinism, `:exact-bits` / `write-sound` skip-dither, in-band noise vs TPDF).
+  - [x] Implement noise-shaped dither in `dither.lisp`.
+  - [~] Measure in-band noise vs TPDF and propose final bounds to Cian.
   - [ ] **Listening check 1 (wait for Cian):** loudness, limiter, 8-bit TPDF vs noise-shaped dither.
 
 ## Phase 3: Sample-Rate Conversion & Varispeed

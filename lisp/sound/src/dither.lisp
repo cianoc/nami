@@ -80,16 +80,76 @@ Examples:
          (setf (aref out c) (%apply-tpdf-channel (aref in c) bits c start seed)))))
    :exact-bits bits))
 
+(defun %apply-noise-shaped-channel (src bits channel seed)
+  "Applies deterministic 5th-order F-weighted (Lipshitz-Vanderkooy-Wannamaker)
+psychoacoustic error-feedback noise-shaped dither and quantises SRC to signed
+BITS-bit PCM levels in [-1, 1]."
+  (declare (type (simple-array double-float (*)) src))
+  (let* ((n (length src))
+         (dst (make-array n :element-type 'double-float))
+         (step (%quantise-step bits))
+         (inv-step (/ 1.0d0 step))
+         (min-int (- (ash 1 (1- bits))))
+         (max-int (1- (ash 1 (1- bits))))
+         (seed64 (logand (if (integerp seed) seed 20261220) #xFFFFFFFFFFFFFFFF))
+         (err-cap (* 2.0d0 step))
+         ;; 5-tap F-weighted error-feedback coefficients (Wannamaker 1992):
+         ;; N(z) = 1 - 2.033 z^-1 + 2.165 z^-2 - 1.959 z^-3 + 1.590 z^-4 - 0.614 z^-5
+         (c1 2.033d0) (c2 -2.165d0) (c3 1.959d0) (c4 -1.590d0) (c5 0.614d0)
+         (e1 0.0d0) (e2 0.0d0) (e3 0.0d0) (e4 0.0d0) (e5 0.0d0))
+    (declare (type double-float step inv-step err-cap c1 c2 c3 c4 c5 e1 e2 e3 e4 e5))
+    (dotimes (i n dst)
+      (let* ((x (aref src i))
+             (fb (+ (* c1 e1) (* c2 e2) (* c3 e3) (* c4 e4) (* c5 e5)))
+             (shaped (+ x fb))
+             (noise (* step (%tpdf-sample seed64 channel i)))
+             (q (round (* (+ shaped noise) inv-step)))
+             (clamped (max min-int (min max-int q)))
+             (y (* (float clamped 1.0d0) step))
+             (err (max (- err-cap) (min err-cap (- shaped y)))))
+        (declare (type double-float x fb shaped noise y err))
+        (setf (aref dst i) y
+              e5 e4 e4 e3 e3 e2 e2 e1 e1 err)))))
+
+(defun dither-noise-shaped (sound &key (bits 16) (seed 20261220))
+  "Returns a new SOUND version with deterministic 5th-order F-weighted
+psychoacoustic noise-shaped dither applied for quantisation to BITS-bit signed
+PCM (8, 16, 24, or 32). Pushes quantisation noise energy out of the sensitive
+midband toward high frequencies, and marks the version as exact at BITS so
+WRITE-SOUND at that depth skips re-dithering.
+
+Examples:
+(let* ((s (make-sound-from-arrays #(0.0d0 0.25d0 -0.25d0) :format :f64))
+       (d (dither-noise-shaped s :bits 16)))
+  (list (sound-frames d) (second (member :method (sound-operation d)))))
+=> (3 :NOISE-SHAPED)"
+  (check-type sound sound)
+  (%quantise-step bits)
+  (make-whole-buffer-sound
+   sound
+   (list :dither :method :noise-shaped :bits bits :seed seed)
+   (identity-map sound)
+   (lambda (parent cancel-check)
+     (let* ((n (sound-frames parent))
+            (nch (sound-channels parent))
+            (in (pull-frames parent 0 n))
+            (out (make-array nch)))
+       (dotimes (c nch out)
+         (%check-cancel cancel-check)
+         (setf (aref out c) (%apply-noise-shaped-channel (aref in c) bits c seed)))))
+   :exact-bits bits))
+
 (defun dither (sound &key (method :tpdf) (bits 16) (seed 20261220))
   "Applies dithering to SOUND for target bit depth BITS (default 16).
-METHOD must be :TPDF (default; :NOISE-SHAPED arrives in S1b) or :NONE
-(explicitly opts out of dithering for BITS-bit writes and records :DITHER :NONE
-in the version history and SOUND-METADATA). :TPDF marks the version as exact at
-BITS; :NONE records a depth-specific opt-out at BITS (so writing at a higher
-depth still dithers unless already exact). Exactness and the opt-out both
-survive any edit that doesn't change sample values, such as TRIM, REVERSE-SOUND,
-JOIN-SOUNDS with another exact sound, annotation edits, and TO-STEREO of a mono
-sound. Silence is exact at every depth.
+METHOD must be :TPDF (default), :NOISE-SHAPED (5th-order F-weighted error
+feedback), or :NONE (explicitly opts out of dithering for BITS-bit writes and
+records :DITHER :NONE in the version history and SOUND-METADATA). :TPDF and
+:NOISE-SHAPED mark the version as exact at BITS; :NONE records a depth-specific
+opt-out at BITS (so writing at a higher depth still dithers unless already
+exact). Exactness and the opt-out both survive any edit that doesn't change
+sample values, such as TRIM, REVERSE-SOUND, JOIN-SOUNDS with another exact
+sound, annotation edits, and TO-STEREO of a mono sound. Silence is exact at
+every depth.
 
 Examples:
 (let ((s (make-sound-from-arrays #(0.0d0 0.5d0) :format :f64)))
@@ -99,6 +159,7 @@ Examples:
   (%quantise-step bits)
   (ecase method
     (:tpdf (dither-tpdf sound :bits bits :seed seed))
+    (:noise-shaped (dither-noise-shaped sound :bits bits :seed seed))
     (:none
      (make-local-sound
       sound

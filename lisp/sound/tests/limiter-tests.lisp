@@ -93,11 +93,9 @@ polyphase FIR (32 taps/phase) so limiter ceiling checks are not circular."
               (dotimes (k taps)
                 (let* ((t-in (+ (float (- k half) 1.0d0) frac))
                        (u (+ 0.5d0 (/ (* t-in (float os 1.0d0)) (float n-total 1.0d0))))
-                       (win (if (or (< u 0.0d0) (> u 1.0d0))
-                                0.0d0
-                                (+ 0.42d0
-                                   (* -0.5d0 (cos (* 2.0d0 pi u)))
-                                   (* 0.08d0 (cos (* 4.0d0 pi u))))))
+                       (win (+ 0.42d0
+                               (* -0.5d0 (cos (* 2.0d0 pi u)))
+                               (* 0.08d0 (cos (* 4.0d0 pi u)))))
                        (sinc (if (< (abs t-in) 1.0d-12)
                                  1.0d0
                                  (/ (sin (* pi t-in)) (* pi t-in))))
@@ -133,11 +131,18 @@ polyphase FIR (32 taps/phase) so limiter ceiling checks are not circular."
 
 (define-test limiter-measured-tests
   :parent nami-sound/tests
-  ;; Approved assertions: exact transparency (equalp) 3 dB below ceiling,
-  ;; release recovery (+/- 0.005), and lower bound (>= ceiling - 0.02 dB).
-  ;; Upper ceiling bounds (4x and independent 16x) await Cian's approval of the
-  ;; 16x measurements.
-  (flet ((db->lin (db) (expt 10.0d0 (/ db 20.0d0))))
+  ;; Approved bounds:
+  ;; - Exact transparency (equalp) 3 dB below ceiling (-4 dBFS / -4 dBTP vs -1 dBTP)
+  ;; - Ceiling compliance: 4x <= ceiling + 0.01 dB, independent 16x <= ceiling + 0.06 dB,
+  ;;   and lower bound >= ceiling - 0.02 dB
+  ;; - Release recovery: +/- 0.005 linear gain
+  (flet ((db->lin (db) (expt 10.0d0 (/ db 20.0d0)))
+         (check-ceiling (lim ceil)
+           (let ((tp4 (true-peak lim))
+                 (tp16 (independent-16x-true-peak lim)))
+             (true (>= tp4 (- ceil 0.02d0)))
+             (true (<= tp4 (+ ceil 0.01d0)))
+             (true (<= tp16 (+ ceil 0.06d0))))))
     ;; Exact transparency 3 dB below ceiling (-4 dBFS 997 Hz & -4 dBTP fs/4 45 deg)
     (let* ((s1 (make-sine-sound 997.0d0 0.2d0 :sample-rate 48000 :amplitude (db->lin -4.0d0) :channels 2))
            (s2 (fade (make-sine-sound 12000.0d0 0.1d0 :sample-rate 48000 :amplitude (db->lin -4.0d0) :phase (/ pi 4.0d0))
@@ -148,25 +153,26 @@ polyphase FIR (32 taps/phase) so limiter ceiling checks are not circular."
       (is equalp (aref (sound-samples s1) 1) (aref (sound-samples l1) 1))
       (is equalp (aref (sound-samples s2) 0) (aref (sound-samples l2) 0)))
 
-    ;; Lower bound (>= ceiling - 0.02 dB) on hot impulse, burst, fs/4, and steady sine
+    ;; Ceiling compliance on hot impulse, burst, fs/4 (faded, hard-cut, off-grid), and steady sine
     (dolist (sr '(48000 44100))
       (let ((arr (make-array (round (* 0.2d0 sr)) :element-type 'double-float :initial-element 0.0d0)))
         (setf (aref arr (round (* 0.05d0 sr))) 2.0d0)
-        (let* ((s (make-sound-from-arrays arr :sample-rate sr :format :f64))
-               (l1 (limit-true-peak s :ceiling -1.0d0))
-               (l03 (limit-true-peak s :ceiling -0.3d0)))
-          (true (>= (true-peak l1) -1.02d0))
-          (true (>= (true-peak l03) -0.32d0))))
-      (let* ((faded (fade (make-sine-sound (/ sr 4.0d0) 0.1d0 :sample-rate sr :amplitude (sqrt 2.0d0) :phase (/ pi 4.0d0))
-                          :in 0.01d0 :out 0.01d0))
-             (hard (make-sine-sound (/ sr 4.0d0) 0.1d0 :sample-rate sr :amplitude (sqrt 2.0d0) :phase (/ pi 4.0d0))))
-        (true (>= (true-peak (limit-true-peak faded :ceiling -1.0d0)) -1.02d0))
-        (true (>= (true-peak (limit-true-peak hard :ceiling -1.0d0)) -1.02d0))))
+        (let ((s (make-sound-from-arrays arr :sample-rate sr :format :f64)))
+          (check-ceiling (limit-true-peak s :ceiling -1.0d0) -1.0d0)
+          (check-ceiling (limit-true-peak s :ceiling -0.3d0) -0.3d0)))
+      (let ((faded (fade (make-sine-sound (/ sr 4.0d0) 0.1d0 :sample-rate sr :amplitude (sqrt 2.0d0) :phase (/ pi 4.0d0))
+                         :in 0.01d0 :out 0.01d0))
+            (hard (make-sine-sound (/ sr 4.0d0) 0.1d0 :sample-rate sr :amplitude (sqrt 2.0d0) :phase (/ pi 4.0d0)))
+            (offgrid (fade (make-sine-sound (/ sr 4.0d0) 0.1d0 :sample-rate sr :amplitude (sqrt 2.0d0) :phase (/ pi 8.0d0))
+                           :in 0.01d0 :out 0.01d0)))
+        (check-ceiling (limit-true-peak faded :ceiling -1.0d0) -1.0d0)
+        (check-ceiling (limit-true-peak hard :ceiling -1.0d0) -1.0d0)
+        (check-ceiling (limit-true-peak offgrid :ceiling -1.0d0) -1.0d0)))
     (let* ((sil (make-silence 0.05d0 :sample-rate 48000 :channels 2 :format :f64))
            (burst (make-sine-sound 997.0d0 0.02d0 :sample-rate 48000 :amplitude 2.0d0 :channels 2))
            (steady (make-sine-sound 997.0d0 0.2d0 :sample-rate 48000 :amplitude 2.0d0 :channels 2)))
-      (true (>= (true-peak (limit-true-peak (join-sounds (list sil burst sil)) :ceiling -1.0d0)) -1.02d0))
-      (true (>= (true-peak (limit-true-peak steady :ceiling -1.0d0)) -1.02d0)))
+      (check-ceiling (limit-true-peak (join-sounds (list sil burst sil)) :ceiling -1.0d0) -1.0d0)
+      (check-ceiling (limit-true-peak steady :ceiling -1.0d0) -1.0d0))
 
     ;; Release recovery (20 ms tau after +6 dBFS impulse on 0.25 DC tail): +/- 0.005
     (let* ((n 9600)

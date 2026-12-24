@@ -301,14 +301,15 @@ Examples:
 `(sound &key (method :tpdf) (bits 16) (seed 20261220))`
 
 Applies dithering to SOUND for target bit depth BITS (default 16).
-METHOD must be :TPDF (default; :NOISE-SHAPED arrives in S1b) or :NONE
-(explicitly opts out of dithering for BITS-bit writes and records :DITHER :NONE
-in the version history and SOUND-METADATA). :TPDF marks the version as exact at
-BITS; :NONE records a depth-specific opt-out at BITS (so writing at a higher
-depth still dithers unless already exact). Exactness and the opt-out both
-survive any edit that doesn't change sample values, such as TRIM, REVERSE-SOUND,
-JOIN-SOUNDS with another exact sound, annotation edits, and TO-STEREO of a mono
-sound. Silence is exact at every depth.
+METHOD must be :TPDF (default), :NOISE-SHAPED (5th-order F-weighted error
+feedback), or :NONE (explicitly opts out of dithering for BITS-bit writes and
+records :DITHER :NONE in the version history and SOUND-METADATA). :TPDF and
+:NOISE-SHAPED mark the version as exact at BITS; :NONE records a depth-specific
+opt-out at BITS (so writing at a higher depth still dithers unless already
+exact). Exactness and the opt-out both survive any edit that doesn't change
+sample values, such as TRIM, REVERSE-SOUND, JOIN-SOUNDS with another exact
+sound, annotation edits, and TO-STEREO of a mono sound. Silence is exact at
+every depth.
 
 Examples:
 
@@ -316,6 +317,25 @@ Examples:
 (let ((s (make-sound-from-arrays #(0.0d0 0.5d0) :format :f64)))
   (sound-frames (dither s :method :tpdf :bits 16)))
 => 2
+```
+
+### dither-noise-shaped
+
+`(sound &key (bits 16) (seed 20261220))`
+
+Returns a new SOUND version with deterministic 5th-order F-weighted
+psychoacoustic noise-shaped dither applied for quantisation to BITS-bit signed
+PCM (8, 16, 24, or 32). Pushes quantisation noise energy out of the sensitive
+midband toward high frequencies, and marks the version as exact at BITS so
+WRITE-SOUND at that depth skips re-dithering.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0d0 0.25d0 -0.25d0) :format :f64))
+       (d (dither-noise-shaped s :bits 16)))
+  (list (sound-frames d) (second (member :method (sound-operation d)))))
+=> (3 :NOISE-SHAPED)
 ```
 
 ### dither-tpdf

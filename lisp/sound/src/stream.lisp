@@ -12,12 +12,15 @@
 (defun %resolve-harness-library (name block-size simd)
   "Builds NAME as a synthdef (via NAMI:BUILD-SYNTHDEF) or, when NAME is a ugen
 (such as LPF or a user DEFUGEN), as a harness wrapper via NAMI:UGEN-TEST-SYNTHDEF.
-Returns the compiled shared library pathname."
+Returns (values library-pathname hash)."
   (cond
     ((handler-case (progn (engine:synthdef-params name) t) (error () nil))
      (engine:build-synthdef name :block-size block-size :simd simd))
     ((handler-case (and (engine:ugen-metadata name) t) (error () nil))
-     (nth-value 1 (engine:ugen-test-synthdef name :block-size block-size :simd simd)))
+     (multiple-value-bind (wrapper-name lib-path hash)
+         (engine:ugen-test-synthdef name :block-size block-size :simd simd)
+       (declare (ignore wrapper-name))
+       (values lib-path hash)))
     (t
      (error 'sound-error
             :message (format nil "apply-synth: no synthdef or ugen named ~S is defined." name)))))
@@ -52,65 +55,68 @@ Examples (engine):
              (n (sound-frames sound))
              (nch (sound-channels sound))
              (tail-f (time->frames tail sr))
-             (out-frames (+ n tail-f))
-             ;; Build & probe metadata up front so output channel count & latency are known
-             (lib-path (%resolve-harness-library synthdef block-size simd)))
-        (let ((opened (nami-engine/measure:open-synthdef-library
-                       lib-path :sample-rate sr :block-size block-size)))
-          (multiple-value-bind (num-in num-out latency)
-              (unwind-protect
-                   (let ((info (elt (nami-engine/measure:library-defs opened) 0)))
-                     (values (nami-engine/measure:synthdef-info-num-in info)
-                             (nami-engine/measure:synthdef-info-num-out info)
-                             (nami-engine/measure:synthdef-info-latency info)))
-                (nami-engine/measure:close-synthdef-library opened))
-            (let* ((per-channel-mono (and (= num-in 1) (= num-out 1) (> nch 1)))
-                   (out-ch (if per-channel-mono nch num-out)))
-              (unless (or per-channel-mono (= num-in nch) (= num-in 0))
-                (error 'sound-error
-                       :message (format nil "apply-synth: synthdef ~S expects ~D input channel~:P, but sound has ~D."
-                                        synthdef num-in nch)))
-              (make-whole-buffer-sound
-               sound (list :apply-synth synthdef :args args :tail tail-f :latency latency)
-               (list (append (%segment sound 0 n 0
-                                       :channel-map (unless (= out-ch nch)
-                                                      ;; Any input may reach any output.
-                                                      (make-array out-ch :initial-element
-                                                                  (loop for c below nch collect c))))
-                             (%segment nil 0 tail-f n)))
-               (lambda (parent cancel-check-fn)
-                 (%check-cancel cancel-check-fn)
-                 (let* ((in-ch (pull-frames parent 0 n :cancel-check-fn cancel-check-fn))
-                        (run-frames (+ out-frames latency))
-                        (pad (+ tail-f latency))
-                        (lib (nami-engine/measure:open-synthdef-library
-                              lib-path :sample-rate sr :block-size block-size)))
-                   (unwind-protect
-                        (if per-channel-mono
-                            (let ((res (make-array nch)))
-                              (dotimes (c nch res)
-                                (%check-cancel cancel-check-fn)
-                                (let* ((padded (list (%pad-channel (aref in-ch c) pad)))
-                                       (rendered (first (nami-engine/measure:run-synthdef
-                                                         lib :frames run-frames
-                                                             :inputs padded
-                                                             :args args))))
-                                  (setf (aref res c) (subseq rendered latency (+ latency out-frames))))))
-                            (let* ((padded (if (= num-in 0)
-                                               nil
-                                               (loop for c below nch
-                                                     collect (%pad-channel (aref in-ch c) pad))))
-                                   (rendered (nami-engine/measure:run-synthdef
-                                              lib :frames run-frames
-                                                  :inputs padded
-                                                  :args args))
-                                   (res (make-array out-ch)))
-                              (dotimes (c out-ch res)
-                                (setf (aref res c)
-                                      (subseq (nth c rendered) latency (+ latency out-frames))))))
-                     (nami-engine/measure:close-synthdef-library lib))))
-               :frames out-frames
-               :channels out-ch)))))))
+             (out-frames (+ n tail-f)))
+        ;; Build & probe metadata up front so output channel count & latency are known
+        (multiple-value-bind (lib-path hash)
+            (%resolve-harness-library synthdef block-size simd)
+          (let ((opened (nami-engine/measure:open-synthdef-library
+                         lib-path :sample-rate sr :block-size block-size :hash hash)))
+            (multiple-value-bind (num-in num-out latency)
+                (unwind-protect
+                     (let ((info (find hash (nami-engine/measure:library-defs opened)
+                                       :key #'nami-engine/measure:synthdef-info-name
+                                       :test #'string=)))
+                       (values (nami-engine/measure:synthdef-info-num-in info)
+                               (nami-engine/measure:synthdef-info-num-out info)
+                               (nami-engine/measure:synthdef-info-latency info)))
+                  (nami-engine/measure:close-synthdef-library opened))
+              (let* ((per-channel-mono (and (= num-in 1) (= num-out 1) (> nch 1)))
+                     (out-ch (if per-channel-mono nch num-out)))
+                (unless (or per-channel-mono (= num-in nch) (= num-in 0))
+                  (error 'sound-error
+                         :message (format nil "apply-synth: synthdef ~S expects ~D input channel~:P, but sound has ~D."
+                                          synthdef num-in nch)))
+                (make-whole-buffer-sound
+                 sound (list :apply-synth synthdef :args args :tail tail-f :latency latency)
+                 (list (append (%segment sound 0 n 0
+                                         :channel-map (unless (= out-ch nch)
+                                                        ;; Any input may reach any output.
+                                                        (make-array out-ch :initial-element
+                                                                    (loop for c below nch collect c))))
+                               (%segment nil 0 tail-f n)))
+                 (lambda (parent cancel-check-fn)
+                   (%check-cancel cancel-check-fn)
+                   (let* ((in-ch (pull-frames parent 0 n :cancel-check-fn cancel-check-fn))
+                          (run-frames (+ out-frames latency))
+                          (pad (+ tail-f latency))
+                          (lib (nami-engine/measure:open-synthdef-library
+                                lib-path :sample-rate sr :block-size block-size :hash hash)))
+                     (unwind-protect
+                          (if per-channel-mono
+                              (let ((res (make-array nch)))
+                                (dotimes (c nch res)
+                                  (%check-cancel cancel-check-fn)
+                                  (let* ((padded (list (%pad-channel (aref in-ch c) pad)))
+                                         (rendered (first (nami-engine/measure:run-synthdef
+                                                           lib :frames run-frames
+                                                               :inputs padded
+                                                               :args args))))
+                                    (setf (aref res c) (subseq rendered latency (+ latency out-frames))))))
+                              (let* ((padded (if (= num-in 0)
+                                                 nil
+                                                 (loop for c below nch
+                                                       collect (%pad-channel (aref in-ch c) pad))))
+                                     (rendered (nami-engine/measure:run-synthdef
+                                                lib :frames run-frames
+                                                    :inputs padded
+                                                    :args args))
+                                     (res (make-array out-ch)))
+                                (dotimes (c out-ch res)
+                                  (setf (aref res c)
+                                        (subseq (nth c rendered) latency (+ latency out-frames))))))
+                       (nami-engine/measure:close-synthdef-library lib))))
+                 :frames out-frames
+                 :channels out-ch))))))))
 
 (defun render-sound (thunk &key (duration 1) (sample-rate 48000) (block-size 64) (format :f32))
   "Renders an offline engine graph by calling THUNK inside NAMI:RENDER-OFFLINE

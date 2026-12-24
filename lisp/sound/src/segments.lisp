@@ -1256,7 +1256,7 @@ annotations stay as they are."
                       &key (frames (sound-frames parent)) (rate (sound-rate parent))
                         (channels (sound-channels parent)) (format (sound-format parent))
                         op-kind op-fn analysis-fn (pull-parent-p t) snapshot-name
-                        annotations exact-bits none-bits)
+                        annotations exact-bits none-bits extra-metadata)
   "Makes the version of PARENT that OPERATION returns. Regions, marks, labels,
 loops, exactness and position-dependent metadata all come from MAP. Only an
 operation that edits annotations passes ANNOTATIONS, a list of regions, marks
@@ -1287,11 +1287,16 @@ and labels; only DITHER passes EXACT-BITS or NONE-BITS."
                                               (gethash cp (pending-loops-sliver-meta *pending-loops*)) meta))))
                                collect cp)
                          (%derive-loops parent map channels namer defer-p)))
-             (metadata (if untouched
-                           (let ((meta (%strip-dither-meta (sound-metadata parent))))
-                             (when none-bits (setf (getf meta :dither) :none))
-                             meta)
-                           (%derive-metadata parent map tracks none-bits rate)))
+             (metadata (let ((base (if untouched
+                                       (let ((meta (%strip-dither-meta (sound-metadata parent))))
+                                         (when none-bits (setf (getf meta :dither) :none))
+                                         meta)
+                                       (%derive-metadata parent map tracks none-bits rate))))
+                         (when extra-metadata
+                           (setf base (copy-plist base))
+                           (loop for (k v) on extra-metadata by #'cddr
+                                 do (setf (getf base k) v)))
+                         base))
              (reg-slivers nil)
              (lbl-slivers nil))
         (destructuring-bind (regions marks labels)

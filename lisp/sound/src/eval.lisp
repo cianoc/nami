@@ -96,7 +96,7 @@ map. The evaluator copies the samples, so every segment keeps its values."
                                 &key (frames (sound-frames parent))
                                      (rate (sound-rate parent))
                                      (channels (sound-channels parent))
-                                     exact-bits none-bits)
+                                     exact-bits none-bits extra-metadata)
   "Creates a lazy :WHOLE-BUFFER sound derived from PARENT through segment map MAP.
 OP-FN is called once as (FUNCALL OP-FN PARENT CANCEL-CHECK-FN) returning a vector
 of f64 channel arrays of length FRAMES. The version holds the result, outside the
@@ -104,7 +104,8 @@ chunk cache, and it's freed with the version."
   (%announce (%derive-sound parent operation map
                             :frames frames :rate rate :channels channels
                             :op-kind :whole-buffer :op-fn op-fn
-                            :exact-bits exact-bits :none-bits none-bits)))
+                            :exact-bits exact-bits :none-bits none-bits
+                            :extra-metadata extra-metadata)))
 
 ;;; Core pull evaluator
 

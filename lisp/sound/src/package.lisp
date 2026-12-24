@@ -28,6 +28,12 @@
    #:unload-sndfile-library
    #:sndfile-version
    #:sndfile-supported-formats
+   ;; libsamplerate loader & sample-rate conversion (ffi-samplerate.lisp, resample.lisp)
+   #:*libsamplerate-path*
+   #:load-samplerate-library
+   #:unload-samplerate-library
+   #:samplerate-version
+   #:resample
    ;; Time conversion (time.lisp)
    #:time->frames
    #:frames->seconds

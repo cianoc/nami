@@ -867,6 +867,22 @@ Examples:
 => T
 ```
 
+### load-samplerate-library
+
+`nil`
+
+Loads libsamplerate lazily and resolves its C symbols, returning the loaded
+path or soname string. Thread-safe. Respects *LIBSAMPLERATE-PATH* when non-NIL;
+otherwise searches standard platform paths. Signals NATIVE-LIBRARY-NOT-FOUND
+with a USE-LIBRARY-PATH restart if libsamplerate cannot be loaded.
+
+Examples:
+
+```lisp
+(stringp (load-samplerate-library))
+=> T
+```
+
 ### load-sndfile-library
 
 `nil`
@@ -1562,6 +1578,29 @@ Examples:
 => #(1.0d0 2.0d0 1.0d0 2.0d0 1.0d0 2.0d0)
 ```
 
+### resample
+
+`(sound target-rate &key (method :best))`
+
+Converts SOUND to TARGET-RATE Hz, returning a new lazy SOUND version.
+METHOD chooses the algorithm:
+- :BEST (default), :MEDIUM, :FASTEST — libsamplerate sinc converters;
+- :LINEAR — pure-Lisp linear interpolation (no anti-aliasing);
+- :DROP or :ZERO-ORDER — pure-Lisp zero-order hold / sample dropping (aliased).
+
+Regions, marks, labels, loops, and BWF :TIME-REFERENCE scale with the rate
+change. The algorithm used is recorded under :RESAMPLE-ALGORITHM in
+SOUND-METADATA and in SOUND-OPERATION. Exactness is dropped.
+
+Examples:
+
+```lisp
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (r (resample s 44100 :method :linear)))
+  (list (sound-rate r) (sound-frames r)))
+=> (44100 4410)
+```
+
 ### resolve-region
 
 `(sound region-spec)`
@@ -1597,6 +1636,20 @@ Examples:
 (let ((s (make-sound-from-arrays #(1.0d0 2.0d0 3.0d0) :format :f64)))
   (aref (sound-samples (reverse-sound s)) 0))
 => #(3.0d0 2.0d0 1.0d0)
+```
+
+### samplerate-version
+
+`nil`
+
+Returns the version string reported by the loaded libsamplerate library
+(e.g. "libsamplerate-0.2.2 ...").
+
+Examples:
+
+```lisp
+(stringp (samplerate-version))
+=> T
 ```
 
 ### selection-channels
@@ -2110,6 +2163,20 @@ Examples:
 => T
 ```
 
+### unload-samplerate-library
+
+`nil`
+
+Unloads libsamplerate if currently loaded and clears cached foreign pointers.
+Safe to call when not loaded. Returns NIL.
+
+Examples:
+
+```lisp
+(progn (unload-samplerate-library) (stringp (load-samplerate-library)))
+=> T
+```
+
 ### unload-sndfile-library
 
 `nil`
@@ -2463,6 +2530,21 @@ Examples:
 ```lisp
 (= *default-crossfade* 0.01d0)
 => T
+```
+
+### *libsamplerate-path*
+
+Explicit path or soname for libsamplerate loaded by LOAD-SAMPLERATE-LIBRARY.
+When NIL, standard platform locations are searched (/opt/homebrew/lib and
+/usr/local/lib on macOS; libsamplerate.so.0 on Linux).
+
+Examples:
+
+```lisp
+(let ((*libsamplerate-path* "/nonexistent/libsamplerate.dylib"))
+  (handler-case (load-samplerate-library)
+    (native-library-not-found (c) (native-library-name c))))
+=> "libsamplerate"
 ```
 
 ### *libsndfile-path*

@@ -1401,13 +1401,19 @@ and the test prints a note that says so.
 Every audio channel has noise of its own, seeded SEED, SEED + 1 and so on (in
 (5) the lanes too, by other seeds, which the message gives).
 
+Latency is measured with an impulse into each audio input (each channel of a
+wide one) in turn, the others silent. The earliest onset each causes, and the
+earliest in each output channel, must be the declared latency with the
+default parameters, or with every ranged one at its minimum, or with every
+one at its maximum; a later one on a single path is a note. An input that
+reaches no output alone, such as a factor of a product, is measured again
+with the others held at 1, where the onset is the first sample that differs
+from the run without the impulse; one that still reaches none is a note. An
+input declared :ALIGN NIL (see DEFUGEN) is not checked, which is a note too.
+
 Every check covers every output channel, and names the channel when the ugen
 has several. For a ugen with several output channels or an input several
 channels wide:
-- latency is measured with an impulse into each input channel in turn. The
-  earliest onset of each output channel, and the earliest each input channel
-  causes, must be the declared latency; a later one on a single path is a
-  note, and so is an input channel that reaches no output;
 - a :cutoff or :center frequency is measured from every input channel to
   every output channel it reaches, with the other parameters at their
   defaults, so every path must have the :characteristic; a ugen with one that
@@ -1415,9 +1421,13 @@ channels wide:
 - with no input that expands, or random numbers, (5) also compares SIMD and
   scalar at width 1.
 
-An array input gets the same full array, of all its :max elements, in every
-check, and the test prints a note that says so. No shorter array is checked: a
-reference is given the elements, not their number.
+An array input is full, with all its :max elements, but in (2), (7) and (8).
+In (7) there is a run from each of the lengths max, max - 1, 1 and 0, which
+moves to the next at sample 1000, and with several array inputs one more with
+lengths that differ; the reference is given a vector of the current elements.
+In (2) and (8) the draws take these lengths, then random ones from 0 to max;
+the special values of (2) sent through parameters meet full arrays. The
+messages give the lengths, and forms that return the elements.
 
 Examples:
 

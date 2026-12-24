@@ -1387,7 +1387,7 @@ Examples:
 
 A plist describing ugen NAME (a symbol, matched by name), or NIL: :NAME
 :INPUTS (each (name :range :default :units :expand), then :TYPE or :WIDTH
-when declared) :STATE (the state
+when declared, and :ALIGN NIL when declared so) :STATE (the state
 variables' names) :TEMPLATE (the IR template with every input one channel
 wide, or as wide as the :WIDTH it declares, see TEMPLATE-FORM; NIL for a ugen
 whose :EXPAND NIL input declares no :WIDTH and must be wider)
@@ -1672,8 +1672,8 @@ required. Returns NAME.
     [:max-output x] [:min-block-size n] [:reference fn] [:output-range (lo hi)]
     form ...)
 
-An INPUT-SPEC is NAME or (NAME &key range default units (expand t) type width):
-RANGE is (lo hi), DEFAULT a number. An input declared :EXPAND NIL takes no
+An INPUT-SPEC is NAME or (NAME &key range default units (expand t) type width
+(align t)): RANGE is (lo hi), DEFAULT a number. An input declared :EXPAND NIL takes no
 part in multichannel expansion: the body gets its whole value, and is
 compiled for its width at each call (a body that needs it wider than one
 channel is checked there, not at definition). In the body, (length x) of
@@ -1692,6 +1692,14 @@ is an array of N f64 elements and its current length, padded with zeros
 past the array given; it has no range, default or expansion, and any
 other value there is a compile error, as is an array given to an input
 not declared so.
+
+An input declared :ALIGN NIL is not delay-compensated, as :ALIGN NIL means on
+a bus: the ugen delays it on purpose (an echo that gives only the delayed
+sound, a delayed sidechain key) or reads it ahead of the others, so its
+timing against them is part of the effect. Until the compiler compensates
+delays, this affects only the contract tests, which don't check that its
+latency is LATENCY. Any other input must reach the output LATENCY samples
+later (see NAMI-ENGINE/MEASURE:DEFINE-CONTRACT-TESTS).
 
 The body is the language of DEFSYNTH bodies (without OUT), plus (state
 (var init) ...) as its first form, per-instance and per-channel variables
@@ -1744,7 +1752,7 @@ the smallest block size it allows (default 1); REFERENCE, NIL or (lambda
 the list of every input's value at one sample, in declaration order, and
 computing the same equations in the same order as the body. An :EXPAND NIL
 input of W channels, W above 1, is a list of W values there, and an array
-input the vector the body sees, padded with zeros to its :max elements. The
+input a vector of its current elements, 0 to :max of them. The
 closure returns a number, or a list of K numbers for K output channels. The
 contract tests compare it with the compiled output bit for bit, but for the
 sign of a zero: the output is read from a bus, which turns -0.0 into 0.0.
@@ -1805,6 +1813,11 @@ Examples:
     (setf pos (mod (+ pos 1) 4))
     y))
 => DOC-DELAY4
+(defugen doc-ducker (in (key :align nil) (time :range (1/1000 1/100) :default 1/200))
+  :description "IN, turned down by KEY, which arrives TIME seconds late."
+  (* in (- 1 (min 1 (abs (delay-l key time :max 1/100))))))
+(second (getf (ugen-metadata 'doc-ducker) :inputs))
+=> (KEY :RANGE NIL :DEFAULT NIL :UNITS NIL :EXPAND T :ALIGN NIL)
 (defugen doc-phase ((rate :range (0 1) :default 1/100))
   :output-range (0 1)
   (state (phase 0))

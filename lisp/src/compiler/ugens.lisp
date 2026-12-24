@@ -237,11 +237,14 @@ redefined have been compiled again."
   "The :max of INPUT when it is declared :type (array :max n), else NIL."
   (let ((type (getf (rest input) :type)))
     (and type (getf (rest type) :max))))
+(defun input-aligned-p (input)
+  "Whether INPUT is delay-compensated: true unless it is declared :align nil."
+  (getf (rest input) :align t))
 
 (defun ugen-metadata (name)
   "A plist describing ugen NAME (a symbol, matched by name), or NIL: :NAME
 :INPUTS (each (name :range :default :units :expand), then :TYPE or :WIDTH
-when declared) :STATE (the state
+when declared, and :ALIGN NIL when declared so) :STATE (the state
 variables' names) :TEMPLATE (the IR template with every input one channel
 wide, or as wide as the :WIDTH it declares, see TEMPLATE-FORM; NIL for a ugen
 whose :EXPAND NIL input declares no :WIDTH and must be wider)

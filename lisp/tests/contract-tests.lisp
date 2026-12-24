@@ -501,6 +501,163 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
       (is = 1 (length (with-text passed "contract 1 (" "input channel 1 reaches no output"))))
     (check-only-fails (run-generated-contract 'silent-out) 1 "output channel 1:" "no sample")))
 
+;;; Check 1 sends its impulse into every audio input.
+
+(defun check-1 (ugen seed input-widths)
+  "CHECK-LATENCY, which takes no seed, with the arguments of the others."
+  (declare (ignore seed))
+  (nami-engine/measure::check-latency ugen input-widths))
+
+(defun run-check-1 (ugen)
+  (run-checks ugen '(check-1)))
+
+(defun failing-inputs (failed)
+  "The inputs that FAILED, failures of check 1, name, in order."
+  (loop for d in failed
+        for start = (search ": input " d)
+        when start
+          collect (let ((from (+ start (length ": input "))))
+                    (subseq d from (position #\: d :start from)))))
+
+(define-test latency-every-input
+  (with-test-ugens ((late-b (a b) (+ a (z1 b)))
+                    (ring (a b) (* a b))
+                    (ring-late (a b) (* a (z1 b)))
+                    (early-a (a b) :latency 1 (+ a (z1 b)))
+                    (late-both (a b) :latency 1 (+ (z1 a) (z1 b)))
+                    ;; B does nothing at all, or only with C above 1.
+                    (dead (a b) (+ a (* 0 b)))
+                    (needs-two (a b c) (+ a c (* b (max 0 (- c 1)))))
+                    (all-dead (a b) (* 0 a b))
+                    (late-side ((x :expand nil :width 2) side) (list (+ (chan x 0) side) (+ (chan x 1) (z1 side))))
+                    (late-key ((x :expand nil :width 2) key)
+                      (list (+ (chan x 0) (* (z1 key) (chan x 1))) (chan x 1)))
+                    ;; Finite alone, infinite with the other at 1.
+                    (blows-up (a b) (* a b 1d300 1d300))
+                    ;; Late by nearly a second: not silent.
+                    (very-late (a b) (+ a (delay-n b 1 :max 1))))
+    (prebuild-contracts '(late-b ring)
+                        :width-1 '(ring-late early-a late-both dead needs-two all-dead late-side late-key
+                                   blows-up very-late))
+    ;; One input late: its own failure, naming it, in the whole contract.
+    (let ((failed (run-generated-contract 'late-b)))
+      (is = 1 (length failed) "~S" failed)
+      (check-only-fails failed 1 "late-b: input b: " "output onset at sample 1 (default params), declared latency 0; "
+                        ":align nil"))
+    ;; Silent alone: measured with the other input at 1.
+    (multiple-value-bind (failed passed) (run-generated-contract 'ring)
+      (is equal '() failed)
+      (dolist (input '("a" "b"))
+        (is = 1 (length (with-text passed (format nil "contract 1 (latency) ring: input ~A: " input)
+                          "output onset at sample 0 (default params, the other audio inputs at 1), declared latency 0"))))
+      (false (with-text passed "is not checked")))
+    (let ((failed (run-check-1 'ring-late)))
+      (is equal '("b") (failing-inputs failed))
+      (true (with-text failed "input b: " "onset at sample 1 (default params, the other audio inputs at 1), declared latency 0")))
+    (let ((failed (run-check-1 'early-a)))
+      (is equal '("a") (failing-inputs failed))
+      (true (with-text failed "input a: " "onset at sample 0 (default params), declared latency 1")))
+    (multiple-value-bind (failed passed) (run-check-1 'late-both)
+      (is equal '() failed)
+      (is = 2 (length (with-text passed "input " ": output onset at sample 1 (default params), declared latency 1"))))
+    ;; Still silent: a note, unless nothing reaches the output.
+    (dolist (ugen '(dead needs-two))
+      (multiple-value-bind (failed passed) (run-check-1 ugen)
+        (is equal '() failed)
+        (is = 1 (length (with-text passed "is not checked")))
+        (is = 1 (length (with-text passed "input b reaches no output" "its latency is not checked")))))
+    (let ((failed (run-check-1 'all-dead)))
+      (is = 1 (length failed) "~S" failed)
+      (check-only-fails failed 1 "output onset at no sample (default params), declared latency 0"))
+    (multiple-value-bind (failed passed) (run-check-1 'late-side)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "input channel 2 (side) reaches output channel 1 at sample 1"))))
+    (let ((failed (run-check-1 'late-key)))
+      (is = 1 (length failed) "~S" failed)
+      (check-only-fails failed 1 "input channel 2 (key): " "at sample 1 (default params, the other audio inputs at 1)"))
+    (let ((failed (run-check-1 'blows-up)))
+      (is = 2 (length failed) "~S" failed)
+      (is equal '("a" "b") (failing-inputs failed))
+      (check-only-fails failed 1 "the other audio inputs at 1" "non-finite output at sample 0 (+inf)"))
+    (let ((failed (run-check-1 'very-late)))
+      (is equal '("b") (failing-inputs failed))
+      (true (with-text failed "input b: " "onset at sample 48000 (default params)")))))
+
+(define-test latency-align-nil
+  ;; An input delayed on purpose, or read ahead, fails unless it is declared
+  ;; :align nil, and is then noted.
+  (with-test-ugens (;; Only the delayed sound, 10 ms by default.
+                    (echo (in (time :range (1/1000 1/2) :default 1/100)) (delay-l in time :max 1/2))
+                    (echo-nil ((in :align nil) (time :range (1/1000 1/2) :default 1/100)) (delay-l in time :max 1/2))
+                    ;; A sidechain key a parameter delays, and one a constant does.
+                    (duck (in key (time :range (1/1000 1/100) :default 1/200)) (+ in (delay-l key time :max 1/100)))
+                    (duck-nil (in (key :align nil) (time :range (1/1000 1/100) :default 1/200))
+                      (+ in (delay-l key time :max 1/100)))
+                    (fixed (in key) (+ in (delay-n key 1/1000 :max 1/1000)))
+                    (fixed-nil (in (key :align nil)) (+ in (delay-n key 1/1000 :max 1/1000)))
+                    ;; Read ahead of the input, which is delayed to match.
+                    (ahead (in key) :latency 48 (+ (delay-n in 1/1000 :max 1/1000) key))
+                    (ahead-nil (in (key :align nil)) :latency 48 (+ (delay-n in 1/1000 :max 1/1000) key))
+                    ;; :align nil on one input excuses no other.
+                    (wrong-one ((in :align nil) key) (+ in (z1 key)))
+                    ;; An output that only the key reaches.
+                    (key-out (in (key :align nil)) (list in (z1 key)))
+                    (wide-nil (in (x :expand nil :width 2 :align nil)) (+ in (z1 (chan x 0)) (z1 (chan x 1)))))
+    (prebuild-contracts '(echo-nil duck-nil)
+                        :width-1 '(echo duck fixed fixed-nil ahead ahead-nil wrong-one key-out wide-nil))
+    (loop for (ugen input . onsets)
+            in '((echo "in" "sample 480 (default params), sample 48 (ranged params at minimum), sample 24000 (ranged params at maximum), declared latency 0")
+                 (duck "key" "sample 240 (default params), sample 48 (ranged params at minimum), sample 480 (ranged params at maximum), declared latency 0")
+                 (fixed "key" "sample 48 (default params), declared latency 0")
+                 (ahead "key" "sample 0 (default params), declared latency 48")
+                 (wrong-one "key" "sample 1 (default params), declared latency 0"))
+          do (let ((failed (run-check-1 ugen)))
+               (is equal (list input) (failing-inputs failed) "~A" ugen)
+               (is = 1 (length (apply #'with-text failed (format nil "input ~A: " input) ":align nil" onsets)) "~A: ~S" ugen failed)))
+    (loop for (ugen input whole) in '((echo-nil "in" t) (duck-nil "key" t) (fixed-nil "key") (ahead-nil "key")
+                                      (key-out "key") (wide-nil "x"))
+          do (multiple-value-bind (failed passed) (if whole (run-generated-contract ugen) (run-check-1 ugen))
+               (is equal '() failed "~A" ugen)
+               (is = 1 (length (with-text passed (format nil "input ~A is declared :align nil: its latency is not checked" input)))
+                   "~A" ugen)))
+    ;; The other input is still checked.
+    (is = 1 (length (with-text (nth-value 1 (run-check-1 'ahead-nil)) "input in: " "sample 48 (default params), declared latency 48")))
+    (is = 1 (length (with-text (nth-value 1 (run-check-1 'key-out)) "output channel 1: no input but those declared :align nil")))))
+
+(define-test latency-at-range-ends
+  ;; An input passes when the ranges' minimum or maximum, all together, give
+  ;; the declared latency, whatever the defaults do.
+  (with-test-ugens ((echo-0 (in (time :range (0 1/2) :default 1/100)) (delay-l in time :max 1/2))
+                    (duck-0 (in key (time :range (0 1/100) :default 1/200)) (+ in (delay-l key time :max 1/100)))
+                    ;; Immediate at the maximum only.
+                    (nearness (in (near :range (0 1/100) :default 0)) (delay-n in (- 1/100 near) :max 1/100))
+                    ;; Its onset is 1 only at the default, as THIRAN-1's.
+                    (thiran (in (delay :range (1/2 3/2) :default 1)) :latency 1
+                      (state (x1 0) (y1 0))
+                      (let* ((a (/ (- 1 delay) (+ 1 delay)))
+                             (y (- (+ (* a in) x1) (* a y1))))
+                        (setf x1 in)
+                        (setf y1 y)
+                        y))
+                    ;; Silent at the default.
+                    (closed (in (g :range (0 1) :default 0)) (* g in))
+                    (closed-late (in (g :range (0 1) :default 0)) (* g (z1 in)))
+                    ;; Immediate between the ends only, which is not tried.
+                    (between (in (time :range (0 1) :default 0)) (delay-n in (abs (- time 1/2)) :max 1)))
+    (prebuild-contracts '() :width-1 '(echo-0 duck-0 nearness thiran closed closed-late between))
+    (loop for (ugen input onsets)
+            in '((echo-0 "in" "sample 480 (default params), sample 0 (ranged params at minimum), declared latency 0")
+                 (duck-0 "key" "sample 240 (default params), sample 0 (ranged params at minimum), declared latency 0")
+                 (nearness "in" "sample 480 (default params), sample 480 (ranged params at minimum), sample 0 (ranged params at maximum), declared latency 0")
+                 (thiran "in" "sample 1 (default params), declared latency 1")
+                 (closed "in" "no sample (default params), no sample (ranged params at minimum), sample 0 (ranged params at maximum), declared latency 0"))
+          do (multiple-value-bind (failed passed) (run-check-1 ugen)
+               (is equal '() failed "~A" ugen)
+               (is = 1 (length (with-text passed (format nil "input ~A: " input) (concatenate 'string "output onset at " onsets)))
+                   "~A: ~S" ugen passed)))
+    (is equal '("in") (failing-inputs (run-check-1 'closed-late)))
+    (is equal '("in") (failing-inputs (run-check-1 'between)))))
+
 (define-test contract-multichannel-bounded
   (with-test-ugens ((loud-out ((x :expand nil :width 4))
                       (list (chan x 0) (chan x 1) (chan x 2) (* 1d7 (chan x 3))))
@@ -741,9 +898,25 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
 
 ;;; Array inputs.
 
+(defun element (array i)
+  "Element I of ARRAY as (AREF array i) reads it in a ugen: I is clamped, and
+an empty array gives 0."
+  (let ((n (length array)))
+    (if (zerop n) 0d0 (aref array (max 0 (min i (1- n)))))))
+
+(defun lengths-in (description)
+  "The lengths of the array inputs that DESCRIPTION, of a contract result,
+gives, in order: ((length [sample length]) ...)."
+  (loop for start = (search "; array input " description) then (search "; array input " description :start2 (1+ start))
+        while start
+        collect (let* ((text (subseq description start (search "; array input " description :start2 (1+ start))))
+                       (at (number-after "moved at sample " text)))
+                  (list* (number-after "length " text)
+                         (when at (list at (number-after "length " (subseq text (search "moved at" text)))))))))
+
 (define-test contract-array-input
-  ;; An array input is a parameter, neither an audio input nor channels: every
-  ;; check runs with one full array, and the contract says so.
+  ;; An array input is a parameter, neither an audio input nor channels, and
+  ;; the contract passes with arrays of every length.
   (with-test-ugens ((table ((a :type (array :max 4)) (g :range (0 1) :default 1)) (* g (mix (channels a))))
                     (table-in (in (a :type (array :max 4)) (g :range (0 1) :default 1))
                       (* in g (mix (channels a)))))
@@ -752,9 +925,7 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
     (dolist (ugen '(table table-in))
       (multiple-value-bind (failed passed skips printed) (run-generated-contract ugen)
         (is equal '() failed)
-        (let ((text (format nil "contract ~(~A~): array input a: run with one fixed array of all 4 elements" ugen)))
-          (is = 1 (length (with-text passed text)))
-          (true (search text printed)))
+        (false (with-text passed "no shorter array is checked"))
         (false (search "fallback" printed))
         (is eq (eq ugen 'table) (and (with-text skips "contract 1 (" "no audio input") t))
         ;; One output and no wide input: not multichannel.
@@ -763,8 +934,8 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
           (true (with-text passed (format nil "contract ~D (" check)) "~A: check ~D" ugen check))))))
 
 (define-test contract-arrays-full
-  ;; The arrays are full, in every run of every check, at every width; no two
-  ;; elements are equal, within an array or across the inputs.
+  ;; The arrays are full in every run of every check but 2, 7 and 8, at every
+  ;; width; no two elements are equal, within an array or across the inputs.
   (let ((elements (concatenate 'list (nami-engine/measure::contract-array 5 0)
                                (nami-engine/measure::contract-array 1024 1))))
     (is = 1029 (length (remove-duplicates elements)))
@@ -776,32 +947,180 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                                    (declare (ignore sr))
                                    (lambda (inputs)
                                      (destructuring-bind (in a g b) inputs
-                                       (+ (* in (+ (* 5 (aref a 1)) (aref a 4))) (* g (- (aref b 0) (aref b 2)))
+                                       (+ (* in (+ (* 5 (element a 1)) (element a 4))) (* g (- (element b 0) (element b 2)))
                                           (length a) (length b)))))
                       (+ (* in (+ (* 5 (aref a 1)) (aref a 4))) (* g (- (aref b 0) (aref b 2)))
                          (length a) (length b))))
-    (let ((runs 0) (short 0))
-      (multiple-value-bind (failed passed)
-          (with-function (nami-engine/measure::run-synthdef (original lib &rest args)
-                           (incf runs)
-                           (unless (loop for (name position count) in '(("a" 0 5) ("b" 1 3))
-                                         always (equalp (loop for (k v) on (getf args :args) by #'cddr
-                                                              when (string-equal k name) return v)
-                                                        (nami-engine/measure::contract-array count position)))
-                             (incf short))
-                           (apply original lib args))
-            (run-generated-contract 'two-tables))
-        (is equal '() failed)
-        (is = 0 short "~D of ~D runs without full arrays" short runs)
-        (true (> runs 32))
-        (is = 9 (length (with-text passed "contract 5 (" "bit-identical to a width-1 run")))
-        (is = 1 (length (with-text passed "contract 7 (" "bit-identical on 8192 samples"))))))
+    (let ((check nil) (runs '()))       ; ((check a-lengths b-lengths) ...)
+      (flet ((lengths (name position args events)
+               ;; The lengths NAME has in a run, checking the elements.
+               (loop for elements in (cons (loop for (k v) on args by #'cddr when (string-equal k name) return v)
+                                           (loop for (nil k v) in events when (string-equal k name) collect v))
+                     do (is equalp (nami-engine/measure::contract-array (length elements) position) elements)
+                     collect (length elements))))
+        (multiple-value-bind (failed passed)
+            (with-function (nami-engine/measure::check-label (original number ugen)
+                             ;; Each check records its results after its runs.
+                             (setf runs (loop for (c . rest) in runs collect (cons (or c number) rest)))
+                             (funcall original number ugen))
+              (with-function (nami-engine/measure::run-synthdef (original lib &rest args)
+                               (push (list check (lengths "a" 0 (getf args :args) (getf args :events))
+                                           (lengths "b" 1 (getf args :args) (getf args :events)))
+                                     runs)
+                               (apply original lib args))
+                (run-generated-contract 'two-tables)))
+          (is equal '() failed)
+          (dolist (number '(1 3 5 6))
+            (let ((mine (remove number runs :key #'first :test-not #'eql)))
+              (true mine "check ~D did not run" number)
+              (dolist (run mine)
+                (is equal '((5) (3)) (rest run) "check ~D" number))))
+          (is = 9 (length (with-text passed "contract 5 (" "bit-identical to a width-1 run")))
+          (is = 5 (length (with-text passed "contract 7 (" "bit-identical on 8192 samples")))))))
   ;; A failure gives forms that return the elements.
-  (with-test-ugens ((loud-table (in (a :type (array :max 5)) (b :type (array :max 3))) (* 1d9 in (+ (aref a 0) (aref b 0)))))
+  (with-test-ugens ((loud-table (in (a :type (array :max 5)) (b :type (array :max 3))) (* 1d9 in (+ 1 (aref a 0) (aref b 0)))))
     (let ((failed (run-checks 'loud-table '(nami-engine/measure::check-bounded))))
-      (check-only-fails failed 2 "; array input a: (nami-engine/measure::contract-array 5 0)"
-                        "; array input b: (nami-engine/measure::contract-array 3 1)")
-      (is equalp (nami-engine/measure::contract-array 3 1) (eval (read-after "array input b: " (first failed)))))))
+      (is = 32 (length failed))
+      (check-only-fails failed 2 "; array input a: (nami-engine/measure::contract-array "
+                        "; array input b: (nami-engine/measure::contract-array ")
+      (true (with-text failed "; array input a: (nami-engine/measure::contract-array 5 0), length 5"
+                       "; array input b: (nami-engine/measure::contract-array 3 1), length 3"))
+      (is equalp (nami-engine/measure::contract-array 3 1)
+          (eval (read-after "array input b: " (first (with-text failed "contract-array 3 1")))))
+      (dolist (d failed)
+        (is equal (lengths-in d)
+            (list (list (length (eval (read-after "array input a: " d)))) (list (length (eval (read-after "array input b: " d))))))))))
+
+(define-test array-lengths-checked
+  ;; The lengths each check runs: the lists are those of the messages, and the
+  ;; wrapper got arrays of those lengths, at those samples.
+  (with-test-ugens ((one-a (in (a :type (array :max 4))) :output-range (-8 8)
+                      :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (+ (first x) (length (second x)))))
+                      (+ in (length a)))
+                    (tiny (in (a :type (array :max 1)) (b :type (array :max 1))) :output-range (-8 8)
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (lambda (x) (+ (first x) (length (second x)) (* 3 (length (third x))))))
+                      (+ in (length a) (* 3 (length b))))
+                    (three (in (a :type (array :max 4)) (b :type (array :max 4)) (c :type (array :max 2))) :output-range (-64 64)
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (lambda (x) (+ (first x) (length (second x)) (* 3 (length (third x))) (* 5 (length (fourth x))))))
+                      (+ in (length a) (* 3 (length b)) (* 5 (length c)))))
+    (prebuild-contracts '() :width-1 '(one-a tiny three))
+    (loop for (ugen . lengths)
+            in '((one-a ((4 1000 3)) ((3 1000 1)) ((1 1000 0)) ((0 1000 4)))
+                 (tiny ((1 1000 0) (1 1000 0)) ((0 1000 1) (0 1000 1))
+                       ((1 1000 0) (0 1000 1)))
+                 (three ((4 1000 3) (4 1000 3) (2 1000 1)) ((3 1000 1) (3 1000 1) (1 1000 0))
+                        ((1 1000 0) (1 1000 0) (0 1000 0)) ((0 1000 4) (0 1000 4) (0 1000 2))
+                        ;; All different, then all different again.
+                        ((4 1000 1) (3 1000 4) (2 1000 0))))
+          do (let ((runs '()))
+               (multiple-value-bind (failed passed)
+                   (with-function (nami-engine/measure::run-synthdef (original lib &rest args)
+                                    (push (loop for (k v) on (getf args :args) by #'cddr
+                                                for (at key moved) in (getf args :events)
+                                                do (is eq k key)
+                                                collect (list (length v) at (length moved)))
+                                          runs)
+                                    (apply original lib args))
+                     (run-check-7 ugen))
+                 (is equal '() failed)
+                 (is equal lengths (reverse runs) "~A" ugen)
+                 (is equal lengths (mapcar #'lengths-in (with-text passed "contract 7 (" "bit-identical on 8192 samples"))
+                     "~A" ugen))))
+    ;; Checks 2 and 8: all the arrays at max, max - 1, 1 and 0, then lengths
+    ;; drawn one by one, and in check 8 a move to the next draw's.
+    (let* ((bounded (with-text (nth-value 1 (run-checks 'three '(nami-engine/measure::check-bounded))) "peak |y|"))
+           (ranged (with-text (nth-value 1 (run-check-8 'three)) "contract 8 ("))
+           (two (mapcar #'lengths-in bounded))
+           (eight (mapcar #'lengths-in ranged)))
+      (is = 32 (length two))
+      (is equal '(((4) (4) (2)) ((3) (3) (1)) ((1) (1) (0)) ((0) (0) (0))) (subseq two 0 4))
+      (loop for position from 0 for max in '(4 4 2)
+            for drawn = (mapcar (lambda (run) (first (nth position run))) (subseq two 4))
+            do (is equal (loop for n from 0 to max collect n) (sort (remove-duplicates drawn) #'<)))
+      (true (find-if (lambda (run) (/= (first (first run)) (first (second run)))) two))
+      (is equal two (mapcar (lambda (run) (mapcar (lambda (a) (list (first a))) run)) eight))
+      (is equal (append (rest two) (list (first two)))
+          (mapcar (lambda (run) (mapcar (lambda (a) (list (third a))) run)) eight))
+      (dolist (run eight)
+        (dolist (a run) (is = 48040 (second a)))))))
+
+(define-test reference-short-arrays
+  ;; References right at full length only: each fails at a shorter one, and
+  ;; the message gives it.
+  (with-test-ugens ((by-max (in (a :type (array :max 4)))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (lambda (x) (* (first x) (loop for i below 4 sum (aref (second x) i)))))
+                      (* in (loop for x across a sum x)))
+                    ;; As BY-MAX, past the end as the ugen language reads it.
+                    (by-max-clamped (in (a :type (array :max 4)))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (lambda (x) (* (first x) (loop for i below 4 sum (element (second x) i)))))
+                      (* in (loop for x across a sum x)))
+                    (over-max (in (a :type (array :max 4)))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (lambda (x) (/ (* (first x) (reduce #'+ (second x) :initial-value 0d0)) 4)))
+                      (/ (* in (loop for x across a sum x)) (max 1 (length a))))
+                    (right (in (a :type (array :max 4)))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (lambda (x) (/ (* (first x) (reduce #'+ (second x) :initial-value 0d0))
+                                                  (max 1 (length (second x))))))
+                      (/ (* in (loop for x across a sum x)) (max 1 (length a))))
+                    ;; A's length for B's: seen only when they differ.
+                    (wrong-length (in (a :type (array :max 4)) (b :type (array :max 4)))
+                      :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (* (first x) (length (second x)))))
+                      (+ (* in (length b)) (* 0 (aref a 0))))
+                    ;; The shorter of the two, for B's: seen only while A is
+                    ;; the shorter.
+                    (shorter-length (in (a :type (array :max 4)) (b :type (array :max 4)))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (lambda (x) (* (first x) (min (length (second x)) (length (third x))))))
+                      (+ (* in (length b)) (* 0 (aref a 0))))
+                    ;; Wrong for a full array that was shorter before.
+                    (first-length (in (a :type (array :max 4)))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (let ((n nil))
+                                     (lambda (x) (unless n (setf n (length (second x)))) (* n (first x)))))
+                      (* in (length a))))
+    (prebuild-contracts '(right by-max) :width-1 '(by-max-clamped over-max wrong-length shorter-length first-length))
+    (flet ((failures (ugen)
+             ;; The lengths of the failing runs, and their descriptions.
+             (let ((failed (run-check-7 ugen)))
+               (check-only-fails failed 7)
+               (values (mapcar #'lengths-in failed) failed))))
+      (multiple-value-bind (lengths failed) (failures 'by-max)
+        (is equal '(((4 1000 3)) ((3 1000 1)) ((1 1000 0)) ((0 1000 4))) lengths)
+        (check-only-fails failed 7 "the reference failed at sample ")
+        ;; At full length nothing is wrong: it fails at the change.
+        (true (search "failed at sample 1000: " (first failed)) "~A" (first failed))
+        (true (search "array input a: (nami-engine/measure::contract-array 3 0), length 3" (second failed))))
+      ;; No other check sees it.
+      (check-only-fails (run-generated-contract 'by-max) 7)
+      (multiple-value-bind (lengths failed) (failures 'by-max-clamped)
+        (is equal '(((4 1000 3)) ((3 1000 1)) ((1 1000 0))) lengths)
+        (true (search "first differ at sample 1000: " (first failed)) "~A" (first failed))
+        (true (search "first differ at sample 0: " (second failed)) "~A" (second failed)))
+      (is equal '(((4 1000 3)) ((3 1000 1)) ((1 1000 0))) (failures 'over-max))
+      (is equal '(((4 1000 1) (3 1000 4))) (failures 'wrong-length))
+      (multiple-value-bind (lengths failed) (failures 'shorter-length)
+        (is equal '(((4 1000 1) (3 1000 4))) lengths)
+        (true (search "first differ at sample 1000: " (first failed)) "~A" (first failed)))
+      (is equal '(((4 1000 3)) ((3 1000 1)) ((1 1000 0)) ((0 1000 4))) (failures 'first-length)))
+    (multiple-value-bind (failed passed) (run-generated-contract 'right)
+      (is equal '() failed)
+      (is = 4 (length (with-text passed "contract 7 (" "bit-identical on 8192 samples"))))))
+
+(define-test bounded-empty-array
+  (with-test-ugens ((mean (in (a :type (array :max 4))) (/ (* in (mix (channels a))) (length a)))
+                    ;; Loud at two elements, a length between the usual ones.
+                    (loud-at-two (in (a :type (array :max 4))) (if (= (length a) 2) (* 1d9 in) in)))
+    (prebuild-contracts '(mean) :width-1 '(loud-at-two))
+    (let ((failed (run-generated-contract 'mean)))
+      (check-only-fails failed 2 "peak |y| = " "; array input a: (nami-engine/measure::contract-array 0 0), length 0")
+      (true (every (lambda (d) (equal '((0)) (lengths-in d))) failed)))
+    (let ((failed (run-checks 'loud-at-two '(nami-engine/measure::check-bounded))))
+      (check-only-fails failed 2 "length 2"))))
 
 ;;; Check 7: the compiled output is the :reference's, bit for bit.
 
@@ -905,14 +1224,21 @@ which SAMPLES, a function, returns true."
                                      (lambda (inputs)
                                        (push inputs *seen*)
                                        (destructuring-bind ((x0 x1) (g0 g1 g2) in one (any0 any1) a h) inputs
-                                         (list (+ (* x0 g0) (* x1 g2) (* in h)) (+ (* one g1) (- any0 any1) (aref a 2))))))
+                                         (list (+ (* x0 g0) (* x1 g2) (* in h)) (+ (* one g1) (- any0 any1) (element a 2))))))
                         (list (+ (* (chan x 0) (chan g 0)) (* (chan x 1) (chan g 2)) (* in h))
                               (+ (* one (chan g 1)) (- (chan any 0) (chan any 1)) (aref a 2)))))
       (multiple-value-bind (failed passed) (run-check-7 'shapes '(:any 2))
         (is equal '() failed)
-        (is = 2 (length (with-text passed "contract 7 (" "white-noise (seeds 1 2 3 4 5 6 by input channel)"
+        ;; Two output channels, at array lengths 3, 2, 1 and 0.
+        (is = 8 (length (with-text passed "contract 7 (" "white-noise (seeds 1 2 3 4 5 6 by input channel)"
                           "bit-identical on 8192 samples"))))
-      (is = 8192 (length *seen*))
+      (is = (* 4 8192) (length *seen*))
+      ;; The array the closure sees is the current elements, and no others.
+      (is equalp (loop for n in '(3 2 2 1 1 0 0 3) collect (nami-engine/measure::contract-array n))
+          (loop for run from 3 downto 0
+                collect (sixth (nth (+ (* run 8192) (- 8191 999)) *seen*))
+                collect (sixth (nth (+ (* run 8192) (- 8191 1000)) *seen*))))
+      (setf *seen* (last *seen* 8192))  ; the first run
       (let ((noise (loop for s from 1 to 6 collect (aref (white-noise 1000 :seed s) 999))))
         (is equalp (list (subseq noise 0 2) '(1d0 1d0 1d0) (nth 2 noise) (nth 3 noise) (subseq noise 4)
                          (nami-engine/measure::contract-array 3) 2d0)

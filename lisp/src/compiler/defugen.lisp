@@ -758,23 +758,25 @@ the :MAX of a delay ugen's call (COMPILE-DELAY-CALL)."
 ;;; Definition
 
 (defun normalize-ugen-input (ugen-name spec)
-  "SPEC, NAME or (name &key range default units (expand t) type width),
-checked, with every key present but :type and :width, which are kept only
-when given (:type for an array input, (array :max n), which does not expand;
-:width, a positive integer, for an input declared :expand nil), so that
-neither changes the fingerprint of a ugen without it."
+  "SPEC, NAME or (name &key range default units (expand t) type width (align
+t)), checked, with every key present but :type, :width and :align, which are
+kept only when given (:type for an array input, (array :max n), which does not
+expand; :width, a positive integer, for an input declared :expand nil; :align
+only when NIL), so that none changes the fingerprint of a ugen without it."
   (let ((spec (if (symbolp spec) (list spec) spec)))
     (unless (and (proper-list-p spec) spec (evenp (length (rest spec))))
       (error "defugen ~S: input spec ~S must be NAME or (NAME &key range default units expand type ~
-              width)."
+              width align)."
              ugen-name spec))
     (loop for (key) on (rest spec) by #'cddr
-          unless (member key '(:range :default :units :expand :type :width))
+          unless (member key '(:range :default :units :expand :type :width :align))
             do (error "defugen ~S: input ~S has the unknown key ~S; the keys are :RANGE :DEFAULT ~
-                       :UNITS :EXPAND :TYPE :WIDTH." ugen-name (first spec) key))
+                       :UNITS :EXPAND :TYPE :WIDTH :ALIGN." ugen-name (first spec) key))
     (destructuring-bind (name &key range default units (expand t) (type nil type-p)
-                         (width nil width-p))
+                         (width nil width-p) (align t))
         spec
+      (unless (member align '(t nil))
+        (error "defugen ~S: input ~S has :align ~S; expected T or NIL." ugen-name name align))
       (when type-p
         (unless (array-type-spec-p type)
           (error "defugen ~S: input ~S has :type ~S; an input's type is (array :max n)."
@@ -786,8 +788,9 @@ neither changes the fingerprint of a ugen without it."
           (error "defugen ~S: array input ~S takes no :range, :default, :expand or :width (an ~
                   array never expands)." ugen-name name))
         (return-from normalize-ugen-input
-          (list name :range nil :default nil :units units :expand nil
-                     :type (list :array :max (getf (rest type) :max)))))
+          (list* name :range nil :default nil :units units :expand nil
+                      :type (list :array :max (getf (rest type) :max))
+                      (and (not align) (list :align nil)))))
       (unless (valid-variable-p name)
         (error "defugen ~S: input name ~S is not a symbol." ugen-name name))
       (when range
@@ -811,7 +814,8 @@ neither changes the fingerprint of a ugen without it."
              :default (and default (real-to-double default))
              :units units
              :expand expand
-             (and width-p (list :width width))))))
+             (append (and width-p (list :width width))
+                     (and (not align) (list :align nil)))))))
 
 (defun register-ugen (name inputs body &key reference (latency 0) (min-block-size 1)
                                             characteristic (max-output 1d6) description
@@ -915,8 +919,8 @@ required. Returns NAME.
     [:max-output x] [:min-block-size n] [:reference fn] [:output-range (lo hi)]
     form ...)
 
-An INPUT-SPEC is NAME or (NAME &key range default units (expand t) type width):
-RANGE is (lo hi), DEFAULT a number. An input declared :EXPAND NIL takes no
+An INPUT-SPEC is NAME or (NAME &key range default units (expand t) type width
+(align t)): RANGE is (lo hi), DEFAULT a number. An input declared :EXPAND NIL takes no
 part in multichannel expansion: the body gets its whole value, and is
 compiled for its width at each call (a body that needs it wider than one
 channel is checked there, not at definition). In the body, (length x) of
@@ -935,6 +939,14 @@ is an array of N f64 elements and its current length, padded with zeros
 past the array given; it has no range, default or expansion, and any
 other value there is a compile error, as is an array given to an input
 not declared so.
+
+An input declared :ALIGN NIL is not delay-compensated, as :ALIGN NIL means on
+a bus: the ugen delays it on purpose (an echo that gives only the delayed
+sound, a delayed sidechain key) or reads it ahead of the others, so its
+timing against them is part of the effect. Until the compiler compensates
+delays, this affects only the contract tests, which don't check that its
+latency is LATENCY. Any other input must reach the output LATENCY samples
+later (see NAMI-ENGINE/MEASURE:DEFINE-CONTRACT-TESTS).
 
 The body is the language of DEFSYNTH bodies (without OUT), plus (state
 (var init) ...) as its first form, per-instance and per-channel variables
@@ -987,7 +999,7 @@ the smallest block size it allows (default 1); REFERENCE, NIL or (lambda
 the list of every input's value at one sample, in declaration order, and
 computing the same equations in the same order as the body. An :EXPAND NIL
 input of W channels, W above 1, is a list of W values there, and an array
-input the vector the body sees, padded with zeros to its :max elements. The
+input a vector of its current elements, 0 to :max of them. The
 closure returns a number, or a list of K numbers for K output channels. The
 contract tests compare it with the compiled output bit for bit, but for the
 sign of a zero: the output is read from a bus, which turns -0.0 into 0.0.
@@ -1046,6 +1058,11 @@ Examples:
     (setf pos (mod (+ pos 1) 4))
     y))
 => DOC-DELAY4
+(defugen doc-ducker (in (key :align nil) (time :range (1/1000 1/100) :default 1/200))
+  :description \"IN, turned down by KEY, which arrives TIME seconds late.\"
+  (* in (- 1 (min 1 (abs (delay-l key time :max 1/100))))))
+(second (getf (ugen-metadata 'doc-ducker) :inputs))
+=> (KEY :RANGE NIL :DEFAULT NIL :UNITS NIL :EXPAND T :ALIGN NIL)
 (defugen doc-phase ((rate :range (0 1) :default 1/100))
   :output-range (0 1)
   (state (phase 0))

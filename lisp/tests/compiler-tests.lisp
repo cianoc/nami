@@ -2172,6 +2172,27 @@ through conversions to f64; NIL when it is not a constant."
                  (true (search part m :test #'char-equal) "~S not in ~A" part m))
                (false (nami::find-ugen 'bad-width))))))
 
+(define-test align-option
+  ;; :align nil on any kind of input is kept in the metadata; the default, T,
+  ;; is not written there, so no other ugen's hash changes.
+  (with-scratch-ugens (aligned-in)
+    (flet ((input (spec)
+             (nami::register-ugen 'aligned-in (list spec) '(1))
+             (first (getf (nami:ugen-metadata 'aligned-in) :inputs))))
+      (loop for spec in '((x) (x :range (0 1) :default 0) (x :expand nil :width 2) (x :type (array :max 4)))
+            for plain = (input spec)
+            do (is equal plain (input (append spec '(:align t))))
+               (true (nami::input-aligned-p plain))
+               (is equal (append plain '(:align nil)) (input (append spec '(:align nil))))
+               (false (nami::input-aligned-p (input (append spec '(:align nil))))))))
+  (with-scratch-ugens (bad-align)
+    (loop for spec in '((x :align :no) (x :align 0) (x :type (array :max 4) :align 1))
+          do (let ((m (handler-case (progn (nami::register-ugen 'bad-align (list spec) '(1)) "")
+                        (error (e) (princ-to-string e)))))
+               (dolist (part (list "BAD-ALIGN" "X" (format nil ":align ~S" (getf (rest spec) :align)) "T or NIL"))
+                 (true (search part m :test #'char-equal) "~S not in ~A" part m))
+               (false (nami::find-ugen 'bad-align))))))
+
 (define-test unread-sample-nodes-left-out
   ;; Channel 1 of a list of two audio inputs: input 0 is never read, so it is
   ;; not in SEGMENT (Odin rejects a local that is never used), nor is a

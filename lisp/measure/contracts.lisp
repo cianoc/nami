@@ -218,18 +218,65 @@ order and all different, from one array input to another too."
       ;; Fractional parts of multiples of the golden ratio.
       (setf (aref x i) (mod (* (+ 1 i (* nami::+max-array-length+ position)) 0.6180339887498949d0) 1d0)))))
 
-(defun array-args (lib)
-  "The arguments, a plist, that fill every array parameter of the wrapper LIB,
-one per array input of its ugen, in declaration order, with CONTRACT-ARRAY."
+(defvar *array-lengths* '()
+  "How many elements the array inputs have in the runs in its scope, and what
+the results recorded there say of them: NIL, all of them; or (LENGTHS [SAMPLE
+NEXT-LENGTHS]), lists of a length per array input in declaration order, the
+second set by events at SAMPLE.")
+
+(defun array-maxima (ugen)
+  "The :max of each array input of UGEN, in declaration order."
+  (remove nil (mapcar #'nami::input-array-max (nami::ugen-inputs (nami::find-ugen ugen)))))
+
+(defun edge-lengths (max)
+  "The lengths checks 2, 7 and 8 always give an array input of at most MAX
+elements: MAX, MAX - 1, 1 and 0, each once."
+  (remove-duplicates (list max (1- max) 1 0) :from-end t))
+
+(defun lengths-together (maxima)
+  "Lists of a length per array input, whose maxima are MAXIMA, that take every
+input through its EDGE-LENGTHS in step: all full first, and all empty last."
+  (let ((edges (mapcar #'edge-lengths maxima)))
+    (loop for k below (reduce #'max (mapcar #'length edges) :initial-value 0)
+          collect (loop for lengths in edges
+                        collect (nth (min k (1- (length lengths))) lengths)))))
+
+(defun draw-lengths (ugen input-widths count seed)
+  "COUNT lists of a length per array input of UGEN, for the draws of checks 2
+and 8: LENGTHS-TOGETHER, then lengths drawn one by one from 0 to the input's
+:max by the generator of DRAW-PARAMS, after the numbers it takes. A list of
+NILs when UGEN has no array input."
+  (let* ((maxima (array-maxima ugen))
+         (k (* count (length (wrapper-params ugen input-widths))))
+         (u (white-noise (+ k (* count (length maxima))) :seed seed))
+         (together (lengths-together maxima)))
+    (loop repeat count
+          collect (or (pop together)
+                      (loop for max in maxima
+                            collect (floor (* (1+ max) (/ (+ (aref u k) 1d0) 2d0)))
+                            do (incf k))))))
+
+(defun array-arguments (lib lengths)
+  "A list of (name elements) for each array parameter of the wrapper LIB, one
+per array input of its ugen, in declaration order: CONTRACT-ARRAY's elements,
+as many as LENGTHS says, or all when it is NIL."
   (loop with position = -1
         for (name nil nil nil kind max) in (synthdef-info-params (library-default-info lib))
         when (eq kind :array)
-          append (list name (contract-array max (incf position)))))
+          do (incf position)
+          and collect (list name (contract-array (if lengths (nth position lengths) max) position))))
 
 (defun run-outputs (lib frames &key args events inputs (ftz t))
-  "The output channels of a run of the wrapper LIB, its array inputs full
-(ARRAY-ARGS). FTZ is RUN-SYNTHDEF's."
-  (run-synthdef lib :frames frames :args (append (array-args lib) args) :events events :inputs inputs :ftz ftz))
+  "The output channels of a run of the wrapper LIB, its array inputs as
+*ARRAY-LENGTHS* says. FTZ is RUN-SYNTHDEF's."
+  (destructuring-bind (&optional lengths sample next-lengths) *array-lengths*
+    (run-synthdef lib :frames frames
+                      :args (append (reduce #'append (array-arguments lib lengths)) args)
+                      :events (append (when sample
+                                        (loop for argument in (array-arguments lib next-lengths)
+                                              collect (cons sample argument)))
+                                      events)
+                      :inputs inputs :ftz ftz)))
 
 (defun first-difference (a b)
   "The first index where A and B differ bit for bit, or NIL."
@@ -256,23 +303,26 @@ one per array input of its ugen, in declaration order, with CONTRACT-ARRAY."
   (format nil "contract ~D (~A) ~(~A~)" check (cdr (assoc check +contract-checks+)) ugen))
 
 (defun arrays-text (ugen)
-  "\"; array input a: (nami-engine/measure::contract-array 4 0)\" for each array
-input of UGEN, a form that returns the elements the checks give it."
-  (loop with position = -1
-        for input in (nami::ugen-inputs (nami::find-ugen ugen))
-        when (nami::input-array-max input)
-          collect (format nil "; array input ~(~A~): (nami-engine/measure::contract-array ~D ~D)"
-                          (nami::input-name input) (nami::input-array-max input) (incf position))
-            into texts
-        finally (return (format nil "~{~A~}" texts))))
+  "\"; array input a: (nami-engine/measure::contract-array 4 0), length 4\"
+for each array input of UGEN, with a form that returns the elements it has
+under *ARRAY-LENGTHS*, and those it moves to."
+  (destructuring-bind (&optional (lengths (array-maxima ugen)) sample next-lengths) *array-lengths*
+    (flet ((elements-text (length position)
+             (format nil "(nami-engine/measure::contract-array ~D ~D), length ~D" length position length)))
+      (format nil "~{~A~}"
+              (loop for input in (remove-if-not #'nami::input-array-max (nami::ugen-inputs (nami::find-ugen ugen)))
+                    for position from 0
+                    collect (format nil "; array input ~(~A~): ~A~@[, moved at sample ~D to ~A~]"
+                                    (nami::input-name input) (elements-text (nth position lengths) position)
+                                    sample (and sample (elements-text (nth position next-lengths) position))))))))
 
 (defun record (ok check ugen control &rest args)
   "Records a result: passed if OK, else failed, described by CHECK's label
 and the formatted message; a failure also gives the elements of UGEN's array
-inputs."
+inputs, and so does any result of runs that *ARRAY-LENGTHS* gives lengths."
   (let ((description (let ((*print-pretty* nil))
                        (format nil "~A: ~?~A" (check-label check ugen) control args
-                               (if ok "" (arrays-text ugen))))))
+                               (if (and ok (null *array-lengths*)) "" (arrays-text ugen))))))
     (parachute:true ok "~A" description)))
 
 (defun record-skip (check ugen reason)
@@ -307,14 +357,6 @@ channels must not pass at one unnoticed."
                                 declare :width or give :input-widths"
                            ugen (nami::input-name input))))))
 
-(defun note-array-inputs (ugen)
-  "Notes each array input of UGEN: every check runs it with one full array."
-  (dolist (input (nami::ugen-inputs (nami::find-ugen ugen)))
-    (when (nami::input-array-max input)
-      (note-result (format nil "contract ~(~A~): array input ~(~A~): run with one fixed array of ~
-                                all ~D elements; no shorter array is checked"
-                           ugen (nami::input-name input) (nami::input-array-max input))))))
-
 ;;; The checks
 
 (defparameter +bounded-draws+ 32)
@@ -337,67 +379,159 @@ channels must not pass at one unnoticed."
         ((plusp v) "+inf")
         (t "-inf")))
 
-(defun check-latency (ugen &optional input-widths)
-  "Check 1: the onset of UGEN's response to an impulse is its declared latency.
-Non-finite output has no onset: it fails, naming the output channel."
-  (let* ((latency (nami::ugen-latency (nami::find-ugen ugen)))
-         (n (ugen-audio-input-count ugen input-widths))
-         (k (output-channels ugen input-widths))
-         (multichannel (multichannel-p ugen input-widths))
-         (frames (+ 4096 latency)))
-    (flet ((onsets (lib channel)
-             (loop for out in (run-outputs lib frames :inputs (impulse-into channel n frames))
-                   for o from 0
-                   for bad = (first-non-finite out)
-                   when bad
-                     do (record nil 1 ugen
-                                "~Aimpulse at sample 0~@[ of input channel ~D~], default params: non-finite output at sample ~D (~A)"
-                                (channel-text o k) (and multichannel channel) bad
-                                (non-finite-name (aref out bad)))
-                   collect (if bad :non-finite (onset-sample out :threshold 1d-12)))))
-      (cond ((zerop n)
-             (record-skip 1 ugen "no audio input"))
-            (multichannel
-             (check-latency-channels ugen latency
-                                     (with-wrapper (lib ugen :input-widths input-widths)
-                                       (loop for c below n collect (onsets lib c)))))
-            (t
-             (let ((onset (with-wrapper (lib ugen :input-widths input-widths) (first (onsets lib 0)))))
-               (unless (eq onset :non-finite)
-                 (record (eql onset latency) 1 ugen
-                         "impulse at sample 0, default params: output onset at ~:[no sample~;~:*sample ~D~], declared latency ~D"
-                         onset latency))))))))
+(defparameter +latency-frames+ 50000
+  "How long check 1 waits for an onset, beyond the declared latency: over a
+second, so that an input delayed by a second is late, not silent.")
 
-(defun check-latency-channels (ugen latency onsets)
-  "Check 1 for a multichannel UGEN. ONSETS has, for an impulse into each audio
-channel in turn, the onset of each output channel, NIL for none, or
-:NON-FINITE, for which a failure is already recorded. The earliest
-onset of each output channel, and the earliest that each input channel
-causes, must be LATENCY. An input channel that reaches no output (one not
-selected, say) and an onset later than LATENCY on one path (crossfeed through
-a delay, say) can be meant: they are notes."
-  (flet ((earliest (list) (let ((found (remove-if-not #'integerp list))) (and found (reduce #'min found)))))
-    (dotimes (o (length (first onsets)))
-      (let* ((column (mapcar (lambda (row) (nth o row)) onsets))
-             (onset (earliest column)))
-        (unless (member :non-finite column)
-          (record (eql onset latency) 1 ugen
-                  "output channel ~D: impulse at sample 0 of each input channel in turn, default params: earliest onset at ~:[no sample~;~:*sample ~D~], declared latency ~D"
-                  o onset latency))))
-    (loop for row in onsets
-          for c from 0
-          for onset = (earliest row)
-          do (cond (onset
-                    (record (eql onset latency) 1 ugen
-                            "input channel ~D: impulse at sample 0, default params: earliest onset in any output channel at sample ~D, declared latency ~D"
-                            c onset latency))
-                   ((not (member :non-finite row))
-                    (note 1 ugen "input channel ~D reaches no output with default params: its latency is not checked" c)))
-             (loop for late in row
-                   for o from 0
-                   when (and (integerp late) (eql onset latency) (> late latency))
-                     do (note 1 ugen "input channel ~D reaches output channel ~D at sample ~D, later than the declared latency ~D (reported, not a failure)"
-                              c o late latency)))))
+(defun latency-settings (ugen input-widths)
+  "The parameter settings check 1 tries, in order, as (name . args)."
+  (let ((params (wrapper-params ugen input-widths)))
+    (flet ((at (bound)
+             (loop for param in params
+                   append (list (wrapper-param-key param)
+                                (funcall bound (nami::input-range (wrapper-param-input param)))))))
+      (cons (list "default params")
+            (when params
+              (list (cons "ranged params at minimum" (at #'first))
+                    (cons "ranged params at maximum" (at #'second))))))))
+
+(defun latency-onsets (lib channel count args frames)
+  "The response of the wrapper LIB, with the parameters ARGS, to an impulse at
+sample 0 of CHANNEL, one of its COUNT audio channels: a list with the onset in
+each output channel, NIL for none or :NON-FINITE; whether the other audio
+inputs were at 1; and the output channels. The others are silent, unless no
+output responds then, as with one factor of a product: they are then 1, and
+an onset is the first sample that differs from the run without the impulse."
+  (flet ((outputs (signal others)
+           (run-outputs lib frames :args args
+                                   :inputs (loop for c below count collect (if (= c channel) signal others))))
+         (onsets (outputs onset)
+           (loop for out in outputs
+                 for o from 0
+                 collect (if (first-non-finite out) :non-finite (funcall onset out o)))))
+    (let* ((alone (outputs (impulse frames) (silence frames)))
+           (onsets (onsets alone (lambda (out o) (declare (ignore o)) (onset-sample out :threshold 1d-12)))))
+      (if (or (some #'identity onsets) (= count 1))
+          (list onsets nil alone)
+          (let ((without (outputs (silence frames) (dc frames 1)))
+                (with (outputs (impulse frames) (dc frames 1))))
+            (list (onsets with (lambda (out o) (first-difference out (nth o without)))) t with))))))
+
+(defun latency-input-text (ugen channel input-widths)
+  "Audio channel CHANNEL of UGEN's wrapper, for a message of check 1: \"input
+in\", or, when UGEN is multichannel, \"input channel 2\", with the input's name
+if it has several audio inputs."
+  (let* ((inputs (audio-channel-inputs ugen input-widths))
+         (name (nami::input-name (nth channel inputs))))
+    (if (multichannel-p ugen input-widths)
+        (format nil "input channel ~D~@[ (~(~A~))~]" channel (and (rest (remove-duplicates inputs)) name))
+        (format nil "input ~(~A~)" name))))
+
+(defun earliest-onset (onsets)
+  "The earliest of ONSETS; :NON-FINITE or NIL when none is a sample."
+  (let ((samples (remove-if-not #'integerp onsets)))
+    (cond (samples (reduce #'min samples))
+          ((member :non-finite onsets) :non-finite))))
+
+(defun onsets-text (onsets names &optional held)
+  "ONSETS, one for each of the settings NAMES, for a message: \"sample 480
+(default params), no sample (ranged params at minimum)\". HELD says for each
+whether the other audio inputs were at 1."
+  (format nil "~{~A~^, ~}"
+          (loop for onset in onsets
+                for name in names
+                for at-1 = (pop held)
+                collect (format nil "~A (~A~:[~;, the other audio inputs at 1~])"
+                                (case onset
+                                  ((nil) "no sample")
+                                  (:non-finite "non-finite output")
+                                  (t (format nil "sample ~D" onset)))
+                                name at-1))))
+
+(defun check-latency (ugen &optional input-widths)
+  "Check 1: an impulse goes into each audio channel of UGEN in turn, but not
+of an input declared :ALIGN NIL, which is noted. The earliest onset that each
+channel causes, and the earliest in each output channel, must be the declared
+latency with the default parameters or, failing that, with every ranged one at
+its minimum or every one at its maximum: a delay or a filter that its
+parameters can make immediate is no latency. Non-finite output with the
+default parameters fails. A channel that reaches no output is a note, and so
+is an onset later than the latency on one path of several (crossfeed through a
+delay, say)."
+  (let* ((latency (nami::ugen-latency (nami::find-ugen ugen)))
+         (frames (+ +latency-frames+ latency))
+         (inputs (audio-channel-inputs ugen input-widths))
+         (n (length inputs))
+         (k (output-channels ugen input-widths))
+         (aligned (loop for input in inputs
+                        for c from 0
+                        when (nami::input-aligned-p input) collect c))
+         (names '())
+         ;; Per setting tried, a LATENCY-ONSETS per channel of ALIGNED.
+         (tried '()))
+    (labels ((input-onsets (i)
+               (loop for rows in tried collect (earliest-onset (first (nth i rows)))))
+             (output-onsets (o)
+               (loop for rows in tried
+                     for column = (loop for (onsets) in rows collect (nth o onsets))
+                     collect (if (member :non-finite column) :non-finite (earliest-onset column))))
+             (passed-p (onsets) (member latency onsets))
+             (settled-p (onsets)
+               (or (passed-p onsets) (eq (first onsets) :non-finite))))
+      (when (null inputs)
+        (record-skip 1 ugen "no audio input"))
+      (dolist (input (remove-duplicates inputs :from-end t))
+        (unless (nami::input-aligned-p input)
+          (note 1 ugen "input ~(~A~) is declared :align nil: its latency is not checked" (nami::input-name input))))
+      (when aligned
+        (with-wrapper (lib ugen :input-widths input-widths)
+          (loop for (name . args) in (latency-settings ugen input-widths)
+                do (setf names (append names (list name))
+                         tried (append tried (list (loop for c in aligned
+                                                         collect (latency-onsets lib c n args frames)))))
+                until (and (loop for i below (length aligned) always (settled-p (input-onsets i)))
+                           (loop for o below k always (settled-p (output-onsets o))))))
+        ;; Non-finite output with the default parameters.
+        (loop for c in aligned
+              for (onsets held outputs) in (first tried)
+              do (loop for onset in onsets
+                       for out in outputs
+                       for o from 0
+                       when (eq onset :non-finite)
+                         do (let ((bad (first-non-finite out)))
+                              (record nil 1 ugen "~A~A: impulse at sample 0, default params~:[~;, the other audio inputs at 1~]: non-finite output at sample ~D (~A)"
+                                      (channel-text o k) (latency-input-text ugen c input-widths) held
+                                      bad (non-finite-name (aref out bad))))))
+        (dotimes (o k)
+          (let ((onsets (output-onsets o)))
+            (cond ((eq (first onsets) :non-finite))
+                  ((and (every #'null onsets) (< (length aligned) n))
+                   (note 1 ugen "~Ano input but those declared :align nil can reach the output: its latency is not checked"
+                         (channel-text o k)))
+                  (t
+                   (record (passed-p onsets) 1 ugen
+                           "~Aimpulse at sample 0 of each audio input in turn: earliest output onset at ~A, declared latency ~D"
+                           (channel-text o k) (onsets-text onsets names) latency)))))
+        (loop for c in aligned
+              for i from 0
+              for input = (latency-input-text ugen c input-widths)
+              for onsets = (input-onsets i)
+              for held = (loop for rows in tried collect (second (nth i rows)))
+              for passed = (position latency onsets)
+              do (cond ((eq (first onsets) :non-finite))
+                       ((every #'null onsets)
+                        (note 1 ugen "~A reaches no output in ~D samples (~{~A~^, ~}~:[~;, also with the other audio inputs at 1~]): its latency is not checked"
+                              input frames names (some #'identity held)))
+                       (t
+                        (record passed 1 ugen
+                                "~A: impulse at sample 0: output onset at ~A, declared latency ~D~:[; if it is meant to be delayed, or read ahead of the others, declare the input :align nil~;~]"
+                                input (onsets-text onsets names held) latency passed)))
+                 (when passed
+                   (loop for late in (first (nth i (nth passed tried)))
+                         for o from 0
+                         when (and (integerp late) (> late latency))
+                           do (note 1 ugen "~A reaches output channel ~D at sample ~D, later than the declared latency ~D (reported, not a failure)"
+                                    input o late latency))))))))
 
 (defun check-bounded (ugen seed &optional input-widths)
   (let* ((max-output (nami::ugen-max-output (nami::find-ugen ugen)))
@@ -412,36 +546,43 @@ a delay, say) can be meant: they are notes."
                                    (replace x values)
                                    (cons name x))))
          (draws (draw-params ugen input-widths +bounded-draws+ seed))
-         ;; (special-name output-channel) -> (count-non-finite first-params)
+         (array-draws (draw-lengths ugen input-widths +bounded-draws+ seed))
+         ;; (special-name output-channel) -> (count-non-finite text), the text
+         ;; the parameters and arrays of the first run counted.
          (non-finite (loop for (name) in specials
                            append (loop for c below k collect (list (list name c) 0 nil)))))
     (with-wrapper (lib ugen :input-widths input-widths)
-      (dolist (params draws)
-        (loop for out in (run-outputs lib frames :args params :inputs noise)
-              for c from 0
-              do (record (stable-p out :bound max-output) 2 ugen
-                         "~Ainput white-noise~@[ ~A~], params ~A, seed ~D: output must be finite with |y| <= ~F; peak |y| = ~F"
-                         (channel-text c k) seeds (format-params params) seed max-output (peak out)))
-        (when (plusp n)
-          (loop for (name . x) in specials
-                do (loop for out in (handler-case (run-outputs lib frames :args params
-                                                                          :inputs (loop repeat n collect x))
-                                      (harness-error (e)
-                                        (record nil 2 ugen
-                                                "input ~(~S~) (64 samples, then zeros), params ~A, seed ~D: the run did not finish: ~A"
-                                                name (format-params params) seed e)
-                                        nil))
-                         for c from 0
-                         for entry = (assoc (list name c) non-finite :test #'equal)
-                         unless (stable-p out :bound most-positive-double-float)
-                           do (incf (second entry))
-                              (unless (third entry) (setf (third entry) params)))))))
+      (loop
+        for params in draws
+        for lengths in array-draws
+        do (let ((*array-lengths* (and lengths (list lengths))))
+             (loop for out in (run-outputs lib frames :args params :inputs noise)
+                   for c from 0
+                   do (record (stable-p out :bound max-output) 2 ugen
+                              "~Ainput white-noise~@[ ~A~], params ~A, seed ~D: output must be finite with |y| <= ~F; peak |y| = ~F"
+                              (channel-text c k) seeds (format-params params) seed max-output (peak out)))
+             (when (plusp n)
+               (loop for (name . x) in specials
+                     do (loop for out in (handler-case (run-outputs lib frames :args params
+                                                                               :inputs (loop repeat n collect x))
+                                           (harness-error (e)
+                                             (record nil 2 ugen
+                                                     "input ~(~S~) (64 samples, then zeros), params ~A, seed ~D: the run did not finish: ~A"
+                                                     name (format-params params) seed e)
+                                             nil))
+                              for c from 0
+                              for entry = (assoc (list name c) non-finite :test #'equal)
+                              unless (stable-p out :bound most-positive-double-float)
+                                do (incf (second entry))
+                                   (unless (third entry)
+                                     (setf (third entry)
+                                           (concatenate 'string (format-params params) (arrays-text ugen))))))))))
     (if (zerop n)
         (record-skip 2 ugen "special values: no audio input")
-        (loop for ((name c) count params) in non-finite
+        (loop for ((name c) count text) in non-finite
               do (if (plusp count)
                      (note 2 ugen "~Ainput ~(~S~) (64 samples, then zeros), seed ~D: non-finite output in ~D of ~D runs, first with params ~A (reported, not a failure)"
-                           (channel-text c k) name seed count +bounded-draws+ (format-params params))
+                           (channel-text c k) name seed count +bounded-draws+ text)
                      (record t 2 ugen "~Ainput ~(~S~) (64 samples, then zeros), seed ~D: finite output in all ~D runs"
                              (channel-text c k) name seed +bounded-draws+))))))
 
@@ -786,12 +927,20 @@ the message gives the values the parameters move to."
   "A function per input of UGEN, in declaration order, from a sample's index
 to the input's value there, as a :REFERENCE takes it, in the run of the
 wrapper REFERENCE-RUN makes with the audio channels NOISE: a number, a list of
-one per channel for an input several channels wide, or an array input's
-vector."
+one per channel for an input several channels wide, or a vector of an array
+input's current elements, as *ARRAY-LENGTHS* says."
   (let ((params (wrapper-params ugen input-widths))
         (moved (distinct-event-params ugen input-widths))
         (array-position -1))
-    (flet ((channel-readers (input channels)
+    (flet ((array-reader (input position)
+             (destructuring-bind (&optional lengths sample next-lengths) *array-lengths*
+               (let ((elements (contract-array (if lengths (nth position lengths) (nami::input-array-max input))
+                                               position)))
+                 (if sample
+                     (let ((next (contract-array (nth position next-lengths) position)))
+                       (lambda (i) (if (< i sample) elements next)))
+                     (constantly elements)))))
+           (channel-readers (input channels)
              (if (nami::input-range input)
                  (loop with default = (nami::ugen-input-default input)
                        for param in params
@@ -804,7 +953,7 @@ vector."
       (loop for input in (nami::ugen-inputs (nami::find-ugen ugen))
             for channels in (input-channels ugen input-widths)
             collect (if (null channels)
-                        (constantly (contract-array (nami::input-array-max input) (incf array-position)))
+                        (array-reader input (incf array-position))
                         (let ((readers (channel-readers input channels)))
                           (if (= channels 1)
                               (first readers)
@@ -884,19 +1033,51 @@ Two samples agree when all 64 bits do and they are finite."
         for i from start below (length signal)
         always (= bits (double-bits (aref signal i)))))
 
-(defun note-little-compared (ugen signal event-at channels)
-  "Notes that SIGNAL, an output channel check 7 passed, is silent, or constant
-from sample EVENT-AT on; CHANNELS names it."
-  (let ((v (aref signal event-at)))
-    (cond ((every #'zerop signal)
-           (note 7 ugen "~Athe compared output is 0.0 at every sample" channels))
-          ((constant-from-p signal event-at)
-           (note 7 ugen "~Athe compared output is ~S at every sample from sample ~D on" channels v event-at)))))
+(defun note-little-compared (ugen signals event-at channels)
+  "Notes that an output channel that check 7 passed is silent, or constant from
+sample EVENT-AT on, in every one of its runs, whose signals are SIGNALS;
+CHANNELS names it."
+  (cond ((loop for signal in signals always (every #'zerop signal))
+         (note 7 ugen "~Athe compared output is 0.0 at every sample" channels))
+        ((loop for signal in signals always (constant-from-p signal event-at))
+         (note 7 ugen "~Athe compared output is ~{~S~^ or ~} at every sample from sample ~D on" channels
+               (remove-duplicates (loop for signal in signals collect (aref signal event-at)) :from-end t)
+               event-at))))
+
+(defun different-lengths (lists &optional (own (mapcar (constantly nil) lists)))
+  "A length from each of LISTS: the first that is not the array's in OWN, a
+list of a length per array, and that no array before it takes, if there is one."
+  (let ((taken '()))
+    (loop for lengths in lists
+          for free = (remove (pop own) lengths)
+          for length = (or (find-if-not (lambda (n) (member n taken)) free) (first free))
+          do (push length taken)
+          collect length)))
+
+(defun reference-lengths (ugen event-at)
+  "The values of *ARRAY-LENGTHS* for check 7's runs of UGEN; (NIL), one run, when
+it has no array input. A run starts with each of LENGTHS-TOGETHER, and moves at
+sample EVENT-AT to the next; with several array inputs one more gives them
+DIFFERENT-LENGTHS, longest first, and then others, the first input's short."
+  (let* ((maxima (array-maxima ugen))
+         (together (lengths-together maxima))
+         (edges (mapcar #'edge-lengths maxima)))
+    (append (or (loop for (lengths . more) on together
+                      collect (list lengths event-at (or (first more) (first together))))
+                '(nil))
+            (when (rest maxima)
+              (let ((start (different-lengths edges)))
+                (list (list start event-at
+                            (different-lengths (loop for lengths in edges
+                                                     ;; 1 and up, then 0.
+                                                     collect (append (rest (reverse lengths)) '(0)))
+                                               start))))))))
 
 (defun check-reference (ugen seed &optional input-widths)
   "Check 7: UGEN's compiled output and its :REFERENCE are equal bit for bit, on
 every output channel, in REFERENCE-RUN's run at *BLOCK-SIZE* with the moves of
-DISTINCT-EVENT-PARAMS. There is no tolerance. Non-finite output fails even
+DISTINCT-EVENT-PARAMS, and with array inputs in one run for each of
+REFERENCE-LENGTHS. There is no tolerance. Non-finite output fails even
 when both have it. The compiled output is read from the wrapper's bus, where
 -0.0 is 0.0, so the sign of a zero is not compared. A failure is explained by
 flushing to zero only when the compiled code, run once more without it,
@@ -904,29 +1085,38 @@ matches the reference on that channel. A channel that passed but says little
 is noted (NOTE-LITTLE-COMPARED)."
   (if (null (nami::ugen-reference (nami::find-ugen ugen)))
       (record-skip 7 ugen "no :reference")
-      (let ((frames +reference-frames+)
-            (event-at +reference-event-at+)
-            (k (output-channels ugen input-widths))
-            (moves (distinct-event-params ugen input-widths))
-            (unflushed nil))
-        (flet ((compiled (ftz)
-                 (reference-run ugen seed *block-size* input-widths
-                                :frames frames :event-at event-at :moves moves :ftz ftz)))
-          (multiple-value-bind (outputs count problem)
-              (run-reference ugen input-widths (noise-inputs ugen input-widths frames seed) frames event-at)
-            (loop for compiled in (compiled t)
-                  for reference in outputs
-                  for c from 0
-                  do (multiple-value-bind (ok text) (reference-verdict compiled reference count problem)
-                       (record ok 7 ugen "~A~A, default params, moved at sample ~D to ~A: ~A~:[~; (the compiled code matches the reference when run without flushing subnormal numbers to zero, which the engine does and Lisp does not)~]"
-                               (channel-text c k) (audio-text ugen input-widths seed) event-at
-                               (format-params (reduce #'append moves))
-                               text
-                               (unless (or ok problem)
-                                 (unless unflushed (setf unflushed (compiled nil)))
-                                 (values (reference-verdict (nth c unflushed) reference count problem))))
-                       (when ok
-                         (note-little-compared ugen compiled event-at (channel-text c k))))))))))
+      (let* ((frames +reference-frames+)
+             (event-at +reference-event-at+)
+             (k (output-channels ugen input-widths))
+             (moves (distinct-event-params ugen input-widths))
+             (noise (noise-inputs ugen input-widths frames seed))
+             (passed (make-list k :initial-element '())) ; per channel, its signals
+             (failed (make-list k :initial-element nil)))
+        (dolist (*array-lengths* (reference-lengths ugen event-at))
+          (let ((unflushed nil))
+            (flet ((compiled (ftz)
+                     (reference-run ugen seed *block-size* input-widths
+                                    :frames frames :event-at event-at :moves moves :ftz ftz)))
+              (multiple-value-bind (outputs count problem)
+                  (run-reference ugen input-widths noise frames event-at)
+                (loop for compiled in (compiled t)
+                      for reference in outputs
+                      for c from 0
+                      do (multiple-value-bind (ok text) (reference-verdict compiled reference count problem)
+                           (record ok 7 ugen "~A~A, default params, moved at sample ~D to ~A: ~A~:[~; (the compiled code matches the reference when run without flushing subnormal numbers to zero, which the engine does and Lisp does not)~]"
+                                   (channel-text c k) (audio-text ugen input-widths seed) event-at
+                                   (format-params (reduce #'append moves))
+                                   text
+                                   (unless (or ok problem)
+                                     (unless unflushed (setf unflushed (compiled nil)))
+                                     (values (reference-verdict (nth c unflushed) reference count problem))))
+                           (if ok
+                               (push compiled (nth c passed))
+                               (setf (nth c failed) t))))))))
+        (loop for signals in passed
+              for c from 0
+              unless (nth c failed)
+                do (note-little-compared ugen (reverse signals) event-at (channel-text c k))))))
 
 (defparameter +range-event-at+ 48040
   "When check 8 moves the parameters: after as many samples as check 2 runs,
@@ -941,30 +1131,35 @@ is, or NIL."
 
 (defun check-output-range (ugen seed &optional input-widths)
   "Check 8: every output sample of UGEN is in its :OUTPUT-RANGE, with check 2's
-parameter draws and white noise on the audio inputs. Each run moves the
-parameters to the next draw's at +RANGE-EVENT-AT+ and goes on."
+parameter draws, array lengths and white noise on the audio inputs. Each run
+moves the parameters and arrays to the next draw's at +RANGE-EVENT-AT+ and
+goes on."
   (let ((range (nami::ugen-output-range (nami::find-ugen ugen))))
     (if (null range)
         (record-skip 8 ugen "no :output-range")
         (destructuring-bind (lo hi) range
           (let ((k (output-channels ugen input-widths))
                 (noise (noise-inputs ugen input-widths +range-frames+ seed))
-                (draws (draw-params ugen input-widths +bounded-draws+ seed)))
+                (draws (draw-params ugen input-widths +bounded-draws+ seed))
+                (array-draws (draw-lengths ugen input-widths +bounded-draws+ seed)))
             (with-wrapper (lib ugen :input-widths input-widths)
               (loop for (params . more) on draws
+                    for (lengths . more-lengths) on array-draws
                     for next = (or (first more) (first draws))
-                    do (loop for out in (run-outputs lib +range-frames+
-                                                     :args params :inputs noise
-                                                     :events (loop for (key value) on next by #'cddr
-                                                                   collect (list +range-event-at+ key value)))
-                             for c from 0
-                             for i = (first-outside out lo hi)
-                             do (record (null i) 8 ugen
-                                        "~A~A, params ~A, moved at sample ~D to ~A, seed ~D: ~:[every sample is~*~;~:*sample ~D is ~A, not~] in the :output-range (~A ~A)"
-                                        (channel-text c k) (audio-text ugen input-widths seed)
-                                        (format-params params) +range-event-at+ (format-params next) seed
-                                        i (and i (value-text (aref out i)))
-                                        (prin1-to-string lo) (prin1-to-string hi))))))))))
+                    do (let ((*array-lengths* (and lengths (list lengths +range-event-at+
+                                                                 (or (first more-lengths) (first array-draws))))))
+                         (loop for out in (run-outputs lib +range-frames+
+                                                       :args params :inputs noise
+                                                       :events (loop for (key value) on next by #'cddr
+                                                                     collect (list +range-event-at+ key value)))
+                               for c from 0
+                               for i = (first-outside out lo hi)
+                               do (record (null i) 8 ugen
+                                          "~A~A, params ~A, moved at sample ~D to ~A, seed ~D: ~:[every sample is~*~;~:*sample ~D is ~A, not~] in the :output-range (~A ~A)"
+                                          (channel-text c k) (audio-text ugen input-widths seed)
+                                          (format-params params) +range-event-at+ (format-params next) seed
+                                          i (and i (value-text (aref out i)))
+                                          (prin1-to-string lo) (prin1-to-string hi)))))))))))
 
 (defun run-contract-checks (ugen seed &optional input-widths)
   "Runs the contract checks of UGEN (a symbol, matched by name) in order,
@@ -975,7 +1170,6 @@ the name of an :expand nil input to its width."
   (let ((*sample-rate* 48000)
         (*block-size* 64))
     (note-fallback-widths ugen input-widths)
-    (note-array-inputs ugen)
     (check-latency ugen input-widths)
     (check-bounded ugen seed input-widths)
     (check-special-params ugen seed input-widths)
@@ -1035,13 +1229,19 @@ and the test prints a note that says so.
 Every audio channel has noise of its own, seeded SEED, SEED + 1 and so on (in
 (5) the lanes too, by other seeds, which the message gives).
 
+Latency is measured with an impulse into each audio input (each channel of a
+wide one) in turn, the others silent. The earliest onset each causes, and the
+earliest in each output channel, must be the declared latency with the
+default parameters, or with every ranged one at its minimum, or with every
+one at its maximum; a later one on a single path is a note. An input that
+reaches no output alone, such as a factor of a product, is measured again
+with the others held at 1, where the onset is the first sample that differs
+from the run without the impulse; one that still reaches none is a note. An
+input declared :ALIGN NIL (see DEFUGEN) is not checked, which is a note too.
+
 Every check covers every output channel, and names the channel when the ugen
 has several. For a ugen with several output channels or an input several
 channels wide:
-- latency is measured with an impulse into each input channel in turn. The
-  earliest onset of each output channel, and the earliest each input channel
-  causes, must be the declared latency; a later one on a single path is a
-  note, and so is an input channel that reaches no output;
 - a :cutoff or :center frequency is measured from every input channel to
   every output channel it reaches, with the other parameters at their
   defaults, so every path must have the :characteristic; a ugen with one that
@@ -1049,9 +1249,13 @@ channels wide:
 - with no input that expands, or random numbers, (5) also compares SIMD and
   scalar at width 1.
 
-An array input gets the same full array, of all its :max elements, in every
-check, and the test prints a note that says so. No shorter array is checked: a
-reference is given the elements, not their number.
+An array input is full, with all its :max elements, but in (2), (7) and (8).
+In (7) there is a run from each of the lengths max, max - 1, 1 and 0, which
+moves to the next at sample 1000, and with several array inputs one more with
+lengths that differ; the reference is given a vector of the current elements.
+In (2) and (8) the draws take these lengths, then random ones from 0 to max;
+the special values of (2) sent through parameters meet full arrays. The
+messages give the lengths, and forms that return the elements.
 
 Examples:
 (define-contract-tests :ugens (onepole) :seed 7)

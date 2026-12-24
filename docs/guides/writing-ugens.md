@@ -140,7 +140,8 @@ contract tests, next, do that: they run both on the same white noise and
 compare every bit of every sample.
 
 An input declared `:expand nil` that is several channels wide is a list of
-its channels' values in the closure's list, and an array input is a vector.
+its channels' values in the closure's list, and an array input is a vector
+of its current elements, whose length is the array's current length.
 A ugen with several output channels returns a list of their values.
 
 ## Contract tests
@@ -163,9 +164,14 @@ The test builds the ugen's wrapper (a synthdef with a parameter per ranged
 input and an audio input per unranged one) several ways and runs eight
 checks, each at 48 kHz and block size 64 unless it says otherwise:
 
-1. Latency: an impulse at sample 0 on the audio input gives output from
-   the sample the ugen declares with `:latency` (default 0). Skipped for a
-   ugen with no audio input.
+1. Latency: an impulse at sample 0 on each audio input in turn, the others
+   silent, gives its first output at the sample the ugen declares with
+   `:latency` (default 0), at the default parameters, or with every ranged
+   input at its minimum, or with every one at its maximum. An input that
+   gives no output alone, like either factor of a product, is tried again
+   with the others held at 1; if it still gives none, a note says so. An
+   input declared `:align nil` (below) is not checked, and a note says that
+   too. Skipped for a ugen with no audio input.
 2. Bounded: with white noise in and 32 sets of parameters drawn from their
    ranges, the output stays finite and within `:max-output` (default 1e6).
    Then NaN, infinities, 1e300 and the smallest normal double go into each
@@ -206,9 +212,35 @@ output channel. An input declared `:expand nil` gets the channels its
 `:input-widths ((my-ugen :x 8))`. With neither it runs at one channel, and
 the test prints a note that says so.
 
-An array input gets one full array, of all its `:max` elements, in every
-check, and the test prints a note that says so. How your ugen treats a
-shorter array is for a test of your own.
+An array input is full, with all its `:max` elements, in most checks. Checks
+2 and 8 vary its length over their 32 runs, from `:max` down to 0, and check
+7 runs once from each of the lengths `:max`, `:max` − 1, 1 and 0, moving to
+the next at sample 1000; with several array inputs it runs once more with
+lengths that differ. So a body or a reference that divides by the length must
+allow for an empty array, and a reference must not read past the vector it is
+given: in the body `aref` clamps its index, in Lisp it is an error. The
+messages give the lengths.
+
+`:latency` is the delay a ugen can't avoid, such as a lookahead: delay
+compensation, when plan 4 builds it, will delay the other signals to match.
+A delay that is the ugen's purpose is not latency. If a parameter can take
+it to 0, as in `delay-l`, check 1 passes. If none can, declare the input
+`:align nil`. Here the key of a ducker always arrives late:
+
+```lisp
+(defugen my-late-ducker (in
+                         (key :align nil)
+                         (time :range (1/1000 1/100) :default 1/200 :units "s"))
+  :description "IN, turned down by KEY, which arrives TIME seconds late."
+  (* in (- 1 (min 1 (abs (delay-l key time :max 1/100))))))
+=> MY-LATE-DUCKER
+```
+
+`:align nil` means more than "skip this check". It says that the input's
+timing against the others is part of the effect, because the ugen delays it
+on purpose or reads it ahead of them, so delay compensation must leave it
+alone. For an input that is late by mistake, correct the ugen or its
+`:latency`.
 
 So `my-lowpass` passes with its NaN notes: NaN in gives NaN out, which the
 engine handles by muting the node. It skips check 8, since it declares no

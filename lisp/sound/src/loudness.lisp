@@ -412,3 +412,177 @@ Examples:
                  (dotimes (i n)
                    (setf (aref dst i) (* (aref src i) scale)))
                  (setf (aref out c) dst)))))))))
+
+;;; True-peak look-ahead limiter (4x linked-channel detection, :analyse-local)
+
+(defun %true-peak-envelope (sound)
+  "Computes a per-frame linked-channel 4x true-peak envelope vector of length
+(SOUND-FRAMES SOUND) using *TRUE-PEAK-4X-PHASES*."
+  (let ((n (sound-frames sound))
+        (nch (sound-channels sound)))
+    (when (zerop n)
+      (return-from %true-peak-envelope (make-array 0 :element-type 'double-float)))
+    (let* ((phases *true-peak-4x-phases*)
+           (p1 (aref phases 1))
+           (p2 (aref phases 2))
+           (p3 (aref phases 3))
+           (taps (length p1))
+           (half (floor taps 2))
+           (delay (- taps 1 half))
+           (env (make-array n :element-type 'double-float :initial-element 0.0d0))
+           (histories (make-array nch))
+           (csize (max 1 *chunk-frames*)))
+      (declare (type (simple-array double-float (*)) p1 p2 p3 env)
+               (type fixnum taps half delay))
+      (dotimes (c nch)
+        (setf (aref histories c)
+              (make-array taps :element-type 'double-float :initial-element 0.0d0)))
+      (flet ((feed (hist x step)
+               (declare (type (simple-array double-float (*)) hist)
+                        (type double-float x)
+                        (type fixnum step))
+               (loop for k from 0 below (1- taps)
+                     do (setf (aref hist k) (aref hist (1+ k))))
+               (setf (aref hist (1- taps)) x)
+               (let ((s1 0.0d0) (s2 0.0d0) (s3 0.0d0))
+                 (declare (type double-float s1 s2 s3))
+                 (dotimes (k taps)
+                   (let ((hk (aref hist k)))
+                     (incf s1 (* hk (aref p1 k)))
+                     (incf s2 (* hk (aref p2 k)))
+                     (incf s3 (* hk (aref p3 k)))))
+                 (let ((pk (max (abs (aref hist half)) (abs s1) (abs s2) (abs s3)))
+                       (idx (min (1- n) (max 0 (- step delay)))))
+                   (when (> pk (aref env idx))
+                     (setf (aref env idx) pk))))))
+        (loop for start from 0 below n by csize
+              do (let* ((end (min n (+ start csize)))
+                        (len (- end start))
+                        (ch (pull-frames sound start end)))
+                   (dotimes (c nch)
+                     (let ((v (aref ch c))
+                           (hist (aref histories c)))
+                       (declare (type (simple-array double-float (*)) v))
+                       (dotimes (i len)
+                         (feed hist (aref v i) (+ start i)))))))
+        ;; Flush tail zeros so inter-sample peaks near the end are captured.
+        (dotimes (c nch)
+          (let ((hist (aref histories c)))
+            (dotimes (i (+ delay 2))
+              (feed hist 0.0d0 (+ n i))))))
+      env)))
+
+(defun %sliding-window-min (vec radius)
+  "Returns a vector where element I is the minimum of VEC over
+[max(0, I - RADIUS), min(N - 1, I + RADIUS)] in O(N) time."
+  (let ((n (length vec)))
+    (when (or (zerop n) (<= radius 0))
+      (return-from %sliding-window-min (copy-seq vec)))
+    (let ((out (make-array n :element-type 'double-float))
+          (dq (make-array n :element-type 'fixnum))
+          (head 0)
+          (tail 0))
+      (declare (type (simple-array double-float (*)) vec out)
+               (type (simple-array fixnum (*)) dq)
+               (type fixnum n radius head tail))
+      ;; Seed initial window [0, min(n-1, radius)]
+      (let ((init-end (min (1- n) radius)))
+        (loop for k from 0 to init-end
+              do (let ((vk (aref vec k)))
+                   (loop while (and (> tail head) (>= (aref vec (aref dq (1- tail))) vk))
+                         do (decf tail))
+                   (setf (aref dq tail) k)
+                   (incf tail))))
+      (dotimes (i n out)
+        (let ((win-hi (+ i radius))
+              (win-lo (- i radius)))
+          (when (and (> i 0) (< win-hi n))
+            (let ((vk (aref vec win-hi)))
+              (loop while (and (> tail head) (>= (aref vec (aref dq (1- tail))) vk))
+                    do (decf tail))
+              (setf (aref dq tail) win-hi)
+              (incf tail)))
+          (loop while (and (> tail head) (< (aref dq head) win-lo))
+                do (incf head))
+          (setf (aref out i) (aref vec (aref dq head))))))))
+
+(defun %compute-limiter-gain-curve (sound ceiling-db lookahead-frames release-frames)
+  "Computes the linked-channel look-ahead gain curve for LIMIT-TRUE-PEAK."
+  (let ((n (sound-frames sound)))
+    (when (zerop n)
+      (return-from %compute-limiter-gain-curve (make-array 0 :element-type 'double-float)))
+    (let* ((ceil-lin (%db->linear ceiling-db))
+           (env (%true-peak-envelope sound))
+           (req (make-array n :element-type 'double-float :initial-element 1.0d0))
+           (fir-half (floor (length (aref *true-peak-4x-phases* 1)) 2)))
+      (declare (type (simple-array double-float (*)) env req)
+               (type double-float ceil-lin))
+      (dotimes (i n)
+        (let ((pk (aref env i)))
+          (when (> pk ceil-lin)
+            (setf (aref req i) (/ ceil-lin pk)))))
+      ;; Hold minimum gain across the 4x FIR support (+/- fir-half) so gain is
+      ;; flat over the kernel around every transient and inter-sample peak.
+      (let ((g (%sliding-window-min req fir-half)))
+        (declare (type (simple-array double-float (*)) g))
+        ;; Backward linear look-ahead attack ramp
+        (when (plusp lookahead-frames)
+          (let ((step (/ 1.0d0 (float lookahead-frames 1.0d0))))
+            (loop for i from (- n 2) downto 0
+                  do (let ((ramp (+ (aref g (1+ i)) step)))
+                       (when (< ramp (aref g i))
+                         (setf (aref g i) ramp))))))
+        ;; Forward exponential release
+        (let ((decay (exp (/ -1.0d0 (float (max 1 release-frames) 1.0d0)))))
+          (loop for i from 1 below n
+                do (let ((rel (- 1.0d0 (* (- 1.0d0 (aref g (1- i))) decay))))
+                     (when (< rel (aref g i))
+                       (setf (aref g i) rel)))))
+        g))))
+
+(defun limit-true-peak (sound &key (ceiling -1.0d0) (lookahead 0.005d0) (release 0.05d0)
+                                   region (crossfade *default-crossfade*))
+  "Applies a stereo/multi-channel linked true-peak look-ahead brickwall limiter
+to SOUND (or REGION) so the 4x oversampled true peak stays at or below CEILING
+(dBTP, default -1.0). LOOKAHEAD (default 5 ms) and RELEASE (default 50 ms) may
+be seconds or NAMI:SAMPLES. Signals below CEILING pass unchanged (gain 1.0).
+Evaluated as :ANALYSE-LOCAL; exactness is dropped.
+
+Examples:
+(let* ((s (make-silence 0.05d0 :sample-rate 48000 :format :f64))
+       (l (limit-true-peak s :ceiling -1.0d0)))
+  (aref (aref (sound-samples l) 0) 0))
+=> 0.0d0"
+  (check-type sound sound)
+  (check-type ceiling real)
+  (let* ((sr (sound-rate sound))
+         (la-frames (time->frames lookahead sr))
+         (rel-frames (time->frames release sr)))
+    (when (<= rel-frames 0)
+      (error 'sound-error
+             :message (format nil "limit-true-peak: RELEASE must be positive, got ~S." release)))
+    (if region
+        (apply-to-region sound region
+                         (lambda (sub)
+                           (limit-true-peak sub :ceiling ceiling
+                                                :lookahead lookahead
+                                                :release release))
+                         :crossfade crossfade)
+        (let ((ceil (float ceiling 1.0d0)))
+          (make-analyse-local-sound
+           sound (list :limit-true-peak :ceiling ceil :lookahead la-frames :release rel-frames)
+           (identity-map sound)
+           (lambda (parent)
+             (%compute-limiter-gain-curve parent ceil la-frames rel-frames))
+           (lambda (in start end gain-curve)
+             (declare (type (simple-array double-float (*)) gain-curve))
+             (let* ((nch (length in))
+                    (n (- end start))
+                    (out (make-array nch)))
+               (dotimes (c nch out)
+                 (let ((src (aref in c))
+                       (dst (make-array n :element-type 'double-float)))
+                   (declare (type (simple-array double-float (*)) src dst))
+                   (dotimes (i n)
+                     (setf (aref dst i) (* (aref src i) (aref gain-curve (+ start i)))))
+                   (setf (aref out c) dst))))))))))

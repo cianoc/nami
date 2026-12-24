@@ -52,6 +52,7 @@
                (:file "edit-tests")
                (:file "levels-envelopes-tests")
                (:file "loudness-tests")
+               (:file "limiter-tests")
                (:file "analysis-tests")
                (:file "audition-tests")
                (:file "doc-tests"))

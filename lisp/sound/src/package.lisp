@@ -154,6 +154,7 @@
    #:loudness
    #:true-peak
    #:normalize-loudness
+   #:limit-true-peak
    #:fade
    #:fade-in
    #:fade-out

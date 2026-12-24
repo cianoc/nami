@@ -450,6 +450,37 @@ shared struct, or the IR for a constant. NAME has no delay line."
                   (error (e) (princ-to-string e)))))
   (is eq nil (nami:find-param-type 'range-bad)))
 
+(define-test ugen-default-in-range
+  ;; DEFUGEN refuses a default outside the input's own range, naming both, and
+  ;; the rate for a range that follows it.
+  (flet ((message (input)
+           (unwind-protect
+                (handler-case (progn (nami::register-ugen 'default-bad (list input) '(f)) nil)
+                  (error (e) (princ-to-string e)))
+             (remhash "DEFAULT-BAD" nami::*ugens*))))
+    (loop for (input text)
+            in '(((f :range (0 1/2) :default 1)
+                  "defugen DEFAULT-BAD: input F has default 1, outside its range (0 1/2).")
+                 ((f :range (0 1) :default -1d-9)
+                  "defugen DEFAULT-BAD: input F has default -1.0d-9, outside its range (0 1).")
+                 ((f :range (1 (:nyquist 1/2)) :default 2001)
+                  "defugen DEFAULT-BAD: input F has default 2001, outside its range (1 (:NYQUIST 1/2)) at 8000 Hz, where it is 1.0 to 2000.0.")
+                 ((f :range ((/ (sample-rate) 1000) 1000) :default 100)
+                  "defugen DEFAULT-BAD: input F has default 100, outside its range ((/ (SAMPLE-RATE) 1000) 1000) at 176400 Hz, where it is 176.4 to 1000.0."))
+          do (is equal text (message input)))
+    ;; At a rate in the middle alone.
+    (dolist (rate '(8000 44100 48000 88200 96000 176400 192000))
+      (let ((message (message `(f :range (0 (max (- (sample-rate) ,rate) (- ,rate (sample-rate)))) :default 1))))
+        (true (search (format nil "at ~D Hz" rate) (or message "")) "~D Hz: ~A" rate message)))
+    ;; A default equal to a bound, as a double, is in the range; so is any
+    ;; value of an input without a range, and 0 is not taken for a default that
+    ;; is not declared.
+    (dolist (input '((f :range (0 1/3) :default 1/3) (f :range (-1 0) :default -1)
+                     (f :range (1 (:nyquist 1/2)) :default 2000) (f :range (0 1) :default -0d0)
+                     (f :range (0 0.1f0) :default 0.1d0)
+                     (f :default 1d300) (f :range (5 10)) (f :range ((/ (sample-rate) 1000) 1000))))
+      (is eq nil (message input) "~S" input))))
+
 (define-test no-recompile
   ;; One hash and one library, whose bounds are right at each rate.
   (at::with-scratch-synthdef-cache (cache)

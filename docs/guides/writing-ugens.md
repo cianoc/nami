@@ -665,7 +665,7 @@ y[n − D]. Its response has peaks at multiples of sr/D, of height 1/(1 − g),
 with troughs of 1/(1 + g) between them. With a delay line:
 
 ```lisp
-(defugen my-comb (in (time :range (1/1000 1/20) :default 47/48000 :units "s")
+(defugen my-comb (in (time :range (1/2000 1/20) :default 47/48000 :units "s")
                      (g :range (0 99/100) :default 1/2))
   :description "A feedback comb: the loop's delay is TIME plus one sample."
   (fb (y) (+ in (* g (delay-l y time)))))
@@ -771,7 +771,7 @@ ugens (`white-noise`, `rand-uniform`, `rand-bipolar`, `irand`, `dust`,
 `lf-noise0` and `lf-noise1`) like any other:
 
 ```lisp
-(defugen my-noise-comb ((time :range (1/1000 1/20) :default 47/48000 :units "s")
+(defugen my-noise-comb ((time :range (1/2000 1/20) :default 47/48000 :units "s")
                         (g :range (0 99/100) :default 9/10))
   :description "White noise through MY-COMB, scaled by 1 - G."
   (* (- 1 g) (my-comb (white-noise) time g)))

@@ -1770,7 +1770,9 @@ required. Returns NAME.
 An INPUT-SPEC is NAME, (NAME &key range default units (expand t) type width
 (align t)) or, for a literal input, (NAME :one-of values [:default value]):
 RANGE is (lo hi), each bound a number or an expression of numbers and
-(sample-rate), as in (0 (:nyquist 1)) (see RANGE-AT); DEFAULT is a number. An
+(sample-rate), as in (0 (:nyquist 1)) (see RANGE-AT); DEFAULT is a number in
+RANGE, an error otherwise; when the range uses the sample rate, it must be in it
+at each of 8, 44.1, 48, 88.2, 96, 176.4 and 192 kHz. An
 input declared :EXPAND NIL takes no part
 in multichannel expansion: the body gets its whole value, and is compiled for
 its width at each call (a body that needs it wider than one channel is checked
@@ -1906,6 +1908,9 @@ Examples:
 => DOC-RAMP
 (getf (ugen-metadata 'doc-ramp) :state)
 => (PHASE)
+(handler-case (defugen doc-dull (x (freq :range (20 (:nyquist 1)) :default 5000)) (lpf x freq))
+  (error (c) (princ-to-string c)))
+=> "defugen DOC-DULL: input FREQ has default 5000, outside its range (20 (:NYQUIST 1)) at 8000 Hz, where it is 20.0 to 4000.0."
 (defugen doc-lfsr ()
   :description "A 17-bit LFSR, taps 17 and 14, from 1 to 131071."
   (state (s 1 :type u32))

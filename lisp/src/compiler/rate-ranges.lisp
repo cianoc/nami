@@ -35,7 +35,8 @@ Examples:
 => 192000")
 
 (defparameter *checked-sample-rates* '(8000 44100 48000 88200 96000 176400 192000)
-  "The sample rates at which a range's low bound must not be above its high one.")
+  "The sample rates at which a range's low bound must not be above its high one,
+nor a ugen input's default outside its range.")
 
 (defparameter *bound-operators*
   '(("+" . :+) ("-" . :-) ("*" . :*) ("/" . :/) ("MIN" . :min) ("MAX" . :max)))
@@ -186,6 +187,16 @@ Examples:
                         (fail "The bound ~S divides by 0, overflows or underflows at ~F Hz." bound rate)))
                   range)
         (values lo (bound-operation :max hi lo))))))
+
+(defun check-default-in-range (default range follows-rate fail)
+  "Calls FAIL, as for BOUND-TREE, when the number DEFAULT, as a double, is
+outside RANGE, a range as written: when it FOLLOWS-RATE, at any of
+*CHECKED-SAMPLE-RATES*."
+  (dolist (sample-rate (if follows-rate *checked-sample-rates* '(nil)))
+    (multiple-value-bind (lo hi) (range-at range (or sample-rate +min-sample-rate+))
+      (unless (<= lo (real-to-double default) hi)
+        (funcall fail "has default ~S, outside its range ~S~@[ at ~D Hz, where it is ~F to ~F~]."
+                 default range sample-rate lo hi)))))
 
 (defun add-range-nodes (graph index range)
   "Adds to GRAPH the bounds of RANGE, the range as written of parameter INDEX,

@@ -657,6 +657,31 @@ or NIL."
             (is equalp (list :sent (vector 1d0 double)) (outcome :freqs single))
             (is eq :refused (outcome :notes single) "~S in an i32 array" single)))))))
 
+;; An infinity, single or double, arrives in the synth as that infinity, from
+;; PLAY and from SET-PARAM.
+(define-test infinity-arrives
+  (at::with-scratch-synthdef-cache (cache)
+    (nami::define-synthdef 'param-inf '((x 1)) '((out 0 x)))
+    (let ((wav (at::scratch-wav "param-inf")))
+      (loop for (sent arrives) in (list (list sb-ext:single-float-positive-infinity
+                                              sb-ext:double-float-positive-infinity)
+                                        (list sb-ext:single-float-negative-infinity
+                                              sb-ext:double-float-negative-infinity)
+                                        (list sb-ext:double-float-positive-infinity
+                                              sb-ext:double-float-positive-infinity))
+            do (unwind-protect
+                    (progn
+                      (nami:render-offline
+                       (lambda ()
+                         (let ((node (nami:play 'param-inf :at (nami:samples 0) :args (list :x sent))))
+                           (nami:set-param node :x 2 :at (nami:samples 64))
+                           (nami:set-param node :x sent :at (nami:samples 128))))
+                       wav :duration (nami:samples 192))
+                      (let ((out (first (at::read-wav wav))))
+                        (is equal (list arrives 2d0 arrives)
+                            (list (aref out 0) (aref out 64) (aref out 128)) "~S" sent)))
+                 (uiop:delete-file-if-exists wav))))))
+
 (define-test param-overflow
   ;; [29] A value beyond the double range sent to an f64 parameter is a
   ;; PARAM-TYPE-ERROR naming the parameter; the largest double is taken.

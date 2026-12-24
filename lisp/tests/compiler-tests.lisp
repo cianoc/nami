@@ -2335,6 +2335,75 @@ through conversions to f64; NIL when it is not a constant."
         (eval '(nami:defugen wd-pick ((x :expand nil)) (* 100 (chan x 1))))
         (is equal '(200d0) (value 'wd-pick-synth))))))
 
+(define-test dropped-indirect-dependency
+  ;; The changed ugen no longer calls one it called: its callers, and theirs,
+  ;; no longer use that one, in whatever order they are compiled again (DD-ATOP
+  ;; before DD-MID), and under :explicit before they are compiled again.
+  (dolist (mode '(:auto :explicit))
+    (with-propagation-scratch (:ugens (dd-leaf dd-in dd-mid dd-atop) :synthdefs (dd-synth))
+      (with-scratch-synthdef-cache (cache)
+        (let ((nami:*profile-overrides* (list :propagate mode)))
+          (flet ((uses (name) (nami::ugen-uses (nami::find-ugen name))))
+            (eval '(nami:defugen dd-leaf (x) (* 2 x)))
+            (eval '(nami:defugen dd-in ((x :expand nil :width 4)) (dd-leaf (length x))))
+            (eval '(nami:defugen dd-mid ((y :expand nil)) (dd-in y)))
+            (eval '(nami:defugen dd-atop ((y :expand nil)) (+ 1 (dd-mid y))))
+            (is equal '("DD-IN" "DD-LEAF" "DD-MID") (uses 'dd-atop))
+            (define-internal 'dd-synth '(out 0 (dd-atop (list 1 2 3 4))))
+            (eval '(nami:defugen dd-in ((x :expand nil :width 4)) (* 5 (length x))))
+            (is equal '("DD-IN" "DD-MID") (uses 'dd-atop) "~S" mode)
+            (is equal '("DD-IN") (uses 'dd-mid) "~S" mode)
+            ;; So DD-LEAF may call DD-ATOP: no ugen would call itself.
+            (finish (eval '(nami:defugen dd-leaf ((x :expand nil)) (dd-atop x))))
+            (is equal '("DD-ATOP" "DD-IN" "DD-MID") (uses 'dd-leaf) "~S" mode)))))))
+
+(define-test mutual-recursion-refused
+  ;; A redefinition through which a ugen would call itself by way of others is
+  ;; a compile error naming them in order, and changes nothing.
+  (flet ((refused (form text synthdefs ugens)
+           "Checks that FORM is refused with TEXT, that no `odin build` runs,
+and that the hashes of SYNTHDEFS and the bodies of UGENS stay."
+           (flet ((state ()
+                    (list (mapcar (lambda (s) (nami:synthdef-hash s 64)) synthdefs)
+                          (mapcar (lambda (u) (nami::ugen-fingerprint (nami::find-ugen u))) ugens)
+                          (mapcar (lambda (u) (nami::ugen-uses (nami::find-ugen u))) ugens)
+                          (nami::odin-build-count))))
+             (let ((before (state))
+                   (c (compile-error-of (lambda () (eval form)))))
+               (true c "~S was accepted" form)
+               (when c
+                 (is eq (second form) (nami:synth-compile-error-name c))
+                 (true (search text (nami:synth-compile-error-message c))
+                       "~S not in ~A" text (nami:synth-compile-error-message c)))
+               (is equal before (state) "~S changed something" form)))))
+    (dolist (mode '(:auto :explicit))
+      (with-propagation-scratch (:ugens (ma mb mc m-other mw mx) :synthdefs (mr-two mr-three mr-wide))
+        (with-scratch-synthdef-cache (cache)
+          (let ((nami:*profile-overrides* (list :propagate mode)))
+            (eval '(nami:defugen ma (x) (* 2 x)))
+            (eval '(nami:defugen mb (x) (+ 1 (ma x))))
+            (define-internal 'mr-two '(out 0 (mb (%input 0))))
+            ;; With MB's template in the cache, and without it: defining any
+            ;; ugen empties the others' caches.
+            (refused '(nami:defugen ma (x) (- (mb x))) "MA calls MB, which calls MA" '(mr-two) '(ma mb))
+            (eval '(nami:defugen m-other (x) x))
+            (refused '(nami:defugen ma (x) (- (mb x))) "MA calls MB, which calls MA" '(mr-two) '(ma mb))
+            ;; Through three.
+            (eval '(nami:defugen mc (x) (* 3 (mb x))))
+            (define-internal 'mr-three '(out 0 (mc (%input 0))))
+            (refused '(nami:defugen ma (x) (- (mc x))) "MA calls MC, which calls MB, which calls MA"
+                     '(mr-two mr-three) '(ma mb mc))
+            ;; Where the call waits for a wider input, and so is not inlined.
+            (eval '(nami:defugen mw ((x :expand nil :width 4)) (chan x 3)))
+            (eval '(nami:defugen mx ((y :expand nil)) (mw y)))
+            (define-internal 'mr-wide '(out 0 (mx (list 1 2 3 4))))
+            (refused '(nami:defugen mw ((x :expand nil)) (mx x)) "MW calls MX, which calls MW"
+                     '(mr-wide) '(mw mx))
+            ;; Once MB no longer calls MA, MA may call it.
+            (eval '(nami:defugen mb (x) (+ 1 x)))
+            (finish (eval '(nami:defugen ma (x) (- (mb x)))))
+            (is equal '("MB") (nami::ugen-uses (nami::find-ugen 'ma)))))))))
+
 (defun built-names (thunk)
   "Calls THUNK; returns the synthdef names built meanwhile (each library
 build, alone or in a batch, asks *BUILD-FLAGS-HOOK* once per synthdef) and
@@ -2655,6 +2724,17 @@ the number of `odin build` runs."
 (defun param-type-propagation-error-of (thunk)
   (handler-case (progn (funcall thunk) nil)
     (nami::param-type-propagation-error (e) e)))
+
+(define-test propagation-error-report
+  ;; The parent condition prints its failures, as its two children do.
+  (let ((text (princ-to-string
+               (make-condition 'nami:propagation-error
+                               :failures (list (list :kind :synthdef :name 'pr-synth :forms '((pr-ugen 1))
+                                                     :error (make-condition 'nami:synth-compile-error
+                                                                            :name 'pr-synth :form '(pr-ugen 1)
+                                                                            :message "No such thing.")))))))
+    (dolist (part '("1 dependent," "nothing was changed" "synthdef PR-SYNTH, at (PR-UGEN 1):" "No such thing."))
+      (true (search part text) "~S not in ~A" part text))))
 
 (define-test param-type-propagation-error-typed
   (dolist (name '("PROPAGATION-ERROR" "PROPAGATION-ERROR-FAILURES"

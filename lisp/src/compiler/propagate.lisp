@@ -34,6 +34,15 @@
 
 (declaim (ftype function propagation-block-sizes reload-propagated-synthdefs)) ; nodes.lisp
 
+(defun print-propagation-failures (failures stream)
+  "Each of FAILURES (see PROPAGATION-ERROR), after a blank line: its kind,
+name, forms and error."
+  (dolist (f failures)
+    (let ((*package* (or (symbol-package (getf f :name)) *package*))
+          (*print-pretty* nil))         ; each form on one line
+      (format stream "~%~%~(~A~) ~S, at ~{~S~^, ~}:~%~A"
+              (getf f :kind) (getf f :name) (getf f :forms) (getf f :error)))))
+
 (define-condition propagation-error (error)
   ((failures :initarg :failures :initform '() :reader propagation-error-failures
              :documentation "A plist per failure: :KIND (:UGEN or :SYNTHDEF),
@@ -54,7 +63,12 @@ Examples:
 (handler-case (defparam-type doc-level :base :bool)
   (propagation-error (c)
     (mapcar (lambda (f) (getf f :name)) (propagation-error-failures c))))
-=> (DOC-RANGED)"))
+=> (DOC-RANGED)")
+  (:report (lambda (c s)
+             (let ((failures (propagation-error-failures c)))
+               (format s "A changed definition breaks ~D dependent~:P, so nothing was changed (the ~
+old definitions stay):" (length failures))
+               (print-propagation-failures failures s)))))
 
 (define-condition ugen-propagation-error (propagation-error)
   ((ugen :initarg :ugen :reader ugen-propagation-error-ugen
@@ -78,14 +92,10 @@ Examples:
 (getf (ugen-metadata 'doc-twice) :inputs)
 => ((X :RANGE NIL :DEFAULT NIL :UNITS NIL :EXPAND T))")
   (:report (lambda (c s)
-             (let ((failures (ugen-propagation-error-failures c))
-                   (*print-pretty* nil))  ; each form on one line
+             (let ((failures (ugen-propagation-error-failures c)))
                (format s "Changing ugen ~S breaks ~D dependent~:P, so nothing was changed (the ~
 old definitions stay):" (ugen-propagation-error-ugen c) (length failures))
-               (dolist (f failures)
-                 (let ((*package* (or (symbol-package (getf f :name)) *package*)))
-                   (format s "~%~%~(~A~) ~S, at ~{~S~^, ~}:~%~A"
-                           (getf f :kind) (getf f :name) (getf f :forms) (getf f :error))))))))
+               (print-propagation-failures failures s)))))
 
 (define-condition param-type-propagation-error (propagation-error)
   ((param-type :initarg :param-type :reader param-type-propagation-error-type
@@ -112,10 +122,7 @@ Examples:
                (format s "defparam-type ~S: the change breaks ~D synthdef~:P that use~:[s~;~] it, so ~
 nothing was changed (the old definition stays):"
                        (param-type-propagation-error-type c) (length failures) (rest failures))
-               (dolist (f failures)
-                 (let ((*package* (or (symbol-package (getf f :name)) *package*)))
-                   (format s "~%~%synthdef ~S, at ~{~S~^, ~}:~%~A"
-                           (getf f :name) (getf f :forms) (getf f :error))))))))
+               (print-propagation-failures failures s)))))
 
 (define-condition propagation-load-failed (warning)
   ((ugen :initarg :ugen :reader propagation-load-failed-ugen

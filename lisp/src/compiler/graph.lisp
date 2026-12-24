@@ -181,6 +181,7 @@ Examples:
 (defvar *graph-kind* "synthdef")        ; "synthdef" or "ugen", for errors
 (defvar *statement* nil)                ; true for a form where SETF is allowed (defugen.lisp)
 (defvar *ugens-used* '())               ; names (strings) of the ugens inlined so far
+(defvar *ugens-called* '())             ; names (strings) of the ugens the body itself calls
 (defvar *inlining* '())                 ; names of the ugens whose bodies are being compiled
 (defvar *single-floats*)                ; single-float literals seen, for the warning
 (defvar *internal-ops* nil)             ; true while compiling an internal synthdef (wrap.lisp)
@@ -224,12 +225,16 @@ width may change with that input's."
   "An error from the width of VALUE: a SYNTH-WIDTH-ERROR when VALUE depends
 on an :expand nil input (while checking a ugen's body at definition, no
 error: the check is marked and a one-channel 0 stands for the result), else
-an ordinary compile error."
+an ordinary compile error. That 0 is a node of its own, in *NARROW-ARGS*: it
+is no literal (ZERO-DIVISOR-CHECK), and its width may change, as a call at
+another width may have several channels."
   (cond ((not (narrow-value-p graph value))
          (apply #'compile-error form control args))
         (*width-check*
          (setf (car *width-check*) t)
-         (const-node graph 0d0))
+         (let ((placeholder (add-node graph :const (list 0d0) :intern nil)))
+           (push placeholder *narrow-args*)
+           placeholder))
         (t
          (error 'synth-width-error :name *graph-name* :kind *graph-kind* :form form
                                    :message (apply #'format nil control args)))))
@@ -1010,7 +1015,8 @@ synthdef NAME (INTERNAL: the internal ops are allowed)."
          (*internal-ops* ,internal)
          (*statement* nil)
          (*inlining* '())
-         (*ugens-used* '()))
+         (*ugens-used* '())
+         (*ugens-called* '()))
      ,@body))
 
 (defun start-graph (params-forms params param-ranges)

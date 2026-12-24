@@ -421,6 +421,68 @@ channels). Returns the number of outputs per op, in order."
           (true (every (lambda (v) (= (f64-bits v) (f64-bits 0d0))) got)
                 "~:[scalar~;SIMD~]: ~S" simd got))))))
 
+;;; While a ugen's body is checked at its definition, a 0 stands for the value
+;;; of a call, or of a CHAN, that only a wider :expand nil input makes valid.
+;;; It is not a literal 0: dividing by it is no error (3b3 Task 3).
+
+(define-test placeholder-divisor
+  (at::with-scratch-ugens (pd-four pd-div pd-mod pd-rem pd-idiv pd-list pd-chan pd-bad)
+    (at::with-scratch-synthdef-cache (cache)
+      (eval '(nami:defugen pd-four ((x :expand nil :width 4)) (- (chan x 3) (* 3 (chan x 0)))))
+      (eval '(nami:defugen pd-div ((y :expand nil)) (/ 1 (pd-four y))))
+      (eval '(nami:defugen pd-mod ((y :expand nil)) (mod (i32 1) (i32 (pd-four y)))))
+      (eval '(nami:defugen pd-rem ((y :expand nil)) (rem (i32 7) (i32 (pd-four y)))))
+      (eval '(nami:defugen pd-idiv ((y :expand nil)) (/ (i32 7) (i32 (pd-four y)))))
+      (eval '(nami:defugen pd-list ((y :expand nil)) (/ 1 (list 3 (pd-four y)))))
+      (eval '(nami:defugen pd-chan ((y :expand nil)) (/ 1 (chan y 2))))
+      (let* ((names '(pd-div pd-mod pd-rem pd-idiv pd-list pd-chan))
+             (synthdefs (loop for name in names
+                              for synthdef = (intern (format nil "~A-SYNTH" name) :nami-engine/measure-tests)
+                              do (nami::define-synthdef synthdef '()
+                                   `((out 0 (,name (list (%input 0) (%input 1) (%input 2) (%input 3)))))
+                                   :internal t)
+                              collect synthdef))
+             (inputs (loop for seed from 1 to 4
+                           collect (map '(simple-array double-float (*)) (lambda (v) (* 5 v))
+                                        (am:white-noise 64 :seed seed)))))
+        (nami:build-synthdefs synthdefs :block-size 64)
+        (flet ((check (synthdef &rest references)
+                 (let ((got (am:run-synthdef synthdef :frames 64 :inputs inputs)))
+                   (is = (length references) (length got))
+                   (loop for reference in references
+                         for channel in got
+                         do (true (loop for i below 64
+                                        for (x0 nil x2 x3) = (mapcar (lambda (v) (aref v i)) inputs)
+                                        ;; A bus turns -0.0 into 0.0.
+                                        always (= (f64-bits (aref channel i))
+                                                  (f64-bits (+ 0d0 (funcall reference (- x3 (* 3 x0)) x2)))))
+                                  "~A differs from its reference" synthdef)))))
+          (destructuring-bind (div mod rem idiv list chan) synthdefs
+            (flet ((integer-op (function)
+                     (lambda (four x2)
+                       (declare (ignore x2))
+                       (let ((b (truncate four)))
+                         (if (zerop b) 0d0 (coerce (funcall function b) 'double-float))))))
+              (check div (lambda (four x2) (declare (ignore x2)) (/ 1 four)))
+              (check mod (integer-op (lambda (b) (mod 1 b))))
+              (check rem (integer-op (lambda (b) (rem 7 b))))
+              (check idiv (integer-op (lambda (b) (values (truncate 7 b)))))
+              (check list (constantly (/ 1d0 3)) (lambda (four x2) (declare (ignore x2)) (/ 1 four)))
+              (check chan (lambda (four x2) (declare (ignore four)) (/ 1 x2)))))))
+      ;; A literal 0 is still an error, beside the stand-in too.
+      (loop for (body word) in '(((/ 1 0) "Division")
+                                 ((/ 1 (list 1 0)) "Division")
+                                 ((/ (pd-four y) 0) "Division")
+                                 ((/ 1 (list (pd-four y) 0)) "Division")
+                                 ((+ (chan y 2) (/ 1 0)) "Division")
+                                 ((mod (i32 (pd-four y)) 0) "MOD")
+                                 ((rem (i32 (pd-four y)) (list (i32 1) 0)) "REM"))
+            do (let ((c (handler-case (progn (eval `(nami:defugen pd-bad ((y :expand nil)) ,body)) nil)
+                          (nami:synth-compile-error (c) c))))
+                 (true (and c (eql 0 (search (format nil "~A by zero in " word)
+                                             (nami:synth-compile-error-message c))))
+                       "~S: ~A" body c))))))
+
 ;;; A let-bound literal shadowed by FB's variable, or by a parallel LET, is
 ;;; no longer the literal; a parallel LET's init forms still see the outer
 ;;; binding (3b2 Task 3, [18]).

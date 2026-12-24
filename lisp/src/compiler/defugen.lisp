@@ -350,6 +350,7 @@ signal, and WIDTH-LIMITED is then true (the template is not usable)."
          (*statement* nil)
          (*inlining* (cons name *inlining*))
          (*ugens-used* '())
+         (*ugens-called* '())
          (graph (make-graph))
          (body (ugen-body ugen))
          (expands (mapcar #'input-expands-p (ugen-inputs ugen))))
@@ -396,6 +397,7 @@ signal, and WIDTH-LIMITED is then true (the template is not usable)."
                           (loop for id below (length nodes)
                                 never (and (aref dependent id) (> (aref node-widths id) 1))))
           :ugens (sort (copy-list *ugens-used*) #'string<)
+          :calls (sort (copy-list *ugens-called*) #'string<)
           :declared (loop for id being the hash-keys of (graph-declared graph)
                             using (hash-value declared)
                           collect (destructuring-bind (lo hi args) declared
@@ -537,43 +539,19 @@ runtime LOOP's count is one channel (spec, \"Arrays and loops\")."
                                     (symbol-name (input-name input)) (symbol-name (ugen-name ugen))
                                     (graph-width graph arg) (symbol-name (ugen-name ugen)))))))))
 
-(defun note-ugen-used (name)
-  "Adds the ugen NAME (a string), and those it uses, to *UGENS-USED*, for a
-call that is not inlined. Each one's own uses are followed, not only
-NAME's, which a propagation may not have brought up to date yet
-(PROPAGATE-CHANGE compiles the dependents again in no particular order)."
-  (unless (member name *ugens-used* :test #'string=)
-    (push name *ugens-used*)
-    (let ((ugen (gethash name *ugens*)))
-      (when ugen
-        (mapc #'note-ugen-used (ugen-uses ugen))))))
-
-(defun call-width-error (graph ugen value form message)
-  "COMPILE-WIDTH-ERROR for FORM, a call of UGEN that the width of VALUE makes
-wrong, with the error MESSAGE. While checking a body, the 0 that stands for
-the call's value is a node of its own whose width may change
-(*NARROW-ARGS*), as the call at another width may have several channels; and
-the call is recorded as a use of UGEN, so that redefining UGEN compiles the
-body again (propagate.lisp)."
-  (compile-width-error graph value form "~A" message)
-  (note-ugen-used (symbol-name (ugen-name ugen)))
-  (let ((placeholder (add-node graph :const (list 0d0) :intern nil)))
-    (push placeholder *narrow-args*)
-    placeholder))
-
 (defun check-input-width (graph form ugen input value)
   "NIL when VALUE, the flat value FORM, a call of UGEN, gives INPUT, has the
 :width INPUT declares (or it declares none); else signals a compile error,
 or, while checking a body, returns a value that stands for the call's (see
-CALL-WIDTH-ERROR)."
+COMPILE-WIDTH-ERROR)."
   (let ((declared (input-width input))
         (width (graph-width graph value)))
     (when (and declared (/= width declared))
-      (call-width-error graph ugen value form
-                        (format nil "Input ~A of ~A is declared :width ~D: every call must give it ~
-                                     exactly ~:*~D channel~:P, and this one gives it ~D."
-                                (symbol-name (input-name input)) (symbol-name (ugen-name ugen))
-                                declared width)))))
+      (compile-width-error graph value form
+                           "Input ~A of ~A is declared :width ~D: every call must give it ~
+                            exactly ~:*~D channel~:P, and this one gives it ~D."
+                           (symbol-name (input-name input)) (symbol-name (ugen-name ugen))
+                           declared width))))
 
 (defun inline-ugen (graph ugen form flat &optional delay-max)
   "The value of a flat call of UGEN (FORM) on the flat values FLAT, one per
@@ -595,9 +573,9 @@ another call on the same values must not share this one."
                ;; an :expand nil input of the ugen being compiled, it is a
                ;; width error of that ugen too.
                (return-from inline-ugen
-                 (call-width-error graph ugen (loop for a in flat for e in expands
-                                                    unless e collect a)
-                                   form (princ-to-string e))))
+                 (compile-width-error graph (loop for a in flat for e in expands
+                                                  unless e collect a)
+                                      form "~A" (princ-to-string e))))
              (synth-compile-error (e)
                (if (string= (synth-compile-error-kind e) "ugen")
                    (compile-error form "~A" (princ-to-string e))
@@ -698,14 +676,45 @@ f64, padded with zeros to the input's :max."
                                     collect (const-node graph 0d0)))
                 :form form)))
 
+(defun recursive-call-chain (name)
+  "When the ugen NAME (a string), called in the body being compiled, is the
+one whose body it is (the first of *INLINING*) or calls it, directly or
+through others, the names from that ugen to itself in the order they call
+each other; else NIL. What a ugen calls is known without inlining it, so a
+call that is not inlined counts, and so does one whose template is cached."
+  (let ((self (first *inlining*))
+        (seen '()))
+    (labels ((path (name)
+               (cond ((string= name self) (list name))
+                     ((member name seen :test #'string=) nil)
+                     (t (push name seen)
+                        (let ((ugen (gethash name *ugens*)))
+                          (loop for called in (and ugen (ugen-calls ugen))
+                                for path = (path called)
+                                when path return (cons name path)))))))
+      (let ((path (and self (path name))))
+        (and path (cons self path))))))
+
+(defun check-not-recursive (form name)
+  "A compile error when FORM, a call of the ugen NAME (a string), makes the
+ugen being compiled call itself. (Every ugen is checked when it is defined,
+under any :PROPAGATE setting and before anything is staged or installed, so
+templates and propagation can rely on it.)"
+  (let ((chain (recursive-call-chain name)))
+    (cond ((null chain))
+          ((null (cddr chain))
+           (compile-error form "~A calls itself (in ~S); a ugen cannot be recursive." name form))
+          (t (compile-error form "~A calls ~{~A~^, which calls ~}; a ugen cannot be recursive."
+                            (first chain) (rest chain))))))
+
 (defun compile-ugen-call (graph form ugen &key delay-max)
   "The value of FORM, a call of UGEN (see the file comment). Inputs
 declared :EXPAND NIL get their whole value, which must be flat and as wide
 as the :WIDTH the input declares, if any. DELAY-MAX:
 the :MAX of a delay ugen's call (COMPILE-DELAY-CALL)."
   (let ((name (symbol-name (ugen-name ugen))))
-    (when (member name *inlining* :test #'string=)
-      (compile-error form "~A calls itself (in ~S); a ugen cannot be recursive." name form))
+    (check-not-recursive form name)
+    (pushnew name *ugens-called* :test #'string=)
     (let* ((expands (mapcar #'input-expands-p (ugen-inputs ugen)))
            (lengths '())
            ;; Ugen inputs are f64: integer arguments are converted. An array
@@ -875,14 +884,14 @@ the function behind DEFUGEN. Returns NAME."
   "Compiles UGEN's body with every input one channel wide (or as wide as the
 :WIDTH it declares), as at its definition (see the file comment), with the
 ugens of *UGENS*; caches the template unless it is width-limited and records
-the ugens it calls (UGEN-USES).
+the ugens it calls (UGEN-CALLS).
 Signals SYNTH-COMPILE-ERROR; returns the single-float literals."
   (let ((widths (ugen-base-widths ugen)))
     (multiple-value-bind (template single-floats width-limited)
         (compile-template ugen widths :check (ugen-narrow-inputs-p ugen))
       (unless width-limited
         (setf (gethash widths (ugen-templates ugen)) template))
-      (setf (ugen-uses ugen) (template-ugens template))
+      (setf (ugen-calls ugen) (template-calls template))
       single-floats)))
 
 (defun install-ugens (ugens)
@@ -944,7 +953,7 @@ clamped to the array's indices like AREF's; a literal I sets one element,
 any other sets the element it selects. SETF of state is also allowed in
 the forms of a LOOP's DO (docs/spec.md, Arrays and loops). The value of
 the last form is the ugen's output. Its inputs are f64. A ugen may call the ugens defined before it,
-but not itself. The body is compiled when the DEFUGEN
+but not itself, nor one that calls it, directly or through others. The body is compiled when the DEFUGEN
 form is evaluated (an error then is a SYNTH-COMPILE-ERROR naming the ugen)
 into an IR template, inlined at each call with fresh state; a multichannel
 call is one instance per channel. A runtime LOOP's count is one channel, so

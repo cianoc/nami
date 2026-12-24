@@ -1710,7 +1710,7 @@ clamped to the array's indices like AREF's; a literal I sets one element,
 any other sets the element it selects. SETF of state is also allowed in
 the forms of a LOOP's DO (docs/spec.md, Arrays and loops). The value of
 the last form is the ugen's output. Its inputs are f64. A ugen may call the ugens defined before it,
-but not itself. The body is compiled when the DEFUGEN
+but not itself, nor one that calls it, directly or through others. The body is compiled when the DEFUGEN
 form is evaluated (an error then is a SYNTH-COMPILE-ERROR naming the ugen)
 into an IR template, inlined at each call with fresh state; a multichannel
 call is one instance per channel. A runtime LOOP's count is one channel, so

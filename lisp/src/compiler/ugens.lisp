@@ -158,9 +158,10 @@ Examples:
   ;; holds the ugens its body calls inlined. Not read-only only so that
   ;; FRESH-UGEN (propagate.lisp) can give a COPY-UGEN its own table.
   (templates (make-hash-table :test 'equal))
-  ;; The names (strings, sorted) of the ugens its body calls, transitively,
-  ;; as compiled when it was defined (or last checked by propagate.lisp).
-  (uses '()))
+  ;; The names (strings, sorted) of the ugens its body calls itself, as
+  ;; compiled when it was defined (or last checked by propagate.lisp); see
+  ;; UGEN-USES.
+  (calls '()))
 
 ;; A ugen's body compiled (defugen.lisp).
 (defstruct (template (:constructor %make-template))
@@ -171,6 +172,7 @@ Examples:
   (dependent #() :read-only t)          ; by id: depends on an expanding input, or on state that does
   (widenable nil :read-only t)          ; true when every dependent node, and the output, is 1 wide
   (ugens '() :read-only t)              ; names of the ugens it inlines, transitively
+  (calls '() :read-only t)              ; names of the ugens the body itself calls, inlined or not
   (declared '() :read-only t))          ; (id lo hi arg-ids): the outputs of calls in it of ugens
                                         ; with an :output-range, for range analysis (ranges.lisp)
 
@@ -195,6 +197,21 @@ synthdefs, or it waits for the LOAD it is holding up.")
   "The ugen named by SYMBOL's name, or NIL."
   (and (symbolp symbol) symbol
        (values (gethash (symbol-name symbol) *ugens*))))
+
+(defun ugen-uses (ugen)
+  "The names (strings, sorted) of the ugens UGEN's body calls, directly or
+through other ugens, by what each one in the registry calls now. So a
+redefinition counts at once, whether or not the ugens that use the one
+redefined have been compiled again."
+  (let ((uses '()))
+    (labels ((walk (names)
+               (dolist (name names)
+                 (unless (member name uses :test #'string=)
+                   (push name uses)
+                   (let ((u (gethash name *ugens*)))
+                     (when u (walk (ugen-calls u))))))))
+      (walk (ugen-calls ugen)))
+    (sort uses #'string<)))
 
 (defmethod documentation ((name symbol) (doc-type (eql 'ugen)))
   (let ((u (find-ugen name)))

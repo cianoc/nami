@@ -110,6 +110,12 @@
   "0d0, from a call SBCL cannot fold, so (/ 1d0 (fp-zero)) divides at run time."
   0d0)
 
+(declaim (notinline fp-square))
+(defun fp-square (x)
+  "X squared, by a call SBCL cannot fold or leave out."
+  (declare (double-float x))
+  (* x x))
+
 (defun lisp-traps-division-by-zero-p ()
   "True when (/ 1d0 0d0) computed in Lisp now signals DIVISION-BY-ZERO."
   (handler-case (progn (/ 1d0 (fp-zero)) nil)
@@ -134,6 +140,38 @@
       (let ((out (run 'trap-body)))
         (true (every #'sb-ext:float-nan-p out) "sqrt of -1 is not NaN on every sample"))))
   (true (lisp-traps-division-by-zero-p) "Lisp's divide-by-zero trap is off after the harness calls"))
+
+(define-test overflow-and-nan-in-harness
+  ;; The same for the :overflow trap: 1e200 * 1e200 is +inf at init, block and
+  ;; sample rate. An infinity less itself is NaN, and a NaN sent to a
+  ;; parameter or an input comes out as NaN.
+  (flet ((lisp-traps-overflow-p ()
+           (handler-case (progn (fp-square 1d200) nil)
+             (floating-point-overflow () t)))
+         (all-p (predicate out) (every predicate out))
+         (inf-p (v) (= v sb-ext:double-float-positive-infinity)))
+    (true (lisp-traps-overflow-p) "Lisp's overflow trap is not enabled to begin with")
+    (at::with-scratch-synthdef-cache (cache)
+      (nami::define-synthdef 'trap-overflow '((x 1d200) (y 0))
+        '((out 0 (let ((big (* 1d200 (/ (sample-rate) (sample-rate))))) (* big big)))
+          (out 1 (* x x))
+          (out 2 (* (%input 0) (%input 0)))
+          (out 3 (- (* x x) (* x x)))
+          (out 4 y)
+          (out 5 (%input 1)))
+        :internal t)
+      (let* ((nan (sb-kernel:make-double-float #x7FF80000 0))
+             (outs (am:run-synthdef 'trap-overflow :frames 64 :args (list :y nan)
+                                                   :inputs (list (am::make-signal 64 1d200)
+                                                                 (am::make-signal 64 nan)))))
+        (loop for out in outs
+              for (predicate what) in (list (list #'inf-p "+inf at init") (list #'inf-p "+inf at block rate")
+                                            (list #'inf-p "+inf at sample rate")
+                                            (list #'sb-ext:float-nan-p "inf - inf, NaN")
+                                            (list #'sb-ext:float-nan-p "a NaN parameter")
+                                            (list #'sb-ext:float-nan-p "a NaN input"))
+              do (true (all-p predicate out) "not ~A on every sample: ~S" what (aref out 0)))))
+    (true (lisp-traps-overflow-p) "Lisp's overflow trap is off after the harness calls")))
 
 (define-test traps-restored-after-error
   ;; Review Focus 4: ah_start and ah_run fail (the instance started twice; run

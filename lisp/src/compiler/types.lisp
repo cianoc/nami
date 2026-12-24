@@ -228,10 +228,13 @@ integer value (D2), so OP needs one operand given an integer type."
 (defun zero-divisor-check (graph form op divisor)
   "A compile error when a channel of DIVISOR, the divisor of OP (:/, :mod or
 :rem), is the constant 0: a literal 0 (f64 or integer), or for f64 a value
-folded to 0. A computed integer 0 gives 0 at run time instead."
+folded to 0. A computed integer 0 gives 0 at run time instead. The 0 that
+stands for a value whose width a call decides (*NARROW-ARGS*,
+COMPILE-WIDTH-ERROR) is no literal."
   (flet ((zero-constant-p (id)
            (let ((node (graph-node graph id)))
-             (and (eq (second node) :const) (zerop (third node))))))
+             (and (eq (second node) :const) (zerop (third node))
+                  (not (member id *narrow-args*))))))
     (let ((node (graph-node graph divisor)))
       (when (or (zero-constant-p divisor)
                 (and (eq (second node) :pack) (some #'zero-constant-p (cddr node))))

@@ -654,9 +654,13 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
     (multiple-value-bind (failed passed) (run-check-1 'both-ways)
       (is equal '() failed)
       (is = 1 (length (with-text passed "input b: " "output onset at sample 0 (default params, the other audio inputs at 1)"))))
-    (let ((failed (run-check-1 'both-ways-1)))
-      (is equal '("a" "b") (failing-inputs failed))
-      (is = 1 (length (with-text failed "input b: " "output onset at sample 0 (")) "~S" failed))
+    ;; B's own response is on time, so its early one through A is a note.
+    (multiple-value-bind (failed passed) (run-check-1 'both-ways-1)
+      (is equal '("a") (failing-inputs failed))
+      (is = 1 (length (with-text failed "input a: " "output onset at sample 0 (")) "~S" failed)
+      (is = 1 (length (with-text passed "input b: " "output onset at sample 1 (default params), declared latency 1")))
+      (is = 1 (length (with-text passed "input b acts earlier through the other inputs, at sample 0 "
+                        "(default params, the other audio inputs at 1)"))))
     (multiple-value-bind (failed passed) (run-check-1 'sum-product)
       (is equal '() failed)
       (false (with-text passed "later than")))
@@ -704,6 +708,51 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
       (is equal '() failed)
       (is = 2 (length (with-text passed ": input " "output onset at sample 0 (")))
       (false (with-text passed "is not checked")))))
+
+(define-test latency-shared-gain
+  ;; A look-ahead limiter: each input lowers the gain of both at once, which
+  ;; changes the other's delayed signal before its own arrives.
+  (with-test-ugens ((linked-max (l r) :latency 48
+                      (let ((g (/ 1/2 (max 1/2 (max (abs l) (abs r))))))
+                        (list (* g (delay-n l 1/1000 :max 1/1000)) (* g (delay-n r 1/1000 :max 1/1000)))))
+                    (linked-sum (l r) :latency 48
+                      (let ((g (/ 1/2 (max 1/2 (+ (abs l) (abs r))))))
+                        (list (* g (delay-n l 1/1000 :max 1/1000)) (* g (delay-n r 1/1000 :max 1/1000)))))
+                    ;; L not delayed: wrong.
+                    (linked-max-0 (l r) :latency 48
+                      (let ((g (/ 1/2 (max 1/2 (max (abs l) (abs r))))))
+                        (list (* g l) (* g (delay-n r 1/1000 :max 1/1000)))))
+                    (linked-sum-0 (l r) :latency 48
+                      (let ((g (/ 1/2 (max 1/2 (+ (abs l) (abs r))))))
+                        (list (* g l) (* g (delay-n r 1/1000 :max 1/1000))))))
+    (prebuild-contracts '() :width-1 '(linked-max linked-sum linked-max-0 linked-sum-0))
+    ;; With the other input at 1 the maximum doesn't move.
+    (loop for (ugen others) in '((linked-max "white noise in the other audio inputs")
+                                 (linked-sum "the other audio inputs at 1"))
+          for early = (format nil "at sample 0 (default params, ~A), before the declared latency 48" others)
+          do (multiple-value-bind (failed passed) (run-check-1 ugen)
+               (is equal '() failed "~A" ugen)
+               (dolist (input '("input channel 0 (l)" "input channel 1 (r)"))
+                 (is = 1 (length (with-text passed (format nil "~A: " input)
+                                   "output onset at sample 48 (default params), declared latency 48"))
+                     "~A: ~S" ugen passed)
+                 (is = 1 (length (with-text passed (format nil "~A acts earlier through the other inputs, " input) early))
+                     "~A: ~S" ugen passed))
+               (dolist (output '("output channel 0: " "output channel 1: "))
+                 (is = 1 (length (with-text passed output
+                                   "earliest output onset at sample 48 (default params), declared latency 48"))
+                     "~A: ~S" ugen passed)
+                 (is = 1 (length (with-text passed output "an input acts earlier through the others, " early))
+                     "~A: ~S" ugen passed))))
+    (dolist (ugen '(linked-max-0 linked-sum-0))
+      (let ((failed (run-check-1 ugen)))
+        (is = 2 (length failed) "~A: ~S" ugen failed)
+        (is = 1 (length (with-text failed "input channel 0 (l): "
+                          "output onset at sample 0 (default params), declared latency 48"))
+            "~A: ~S" ugen failed)
+        (is = 1 (length (with-text failed "output channel 0: "
+                          "earliest output onset at sample 0 (default params), declared latency 48"))
+            "~A: ~S" ugen failed)))))
 
 (define-test latency-non-finite-placed
   ;; The sample is counted from the impulse, or, before it, from the start.

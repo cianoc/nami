@@ -1412,10 +1412,17 @@ delayed by more, or that is open in none of the three, does not show: its
 input gets a note, if nothing else of it shows. The earliest onset each input
 causes, and the earliest in each output channel, must be the declared latency
 with the default parameters, or with every ranged one at its minimum, or with
-every one at its maximum; a later one on a single path is a note. An input
-that reaches no output is a note; an output channel that no input reaches
-fails if it is silent, and is a note if it has a signal of its own. An input
-declared :ALIGN NIL (see DEFUGEN) is not checked, which is a note too.
+every one at its maximum; a later one on a single path is a note. An input's
+own response, with the others silent, decides first: when that comes at the
+declared latency the input passes, and so does an output channel, and an
+earlier onset with something in the other inputs is a note. So a limiter
+passes whose inputs, each delayed by its look-ahead, share a gain that each
+of them lowers at once. An input that reaches no output is a note; an output
+channel that no input reaches fails if it is silent, and is a note if it has
+a signal of its own. An input declared :ALIGN NIL (see DEFUGEN) is not
+checked, which is a note too. That is for an input whose timing against the
+others is part of the effect, such as a key, and wrong for one that also
+carries the sound: delay compensation would leave the sound out of line.
 
 Every check covers every output channel, and names the channel when the ugen
 has several. For a ugen with several output channels or an input several

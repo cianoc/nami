@@ -171,9 +171,11 @@ checks, each at 48 kHz and block size 64 unless it says otherwise:
    the same run without the impulse, so what the ugen puts out by itself
    doesn't count. The other inputs are silent in one pair of runs, held at 1
    in another, where either factor of a product shows, and white noise in a
-   third, for a gain that a steady input doesn't open. The earliest change
-   counts. A note names an input that changes nothing. An output that
-   no input changes fails if it is silent, and gets a note if it has a
+   third, for a gain that a steady input doesn't open. An input whose change
+   with the others silent comes at the declared latency passes; if it acts
+   earlier through the others, a note says so. Otherwise the earliest change
+   of the three counts. A note names an input that changes nothing. An output
+   that no input changes fails if it is silent, and gets a note if it has a
    signal of its own, such as noise. An input declared `:align nil` (below)
    is not checked, and a note says that too. Skipped for a ugen with no
    audio input.
@@ -246,6 +248,12 @@ timing against the others is part of the effect, because the ugen delays it
 on purpose or reads it ahead of them, so delay compensation must leave it
 alone. For an input that is late by mistake, correct the ugen or its
 `:latency`.
+
+It is also the wrong answer for an input that carries the sound as well as
+controlling it, such as either channel of a stereo look-ahead limiter: delay
+compensation would leave the sound itself out of line. Delay the sound by the
+look-ahead and declare that as `:latency`. Check 1 then passes, with a note
+that each channel acts earlier through the other, by the gain they share.
 
 So `my-lowpass` passes with its NaN notes: NaN in gives NaN out, which the
 engine handles by muting the node. It skips check 8, since it declares no

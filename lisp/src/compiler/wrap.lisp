@@ -7,7 +7,9 @@
 ;;;; range (in declaration order), with the input's default and its range as
 ;;;; the parameter's min and max. Its other inputs read audio input channels
 ;;;; 0, 1, ... in declaration order, and U's K output channels go to channels
-;;;; 0 to K - 1 of bus 0.
+;;;; 0 to K - 1 of bus 0. The parameters are not clamped, as if declared :clamp nil
+;;;; (BUILD-GRAPH's :PARAM-RANGES): the ugen gets every value as it was sent,
+;;;; infinities and NaN too, as a call in a synth can give it.
 ;;;;
 ;;;; An input declared :expand nil gets the channels it declares by :width,
 ;;;; else those :INPUT-WIDTHS gives it, else one (UGEN-INPUT-CHANNELS). With N

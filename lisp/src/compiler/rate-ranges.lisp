@@ -190,8 +190,9 @@ Examples:
 
 (defun add-range-nodes (graph index range &key default-only)
   "Adds to GRAPH the bounds of RANGE, the range as written of the parameter
-INDEX, and the :param-range node that names them, or, for DEFAULT-ONLY, the
-:param-default node, which holds the default between them (graph.lisp)."
+INDEX, and the :param-range node that names them, for a clamped parameter, or, for
+one whose default alone is held in its range (DEFAULT-ONLY), the :param-default
+node (graph.lisp)."
   (multiple-value-bind (lo hi) (range-bound-nodes graph range)
     (add-node graph (if default-only :param-default :param-range) (list index lo hi))))
 

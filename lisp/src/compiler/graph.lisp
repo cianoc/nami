@@ -26,12 +26,12 @@
 ;;;;   (id :pack a b ...)               a width-N value whose channels are the width-1 nodes
 ;;;;                                    a, b, ... (N of them, N >= 2)
 ;;;;   (id :chan a k)                   channel K (a literal) of the node A, of width > 1
-;;;;   (id :param-range index lo hi)    names the bounds of parameter INDEX, whose range uses
-;;;;                                    the sample rate: LO and HI, init-rate nodes or
-;;;;                                    constants (rate-ranges.lisp), kept in Shared. It has no
-;;;;                                    value, and comes after the body's nodes
-;;;;   (id :param-default index lo hi)  the default of parameter INDEX is held between LO and
-;;;;                                    HI, in LOAD
+;;;;   (id :param-range index lo hi)    parameter INDEX is clamped to LO and HI, constants, or
+;;;;                                    init-rate nodes, kept in Shared, for a range that uses
+;;;;                                    the sample rate (rate-ranges.lisp). It has no value,
+;;;;                                    and comes after the body's nodes
+;;;;   (id :param-default index lo hi)  the same for a parameter that is not clamped, but whose
+;;;;                                    default is held between LO and HI, in LOAD
 ;;;;   (id :out bus value ...)          BUS is a literal integer; the values are node ids,
 ;;;;                                    each writing as many consecutive channels as its width;
 ;;;;                                    every one is f64 (an integer value is converted first)
@@ -1206,9 +1206,9 @@ SYNTH-COMPILE-ERROR, and one SINGLE-FLOAT-LITERAL style warning if the
 definition has single-float literals.
 
 Internal synthdefs only: PARAM-RANGES is an alist (symbol lo hi [check]) giving
-parameters a range, its bounds as written, in which their default is held, as in a
-call that leaves the input out (DEFAULT-NODE), with CHECK its DEFAULT-CHECK if it
-has one. INTERNAL allows the internal op (%INPUT k)."
+parameters a range, its bounds as written, in which only their default is held, as
+in a call that leaves the input out (DEFAULT-NODE), with CHECK its DEFAULT-CHECK
+if it has one. INTERNAL allows the internal op (%INPUT k)."
   (with-synth-compilation (name :internal internal)
     (let* ((params-forms params)
            (params (parse-params params))
@@ -1221,18 +1221,20 @@ has one. INTERNAL allows the internal op (%INPUT k)."
       ;; Delay lines take their maxima from the whole synthdef's ranges.
       (resolve-delay-maxima graph)
       (check-local-feedback graph)
-      ;; Last, so that a range which follows the sample rate only adds nodes.
+      ;; Last, so that clamping only adds nodes.
       (loop for (symbol default info) in params
             for index from 0
             for given = (rest (assoc symbol param-ranges))
-            for form = (nth-value 1 (param-range-given symbol info param-ranges))
-            when form
-              do (add-range-nodes graph index form)
-            when given
-              do (destructuring-bind (lo hi &optional check) given
-                   (when (default-held-p default (list lo hi))
-                     (add-range-nodes graph index (list lo hi) :default-only t)
-                     (when check (note-held-default check)))))
+            do (cond (given
+                      (destructuring-bind (lo hi &optional check) given
+                        (when (default-held-p default (list lo hi))
+                          (add-range-nodes graph index (list lo hi) :default-only t)
+                          (when check (note-held-default check)))))
+                     ((getf info :clamp)
+                      (add-range-nodes graph index (or (getf info :range-form) (getf info :range))))
+                     ;; Nobody wrote this default, so it is in the range at any rate.
+                     ((and (getf info :range-form) (not (getf info :default-declared)))
+                      (add-range-nodes graph index (getf info :range-form) :default-only t))))
       (when *single-floats*
         (warn 'single-float-literal :name name :values (reverse *single-floats*)))
       (values (coerce (graph-nodes graph) 'list) params num-outputs

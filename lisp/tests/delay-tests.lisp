@@ -212,7 +212,7 @@ built library (found by the descriptor's name, the hash)."
 (define-test delay-clamp
   (at::with-scratch-synthdef-cache (cache)
     (dolist (kind '(:n :l :c))
-      (define-delay 'delay-clamp kind '((tm :range (0 2))))
+      (define-delay 'delay-clamp kind '((tm :range (0 2) :clamp nil)))
       (dolist (sr '(44100 48000 96000))
         (let* ((frames (+ (* 2 sr) 16))
                (impulse (am:impulse frames))

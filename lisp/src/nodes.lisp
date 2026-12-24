@@ -135,9 +135,10 @@ single float counts as the number it prints as), that fits in an i64 and
 that a double holds exactly, since values travel as doubles (10^300, -10^300
 and 2^53 + 1 are refused; saturation applies only to arithmetic inside a
 synth). Outside the parameter's range, 200d0 for a 0 to 127 midinote, it is
-sent as the integer 200 is, unchanged. An :enum takes a member keyword, a
+sent as the integer 200 is, unchanged, and clamped in the synth (see DEFSYNTH).
+An :enum takes a member keyword, a
 :bool T or NIL, and an f64 a real that fits in a double-float (10^400 is
-refused); an f64 outside its range is sent as it is. An array parameter
+refused); an f64 outside its range is sent as it is, and clamped in the synth. An array parameter
 takes a vector of at most its :max reals (#(400 800), whole numbers for an
 integer element type, each fitting in a double-float); a number, a list
 or a longer vector is refused, as is a vector given to any other
@@ -876,10 +877,11 @@ a change to the environment takes effect). Signals UNKNOWN-PARAM, before
 anything is sent, for a name the synthdef does not have, and
 PARAM-TYPE-ERROR for a value its parameter's kind does not take: an :int
 takes an integer or a float with no fractional part that fits in an i64
-(60d0 is sent as 60; one outside the parameter's range is sent unchanged,
-as the same integer is), a :bool T or NIL (sent as 1 or 0), an :enum one of its
+(60d0 is sent as 60), a :bool T or NIL (sent as 1 or 0), an :enum one of its
 members (sent as its index), an array a vector of at most its :max reals
-(its current length becomes the vector's) and an f64 any real, in its range or not. If the LOAD fails,
+(its current length becomes the vector's) and an f64 any real. A number outside
+its parameter's range is sent unchanged, and the synth clamps it unless the
+parameter is :CLAMP NIL (see DEFSYNTH). If the LOAD fails,
 no node is started and nothing more is sent: it signals
 SYNTHDEF-LOAD-REFUSED if the engine rejected the LOAD, else the timeout
 (FUTURE-TIMEOUT) or connection error (ENGINE-GONE, ...). Either way no

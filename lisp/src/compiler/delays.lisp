@@ -25,11 +25,12 @@
 ;;;;
 ;;;; Each sample, per channel: the input is written at the line's write
 ;;;; position p, then TIME is clamped, always, whatever its range promises
-;;;; (the engine does not clamp a parameter to its range): t = TIME if TIME >
-;;;; 0 else 0 (NaN gives 0), t = min(t, max-seconds), d = t x sample-rate,
-;;;; d = min(d, length - 1 - extra) (the line's actual length, capped or not),
-;;;; n = floor(d). Writing x[j] for the sample written j samples ago (x[0]
-;;;; the input just written), the output is
+;;;; (a :clamp nil parameter can be outside its range, and an engine's rate
+;;;; outside those the analysis covers): t = TIME if TIME > 0 else 0 (NaN gives
+;;;; 0), t = min(t, max-seconds), d = t x sample-rate, d = min(d, length - 1 -
+;;;; extra) (the line's actual length, capped or not), n = floor(d). Writing x[j]
+;;;; for the sample written j samples ago (x[0] the input just written), the
+;;;; output is
 ;;;;
 ;;;;   delay-n  x[n]
 ;;;;   delay-l  x[n] + f (x[n+1] - x[n]), f = d - n

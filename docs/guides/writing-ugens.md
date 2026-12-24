@@ -105,6 +105,24 @@ has to size something, such as a delay line (see the comb filter below). A
 ugen whose output has a fixed bound whatever its state, such as an
 oscillator, can promise it with `:output-range (-1 1)`.
 
+The synth keeps `cutoff` in its range: a value outside it is clamped where it
+enters the synth, at the start and at every change. NaN changes nothing. A
+default outside the range is a compile error; one outside it only at some
+sample rates is clamped, with a warning, when the synth is loaded at such a
+rate. To let a parameter take any value, declare it `:clamp nil`; its range is
+then only information, for a GUI and for sizing delay lines:
+
+```lisp
+(defsynth open-voice ((cutoff :type freq :default 1000)
+                      (gain :range (0 1) :default 1/2 :clamp nil))
+  (out 0 (* gain (my-lowpass (saw 110) cutoff))))
+(mapcar (lambda (p) (getf p :clamp)) (synthdef-param-info 'open-voice))
+=> (T NIL)
+```
+
+A ugen gets no such protection from its own ranges. An argument can be any
+signal, so `my-lowpass` must behave with whatever `cutoff` it is given.
+
 ## A Lisp reference
 
 `:reference` gives the ugen a plain Lisp version of itself. It is a
@@ -189,6 +207,7 @@ checks, each at 48 kHz and block size 64 unless it says otherwise:
    Then NaN, infinities, 1e300 and the smallest normal double go into each
    audio input for 64 samples, and NaN, infinities, ±1e300 and the largest
    doubles into each parameter, at the start and as an event at sample 1000.
+   The wrapper's parameters are not clamped, so they all reach the ugen.
    A non-finite output from these is printed as a note, not a failure; a
    run that does not finish fails.
 3. Block size: the output at block size 64 and at the ugen's

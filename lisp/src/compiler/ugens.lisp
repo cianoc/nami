@@ -14,7 +14,7 @@
 ;;;; functions SBCL's TAN, SIN, ... call for a double, so references can match
 ;;;; bit for bit.
 
-(defparameter *compiler-version* "0.28.0"
+(defparameter *compiler-version* "0.29.0"
   "The version of the defsynth compiler, a string; part of every synthdef
 hash, so a new compiler rebuilds every synthdef.
 
@@ -329,7 +329,9 @@ a ugen whose :EXPAND NIL input declares no :WIDTH and must be wider; a literal
 input is its default there, or its first value when it has none) :REFERENCE
 :LATENCY :MIN-BLOCK-SIZE :CHARACTERISTIC :MAX-OUTPUT :DESCRIPTION :VERSION
 :LIBM (the libm functions the template calls, in order of first use)
-:OUTPUT-RANGE (NIL, or the declared (lo hi) in double-floats; see DEFUGEN).
+:OUTPUT-RANGE (NIL, or the declared (lo hi) in double-floats; see DEFUGEN). An
+input's range says what the ugen accepts; a call's argument is not clamped to it,
+so no input has the :CLAMP of a parameter (SYNTHDEF-PARAM-INFO).
 
 Examples:
 (getf (ugen-metadata 'lpf) :characteristic)

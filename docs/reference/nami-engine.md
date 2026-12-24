@@ -299,9 +299,10 @@ Returns the parameter type named NAME (a symbol, matched by name) as a
 plist (:name :base :range :curve :units :default :description :convert),
 or NIL when there is none (see DEFPARAM-TYPE). The range is in
 double-floats, at its widest over the supported sample rates when it uses the
-rate, and then :range-form, last, is the range as written (see RANGE-AT; for
-any other range the key is left out, so GETF gives NIL); :convert is the symbol
-naming the conversion ugen.
+rate; :convert is the symbol naming the conversion ugen. A type with a range has
+:clamp too, T or NIL, after those, and one whose range uses the sample rate then
+has :range-form, the range as written (see RANGE-AT). For any other type those
+keys are left out, so GETF gives NIL.
 
 Examples:
 
@@ -312,6 +313,8 @@ Examples:
 => (20 (MIN 20000 (:NYQUIST 0.98d0)))
 (getf (find-param-type 'midinote) :base)
 => :INT
+(getf (find-param-type 'midinote) :clamp)
+=> T
 (getf (find-param-type 'db) :convert)
 => NAMI::DB->AMP
 (find-param-type 'no-such-type)
@@ -526,10 +529,11 @@ a change to the environment takes effect). Signals UNKNOWN-PARAM, before
 anything is sent, for a name the synthdef does not have, and
 PARAM-TYPE-ERROR for a value its parameter's kind does not take: an :int
 takes an integer or a float with no fractional part that fits in an i64
-(60d0 is sent as 60; one outside the parameter's range is sent unchanged,
-as the same integer is), a :bool T or NIL (sent as 1 or 0), an :enum one of its
+(60d0 is sent as 60), a :bool T or NIL (sent as 1 or 0), an :enum one of its
 members (sent as its index), an array a vector of at most its :max reals
-(its current length becomes the vector's) and an f64 any real, in its range or not. If the LOAD fails,
+(its current length becomes the vector's) and an f64 any real. A number outside
+its parameter's range is sent unchanged, and the synth clamps it unless the
+parameter is :CLAMP NIL (see DEFSYNTH). If the LOAD fails,
 no node is started and nothing more is sent: it signals
 SYNTHDEF-LOAD-REFUSED if the engine rejected the LOAD, else the timeout
 (FUTURE-TIMEOUT) or connection error (ENGINE-GONE, ...). Either way no
@@ -1312,10 +1316,10 @@ Examples:
 `(name)`
 
 Returns synthdef NAME's parameters in index order, each a plist (:name
-:index :kind :type :default :range :curve :units :description), with
-:range-form too for a range that uses the sample rate, :members for an :enum,
-and :max and :element for an :array. NAME is the library's parameter name (a
-lowercase string); KIND is :f64, :int, :bool, :enum or :array; TYPE is the
+:index :kind :type :default :range :curve :units :description), with :clamp too
+for an :f64 or :int with a range, then :range-form for a range that uses the
+sample rate, :members for an :enum, and :max and :element for an :array. NAME
+is the library's parameter name (a lowercase string); KIND is :f64, :int, :bool, :enum or :array; TYPE is the
 parameter type's symbol (see DEFPARAM-TYPE), or NIL; DEFAULT is a double-float
 for :f64, an integer for :int, T or NIL for :bool, the member for :enum and a
 vector for :array (doubles, or integers for an integer element type); RANGE is
@@ -1323,9 +1327,10 @@ vector for :array (doubles, or integers for an integer element type); RANGE is
 members, which are sent as their indices; NIL for :array). A range that uses
 the sample rate is there at its widest over the supported rates, and RANGE-FORM
 is that range as written; for its bounds at a rate see RANGE-AT. For any other
-range the key is left out, so GETF gives NIL. MAX is an array's most elements
-and ELEMENT its element type (:f64, or an integer type such as :i32). CURVE,
-UNITS and DESCRIPTION are the metadata that stays in Lisp.
+range the key is left out, so GETF gives NIL. CLAMP is T for a parameter that
+the synth clamps to its range, or NIL for one declared :CLAMP NIL; for any other
+parameter the key is left out. MAX is an array's most elements and ELEMENT its
+element type (:f64, or an integer type such as :i32). CURVE, UNITS and DESCRIPTION are the metadata that stays in Lisp.
 
 Examples:
 
@@ -1335,7 +1340,7 @@ Examples:
 (mapcar (lambda (p) (getf p :kind)) (synthdef-param-info 'doc-pad))
 => (:F64 :F64 :ENUM)
 (first (synthdef-param-info 'doc-pad))
-=> (:NAME "freq" :INDEX 0 :KIND :F64 :TYPE NAMI::FREQ :DEFAULT 440.0d0 :RANGE (20.0d0 20000.0d0) :CURVE :EXP :UNITS "Hz" :DESCRIPTION NIL :RANGE-FORM (20 (MIN 20000 (:NYQUIST 0.98d0))))
+=> (:NAME "freq" :INDEX 0 :KIND :F64 :TYPE NAMI::FREQ :DEFAULT 440.0d0 :RANGE (20.0d0 20000.0d0) :CURVE :EXP :UNITS "Hz" :DESCRIPTION NIL :CLAMP T :RANGE-FORM (20 (MIN 20000 (:NYQUIST 0.98d0))))
 (getf (third (synthdef-param-info 'doc-pad)) :members)
 => (:SINE :SAW)
 (defsynth doc-chord ((freqs :type (array :max 16) :default #(400 800 1200)))
@@ -1434,7 +1439,9 @@ a ugen whose :EXPAND NIL input declares no :WIDTH and must be wider; a literal
 input is its default there, or its first value when it has none) :REFERENCE
 :LATENCY :MIN-BLOCK-SIZE :CHARACTERISTIC :MAX-OUTPUT :DESCRIPTION :VERSION
 :LIBM (the libm functions the template calls, in order of first use)
-:OUTPUT-RANGE (NIL, or the declared (lo hi) in double-floats; see DEFUGEN).
+:OUTPUT-RANGE (NIL, or the declared (lo hi) in double-floats; see DEFUGEN). An
+input's range says what the ugen accepts; a call's argument is not clamped to it,
+so no input has the :CLAMP of a parameter (SYNTHDEF-PARAM-INFO).
 
 Examples:
 
@@ -1498,15 +1505,17 @@ Examples:
 
 ### defparam-type
 
-`(name &key (base :f64) range curve units (default nil) description convert)`
+`(name &key (base :f64) range (clamp t) curve units (default nil) description convert)`
 
 Defines the parameter type NAME, for defsynth parameters written (param
 :type NAME ...). Its arguments are not evaluated. BASE is :f64 (the
 default), :int, :bool or (:enum key ...), keywords; RANGE is (lo hi), lo <=
 hi (integers for :int; none for :bool and :enum), each bound a number or an
 expression of numbers and (sample-rate) that follows the sample rate (see
-RANGE-AT); CURVE is :lin, :exp or :db; UNITS and DESCRIPTION are strings; DEFAULT is a number for :f64, an
-integer for :int, T or NIL for :bool, a member for :enum (without one: 0, or
+RANGE-AT); CLAMP, only with a RANGE, is T (the default), for parameters that the
+synth clamps to their range (see DEFSYNTH), or NIL for ones it takes as sent;
+CURVE is :lin, :exp or :db; UNITS and DESCRIPTION are strings; DEFAULT is a
+number for :f64, an integer for :int, T or NIL for :bool, a member for :enum (without one: 0, or
 the nearer end of RANGE when 0 is outside it, for :f64 and :int; NIL for
 :bool; the first member for :enum). The same rule gives a defsynth parameter
 without a default, and without a type to take one from, its default. A number
@@ -1558,6 +1567,10 @@ Examples:
 => (20.0d0 10000.0d0)
 (defparam-type doc-below-nyquist :range (20 (:nyquist 9/10)) :curve :exp :units "Hz" :default 1000)
 => DOC-BELOW-NYQUIST
+(defparam-type doc-any-gain :range (0 2) :clamp nil :default 1)
+=> DOC-ANY-GAIN
+(getf (find-param-type 'doc-any-gain) :clamp)
+=> NIL
 ```
 
 ### defsynth
@@ -1566,7 +1579,7 @@ Examples:
 
 Defines synthdef NAME. PARAMS lists its parameters, numbered from 0 in the
 order written: (name default), a double-float without a range, or (name
-&key type default range curve units description), typed. TYPE is a
+&key type default range clamp curve units description), typed. TYPE is a
 parameter type (DEFPARAM-TYPE; built in: freq, db, amp, pan, midinote, ms,
 seconds, beats and bool) or a base: :f64, :int, :bool or (:enum key ...);
 the other keys override the type's (see DEFPARAM-TYPE for their values; a
@@ -1574,11 +1587,16 @@ parameter with no type is an f64). In the body an :int or :enum parameter
 is an i64, converted from the f64 sent (truncated toward zero, saturated,
 NaN 0; an enum value is its member's index), a :bool is 1 or 0, and a type's
 :convert ugen is applied to the value at the parameter, so the conversion
-runs when the parameter changes, not every sample. A default outside its range at
-every supported sample rate is a compile error. The engine gets each
-parameter's kind, range and default; the rest is kept in Lisp
-(SYNTHDEF-PARAM-INFO). PLAY and SET-PARAM check values by kind
-(PARAM-TYPE-ERROR). A buffer or bus type is a compile error until plan 3c.
+runs when the parameter changes, not every sample. An :f64 or :int parameter
+with a range is clamped to it where its value enters the synth, at the start and
+at every change, before any conversion; NaN is ignored (the parameter keeps the
+value it had, its default at the start). A default outside the range at every
+supported sample rate is a compile error; one outside it only at some rates is
+clamped when loaded at those rates, with a warning (DEFAULT-CLAMPED). With :CLAMP
+NIL, here or in the type, values arrive as sent, and the range is only metadata
+that also sizes delay lines and loops. The engine gets each parameter's kind,
+range and default; the rest is kept in Lisp (SYNTHDEF-PARAM-INFO). PLAY and
+SET-PARAM check values by kind (PARAM-TYPE-ERROR). A buffer or bus type is a compile error until plan 3c.
 An array parameter, (name :type (array :max n [:element type]) :default
 #(...)), holds up to N (1 to 1024) values, f64 or of an integer type; its
 current length is the length of the vector last sent.
@@ -1729,6 +1747,13 @@ Examples:
   (out 0 (* level (sin-osc freq) (list (- 1 pan) (+ 1 pan)))))
 (synthdef-params 'doc-pad)
 => (("freq" 440.0d0) ("level" -12.0d0) ("pan" 0.0d0))
+(defsynth doc-loud ((level :type amp :default 1/2) (drive :range (1 10) :default 2 :clamp nil))
+  (out 0 (* level (sin (* drive (sin-osc 220))))))
+(synthdef-params 'doc-loud)
+=> (("level" 0.5d0) ("drive" 2.0d0))
+(handler-case (defsynth doc-too-loud ((level :type amp :default 3)) (out 0 (sin-osc 220 level)))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "Parameter LEVEL: the default 3.0 is outside its range (0.0 1.0)."
 (handler-case (defsynth doc-sampler ((buf :type buffer)) (out 0 buf))
   (synth-compile-error (c) (synth-compile-error-message c)))
 => "Parameter BUF: buffer parameters arrive with plan 3c (buffers and buses are created there)."
@@ -3004,9 +3029,10 @@ single float counts as the number it prints as), that fits in an i64 and
 that a double holds exactly, since values travel as doubles (10^300, -10^300
 and 2^53 + 1 are refused; saturation applies only to arithmetic inside a
 synth). Outside the parameter's range, 200d0 for a 0 to 127 midinote, it is
-sent as the integer 200 is, unchanged. An :enum takes a member keyword, a
+sent as the integer 200 is, unchanged, and clamped in the synth (see DEFSYNTH).
+An :enum takes a member keyword, a
 :bool T or NIL, and an f64 a real that fits in a double-float (10^400 is
-refused); an f64 outside its range is sent as it is. An array parameter
+refused); an f64 outside its range is sent as it is, and clamped in the synth. An array parameter
 takes a vector of at most its :max reals (#(400 800), whole numbers for an
 integer element type, each fitting in a double-float); a number, a list
 or a longer vector is refused, as is a vector given to any other

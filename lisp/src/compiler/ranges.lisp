@@ -34,7 +34,9 @@
 ;;;;
 ;;;; Rules: a constant is a point. A parameter takes its declared or type
 ;;;; range (or PARAM-RANGES'), one that uses the sample rate at its widest
-;;;; (rate-ranges.lisp); the sample rate itself is any supported one, 8 to 192
+;;;; (rate-ranges.lisp): the synth clamps it to that range, unless it is :clamp
+;;;; nil, when a value outside it makes the ranges found here wrong for that
+;;;; synth. The sample rate itself is any supported one, 8 to 192
 ;;;; kHz (outside them, delay lines and loops still clamp their times and counts
 ;;;; to the maxima found here); an array parameter's length is [0, max]. + - *
 ;;;; and / take the hull of their corners, / only when the divisor excludes

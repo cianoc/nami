@@ -8,7 +8,8 @@
 ;;;; (spec, "Initialisation in three phases"):
 ;;;;
 ;;;;   LOAD     computes the init values once into Shared, then builds
-;;;;            Shared.image, the initial state: the parameter defaults,
+;;;;            Shared.image, the initial state: the parameter defaults
+;;;;            (clamped: a range can follow the sample rate),
 ;;;;            UPDATE run for every parameter, and the state of z1, fb and
 ;;;;            ugen state variables (0 unless the loop IR gives an initial
 ;;;;            value).
@@ -17,6 +18,13 @@
 ;;;;            instance (state_size adds them; see delays.lisp).
 ;;;;   START    writes the start arguments into s.p and runs UPDATE for each
 ;;;;            parameter whose value now differs, in bits, from its default.
+;;;;
+;;;; Every value written to a scalar parameter, in LOAD, in START and at an
+;;;; event, goes through clamp_param when any parameter of the synthdef is clamped
+;;;; (:param-range, graph.lisp): so inside the synth such a parameter is always
+;;;; within its range, as range analysis takes it to be. For one that isn't clamped,
+;;;; LOAD alone holds the default in the range when it has to be (:param-default).
+;;;; Without either the code is what it was before parameters were clamped.
 ;;;;
 ;;;; UPDATE recomputes the block values, kept in the state, after an event for
 ;;;; a parameter they depend on; PROCESS splits
@@ -871,9 +879,13 @@ library."
                                  ((eq (aref rates id) :block) (format nil "s.~A" (channel-base lir id k)))
                                  (t (channel-base lir id k)))))))
          (initial-values (loop-ir-state-initial-values lir))
-         ;; The parameters whose default is held in its range, ((index lo hi) ...).
+         ;; The clamped parameters' bounds, ((index lo hi) ...).
+         (clamped (loop for (nil op . operands) in ir
+                        when (eq op :param-range) collect operands))
+         ;; The other parameters whose default is held in its range, likewise.
          (held (loop for (nil op . operands) in ir
                      when (eq op :param-default) collect operands))
+         (image-differs (or clamped held)) ; from the defaults, or may
          ;; The random generators' state words, ((field call word) ...).
          (seeded-fields (loop-ir-seeded-fields lir))
          (shared-fields (loop-ir-shared-fields lir))
@@ -887,11 +899,18 @@ library."
          (lines (or delay-lines feedback-lines)))
     (labels ((out (control &rest args)
                (apply #'format stream (substitute-prefix control prefix) args))
+             (bound (id)
+               (if (eq (aref rates id) :constant)
+                   (format nil "$c~D" id)
+                   (format nil "sh.~A" (first (node-channel-bases lir id)))))
              (default-bound (id)
                ;; For LOAD, which has an init value as a local.
                (if (eq (aref rates id) :constant)
                    (format nil "$c~D" id)
                    (first (node-channel-bases lir id))))
+             (new-value (idx value)
+               ;; What s.p[IDX], a scalar parameter, becomes when VALUE is sent.
+               (if clamped (format nil "$clamp_param(sh, ~A, ~A, s.p[~A])" idx value idx) value))
              (reads-of (steps)
                (sort (remove-duplicates (loop for step in steps append (step-reads lir step))) #'<))
              (emit-constant-locals (ids &key opaque)
@@ -1058,6 +1077,9 @@ library."
       (dolist (f shared-fields) (out "	sh.~A = ~A~%" f f))
       (when params
         (out "	for i in 0 ..< $NUM_PARAMS {sh.image.p[i] = opaque($params[i].default_value)}~%"))
+      (when clamped
+        ;; At this rate a default may be outside a range that follows it.
+        (out "	for i in 0 ..< $NUM_PARAMS {sh.image.p[i] = $clamp_param(sh, i, sh.image.p[i], sh.image.p[i])}~%"))
       (loop for (index lo hi) in held
             do (out (format nil "	sh.image.p[~~D] = ieee_min(ieee_max(sh.image.p[~~:*~~D], ~A), ~A)~~%"
                             (default-bound lo) (default-bound hi))
@@ -1097,14 +1119,16 @@ library."
          ;; Every parameter is a scalar: one value each (a count other than
          ;; 1 is refused by the engine), at index i of values.
          (out "	s := (^$State)(state)~%")
+         (when image-differs (out "	sh := (^$Shared)(shared)~%"))
          (out "	if args != nil {~%")
          (out "		for i in 0 ..< args.count {~%")
-         (out "			if idx := int(args.indices[i]); idx < $NUM_PARAMS {s.p[idx] = args.values[i]}~%")
+         (out (format nil "			if idx := int(args.indices[i]); idx < $NUM_PARAMS {s.p[idx] = ~A}~~%"
+                      (new-value "idx" "args.values[i]")))
          (out "		}~%")
          (out "		for i in 0 ..< $NUM_PARAMS {~%")
-         (if held
-             ;; The image's value: LOAD may have held the default.
-             (out "			if transmute(u64)s.p[i] != transmute(u64)(^$Shared)(shared).image.p[i] {$update(s, (^$Shared)(shared), i)}~%")
+         (if image-differs
+             ;; The image's value: LOAD may have clamped the default.
+             (out "			if transmute(u64)s.p[i] != transmute(u64)sh.image.p[i] {$update(s, sh, i)}~%")
              (out "			if transmute(u64)s.p[i] != transmute(u64)$params[i].default_value {$update(s, (^$Shared)(shared), i)}~%"))
          (out "		}~%")
          (out "	}~%"))
@@ -1119,11 +1143,11 @@ library."
          (out "		at := 0~%")
          (out "		for i in 0 ..< args.count {~%")
          (out "			n := int(counts[i]) if counts != nil else 1~%")
-         (out "			$set_param(s, int(args.indices[i]), args.values[at:], n)~%")
+         (out "			$set_param(s, ~@[~A, ~]int(args.indices[i]), args.values[at:], n)~%" (and clamped "sh"))
          (out "			at += n~%")
          (out "		}~%")
          (out "		for i in 0 ..< $NUM_PARAMS {~%")
-         (out (if held
+         (out (if image-differs
                   "			if transmute(u64)s.p[i] != transmute(u64)sh.image.p[i] {$update(s, sh, i)}~%"
                   "			if transmute(u64)s.p[i] != transmute(u64)$params[i].default_value {$update(s, sh, i)}~%"))
          (out "		}~%")
@@ -1148,10 +1172,23 @@ library."
         (out "	z = (z ~~ (z >> 27)) * 0x94D049BB133111EB~%")
         (out "	return z ~~ (z >> 31)~%")
         (out "}~%~%"))
+      (when clamped
+        (out "// What parameter i becomes when v is sent: v held in its range, or current when v is NaN.~%")
+        (out "$clamp_param :: proc \"contextless\" (sh: ^$Shared, i: int, v, current: f64) -> f64 {~%")
+        (out "	lo, hi: f64~%")
+        (out "	switch i {~%")
+        (loop for (index lo hi) in clamped
+              do (out (format nil "	case ~~D: lo, hi = ~A, ~A~~%" (bound lo) (bound hi)) index))
+        (out "	case: return v~%")
+        (out "	}~%")
+        (out "	if v != v {return current}~%")
+        (out "	return lo if v < lo else (hi if v > hi else v)~%")
+        (out "}~%~%"))
       (when arrays
         ;; Sets parameter idx from n values: an array takes up to its max,
         ;; the rest of its elements 0; a scalar takes exactly one.
-        (out "$set_param :: #force_inline proc \"contextless\" (s: ^$State, idx: int, v: [^]f64, n: int) {~%")
+        (out "$set_param :: #force_inline proc \"contextless\" (s: ^$State, ~@[~A, ~]idx: int, v: [^]f64, n: int) {~%"
+             (and clamped (substitute-prefix "sh: ^$Shared" prefix)))
         (out "	switch idx {~%")
         (loop for (index max) in arrays
               do (out "	case ~D:~%" index)
@@ -1160,7 +1197,7 @@ library."
                  (out "		for k in m ..< ~D {s.a~D[k] = 0}~%" max index)
                  (out "		s.a~D_len = i64(m)~%" index))
         (out "	case:~%")
-        (out "		if idx < $NUM_PARAMS && n == 1 {s.p[idx] = v[0]}~%")
+        (out (format nil "		if idx < $NUM_PARAMS && n == 1 {s.p[idx] = ~A}~~%" (new-value "idx" "v[0]")))
         (out "	}~%")
         (out "}~%~%"))
 
@@ -1353,8 +1390,9 @@ library."
         (out "			$segment(s, sh, ctx, pos, off)~%")
         (out "			pos = off~%")
         (if arrays
-            (out "			$set_param(s, int(h.port), abi.param_event_values(pe), int(pe.count))~%")
-            (out "			s.p[h.port] = abi.param_event_values(pe)[0]~%"))
+            (out "			$set_param(s, ~@[~A, ~]int(h.port), abi.param_event_values(pe), int(pe.count))~%"
+                 (and clamped "sh"))
+            (out (format nil "			s.p[h.port] = ~A~~%" (new-value "int(h.port)" "abi.param_event_values(pe)[0]"))))
         (out "			$update(s, sh, int(h.port))~%")
         (out "		}~%")
         (out "		ev = ev[h.size:]~%")

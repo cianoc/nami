@@ -39,7 +39,13 @@ registered. Signals SYNTH-COMPILE-ERROR (see BUILD-GRAPH)."
                       :ugens (mapcar #'ugen-name ugens)
                       :source (list params body :param-ranges param-ranges :internal internal)
                       :test-wrapper test-wrapper :range-notes range-notes
-                      :default-checks held))))
+                      :default-checks
+                      (append (loop for (symbol default info) in parsed-params
+                                    when (and (getf info :clamp) (getf info :range-form)
+                                              (getf info :default-declared))
+                                      collect (make-default-check :parameter symbol :default default
+                                                                  :range (getf info :range-form)))
+                              held)))))
 
 (declaim (ftype function read-build-environment-if-possible)) ; build.lisp
 
@@ -71,7 +77,7 @@ Examples:
 (defmacro defsynth (name (&rest params) &body body)
   "Defines synthdef NAME. PARAMS lists its parameters, numbered from 0 in the
 order written: (name default), a double-float without a range, or (name
-&key type default range curve units description), typed. TYPE is a
+&key type default range clamp curve units description), typed. TYPE is a
 parameter type (DEFPARAM-TYPE; built in: freq, db, amp, pan, midinote, ms,
 seconds, beats and bool) or a base: :f64, :int, :bool or (:enum key ...);
 the other keys override the type's (see DEFPARAM-TYPE for their values; a
@@ -79,11 +85,16 @@ parameter with no type is an f64). In the body an :int or :enum parameter
 is an i64, converted from the f64 sent (truncated toward zero, saturated,
 NaN 0; an enum value is its member's index), a :bool is 1 or 0, and a type's
 :convert ugen is applied to the value at the parameter, so the conversion
-runs when the parameter changes, not every sample. A default outside its range at
-every supported sample rate is a compile error. The engine gets each
-parameter's kind, range and default; the rest is kept in Lisp
-(SYNTHDEF-PARAM-INFO). PLAY and SET-PARAM check values by kind
-(PARAM-TYPE-ERROR). A buffer or bus type is a compile error until plan 3c.
+runs when the parameter changes, not every sample. An :f64 or :int parameter
+with a range is clamped to it where its value enters the synth, at the start and
+at every change, before any conversion; NaN is ignored (the parameter keeps the
+value it had, its default at the start). A default outside the range at every
+supported sample rate is a compile error; one outside it only at some rates is
+clamped when loaded at those rates, with a warning (DEFAULT-CLAMPED). With :CLAMP
+NIL, here or in the type, values arrive as sent, and the range is only metadata
+that also sizes delay lines and loops. The engine gets each parameter's kind,
+range and default; the rest is kept in Lisp (SYNTHDEF-PARAM-INFO). PLAY and
+SET-PARAM check values by kind (PARAM-TYPE-ERROR). A buffer or bus type is a compile error until plan 3c.
 An array parameter, (name :type (array :max n [:element type]) :default
 #(...)), holds up to N (1 to 1024) values, f64 or of an integer type; its
 current length is the length of the vector last sent.
@@ -232,6 +243,13 @@ Examples:
   (out 0 (* level (sin-osc freq) (list (- 1 pan) (+ 1 pan)))))
 (synthdef-params 'doc-pad)
 => ((\"freq\" 440.0d0) (\"level\" -12.0d0) (\"pan\" 0.0d0))
+(defsynth doc-loud ((level :type amp :default 1/2) (drive :range (1 10) :default 2 :clamp nil))
+  (out 0 (* level (sin (* drive (sin-osc 220))))))
+(synthdef-params 'doc-loud)
+=> ((\"level\" 0.5d0) (\"drive\" 2.0d0))
+(handler-case (defsynth doc-too-loud ((level :type amp :default 3)) (out 0 (sin-osc 220 level)))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> \"Parameter LEVEL: the default 3.0 is outside its range (0.0 1.0).\"
 (handler-case (defsynth doc-sampler ((buf :type buffer)) (out 0 buf))
   (synth-compile-error (c) (synth-compile-error-message c)))
 => \"Parameter BUF: buffer parameters arrive with plan 3c (buffers and buses are created there).\"
@@ -283,10 +301,10 @@ Examples:
 
 (defun synthdef-param-info (name)
   "Returns synthdef NAME's parameters in index order, each a plist (:name
-:index :kind :type :default :range :curve :units :description), with
-:range-form too for a range that uses the sample rate, :members for an :enum,
-and :max and :element for an :array. NAME is the library's parameter name (a
-lowercase string); KIND is :f64, :int, :bool, :enum or :array; TYPE is the
+:index :kind :type :default :range :curve :units :description), with :clamp too
+for an :f64 or :int with a range, then :range-form for a range that uses the
+sample rate, :members for an :enum, and :max and :element for an :array. NAME
+is the library's parameter name (a lowercase string); KIND is :f64, :int, :bool, :enum or :array; TYPE is the
 parameter type's symbol (see DEFPARAM-TYPE), or NIL; DEFAULT is a double-float
 for :f64, an integer for :int, T or NIL for :bool, the member for :enum and a
 vector for :array (doubles, or integers for an integer element type); RANGE is
@@ -294,9 +312,10 @@ vector for :array (doubles, or integers for an integer element type); RANGE is
 members, which are sent as their indices; NIL for :array). A range that uses
 the sample rate is there at its widest over the supported rates, and RANGE-FORM
 is that range as written; for its bounds at a rate see RANGE-AT. For any other
-range the key is left out, so GETF gives NIL. MAX is an array's most elements
-and ELEMENT its element type (:f64, or an integer type such as :i32). CURVE,
-UNITS and DESCRIPTION are the metadata that stays in Lisp.
+range the key is left out, so GETF gives NIL. CLAMP is T for a parameter that
+the synth clamps to its range, or NIL for one declared :CLAMP NIL; for any other
+parameter the key is left out. MAX is an array's most elements and ELEMENT its
+element type (:f64, or an integer type such as :i32). CURVE, UNITS and DESCRIPTION are the metadata that stays in Lisp.
 
 Examples:
 (defsynth doc-pad ((freq :type freq) (level :type db :default -12) (wave :type (:enum :sine :saw)))
@@ -304,7 +323,7 @@ Examples:
 (mapcar (lambda (p) (getf p :kind)) (synthdef-param-info 'doc-pad))
 => (:F64 :F64 :ENUM)
 (first (synthdef-param-info 'doc-pad))
-=> (:NAME \"freq\" :INDEX 0 :KIND :F64 :TYPE NAMI::FREQ :DEFAULT 440.0d0 :RANGE (20.0d0 20000.0d0) :CURVE :EXP :UNITS \"Hz\" :DESCRIPTION NIL :RANGE-FORM (20 (MIN 20000 (:NYQUIST 0.98d0))))
+=> (:NAME \"freq\" :INDEX 0 :KIND :F64 :TYPE NAMI::FREQ :DEFAULT 440.0d0 :RANGE (20.0d0 20000.0d0) :CURVE :EXP :UNITS \"Hz\" :DESCRIPTION NIL :CLAMP T :RANGE-FORM (20 (MIN 20000 (:NYQUIST 0.98d0))))
 (getf (third (synthdef-param-info 'doc-pad)) :members)
 => (:SINE :SAW)
 (defsynth doc-chord ((freqs :type (array :max 16) :default #(400 800 1200)))
@@ -319,6 +338,7 @@ Examples:
                               :range (getf info :range)
                               :curve (getf info :curve) :units (getf info :units)
                               :description (getf info :description))
+                        (and (get-properties info '(:clamp)) (list :clamp (getf info :clamp)))
                         (and (getf info :range-form) (list :range-form (getf info :range-form)))
                         (case (getf info :kind)
                           (:enum (list :members (getf info :members)))

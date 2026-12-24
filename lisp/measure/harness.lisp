@@ -327,10 +327,12 @@ without HASH running it needs :DEF. Once the library is open, warns
 (NAMI:DEFAULT-CLAMPED), for that synthdef or without HASH for each, of a declared
 default that SAMPLE-RATE clamps, if the synthdef was built or hashed in this Lisp.
 Synthdefs with the same body share a hash: NAME, a symbol, says which one is meant.
-Without it, when several were hashed, the warning names none, and is only of
-defaults that all of them declare. Returns a HARNESS-LIBRARY. Signals HARNESS-ERROR
-for a missing or invalid BLOCK-SIZE or SAMPLE-RATE, a library the harness cannot
-open, or one without a synthdef of HASH.
+Without it, or with a name that has no synthdef under the hash (which is no error),
+the hash alone tells: the warning names the one synthdef that was hashed as it, or,
+when several were, names none and is only of defaults that all of them declare.
+Returns a HARNESS-LIBRARY. Signals HARNESS-ERROR for a missing or invalid
+BLOCK-SIZE or SAMPLE-RATE, a library the harness cannot open, or one without a
+synthdef of HASH.
 
 Examples:
 (nami:defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))

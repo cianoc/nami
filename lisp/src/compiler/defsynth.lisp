@@ -88,8 +88,9 @@ NaN 0; an enum value is its member's index), a :bool is 1 or 0, and a type's
 runs when the parameter changes, not every sample. An :f64 or :int parameter
 with a range is clamped to it where its value enters the synth, at the start and
 at every change, before any conversion; NaN is ignored (the parameter keeps the
-value it had, its default at the start). A :bool and an :enum are always clamped
-to their values in the same way. A parameter without a default takes its type's.
+value it had, its default at the start). In the same way a :bool is always held
+between 0 and 1 and an :enum between its members' indices. A parameter without a
+default takes its type's.
 A default outside the range at every supported sample rate is a compile error;
 one outside it only at some rates is clamped when loaded at those rates, with a
 warning (DEFAULT-CLAMPED); one that neither the parameter nor its type declares

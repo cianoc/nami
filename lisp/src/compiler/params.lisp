@@ -206,7 +206,7 @@ rate, and then RANGE, as FORM (CHECK-RATE-RANGE); else FORM is NIL. NIL for NIL.
   "Checks CLAMP, given as the :clamp of a parameter or type of KIND with RANGE."
   (when (member kind '(:bool :enum))
     (funcall fail "A ~(~S~) takes no :CLAMP: ~A." kind
-             (if (eq kind :bool) "it is always clamped to 0 or 1"
+             (if (eq kind :bool) "it is always held between 0 and 1"
                  "it is always clamped to its members' indices")))
   (unless (member clamp '(t nil))
     (funcall fail ":CLAMP must be T or NIL, not ~S." clamp))
@@ -486,7 +486,8 @@ a plist (:kind :type :default :range :range-form :curve :units :description
 for the other kinds); the range and its form as NORMALIZE-PARAM-RANGE gives them;
 :convert a ugen's symbol or NIL. An f64 or :int with a range also has :clamp, T or
 NIL, and :default-declared, false when neither the parameter nor its type declares
-the default, which is then 0 held in the range at its widest."
+the default. That is then the type's (0 without a type), held in the parameter's
+range at its widest."
   (unless (and (consp p) (proper-list-p p) (valid-variable-p (first p)))
     (compile-error p "A parameter must be (name default) or (name &key type default range ~
                       clamp curve units description), not ~S." p))

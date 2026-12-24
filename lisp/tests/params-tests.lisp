@@ -958,7 +958,7 @@ FORM as the variable RESULT."
           in '(((x :clamp nil) "Parameter X" "no range" ":CLAMP")
                ((x :default 1 :clamp t) "Parameter X" "no range" ":CLAMP")
                ((x :type :int :clamp nil) "Parameter X" "no range" ":CLAMP")
-               ((x :type bool :clamp nil) "Parameter X" ":bool" "takes no :CLAMP" "always clamped to 0 or 1")
+               ((x :type bool :clamp nil) "Parameter X" ":bool" "takes no :CLAMP" "always held between 0 and 1")
                ((x :type (:enum :a :b) :clamp t) "Parameter X" ":enum" "takes no :CLAMP" "always clamped to its members' indices")
                ((x :type (array :max 4) :clamp nil) "Parameter X" "array" "no :CLAMP")
                ((x :range (0 1) :clamp :off) "Parameter X" ":CLAMP must be T or NIL, not :OFF")

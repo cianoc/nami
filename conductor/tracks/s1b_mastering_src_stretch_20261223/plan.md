@@ -4,11 +4,11 @@ Approved by Cian on 2026-12-23. **Medium tier**: direct TDD implementation, **Cl
 
 ## Phase 1: Time-Scaled Segment Maps
 
-- [~] Task 1: Time-scaled segment maps & reference model
+- [x] Task 1: Time-scaled segment maps & reference model
   - [x] Write failing unit & property tests in `segment-map-tests.lisp` and `reference-model-tests.lisp` (reference model computing `x(u)` directly with no shared helpers).
   - [x] Implement scaled segments (`%scaled-segment`), rational span steps, center-based rounding, source-coverage loop wholeness, BWF `:time-reference` scaling, and `kept-p = nil` enforcement in `segments.lisp` and `annotations.lisp`.
   - [x] Mutation-check all new code paths; run full suite; draft exact spec wording for `docs/superpowers/specs/2026-12-05-sound-design.md`.
-  - [ ] **Claude per-task review** + Cian confirmation of spec wording.
+  - [x] **Claude per-task review** + Cian confirmation of spec wording.
 
 ## Phase 2: Mastering Basics (R128, Limiter, Noise-Shaped Dither)
 

@@ -18,8 +18,8 @@ Examples:
   (check-type sample-rate (integer 1))
   (loop
     (cond
-      ((typep time 'nami::sample-time)
-       (let ((n (nami::sample-time-n time)))
+      ((typep time 'nami:sample-time)
+       (let ((n (nami:sample-time-n time)))
          (if (or allow-negative (>= n 0))
              (return n)
              (restart-case

@@ -12,7 +12,7 @@
 
 **Tech Stack:** SBCL 2.6.11 (`tools/sbcl-version`), ASDF, Parachute.
 
-**Spec:** `docs/superpowers/specs/2026-12-05-sound-design.md` (Regions, Loops). It doesn't change, and its table of plans isn't edited to list S1c (that would need your approval as a spec change). The rules in detail are the header comment of `lisp/sound/tests/reference-model-tests.lisp:9-60`.
+**Spec:** `docs/superpowers/specs/2026-12-05-sound-design.md` (Regions, Loops). One sentence is added to its Loops paragraph in Task 5 (Q6, approved); nothing else changes, and its table of plans isn't edited to list S1c (that would need your approval as a spec change). The rules in detail are the header comment of `lisp/sound/tests/reference-model-tests.lisp:9-60`.
 
 **Branch:** `sound-refactor`, off `8c6b4ce` (S1b, #29); one pull request; Cian merges.
 
@@ -31,8 +31,8 @@
 - **Runs worked out mid-edit at mixes** (D3) are fine.
 - **New known mismatch** (found with the model fix, and there before it): a join puts the start of loop B right before the end of loop A. When A is then put together again from its own frames, reversed, the code takes it for B, so replacing it with the original A gives a false "did not survive" warning. Three checks in `step-that-changes-nothing-tests` (`reference-model-tests.lisp`) are skipped for it.
   - *Answer:* fix it in Task 5 and turn those three skips back into normal checks there. That is the only edit to the model file this plan makes.
-- **Q6, open: which of two tied loop copies keeps its name** (Appendix C). Found while rerunning the baseline on `bb579c7`; the model from before the fix gives the same. Two whole copies of a loop start at the same frame, both split off once, and both come from the same channel of a merge. The rules decide by start, then standing, then channel, so they don't settle this. The model keeps the name on the copy that had it before the merge. The code gives it to the copy with the lower number, and so misses a warning one edit later.
-  - *Recommendation:* the model is right: a merge shouldn't move a loop's name between copies that were already on one channel. Count it as known and fix it in Task 5. Needed before Task 5, not before.
+- **Q6. Which of two tied loop copies keeps its name** (Appendix C). Found while rerunning the baseline on `bb579c7`; the model from before the fix gives the same. Two whole copies of a loop start at the same frame, both split off once, and both come from the same channel of a merge. The rules decide by start, then standing, then channel, so they don't settle this. The model keeps the name on the copy that had it before the merge. The code gives it to the copy with the lower number, and so misses a warning one edit later.
+  - *Answer:* the copy that had the name before the merge keeps it, because a merge never moves a name between copies already on one channel. It counts as known. Task 5 fixes it, with Appendix C's recipe as a test, and adds the rule to the code's docstring and the spec's Loops paragraph. In Task 6 the maintainer session adds the same line to the model's rules.
 - **Added: cut speed.** Try to recover S1a's speed for one cut (11.3 ms on 16,000 copies, now 29–30 ms), and report absolute times at every stage. See D8.
 
 Two notes:
@@ -114,7 +114,7 @@ Each check runs at the end of every task from Task 2 on.
 - **E2. Against the model:** `test.sh stress model SEED`: about 50,000 chains in about a minute, with fresh seeds at every stage. Task 6 runs at least 500,000. Required: 0 mismatches outside the list below.
 - **E3. Against the old code:** `test.sh stress log SEED FILE` writes a line for each version made. It is run once on `8c6b4ce`, exported with `git archive` to the scratchpad, and once on the branch, with the same seeds; then the two files are compared. E3 sees what the model can't: order, spans, cut-off loop parts, copies, names, metadata and segment maps. Each differing line must be one where the old code disagrees with the model and the new code agrees. Any other difference stops the task. Both sides use the corrected model file, since the generators live in it.
 
-The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand-off`, case 3, the chain in Q3, and the loop put together again after a join (`step-that-changes-nothing-tests`). The chain in Q1 isn't on it: the model is corrected. Q6's is reported separately until it is answered. Each log line ends with the model's verdict, so the comparison applies this rule itself. Each report says how many the old code got wrong on those seeds and how many are left.
+The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand-off`, case 3, the chain in Q3, the loop put together again after a join (`step-that-changes-nothing-tests`), and the tied loop copies in Q6. The chain in Q1 isn't on it: the model is corrected. Each log line ends with the model's verdict, so the comparison applies this rule itself. Each report says how many the old code got wrong on those seeds and how many are left.
 
 ## Expected size
 
@@ -241,15 +241,20 @@ Per-task review: **yes**. Channel masks and mixes; two known mismatches are fixe
 
 Per-task review: **yes**. Identity, warnings and what is written to files.
 
-**Files:** Modify `lisp/sound/src/segments.lisp`; test in `lisp/sound/tests/segment-map-tests.lisp`.
+**Files:** Modify `lisp/sound/src/segments.lisp`, `docs/superpowers/specs/2026-12-05-sound-design.md` (one sentence in Loops), `lisp/sound/tests/reference-model-tests.lisp` (the three skips in step 4 only); test in `lisp/sound/tests/segment-map-tests.lisp`.
 
 **Interfaces:** Consumes Task 3's functions. Produces: `(%settle-loops layout parents)` → loop tracks; `(%loop-origin-counts sound)` → a list with the number of origin intervals of each loop lane of the edit under way (Q4).
 
-- [ ] **Step 1: Write the failing test** `loop-copies-separated-before-hand-off-tests`: the recipe at `reference-model-tests.lisp:1771-1777` gives loops `((0 1) (1 2))`; now `((1 2))`.
+- [ ] **Step 1: Write the failing tests.**
+  - `loop-copies-separated-before-hand-off-tests`: the recipe at `reference-model-tests.lisp:1771-1777` gives loops `((0 1) (1 2))`; now `((1 2))`.
+  - `merge-keeps-a-loops-name-on-its-copy-tests`: Appendix C's recipe gives the warning "Loop [0, 8) did not survive edit and was dropped." once, as the model does; now none.
 - [ ] **Step 2: Write a test that must hold before and after,** `step-that-changes-nothing-keeps-lost-loops-tests`: the chain in Q1, with and without the extra trim, gives loops `((0 2))` and the warning for [2, 4) once.
 - [ ] **Step 3:** Move loops over. Cut-off parts, and slivers without a heard part, stay on the settled sound for later edits. Origin intervals are clipped as `%clip-origin-intervals` does (`segments.lisp:213`), mirrored when reversed.
 - [ ] **Step 4: Names after a join.** Today a part joined from two loops is named after the first for all its frames (`run-first-object`), so what a trim leaves of it can have the wrong name. Each origin interval therefore keeps the name of its own loop, and a loop is named after its first interval in playing order. In `step-that-changes-nothing-tests`, show the three `:code-differs` checks failing on the old code, then make them normal checks: remove the skip, `:code-differs` and the lines of the comment that say the code differs. Nothing else in that file changes.
 - [ ] **Step 5: Identity.** Settled loops are sorted by start, then by copy number. New copies are numbered in order of layer, then of lowest channel, so the original comes before mixed-in copies and the lower channel decides between equals. Check with `loop-identity-tests` (`reference-model-tests.lisp:1714`).
+  Copies that still tie, because they start at one frame, have been split off equally often and were on one channel before a merge, go in the order they had there, so the one with the name keeps it (Q6). A copy number alone doesn't say this: the merge gives the copy that had the name a new, higher number.
+
+  Add the rule to the docstring of `%settle-loops` and to the end of the spec's Loops paragraph, in the same commit: "A merge never moves a loop's identity between copies that were already on one channel: the copy that had it before keeps it."
 - [ ] **Step 6:** Change how `model3-regression-tests` case 5 gets its number (Q4). Show that the assertion still fails if intervals are appended instead of merged.
 - [ ] **Step 7:** Tests: `loops-survive-only-whole-tests` (`:254`), `scaled-segment-loops-tests` (`:684`), `model3-regression-tests` (`:1386`), `spread-and-origin-interval-tests` 4a–4c, `s1b-mixed-chain-annotation-tests` (`s1b-integration-tests.lisp:391`).
 - [ ] **Step 8:** E1, E2, E3, timings. Commit: `sound: follow loops as lanes; separate copies before hand-off`.
@@ -270,7 +275,7 @@ Per-task review: no; the whole-branch review follows at once.
 - [ ] **Step 4: Laziness and progress.** `eval.lisp` has no diff, and E3 shows the same segment maps. Run `s1b-futures-progress-and-cancellation-tests` (`s1b-integration-tests.lisp:7`) and the evaluator tests (`eval-tests.lisp:89, 147, 396`). Then repeat the reviewer's check in the scratchpad: 5,000 random chains with whole-buffer steps, a random span pulled with and without a progress function on old and new code. The number of whole-buffer runs and the audio must be the same in all four.
 - [ ] **Step 5: Large runs.** E2 with at least 500,000 chains on fresh seeds, in runs of about a minute each. E3 on seeds 1–14. Report known mismatches the old code had, those left (0), and anything else (0).
 - [ ] **Step 6: Timings** before and after, alone on the machine, for every row of the baseline, with S1a's cut beside them. Say plainly whether D8's goal is met.
-- [ ] **Step 7:** Tell Cian it's time for the maintainer session to move the `*known-mismatches*` entries, and wait for its commit. The default suite then has no skips.
+- [ ] **Step 7:** Tell Cian it's time for the maintainer session, and wait for its commit. It has two things to do: move the `*known-mismatches*` entries, and add Q6's rule to the rules at the top of the model file, in the words the spec has. The default suite then has no skips.
 - [ ] **Step 8:** All of these pass: `lisp/sound/test.sh`, `engine` and `docs` modes (the reference unchanged), `lisp/patterns/test.sh`, `make test`. Commit: `sound: remove the piece and run code that lanes replace`.
 - [ ] **Step 9: Linux:** a fresh clone in `nami-linux`, with the PATH and `SBCL` of its own toolchain; sound (default, engine) and patterns. Then set S1c to done in both roadmaps, open the pull request, and wait for CI.
 

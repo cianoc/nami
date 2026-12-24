@@ -35,6 +35,13 @@
    #:samplerate-version
    #:resample
    #:varispeed
+   ;; librubberband loader & time-stretch / pitch-shift (ffi-rubberband.lisp, stretch.lisp)
+   #:*librubberband-path*
+   #:load-rubberband-library
+   #:unload-rubberband-library
+   #:rubberband-engine-version
+   #:time-stretch
+   #:pitch-shift
    ;; Time conversion (time.lisp)
    #:time->frames
    #:frames->seconds

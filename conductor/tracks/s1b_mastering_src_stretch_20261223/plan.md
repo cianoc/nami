@@ -39,11 +39,11 @@ Approved by Cian on 2026-12-23. **Medium tier**: direct TDD implementation, **Cl
 
 ## Phase 4: Length, Pitch & Characterful Methods
 
-- [ ] Task 7: `librubberband` CFFI loader & Rubber Band `time-stretch` / `pitch-shift`
-  - [ ] Run `brew install rubberband` locally.
-  - [ ] Write failing tests (lazy loader, `*librubberband-path*`, R3/R2 engine recorded in metadata, `:semitones`/`:cents`/`:ratio`, `:formants :keep`, `:region`, random-chain property test additions).
-  - [ ] Implement `ffi-rubberband.lisp`, `time-stretch`, `pitch-shift`; add `librubberband2` to `.github/workflows/sound.yml`.
-  - [ ] Measure length & pitch accuracy and propose final bounds to Cian.
+- [x] Task 7: `librubberband` CFFI loader & Rubber Band `time-stretch` / `pitch-shift`
+  - [x] Run `brew install rubberband` locally.
+  - [x] Write failing tests (lazy loader, `*librubberband-path*`, R3/R2 engine recorded in metadata, `:semitones`/`:cents`/`:ratio`, `:formants :keep`, `:region`, random-chain property test additions).
+  - [x] Implement `ffi-rubberband.lisp`, `time-stretch`, `pitch-shift`; add `librubberband2` to `.github/workflows/sound.yml`.
+  - [x] Measure length & pitch accuracy and propose final bounds to Cian.
 - [ ] Task 8: Characterful bad stretch/pitch methods
   - [ ] Write failing tests (`:granular`, `:ola`, `:drop-repeat`, `:zero-order`, determinism, `:region`, random-chain property test additions).
   - [ ] Implement bad methods.

@@ -867,6 +867,22 @@ Examples:
 => T
 ```
 
+### load-rubberband-library
+
+`nil`
+
+Loads librubberband lazily and resolves its C symbols, returning the loaded
+path or soname string. Thread-safe. Respects *LIBRUBBERBAND-PATH* when non-NIL;
+otherwise searches standard platform paths. Signals NATIVE-LIBRARY-NOT-FOUND
+with a USE-LIBRARY-PATH restart if librubberband cannot be loaded.
+
+Examples:
+
+```lisp
+(stringp (load-rubberband-library))
+=> T
+```
+
 ### load-samplerate-library
 
 `nil`
@@ -1246,6 +1262,27 @@ Examples:
        (ov (peak-overview s :bins 2)))
   (list (getf ov :bins) (aref (aref (getf ov :max) 0) 0) (aref (aref (getf ov :min) 0) 1)))
 => (2 1.0d0 -0.5d0)
+```
+
+### pitch-shift
+
+`(sound amount &key (unit :semitones) (method :rubberband) (formants :shift) region (crossfade *default-crossfade*))`
+
+Shifts the pitch of SOUND (or REGION) by AMOUNT in UNIT (:SEMITONES default,
+:CENTS, or :RATIO) without changing duration, returning a new lazy SOUND
+version. METHOD defaults to :RUBBERBAND (offline two-pass R3 Finer with R2
+Faster fallback). FORMANTS is :SHIFT (default) or :KEEP (preserves vocal/timbral
+formants).
+
+Duration, regions, marks, labels, and loops stay in place. Exactness is dropped.
+
+Examples:
+
+```lisp
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (ps (pitch-shift s 7 :unit :semitones)))
+  (sound-frames ps))
+=> 4800
 ```
 
 ### read-file-info
@@ -1636,6 +1673,20 @@ Examples:
 (let ((s (make-sound-from-arrays #(1.0d0 2.0d0 3.0d0) :format :f64)))
   (aref (sound-samples (reverse-sound s)) 0))
 => #(3.0d0 2.0d0 1.0d0)
+```
+
+### rubberband-engine-version
+
+`nil`
+
+Returns the Rubber Band engine keyword used by the loaded librubberband:
+:R3 (Finer) when supported (Rubber Band 3.0+), or :R2 (Faster) fallback.
+
+Examples:
+
+```lisp
+(member (rubberband-engine-version) '(:r3 :r2))
+=> (:R3 :R2)
 ```
 
 ### samplerate-version
@@ -2048,6 +2099,28 @@ Examples:
 => 123
 ```
 
+### time-stretch
+
+`(sound ratio &key (method :rubberband) region (crossfade *default-crossfade*))`
+
+Changes the duration of SOUND (or REGION) by RATIO without changing pitch,
+returning a new lazy SOUND version. RATIO > 1 lengthens; 0 < RATIO < 1 shortens.
+METHOD defaults to :RUBBERBAND (offline two-pass R3 Finer with R2 Faster
+fallback; engine recorded in SOUND-METADATA under :RUBBERBAND-ENGINE).
+
+Regions, marks, labels, and loops scale with the length change; regions
+straddling a :REGION-scoped stretch continue across its boundaries. Exactness
+is dropped.
+
+Examples:
+
+```lisp
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (st (time-stretch s 1.5d0)))
+  (sound-frames st))
+=> 7200
+```
+
 ### to-mono
 
 `(sound &key (method :average))`
@@ -2160,6 +2233,20 @@ Examples:
 (let* ((s0 (make-sound-from-arrays #(0 1)))
        (s1 (snapshot s0 :v1)))
   (eq (undo s1) s0))
+=> T
+```
+
+### unload-rubberband-library
+
+`nil`
+
+Unloads librubberband if currently loaded and clears cached foreign pointers.
+Safe to call when not loaded. Returns NIL.
+
+Examples:
+
+```lisp
+(progn (unload-rubberband-library) (stringp (load-rubberband-library)))
 => T
 ```
 
@@ -2555,6 +2642,21 @@ Examples:
 ```lisp
 (= *default-crossfade* 0.01d0)
 => T
+```
+
+### *librubberband-path*
+
+Explicit path or soname for librubberband loaded by LOAD-RUBBERBAND-LIBRARY.
+When NIL, standard platform locations are searched (/opt/homebrew/lib and
+/usr/local/lib on macOS; librubberband.so.2 on Linux).
+
+Examples:
+
+```lisp
+(let ((*librubberband-path* "/nonexistent/librubberband.dylib"))
+  (handler-case (load-rubberband-library)
+    (native-library-not-found (c) (native-library-name c))))
+=> "librubberband"
 ```
 
 ### *libsamplerate-path*

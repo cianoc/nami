@@ -15,7 +15,7 @@ jobs:
       - name: Install native audio libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsndfile1 libsamplerate0
+          sudo apt-get install -y libsndfile1 libsamplerate0 librubberband2
       - name: Read the pinned SBCL and Odin versions
         id: pins
         run: |

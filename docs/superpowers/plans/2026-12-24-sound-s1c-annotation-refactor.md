@@ -121,7 +121,7 @@ Each check runs at the end of every task from Task 2 on.
 The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand-off`, case 3, the chain in Q3, the loop put together again after a join (`step-that-changes-nothing-tests`), the tied loop copies in Q6, and the merged sliver's side in Q7. The chain in Q1 isn't on it: the model is corrected. Each log line ends with the model's verdict, so the comparison applies this rule itself. Each report says how many the old code got wrong on those seeds and how many are left.
 
 **What the old code gets wrong in the stress run** (seed 1, 98,700 chains): 27 chains, and 2,148 of the 605,194 versions in the log. Scratch patches found the causes:
-- 24 loop chains: the loop named after the wrong part (Task 5, step 4).
+- 24 loop chains, all for Task 5, step 4: the loop named after the wrong part. One of them, `channels-in-functions-2-deep` 7/203, turned up once merges were real; it was only tried with the patches for names and for the k-th sliver together.
 - 3 region chains: alike slivers at a mix, for two reasons: the k-th isn't matched with the k-th (Q3), and the wrong side is kept (Q7). Both patches are needed.
 - With all the patches the 27 are gone. 133 log lines stay wrong, all about loops: 95 where a merge makes one of several alike loop slivers, and 38 with a wrong loop name. Task 5 covers both.
 - Fixing Q7 can move regions that start at one frame, which only the log sees; Task 4, step 3 says what was tried.
@@ -253,8 +253,8 @@ Per-task review: **yes**. Channel masks and mixes; two known mismatches are fixe
   - Merged sliver in its own place: that mismatch goes, but E3 rejects 90 lines in 15 chains, all order or copy numbers.
   - All slivers sorted by channel: 55,000 lines rejected.
 
-  So a region carries its place in the listing apart from its place in a lane. Both checks must pass. If they can't, stop and ask Cian.
-  Add Q7's rule to the end of the "Regions follow edits" paragraph of the spec, in the same commit and in the words Cian approves.
+  So a region carries its place in the listing apart from its place in a lane. Both checks must pass, and order mustn't change. Cian sees a version that passes both before this task relies on it.
+  Add Q7's rule to the end of the "Regions follow edits" paragraph of the spec, in the same commit: "When a mix joins matching parts of a region that were compressed to zero frames on two channels, and they lie on different sides of a cut, the lower channel's side is kept."
 - [ ] **Step 4:** Tests: `overlapping-copies-stay-apart-tests` (`:50`), `channel-limited-regions-follow-their-channels-tests` (`:170`), `merge-channels-keeps-every-input-s-annotations-tests` (`:211`), `nested-region-function-regression-tests` (`:1137`), and both speed guards.
 - [ ] **Step 5: Cut speed (D8).** Measure one cut on 1,600 and 16,000 copies against 1.1 and 11.3 ms, and what it allocates against S1a's 11.7 MB on 16,000, with S1a (`aeeb15c`) re-measured in the same session. If it is slower or allocates more, profile it and improve the shared path; correctness checks run again after each change.
 - [ ] **Step 6:** E1, E2, E3, timings. Report how many region mismatches the old code had on these seeds and that none is left. Commit: `sound: follow regions as lanes; fix alike slivers at a channel mix`.
@@ -270,7 +270,7 @@ Per-task review: **yes**. Identity, warnings and what is written to files.
 - [ ] **Step 1: Write the failing tests.**
   - `loop-copies-separated-before-hand-off-tests`: the recipe at `reference-model-tests.lisp:1771-1777` gives loops `((0 1) (1 2))`; now `((1 2))`.
   - The three unexplained chains: `pieces-in-functions-2-deep` 1005/511, `channels-in-functions-2-deep` 1000/415 and 5004/598 (seed/trial). The last two have a top-level merge, so perhaps the cause is the one above. Find each cause first. If one isn't on the list, stop and report it. The generators have changed since; the old ones and the recipes are in the scratchpad (`task1/round1`, `task1/old-log/earlier-mismatches.txt`).
-  - `merged-loop-slivers-stay-apart-tests`: after a merge the code makes one of several alike loop slivers in a channel's own copy, and the model keeps each. Recipes: `channels` seed/trial 8/24, 8/156 and 2/191 of the log. It shows on cut-off parts only, never in `sound-loops`, so `model` misses it. Find the cause, and whether a user can ever see it; if so, report it.
+  - `merged-loop-slivers-stay-apart-tests`: after a merge the code makes one of several alike loop slivers in a channel's own copy, and the model keeps each. Recipes: `channels` seed/trial 8/24, 8/156 and 2/191 of the log. It shows on cut-off parts only, never in `sound-loops`, so `model` misses it. Find the cause first, and whether it can ever show in a result: `sound-loops`, a warning or a written file. Tell Cian both before deciding how to fix it.
   - A cut-off part with frames of two loops (`loop-pieces` 6/179) names each frame's own loop after a trim; this belongs to step 4.
   - `merge-keeps-a-loops-name-on-its-copy-tests`: Appendix C's recipe gives the warning "Loop [0, 8) did not survive edit and was dropped." once, as the model does; now none.
 - [ ] **Step 2: Write a test that must hold before and after,** `step-that-changes-nothing-keeps-lost-loops-tests`: the chain in Q1, with and without the extra trim, gives loops `((0 2))` and the warning for [2, 4) once.
@@ -300,7 +300,7 @@ Per-task review: no; the whole-branch review follows at once.
 - [ ] **Step 4: Laziness and progress.** `eval.lisp` has no diff, and E3 shows the same segment maps. Run `s1b-futures-progress-and-cancellation-tests` (`s1b-integration-tests.lisp:7`) and the evaluator tests (`eval-tests.lisp:89, 147, 396`). Then repeat the reviewer's check in the scratchpad: 5,000 random chains with whole-buffer steps, a random span pulled with and without a progress function on old and new code. The number of whole-buffer runs and the audio must be the same in all four.
 - [ ] **Step 5: Large runs.** E2 with at least 500,000 chains on fresh seeds, in runs of about a minute each. E3 on seeds 1–14. Report known mismatches the old code had, those left (0), and anything else (0).
 - [ ] **Step 6: Timings** before and after, alone on the machine, for every row of the baseline, with S1a's cut beside them. Say plainly whether D8's goal is met.
-- [ ] **Step 7:** Tell Cian it's time for the maintainer session, and wait for its commit. It has three things to do: move the `*known-mismatches*` entries, and add Q6's and Q7's rules to the rules at the top of the model file, in the words the spec has. The default suite then has no skips.
+- [ ] **Step 7:** Tell Cian it's time for the maintainer session, and wait for its commit. It has three things to do: move the `*known-mismatches*` entries, and add Q6's and Q7's rules to the rules at the top of the model file, in the words the spec has (Q7's is quoted in Task 4, step 3). The default suite then has no skips.
 - [ ] **Step 8:** All of these pass: `lisp/sound/test.sh`, `engine` and `docs` modes (the reference unchanged), `lisp/patterns/test.sh`, `make test`. Commit: `sound: remove the piece and run code that lanes replace`.
 - [ ] **Step 9: Linux:** a fresh clone in `nami-linux`, with the PATH and `SBCL` of its own toolchain; sound (default, engine) and patterns. Then set S1c to done in both roadmaps, open the pull request, and wait for CI.
 

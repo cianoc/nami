@@ -29,9 +29,9 @@ with SR bound to the sample rate as a double."
                        ((> phase (- 1d0 dt)) (+ (+ (+ (* b b) b) b) 1d0))
                        (t 0d0))))
   (let ((a (/ phase dt)) (b (/ (- phase 1) dt)))
-    (if (< phase dt)
-        (- (+ a a) (* a a) 1)
-        (if (> phase (- 1 dt)) (+ (* b b) b b 1) 0))))
+    (select (< phase dt)
+            (- (+ a a) (* a a) 1)
+            (select (> phase (- 1 dt)) (+ (* b b) b b 1) 0))))
 
 (setf (documentation 'polyblep 'function)
       "Ugen: the PolyBLEP residual for a ramp PHASE in [0, 1) advancing DT
@@ -58,9 +58,9 @@ Examples:
                        ((> phase (- 1d0 dt)) (* (* (* (float 1/3 1d0) b) b) b))
                        (t 0d0))))
   (let ((a (- (/ phase dt) 1)) (b (+ (/ (- phase 1) dt) 1)))
-    (if (< phase dt)
-        (* -1/3 a a a)
-        (if (> phase (- 1 dt)) (* 1/3 b b b) 0))))
+    (select (< phase dt)
+            (* -1/3 a a a)
+            (select (> phase (- 1 dt)) (* 1/3 b b b) 0))))
 
 (setf (documentation 'polyblamp 'function)
       "Ugen: the PolyBLAMP residual, for a corner (a jump in slope) where a
@@ -304,7 +304,7 @@ Examples:
                        (setf phase (- q (ffloor q)) prev reset)
                        p)))))
   (state (phase 0) (prev 0))
-  (let* ((p (if (* (> reset 0) (<= prev 0)) 0 phase))
+  (let* ((p (select (* (> reset 0) (<= prev 0)) 0 phase))
          (q (+ p (/ freq (sample-rate)))))
     (setf phase (- q (floor q)))
     (setf prev reset)
@@ -389,7 +389,6 @@ Examples:
 
 (defugen thiran-1 (in (delay :range (1/2 3/2) :default 1))
   :description "First-order Thiran allpass: a fractional delay of DELAY samples."
-  :latency 1
   :reference (lambda (sample-rate)
                (declare (ignore sample-rate))
                (let ((x1 0d0) (y1 0d0))
@@ -409,8 +408,8 @@ Examples:
 where it is most accurate), as ALLPASS-1 with coefficient (1 − d) / (1 +
 d), the first-order Thiran allpass. Its group delay is DELAY at DC and
 stays close to it up to a few kHz; its gain is 1 everywhere. For tuning
-waveguides and the fractional part of delay lines. Declares a latency of
-1, its delay at the default DELAY.
+waveguides and the fractional part of delay lines. The delay is deliberate
+and set by DELAY, like DELAY-N's, so it declares no latency.
 
 Examples:
 (measure:ugen-output '(thiran-1 :delay 1) 3 :inputs (list (measure:impulse 3)))
@@ -422,7 +421,7 @@ Examples:
                         (release :range (1/100000 100) :default 1/10 :units "s"))
   :description "One-pole smoother of D with separate rise and fall time constants."
   (state (env 0))
-  (let* ((c (if (> d env) (tau->coeff attack) (tau->coeff release)))
+  (let* ((c (select (> d env) (tau->coeff attack) (tau->coeff release)))
          (e (+ (* (- 1 c) d) (* c env))))
     (setf env e)
     e))
@@ -446,8 +445,7 @@ is smoothed, OUTPUT maps the smoothed value to the output."
     (in (attack :range (1/100000 100) :default 1/100 :units "s")
         (release :range (1/100000 100) :default 1/10 :units "s"))
     ()
-  (peak :description "Peak follower with attack and release times."
-        :reference (ar-reference #'abs #'identity)
+  (peak :reference (ar-reference #'abs #'identity)
         :documentation "Ugen: the level of IN, |IN| smoothed by a one-pole
 whose time constant is ATTACK (seconds) while |IN| is above the output and
 RELEASE while it is below (TAU->COEFF of each). A DC step from 0 to 1 reaches
@@ -458,8 +456,7 @@ Examples:
 (format nil \"~,3F\" (aref (measure:ugen-output '(env-follow-ar-peak :attack 1/100) 480 :inputs (list (measure:dc 480 -1))) 479))
 => \"0.632\""
         (ar-smoother (abs in) attack release))
-  (rms :description "RMS follower with attack and release times."
-       :reference (ar-reference (lambda (x) (* x x)) #'sqrt)
+  (rms :reference (ar-reference (lambda (x) (* x x)) #'sqrt)
        :documentation "Ugen: the RMS level of IN: IN² smoothed as in
 ENV-FOLLOW-AR-PEAK (time constant ATTACK while rising, RELEASE while
 falling), then its square root. For a steady sine of amplitude A it settles
@@ -476,7 +473,7 @@ Examples:
 (defugen tanh-exp (u)
   :description "tanh U, from one exp."
   (let ((e (exp (* -2 (abs u)))))
-    (* (if (< u 0) -1 1) (/ (- 1 e) (+ 1 e)))))
+    (* (select (< u 0) -1 1) (/ (- 1 e) (+ 1 e)))))
 
 (defugen log-cosh (x)
   :description "log cosh X, without overflow."
@@ -506,9 +503,9 @@ Examples:
   (state (x1 0) (f1 0))
   (let* ((f (log-cosh in))
          (dx (- in x1))
-         (y (if (< (abs dx) 1/100000)
-                (tanh-exp (* 1/2 (+ in x1)))
-                (/ (- f f1) dx))))
+         (y (select (< (abs dx) 1/100000)
+                    (tanh-exp (* 1/2 (+ in x1)))
+                    (/ (- f f1) dx))))
     (setf x1 in)
     (setf f1 f)
     y))

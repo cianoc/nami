@@ -20,18 +20,53 @@
           while line
           thereis (string= (string-trim " " line) "Examples:"))))
 
+(defun ugen-examples (sym)
+  "The examples of SYM's documentation as a ugen, as
+NAMI-DOC-TOOLS:DOC-EXAMPLES gives those of its other docstrings, less any it
+has as a function too."
+  (let ((doc (documentation sym 'nami:ugen)))
+    (when (and doc (not (equal doc (documentation sym 'function))))
+      (nami-doc-tools:parse-example-text doc (nami-doc-tools:ensure-user-package :nami-ugens-workshop)))))
+
 (define-test every-export-documented
+  ;; As a function or, a member of a DEFINE-UGEN-FAMILY, as a ugen.
   (do-external-symbols (sym :nami-ugens-workshop)
-    (let ((doc (documentation sym 'function)))
+    (let ((doc (or (documentation sym 'function) (documentation sym 'nami:ugen))))
       (true (and doc (has-examples-p doc))
             "~S has no docstring with an Examples: section." sym))))
 
 (define-test docstring-examples
   (let ((failures (nami-doc-tools:run-doc-examples :nami-ugens-workshop)))
+    (do-external-symbols (sym :nami-ugens-workshop)
+      (setf failures (append failures (nami-doc-tools::run-examples-list
+                                       sym (ugen-examples sym)
+                                       (nami-doc-tools:ensure-user-package :nami-ugens-workshop) nil))))
     (dolist (f failures)
       (destructuring-bind (sym form expected actual) f
         (format t "~&~S: ~A~%  expected ~A~%  got ~A~%" sym form expected actual)))
     (is = 0 (length failures))))
+
+(define-test ugen-family-documentation
+  ;; A mode's :DOCUMENTATION is its documentation as a ugen, in place of any
+  ;; :DESCRIPTION, and its examples run; no function is documented.
+  (loop for (sym start) in '((w:env-follow-ar-peak "Ugen: the level of IN") (w:env-follow-ar-rms "Ugen: the RMS level"))
+        for doc = (documentation sym 'nami:ugen)
+        do (is eql 0 (search start doc) "~S: ~S" sym doc)
+           (is equal doc (getf (nami:ugen-metadata sym) :description))
+           (is eq nil (documentation sym 'function))
+           (is = 1 (length (ugen-examples sym))))
+  (eval '(w:define-ugen-family test-family-doc (x) (:description "Shared.")
+          (a x)
+          (b :description "Its own." (* 2 x))
+          (c :description "Its own." :documentation "Its documentation." (* 3 x))
+          (d :documentation "Its documentation." (* 4 x))
+          ;; NIL is as if not given.
+          (e :documentation nil (* 5 x))
+          (f :description "Its own." :documentation nil (* 6 x))))
+  (is equal '("Shared." "Its own." "Its documentation." "Its documentation." "Shared." "Its own.")
+      (mapcar (lambda (s) (documentation s 'nami:ugen))
+              '(test-family-doc-a test-family-doc-b test-family-doc-c test-family-doc-d
+                test-family-doc-e test-family-doc-f))))
 
 ;;; Contract tests, from each ugen's metadata. They compare a ugen with its
 ;;; :REFERENCE at 48 kHz, 64-sample blocks, on noise and at two values of each
@@ -203,7 +238,7 @@ output channel; or NIL."
                                 (* 1/2 (saw 333.1d0)) (sin-osc 1234.5d0)))
             (w:tanh-fast ((* 5 (sin-osc 1234.5d0))))
             (w:adaa-1 ((* 5 (sin-osc 1234.5d0))))
-            (w:phase-advance ((* 3000 (sin-osc 1.7d0)) (saw 37.1d0))))))
+            (w:phase-advance ((* 3000 (sin-osc 1.7d0)) (lf-saw 37.1d0))))))
     (loop for (ugen sources) in cases
           do (loop for (sample-rate block-size) in *grid*
                    do (false (synth-reference-mismatch ugen sources :sample-rate sample-rate
@@ -491,7 +526,7 @@ UGEN's output channels and its input's, both summed exactly."
   :description "Hard-knee compressor for the gain-curve test."
   (let* ((level (w:env-follow-ar-rms in 1/10 1/10))
          (l (amp->db (max level 1/1000000)))
-         (gain (if (> l threshold) (* (- l threshold) (- (/ 1 ratio) 1)) 0)))
+         (gain (select (> l threshold) (* (- l threshold) (- (/ 1 ratio) 1)) 0)))
     (* in (db->amp gain))))
 
 (define-test gain-reduction-curve

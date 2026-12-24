@@ -11,15 +11,72 @@
 ;;;; every test so that each wrapper is built once.
 
 (defun run (&key (report 'plain))
-  "Runs this package's tests with a scratch synthdef cache; returns the report."
+  "Runs this package's tests with a scratch synthdef cache; returns the report.
+The wrappers of the generated contracts are built first, together."
   (at::with-scratch-synthdef-cache (cache)
+    ;; An error here is not lost: the ugen's own contract test meets it again.
+    (handler-case (prebuild-contracts (nami-engine/measure::registered-ugen-names))
+      (error (e) (format *error-output* "~&Building the contracts' wrappers together: ~A~%" e)))
     (test :nami-engine/contract-tests :report report)))
+
+;;; Building several synthdefs at once. An `odin build` costs about the same
+;;; for one synthdef as for a few, so a test that runs many builds them first.
+
+(defun prebuild-synthdefs (names &key (block-size *block-size*) (simd t))
+  "Builds the synthdefs NAMES (names or SYNTHDEF objects) for BLOCK-SIZE, with
+BUILD-SYNTHDEF's SIMD, in one batch, so that later RUN-SYNTHDEF calls find
+them in the cache. That needs the same cache, block size and SIMD: any other
+call builds as if this had not run. A name stands for its definition now, so
+each synthdef of the batch has a name of its own."
+  (let ((nami:*simd* (and simd t)))
+    (nami:build-synthdefs names :block-size block-size)))
+
+(defun contract-wrappers (ugen &optional input-widths)
+  "The test wrappers a whole contract of UGEN runs for the values of its literal
+inputs in NAMI-ENGINE/MEASURE::*LITERALS*, as (width block-size simd) lists:
+check 3's two block sizes, and what CHECK-SIMD compares."
+  (let* ((object (nami::find-ugen ugen))
+         (expands (some #'nami::input-expands-p (nami::ugen-inputs object)))
+         (multichannel (nami-engine/measure::multichannel-p ugen input-widths))
+         (widths (append (when (and multichannel (or (not expands) (nami-engine/measure::random-p ugen))) '(1))
+                         (when expands '(2 3 4)))))
+    (list* (list 1 64 t)
+           (list 1 (nami::ugen-min-block-size object) t)
+           (loop for width in widths
+                 collect (list width 64 t) collect (list width 64 nil)))))
+
+(defun prebuild-contracts (ugens &key width-1 also)
+  "PREBUILD-SYNTHDEFS for the test wrappers that the contracts of UGENS run,
+and for the width-1 wrappers of the ugens WIDTH-1, whose other checks (3 and
+5) are not run, all for every value of their literal inputs that a contract
+runs. One of UGENS may be (ugen :input width ...), for a contract with those
+input widths. ALSO: other SYNTHDEF objects, for 64-sample blocks, with SIMD. A
+wrapper this misses is built when it is run."
+  (let ((batches (list (list* '(64 t) (copy-list also))))) ; ((block-size simd) . synthdefs)
+    (flet ((add (ugen width block-size simd &optional input-widths)
+             (let ((key (list block-size simd)))
+               (unless (assoc key batches :test #'equal)
+                 (push (list key) batches))
+               (push (nami::define-ugen-test-synthdef ugen :width width :input-widths input-widths
+                                                           :literals nami-engine/measure::*literals*)
+                     (rest (assoc key batches :test #'equal))))))
+      (loop for entry in ugens
+            for (ugen . input-widths) = (if (consp entry) entry (list entry))
+            do (dolist (nami-engine/measure::*literals* (nami-engine/measure::literal-variants ugen))
+                 (loop for (width block-size simd) in (contract-wrappers ugen input-widths)
+                       do (add ugen width block-size simd input-widths))))
+      (dolist (ugen width-1)
+        (dolist (nami-engine/measure::*literals* (nami-engine/measure::literal-variants ugen))
+          (add ugen 1 64 t))))
+    (loop for ((block-size simd) . synthdefs) in batches
+          when synthdefs
+          do (prebuild-synthdefs synthdefs :block-size block-size :simd simd))))
 
 ;;; Every registered ugen: contract/saw, contract/lpf, ...
 
 (define-contract-tests)
 
-(defparameter *built-in-ugens* '(saw sin-osc pulse lpf hpf bpf onepole db->amp amp->db))
+(defparameter *built-in-ugens* '(saw sin-osc pulse lf-saw lf-pulse lpf hpf bpf onepole db->amp amp->db))
 
 (define-test contract-tests-generated
   (dolist (ugen *built-in-ugens*)
@@ -179,6 +236,7 @@ returns (values failed-descriptions passed-descriptions)."
     (unwind-protect
          (progn
            (define-bad-ugens)
+           (prebuild-contracts '(bad-gain drifting-osc))
            (let ((*package* package))
              (eval '(nami-engine/measure:define-contract-tests
                      :ugens (nami-engine/contract-tests::bad-gain nami-engine/contract-tests::drifting-osc))))
@@ -385,6 +443,113 @@ number) and contains every string of PARTS."
     (dolist (bad '(((iw :y 3)) ((onepole)) ((iw :x 2) (iw :x 3)) (iw)))
       (fail (macroexpand-1 `(define-contract-tests :ugens (iw) :input-widths ,bad)) error "~S" bad))))
 
+;;; A range that follows the sample rate is that of the rate of the run.
+
+(define-test contract-draws-at-rate
+  (with-test-ugens ((rated (x (f :range (20 (min 20000 (:nyquist 98/100))) :default 440 :units "Hz")
+                              (g :range ((/ 1000 (sample-rate)) (/ (sample-rate) 1000)) :default 8))
+                      (* x f g)))
+    (flet ((ranges (rate)
+             (list (multiple-value-list (nami:range-at '(20 (min 20000 (:nyquist 98/100))) rate))
+                   (multiple-value-list (nami:range-at '((/ 1000 (sample-rate)) (/ (sample-rate) 1000)) rate))))
+           ;; The values of F, then of G, that check 2 draws, that the events of
+           ;; checks 3 and 7 move to, and that check 1 sets.
+           (values-of (params) (list (getf params :f) (getf params :g))))
+      (dolist (*sample-rate* '(22050 44100 48000))
+        (destructuring-bind ((f-lo f-hi) (g-lo g-hi)) (ranges *sample-rate*)
+          (let ((draws (mapcar #'values-of (nami-engine/measure::draw-params 'rated '() 400 1)))
+                (settings (loop for (nil . args) in (rest (nami-engine/measure::latency-settings 'rated '()))
+                                collect (values-of args))))
+            (dolist (values (list* (mapcar #'second (nami-engine/measure::event-params 'rated '()))
+                                   (mapcar #'second (nami-engine/measure::distinct-event-params 'rated '()))
+                                   draws))
+              (destructuring-bind (f g) values
+                (true (<= f-lo f f-hi) "f ~A at ~D Hz" f *sample-rate*)
+                (true (<= g-lo g g-hi) "g ~A at ~D Hz" g *sample-rate*)))
+            ;; They reach across it, and check 1 its ends.
+            (true (> (reduce #'max draws :key #'first) (* 0.95d0 f-hi)) "~D Hz" *sample-rate*)
+            (true (> (reduce #'max draws :key #'second) (* 0.95d0 g-hi)) "~D Hz" *sample-rate*)
+            (is equal (list (list f-lo g-lo) (list f-hi g-hi)) settings)))))))
+
+;;; A declared default is tested as declared: a call that omits the input plays
+;;; it. DEFUGEN refuses one outside the input's range, but at a rate it does not
+;;; check the range may still leave it out. One that the tests choose, for an
+;;; input without a default, is in the range at the rate of the run. The wrapper
+;;; and the reference's inputs have the same value.
+
+(define-test contract-default-values
+  (with-test-ugens ((off-range (x (f :range ((:nyquist 1/100) (:nyquist 1/2)))
+                                  (g :range (1 (+ 1 (max (- (sample-rate) 22050) (- 22050 (sample-rate)))))
+                                     :default 12000 :expand nil))
+                      :reference (lambda (sr)
+                                   (declare (ignore sr))
+                                   (lambda (in) (destructuring-bind (x f g) in (+ (* x f) g))))
+                      (+ (* x f) g)))
+    ;; F has no default: the wrapper's own is 40, the lowest F gets. G's is
+    ;; above its range at 22050 Hz, which is then (1 1).
+    (is equal '(1d0 1d0) (let ((*sample-rate* 22050))
+                           (nami-engine/measure::input-range-now
+                            (third (nami::ugen-inputs (nami::find-ugen 'off-range))))))
+    (loop with g = 12000d0
+          for (*sample-rate* f) in '((22050 110.25d0) (48000 240d0) (96000 480d0))
+          for noise = (nami-engine/measure::noise-inputs 'off-range '() 1100 1)
+          for out = (first (nami-engine/measure::reference-run 'off-range 1 64 '() :frames 1100))
+          for readers = (nami-engine/measure::reference-input-readers 'off-range '() noise 1000)
+          do (is equal (list f g) (mapcar (lambda (reader) (funcall reader 999)) (rest readers)))
+             (is = (+ (* (aref (first noise) 999) f) g) (aref out 999) "~D Hz" *sample-rate*)
+             ;; Each lane's F, and the one G of all lanes.
+             (nami-engine/measure::with-wrapper (lib 'off-range :width 2)
+               (is equal (list (+ f g) (+ f g))
+                   (mapcar (lambda (out) (aref out 0))
+                           (nami-engine/measure::run-outputs lib 1 :inputs (list (nami-engine/measure::dc 1 1)
+                                                                                 (nami-engine/measure::dc 1 1))))))
+             ;; A value given takes the place of the chosen one.
+             (nami-engine/measure::with-wrapper (lib 'off-range)
+               (is = (+ 7d0 g)
+                   (aref (first (nami-engine/measure::run-outputs lib 1 :inputs (list (nami-engine/measure::dc 1 1))
+                                                                        :args '(:f 7d0)))
+                         0))))
+    (multiple-value-bind (failed passed) (run-check-7 'off-range)
+      (is equal '() failed)
+      (true (with-text passed "contract 7" "default params with (:f 240.0), moved at")))
+    (true (with-text (nth-value 1 (run-check-1 'off-range))
+            "onset at sample 0 (default params with (:f 240.0))")))
+  ;; One outside the range at every rate DEFUGEN checks cannot be defined.
+  (fail (eval '(nami:defugen off-range (x (g :range (1 (:nyquist 1/2)) :default 100000 :expand nil)) (+ x g))))
+  (false (nami::find-ugen 'off-range)))
+
+(define-test contract-default-held
+  ;; A default outside its range at 8 kHz: the wrapper and the reference are given
+  ;; what a call that leaves the input out gets.
+  (with-test-ugens ((held-range (x (f :range (20 (:nyquist 98/100)) :default 5000))
+                      :reference (lambda (sr)
+                                   (declare (ignore sr))
+                                   (lambda (in) (+ (first in) (second in))))
+                      (+ x f)))
+    (loop for (*sample-rate* f warned) in '((8000 3920d0 t) (48000 5000d0 nil))
+          for noise = (nami-engine/measure::noise-inputs 'held-range '() 1100 1)
+          for warnings = 0
+          for out = (handler-bind ((nami:default-clamped (lambda (c) (incf warnings) (muffle-warning c))))
+                      (first (nami-engine/measure::reference-run 'held-range 1 64 '() :frames 1100)))
+          for readers = (nami-engine/measure::reference-input-readers 'held-range '() noise 1000)
+          do (is = f (funcall (second readers) 999))
+             (is = (+ (aref (first noise) 999) f) (aref out 999) "~D Hz" *sample-rate*)
+             (is eq warned (plusp warnings)))))
+
+(define-test contract-default-faults
+  ;; A fault only near a declared default, not at the ends of the range.
+  (with-test-ugens ((dry-default (in (mix :range (0 1) :default 1/2)) :latency 48
+                      (select (< (abs (- mix 1/2)) 1/1000) in (delay-n in 1/1000 :max 1/1000)))
+                    (loud-default (in (g :range (0 1) :default 1/2))
+                      :reference (lambda (sr)
+                                   (declare (ignore sr))
+                                   (lambda (in) (* (first in) (second in))))
+                      (* in (select (< (abs (- g 1/2)) 1/1000) 3 g))))
+    (check-only-fails (run-check-1 'dry-default) 1
+                      "output onset at sample 0 (default params), sample 48 (ranged params at minimum), sample 48 (ranged params at maximum), declared latency 48")
+    (check-only-fails (run-check-7 'loud-default) 7
+                      "default params, moved at" "compiled and reference first differ at sample 0")))
+
 (define-test wrapper-channels
   ;; Three lanes of a ugen with an expanding input, a shared two-channel one, a
   ;; shared three-channel parameter and two output channels: outputs lane by
@@ -436,6 +601,7 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                       (list (+ (chan x 0) (* 0.5d0 (z1 (chan x 1)))) (chan x 1)))
                     (picks ((x :expand nil :width 2)) (chan x 0))
                     (silent-out ((x :expand nil :width 2)) (list (chan x 0) (* 0d0 (chan x 1)))))
+    (prebuild-contracts '(late-out late-last late-in late-pair picks silent-out))
     (let ((failed (run-generated-contract 'late-out)))
       (check-only-fails failed 1 "channel 3" "sample 1")
       (is = 1 (length (with-text failed "output channel 3:"))))
@@ -451,6 +617,511 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
       (is = 1 (length (with-text passed "contract 1 (" "input channel 1 reaches no output"))))
     (check-only-fails (run-generated-contract 'silent-out) 1 "output channel 1:" "no sample")))
 
+;;; Check 1 sends its impulse into every audio input.
+
+(defun check-1 (ugen seed input-widths)
+  "CHECK-LATENCY, which takes no seed, with the arguments of the others."
+  (declare (ignore seed))
+  (nami-engine/measure::check-latency ugen input-widths))
+
+(defun run-check-1 (ugen)
+  (run-checks ugen '(check-1)))
+
+(defun failing-inputs (failed)
+  "The inputs that FAILED, failures of check 1, name, in order."
+  (loop for d in failed
+        for start = (search ": input " d)
+        when start
+          collect (let ((from (+ start (length ": input "))))
+                    (subseq d from (position #\: d :start from)))))
+
+(define-test latency-every-input
+  (with-test-ugens ((late-b (a b) (+ a (z1 b)))
+                    (ring (a b) (* a b))
+                    (ring-late (a b) (* a (z1 b)))
+                    (early-a (a b) :latency 1 (+ a (z1 b)))
+                    (late-both (a b) :latency 1 (+ (z1 a) (z1 b)))
+                    ;; B does nothing at all, or only with C above 1.
+                    (dead (a b) (+ a (* 0 b)))
+                    (needs-two (a b c) (+ a c (* b (max 0 (- c 1)))))
+                    (all-dead (a b) (* 0 a b))
+                    (late-side ((x :expand nil :width 2) side) (list (+ (chan x 0) side) (+ (chan x 1) (z1 side))))
+                    (late-key ((x :expand nil :width 2) key)
+                      (list (+ (chan x 0) (* (z1 key) (chan x 1))) (chan x 1)))
+                    ;; Finite alone, infinite with the other at 1.
+                    (blows-up (a b) (* a b 1d300 1d300))
+                    ;; Late by nearly a second: not silent.
+                    (very-late (a b) (+ a (delay-n b 1 :max 1))))
+    (prebuild-contracts '(late-b ring)
+                        :width-1 '(ring-late early-a late-both dead needs-two all-dead late-side late-key
+                                   blows-up very-late))
+    ;; One input late: its own failure, naming it, in the whole contract.
+    (let ((failed (run-generated-contract 'late-b)))
+      (is = 1 (length failed) "~S" failed)
+      (check-only-fails failed 1 "late-b: input b: " "output onset at sample 1 (default params), declared latency 0; "
+                        ":align nil"))
+    ;; Silent alone: the onset is that with the other input at 1.
+    (multiple-value-bind (failed passed) (run-generated-contract 'ring)
+      (is equal '() failed)
+      (dolist (input '("a" "b"))
+        (is = 1 (length (with-text passed (format nil "contract 1 (latency) ring: input ~A: " input)
+                          "output onset at sample 0 (default params, the other audio inputs at 1), declared latency 0"))))
+      (false (with-text passed "is not checked")))
+    (let ((failed (run-check-1 'ring-late)))
+      (is equal '("b") (failing-inputs failed))
+      (true (with-text failed "input b: " "onset at sample 1 (default params, the other audio inputs at 1), declared latency 0"))
+      (is = 1 (length (with-text (nth-value 1 (run-check-1 'ring-late)) "input a: " "onset at sample 0 (default params, the other audio inputs at 1)"))))
+    (let ((failed (run-check-1 'early-a)))
+      (is equal '("a") (failing-inputs failed))
+      (true (with-text failed "input a: " "onset at sample 0 (default params), declared latency 1")))
+    (multiple-value-bind (failed passed) (run-check-1 'late-both)
+      (is equal '() failed)
+      (is = 2 (length (with-text passed "input " ": output onset at sample 1 (default params), declared latency 1"))))
+    ;; Still silent: a note, unless nothing reaches the output.
+    (dolist (ugen '(dead needs-two))
+      (multiple-value-bind (failed passed) (run-check-1 ugen)
+        (is equal '() failed)
+        (is = 1 (length (with-text passed "is not checked")))
+        (is = 1 (length (with-text passed "input b reaches no output" "its latency is not checked")))))
+    (multiple-value-bind (failed passed) (run-check-1 'all-dead)
+      (is = 1 (length failed) "~S" failed)
+      (check-only-fails failed 1 "output onset at no sample (default params), declared latency 0")
+      ;; Once: no note says the same of the inputs.
+      (false (with-text passed "reaches no output")))
+    (multiple-value-bind (failed passed) (run-check-1 'late-side)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "input channel 2 (side) reaches output channel 1 at sample 1"))))
+    (let ((failed (run-check-1 'late-key)))
+      (is = 1 (length failed) "~S" failed)
+      (check-only-fails failed 1 "input channel 2 (key): " "at sample 1 (default params, the other audio inputs at 1)"))
+    (let ((failed (run-check-1 'blows-up)))
+      (is = 2 (length failed) "~S" failed)
+      (is equal '("a" "b") (failing-inputs failed))
+      (check-only-fails failed 1 "the other audio inputs at 1" "non-finite output at sample 0 (+inf)"))
+    (let ((failed (run-check-1 'very-late)))
+      (is equal '("b") (failing-inputs failed))
+      (true (with-text failed "input b: " "onset at sample 48000 (default params)")))))
+
+;;; The onset is the first change the impulse makes, whatever the ugen puts out
+;;; without it, and with the other inputs silent, at 1 or noise, whichever is
+;;; earliest.
+
+(define-test latency-early-key
+  ;; A key read ahead of a delayed input, through a product: the delayed input
+  ;; is silent, or not yet there, when the key first acts.
+  (with-test-ugens ((limiter (in key) :latency 48
+                      (* (delay-n in 1/1000 :max 1/1000) (- 1 (min 1 (onepole (abs key) 1/2)))))
+                    (limiter-nil (in (key :align nil)) :latency 48
+                      (* (delay-n in 1/1000 :max 1/1000) (- 1 (min 1 (onepole (abs key) 1/2)))))
+                    (product (in key) :latency 48 (* (delay-n in 1/1000 :max 1/1000) key))
+                    (product-nil (in (key :align nil)) :latency 48 (* (delay-n in 1/1000 :max 1/1000) key))
+                    ;; The key delayed too: right.
+                    (limiter-late (in key) :latency 48
+                      (* (delay-n in 1/1000 :max 1/1000)
+                         (- 1 (min 1 (onepole (abs (delay-n key 1/1000 :max 1/1000)) 1/2)))))
+                    (product-late (in key) :latency 48
+                      (* (delay-n in 1/1000 :max 1/1000) (delay-n key 1/1000 :max 1/1000))))
+    (prebuild-contracts '() :width-1 '(limiter limiter-nil product product-nil limiter-late product-late))
+    (dolist (ugen '(limiter product))
+      (let ((failed (run-check-1 ugen)))
+        (is equal '("key") (failing-inputs failed) "~A" ugen)
+        (is = 1 (length (with-text failed "input key: impulse at sample 48048, "
+                          "output onset at sample 0 (default params, the other audio inputs at 1), declared latency 48"))
+            "~A: ~S" ugen failed)))
+    (dolist (ugen '(limiter-nil product-nil))
+      (multiple-value-bind (failed passed) (run-check-1 ugen)
+        (is equal '() failed "~A" ugen)
+        (is = 1 (length (with-text passed "input key is declared :align nil")) "~A" ugen)
+        (is = 1 (length (with-text passed "input in: " "output onset at sample 48 (")) "~A" ugen)))
+    (dolist (ugen '(limiter-late product-late))
+      (multiple-value-bind (failed passed) (run-check-1 ugen)
+        (is equal '() failed "~A" ugen)
+        (dolist (input '("in" "key"))
+          (is = 1 (length (with-text passed (format nil "input ~A: " input) "output onset at sample 48 (")) "~A" ugen))))))
+
+(define-test latency-own-output
+  ;; Output that is not zero on silence is not a response.
+  (with-test-ugens ((noise-late (in) (+ (white-noise) (z1 in)))
+                    (offset-late (in) (+ 1 (z1 in)))
+                    (cos-late (in) (cos (z1 in)))
+                    ;; The gain is 1 until the key arrives.
+                    (gain-late (key) (- 1 (min 1 (abs (delay-n key 1/100 :max 1/100)))))
+                    (tone-and (in (freq :range (20 2000) :default 440 :units "Hz")) (+ (sin-osc freq) in)))
+    (prebuild-contracts '() :width-1 '(noise-late offset-late cos-late gain-late tone-and))
+    (loop for (ugen input onset) in '((noise-late "in" 1) (offset-late "in" 1) (cos-late "in" 1) (gain-late "key" 480))
+          do (let ((failed (run-check-1 ugen)))
+               (is equal (list input) (failing-inputs failed) "~A" ugen)
+               (is = 1 (length (with-text failed (format nil "input ~A: " input)
+                                 (format nil "output onset at sample ~D (default params), declared latency 0" onset)))
+                   "~A: ~S" ugen failed)))
+    (multiple-value-bind (failed passed) (run-check-1 'tone-and)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "input in: " "output onset at sample 0 (default params), declared latency 0"))))))
+
+(define-test latency-silent-or-held
+  ;; Late alone, at once with the other input at 1.
+  (with-test-ugens ((both-ways (a b) (+ (* a b) (z1 b)))
+                    (both-ways-1 (a b) :latency 1 (+ (* a b) (z1 b)))
+                    (sum-product (a b) (list (+ a b) (* a b)))
+                    (sum-late-product (a b) (list (+ a b) (* a (z1 b))))
+                    ;; A acts at once, though B's delayed 1 takes a second to come.
+                    (after-a-second (a b) (* a (delay-n b 1 :max 1))))
+    (prebuild-contracts '() :width-1 '(both-ways both-ways-1 sum-product sum-late-product after-a-second))
+    (multiple-value-bind (failed passed) (run-check-1 'both-ways)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "input b: " "output onset at sample 0 (default params, the other audio inputs at 1)"))))
+    ;; B's own response is on time, so its early one through A is a note.
+    (multiple-value-bind (failed passed) (run-check-1 'both-ways-1)
+      (is equal '("a") (failing-inputs failed))
+      (is = 1 (length (with-text failed "input a: " "output onset at sample 0 (")) "~S" failed)
+      (is = 1 (length (with-text passed "input b: " "output onset at sample 1 (default params), declared latency 1")))
+      (is = 1 (length (with-text passed "input b acts earlier through the other inputs, at sample 0 "
+                        "(default params, the other audio inputs at 1)"))))
+    (multiple-value-bind (failed passed) (run-check-1 'sum-product)
+      (is equal '() failed)
+      (false (with-text passed "later than")))
+    (multiple-value-bind (failed passed) (run-check-1 'sum-late-product)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "input channel 1 (b) reaches output channel 1 at sample 1")))
+      (is = 1 (length (with-text passed "later than"))))
+    (multiple-value-bind (failed passed) (run-check-1 'after-a-second)
+      (is equal '("b") (failing-inputs failed))
+      (is = 1 (length (with-text failed "input b: " "output onset at sample 48000 (")))
+      (is = 1 (length (with-text passed "input a: " "output onset at sample 0 ("))))))
+
+(define-test latency-noise-pair
+  ;; A gain that a steady input doesn't open, and one that noise doesn't.
+  (with-test-ugens ((steady-shut (in key) (* (z1 in) (- key (onepole key 100))))
+                    (steady-shut-key (in key) (+ key (* (z1 in) (- key (onepole key 100)))))
+                    (early-shut (in key) :latency 48
+                      (let ((d (delay-n in 1/1000 :max 1/1000))) (* (- d (onepole d 100)) key)))
+                    (early-shut-nil (in (key :align nil)) :latency 48
+                      (let ((d (delay-n in 1/1000 :max 1/1000))) (* (- d (onepole d 100)) key)))
+                    (steady-shut-0 (in key) (* in (- key (onepole key 100))))
+                    ;; Shut with SIDE silent and IN silent, and with SIDE at 1.
+                    (side-shut (in key side) :latency 48
+                      (* (delay-n in 1/1000 :max 1/1000) key (- 1 (delay-n side 1/1000 :max 1/1000))))
+                    ;; Open only with KEY near 1, where noise seldom is.
+                    (noise-shut (in key) (* (z1 in) (max 0 (- key 99/100)))))
+    (prebuild-contracts '() :width-1 '(steady-shut steady-shut-key early-shut early-shut-nil steady-shut-0
+                                       side-shut noise-shut))
+    (loop for (ugen input onset latency others)
+            in '((steady-shut "in" 1 0 "white noise in the other audio inputs")
+                 (steady-shut-key "in" 1 0 "white noise in the other audio inputs")
+                 (early-shut "key" 0 48 "white noise in the other audio inputs")
+                 (side-shut "key" 0 48 "white noise in the other audio inputs")
+                 (noise-shut "in" 1 0 "the other audio inputs at 1"))
+          do (let ((failed (run-check-1 ugen)))
+               (is equal (list input) (failing-inputs failed) "~A" ugen)
+               (is = 1 (length (with-text failed (format nil "input ~A: " input)
+                                 (format nil "output onset at sample ~D (default params, ~A), declared latency ~D"
+                                         onset others latency)))
+                   "~A: ~S" ugen failed)))
+    (multiple-value-bind (failed passed) (run-check-1 'early-shut-nil)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "input key is declared :align nil"))))
+    (multiple-value-bind (failed passed) (run-check-1 'steady-shut-0)
+      (is equal '() failed)
+      (is = 2 (length (with-text passed ": input " "output onset at sample 0 (")))
+      (false (with-text passed "is not checked")))))
+
+(define-test latency-shared-gain
+  ;; A look-ahead limiter: each input lowers the gain of both at once, which
+  ;; changes the other's delayed signal before its own arrives.
+  (with-test-ugens ((linked-max (l r) :latency 48
+                      (let ((g (/ 1/2 (max 1/2 (max (abs l) (abs r))))))
+                        (list (* g (delay-n l 1/1000 :max 1/1000)) (* g (delay-n r 1/1000 :max 1/1000)))))
+                    (linked-sum (l r) :latency 48
+                      (let ((g (/ 1/2 (max 1/2 (+ (abs l) (abs r))))))
+                        (list (* g (delay-n l 1/1000 :max 1/1000)) (* g (delay-n r 1/1000 :max 1/1000)))))
+                    ;; L not delayed: wrong.
+                    (linked-max-0 (l r) :latency 48
+                      (let ((g (/ 1/2 (max 1/2 (max (abs l) (abs r))))))
+                        (list (* g l) (* g (delay-n r 1/1000 :max 1/1000)))))
+                    (linked-sum-0 (l r) :latency 48
+                      (let ((g (/ 1/2 (max 1/2 (+ (abs l) (abs r))))))
+                        (list (* g l) (* g (delay-n r 1/1000 :max 1/1000))))))
+    (prebuild-contracts '() :width-1 '(linked-max linked-sum linked-max-0 linked-sum-0))
+    ;; With the other input at 1 the maximum doesn't move.
+    (loop for (ugen others) in '((linked-max "white noise in the other audio inputs")
+                                 (linked-sum "the other audio inputs at 1"))
+          for early = (format nil "at sample 0 (default params, ~A), before the declared latency 48" others)
+          do (multiple-value-bind (failed passed) (run-check-1 ugen)
+               (is equal '() failed "~A" ugen)
+               (dolist (input '("input channel 0 (l)" "input channel 1 (r)"))
+                 (is = 1 (length (with-text passed (format nil "~A: " input)
+                                   "output onset at sample 48 (default params), declared latency 48"))
+                     "~A: ~S" ugen passed)
+                 (is = 1 (length (with-text passed (format nil "~A acts earlier through the other inputs, " input) early))
+                     "~A: ~S" ugen passed))
+               (dolist (output '("output channel 0: " "output channel 1: "))
+                 (is = 1 (length (with-text passed output
+                                   "earliest output onset at sample 48 (default params), declared latency 48"))
+                     "~A: ~S" ugen passed)
+                 (is = 1 (length (with-text passed output "an input acts earlier through the others, " early))
+                     "~A: ~S" ugen passed))))
+    (dolist (ugen '(linked-max-0 linked-sum-0))
+      (let ((failed (run-check-1 ugen)))
+        (is = 2 (length failed) "~A: ~S" ugen failed)
+        (is = 1 (length (with-text failed "input channel 0 (l): "
+                          "output onset at sample 0 (default params), declared latency 48"))
+            "~A: ~S" ugen failed)
+        (is = 1 (length (with-text failed "output channel 0: "
+                          "earliest output onset at sample 0 (default params), declared latency 48"))
+            "~A: ~S" ugen failed)))))
+
+(define-test latency-non-finite-at-range-end
+  ;; Not finite at the maximum: a note when the other settings give the
+  ;; latency, and otherwise a failure that doesn't advise :align nil.
+  (with-test-ugens ((nan-at-max (in (g :range (0 1) :default 0)) (/ in (- 1 g)))
+                    (nan-late (in (g :range (0 1) :default 0)) (/ (z1 in) (- 1 g)))
+                    ;; Late but at the minimum, where B's impulse gives an infinity.
+                    (inf-from-b (a b (g :range (0 1) :default 1))
+                      (+ (* (- 1 g) a) (* g (z1 a)) (z1 (/ b (- 1 (* b (- 1 g))))))))
+    (prebuild-contracts '() :width-1 '(nan-at-max nan-late inf-from-b))
+    (multiple-value-bind (failed passed) (run-check-1 'nan-at-max)
+      (is equal '() failed)
+      ;; The input, and the output.
+      (is = 2 (length (with-text passed "output is not finite with ranged params at maximum" "not checked there")) "~S" passed)
+      (is = 1 (length (with-text passed "input in: " "not checked there"))))
+    (let ((failed (with-text (run-check-1 'nan-late) "input in: ")))
+      (is = 1 (length failed))
+      (is = 1 (length (with-text failed "non-finite output (ranged params at maximum)" "output is not finite with ranged params at maximum"))
+          "~S" failed)
+      (false (with-text failed ":align nil")))
+    ;; A is in time there, but the output is not judged by A alone.
+    (let ((failed (run-check-1 'inf-from-b)))
+      (is equal '("b") (failing-inputs failed))
+      (is = 1 (length (with-text failed "earliest output onset at sample 1 (default params), non-finite output (ranged params at minimum), sample 1 (ranged params at maximum), declared latency 0"))
+          "~S" failed))))
+
+(define-test latency-non-finite-placed
+  ;; The sample is counted from the impulse, or, before it, from the start.
+  (with-test-ugens ((grows (a b) (+ (* 0 b) (fb (y) (+ a (* 2 y))))))
+    (prebuild-contracts '() :width-1 '(grows))
+    (let ((failed (run-check-1 'grows)))
+      (is = 2 (length failed) "~S" failed)
+      (is = 1 (length (with-text failed "input a: " "default params: non-finite output at sample 1024 (+inf) after the impulse")))
+      ;; A is at 1 from the start, long before B's impulse.
+      (is = 1 (length (with-text failed "input b: " "the other audio inputs at 1: non-finite output at sample 1023 (+inf) of the run, before the impulse"))))))
+
+(define-test latency-dead-outputs
+  ;; An output channel that no input reaches fails, :align nil or not, once.
+  (with-test-ugens ((dead-out (in (key :align nil)) (list (+ in key) (* 0 in)))
+                    (dead-nil ((in :align nil)) (* 0 in))
+                    (dead-one (in) (* 0 in)))
+    (prebuild-contracts '() :width-1 '(dead-out dead-nil dead-one))
+    (let ((failed (run-check-1 'dead-out)))
+      (is = 1 (length failed) "~S" failed)
+      (check-only-fails failed 1 "output channel 1: " "output onset at no sample (default params), declared latency 0"))
+    (dolist (ugen '(dead-nil dead-one))
+      (multiple-value-bind (failed passed) (run-check-1 ugen)
+        (is = 1 (length failed) "~A: ~S" ugen failed)
+        (check-only-fails failed 1 "output onset at no sample (default params), declared latency 0")
+        (false (with-text passed "reaches no output") "~A" ugen)))))
+
+(define-test latency-unreached-outputs
+  ;; An output channel that no input reaches fails when it is silent, and is a
+  ;; note when it is not, in any of the runs without the impulse.
+  (with-test-ugens ((dead-and-noise (in) (list in (* 0 in) (white-noise)))
+                    ;; Silent but for the maximum of G.
+                    (noise-at-max (in (g :range (0 1) :default 0)) (list in (* g (white-noise))))
+                    ;; Silent but where B is held at 1, and for longer than the check waits.
+                    (far-late (a b) (list (+ a b) (delay-n b 2 :max 2))))
+    (prebuild-contracts '() :width-1 '(dead-and-noise noise-at-max far-late))
+    (flet ((unreached (diagnostics channel)
+             (length (with-text diagnostics (format nil "output channel ~D: " channel)
+                       "no audio input changes the output" "not silent"))))
+      (multiple-value-bind (failed passed) (run-check-1 'dead-and-noise)
+        (is = 1 (length failed) "~S" failed)
+        (check-only-fails failed 1 "output channel 1: " "output onset at no sample (default params), declared latency 0")
+        (is = 0 (unreached passed 1))
+        (is = 1 (unreached passed 2)))
+      (dolist (ugen '(noise-at-max far-late))
+        (multiple-value-bind (failed passed) (run-check-1 ugen)
+          (is equal '() failed)
+          (is = 1 (unreached passed 1) "~A" ugen))))))
+
+(define-test latency-align-nil
+  ;; An input delayed on purpose, or read ahead, fails unless it is declared
+  ;; :align nil, and is then noted.
+  (with-test-ugens (;; Only the delayed sound, 10 ms by default.
+                    (echo (in (time :range (1/1000 1/2) :default 1/100)) (delay-l in time :max 1/2))
+                    (echo-nil ((in :align nil) (time :range (1/1000 1/2) :default 1/100)) (delay-l in time :max 1/2))
+                    ;; A sidechain key a parameter delays, and one a constant does.
+                    (duck (in key (time :range (1/1000 1/100) :default 1/200)) (+ in (delay-l key time :max 1/100)))
+                    (duck-nil (in (key :align nil) (time :range (1/1000 1/100) :default 1/200))
+                      (+ in (delay-l key time :max 1/100)))
+                    (fixed (in key) (+ in (delay-n key 1/1000 :max 1/1000)))
+                    (fixed-nil (in (key :align nil)) (+ in (delay-n key 1/1000 :max 1/1000)))
+                    ;; Read ahead of the input, which is delayed to match.
+                    (ahead (in key) :latency 48 (+ (delay-n in 1/1000 :max 1/1000) key))
+                    (ahead-nil (in (key :align nil)) :latency 48 (+ (delay-n in 1/1000 :max 1/1000) key))
+                    ;; :align nil on one input excuses no other.
+                    (wrong-one ((in :align nil) key) (+ in (z1 key)))
+                    ;; An output that only the key reaches.
+                    (key-out (in (key :align nil)) (list in (z1 key)))
+                    (wide-nil (in (x :expand nil :width 2 :align nil)) (+ in (z1 (chan x 0)) (z1 (chan x 1)))))
+    (prebuild-contracts '(echo-nil duck-nil)
+                        :width-1 '(echo duck fixed fixed-nil ahead ahead-nil wrong-one key-out wide-nil))
+    (loop for (ugen input . onsets)
+            in '((echo "in" "sample 480 (default params), sample 48 (ranged params at minimum), sample 24000 (ranged params at maximum), declared latency 0")
+                 (duck "key" "sample 240 (default params), sample 48 (ranged params at minimum), sample 480 (ranged params at maximum), declared latency 0")
+                 (fixed "key" "sample 48 (default params), declared latency 0")
+                 (ahead "key" "sample 0 (default params), declared latency 48")
+                 (wrong-one "key" "sample 1 (default params), declared latency 0"))
+          do (let ((failed (run-check-1 ugen)))
+               (is equal (list input) (failing-inputs failed) "~A" ugen)
+               (is = 1 (length (apply #'with-text failed (format nil "input ~A: " input) ":align nil" onsets)) "~A: ~S" ugen failed)))
+    (loop for (ugen input whole) in '((echo-nil "in" t) (duck-nil "key" t) (fixed-nil "key") (ahead-nil "key")
+                                      (key-out "key") (wide-nil "x"))
+          do (multiple-value-bind (failed passed) (if whole (run-generated-contract ugen) (run-check-1 ugen))
+               (is equal '() failed "~A" ugen)
+               (is = 1 (length (with-text passed (format nil "input ~A is declared :align nil: its latency is not checked" input)))
+                   "~A" ugen)))
+    ;; The other input is still checked.
+    (is = 1 (length (with-text (nth-value 1 (run-check-1 'ahead-nil)) "input in: " "sample 48 (default params), declared latency 48")))
+    (is = 1 (length (with-text (nth-value 1 (run-check-1 'key-out)) "output channel 1: only inputs declared :align nil reach the output")))))
+
+(define-test latency-at-range-ends
+  ;; An input passes when the ranges' minimum or maximum, all together, give
+  ;; the declared latency, though the defaults don't, unless it is early at any
+  ;; of the three.
+  (with-test-ugens ((echo-0 (in (time :range (0 1/2) :default 1/100)) (delay-l in time :max 1/2))
+                    (duck-0 (in key (time :range (0 1/100) :default 1/200)) (+ in (delay-l key time :max 1/100)))
+                    ;; Immediate at the maximum only.
+                    (nearness (in (near :range (0 1/100) :default 0)) (delay-n in (- 1/100 near) :max 1/100))
+                    ;; Its onset is 1 only at the default, and 0 at both ends: a delay
+                    ;; its parameter sets, as THIRAN-1's, and no latency.
+                    (thiran (in (delay :range (1/2 3/2) :default 1)) :latency 1
+                      (state (x1 0) (y1 0))
+                      (let* ((a (/ (- 1 delay) (+ 1 delay)))
+                             (y (- (+ (* a in) x1) (* a y1))))
+                        (setf x1 in)
+                        (setf y1 y)
+                        y))
+                    (thiran-0 (in (delay :range (1/2 3/2) :default 1))
+                      (state (x1 0) (y1 0))
+                      (let* ((a (/ (- 1 delay) (+ 1 delay)))
+                             (y (- (+ (* a in) x1) (* a y1))))
+                        (setf x1 in)
+                        (setf y1 y)
+                        y))
+                    ;; Silent at the default.
+                    (closed (in (g :range (0 1) :default 0)) (* g in))
+                    (closed-late (in (g :range (0 1) :default 0)) (* g (z1 in)))
+                    ;; Immediate between the ends only, which is not tried.
+                    (between (in (time :range (0 1) :default 0)) (delay-n in (abs (- time 1/2)) :max 1)))
+    (prebuild-contracts '() :width-1 '(echo-0 duck-0 nearness thiran thiran-0 closed closed-late between))
+    (loop for (ugen input onsets)
+            in '((echo-0 "in" "sample 480 (default params), sample 0 (ranged params at minimum), declared latency 0")
+                 (duck-0 "key" "sample 240 (default params), sample 0 (ranged params at minimum), declared latency 0")
+                 (nearness "in" "sample 480 (default params), sample 480 (ranged params at minimum), sample 0 (ranged params at maximum), declared latency 0")
+                 (thiran-0 "in" "sample 1 (default params), sample 0 (ranged params at minimum), declared latency 0")
+                 (closed "in" "no sample (default params), no sample (ranged params at minimum), sample 0 (ranged params at maximum), declared latency 0"))
+          do (multiple-value-bind (failed passed) (run-check-1 ugen)
+               (is equal '() failed "~A" ugen)
+               (is = 1 (length (with-text passed (format nil "input ~A: " input) (concatenate 'string "output onset at " onsets)))
+                   "~A: ~S" ugen passed)))
+    (let ((failed (run-check-1 'thiran)))
+      (is equal '("in") (failing-inputs failed))
+      (is = 1 (length (with-text failed "input in: " "output onset at sample 1 (default params), sample 0 (ranged params at minimum), sample 0 (ranged params at maximum), declared latency 1"))
+          "~S" failed))
+    (is equal '("in") (failing-inputs (run-check-1 'closed-late)))
+    (is equal '("in") (failing-inputs (run-check-1 'between)))))
+
+(define-test latency-early-mix
+  ;; Early at any of the three settings fails, though others give the latency:
+  ;; the dry signal of a mix has to be delayed too.
+  (with-test-ugens ((mix-fx (in (mix :range (0 1) :default 1/2)) :latency 48
+                      (+ (* (- 1 mix) (delay-n in 1/1000 :max 1/1000)) (* mix in)))
+                    (mix-swapped (in (wet :range (0 1) :default 1/2)) :latency 48
+                      (+ (* (- 1 wet) in) (* wet (delay-n in 1/1000 :max 1/1000))))
+                    ;; Early at the minimum only, the maximum only, the default only.
+                    (mix-wet (in (wet :range (0 1) :default 1)) :latency 48
+                      (+ (* (- 1 wet) in) (* wet (delay-n in 1/1000 :max 1/1000))))
+                    (mix-fx-0 (in (mix :range (0 1) :default 0)) :latency 48
+                      (+ (* (- 1 mix) (delay-n in 1/1000 :max 1/1000)) (* mix in)))
+                    (mix-middle (in (mix :range (0 1) :default 1/2)) :latency 48
+                      (+ (delay-n in 1/1000 :max 1/1000) (* mix (- 1 mix) in)))
+                    ;; Both delayed: right.
+                    (mix-right (in (mix :range (0 1) :default 1/2)) :latency 48
+                      (+ (* (- 1 mix) (delay-n in 1/1000 :max 1/1000))
+                         (* mix (delay-n (* in in) 1/1000 :max 1/1000))))
+                    (mix-late (in (mix :range (0 1) :default 1/2)) :latency 47
+                      (* (+ 1 mix) (delay-n in 1/1000 :max 1/1000))))
+    (prebuild-contracts '() :width-1 '(mix-fx mix-swapped mix-wet mix-fx-0 mix-middle mix-right mix-late))
+    (loop for (ugen default minimum maximum early)
+            in '((mix-fx 0 48 0 "default params, ranged params at maximum")
+                 (mix-swapped 0 0 48 "default params, ranged params at minimum")
+                 (mix-wet 48 0 48 "ranged params at minimum")
+                 (mix-fx-0 48 48 0 "ranged params at maximum")
+                 (mix-middle 0 48 48 "default params"))
+          for onsets = (format nil "output onset at sample ~D (default params), sample ~D (ranged params at minimum), ~
+                                    sample ~D (ranged params at maximum), declared latency 48"
+                               default minimum maximum)
+          do (let ((failed (run-check-1 ugen)))
+               ;; The input, and the output.
+               (is = 2 (length failed) "~A: ~S" ugen failed)
+               (is equal '("in") (failing-inputs failed) "~A" ugen)
+               (is = 1 (length (with-text failed "input in: " onsets (format nil "; too early with ~A: " early)
+                                 "not delayed to match" "declared :latency is too high"))
+                   "~A: ~S" ugen failed)
+               (is = 1 (length (with-text failed "of each audio input in turn" (concatenate 'string "earliest " onsets)))
+                   "~A: ~S" ugen failed)))
+    (multiple-value-bind (failed passed) (run-check-1 'mix-right)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "input in: " "output onset at sample 48 (default params), declared latency 48"))))
+    ;; The advice for an input that is late is another.
+    (let ((late (with-text (run-check-1 'mix-late) "input in: ")))
+      (is = 1 (length late))
+      (is = 1 (length (with-text late "if it is meant to be delayed" ":align nil")))
+      (false (with-text late "too early")))))
+
+(define-test latency-muted-input
+  ;; Unlike the mixes above, right: a stereo-linked limiter with a balance
+  ;; control, which mutes one input at an end of its range. There that input
+  ;; acts only through the other, by the gain they share, early: a note.
+  (with-test-ugens ((balance (l r (bal :range (0 1) :default 1/2)) :latency 48
+                      (let ((g (/ 1/2 (max 1/2 (+ (abs l) (abs r)))))
+                            (dl (delay-n l 1/1000 :max 1/1000))
+                            (dr (delay-n r 1/1000 :max 1/1000)))
+                        (list (* g (- 1 bal) dl) (* g bal dr))))
+                    ;; L muted by default.
+                    (balance-1 (l r (bal :range (0 1) :default 1)) :latency 48
+                      (let ((g (/ 1/2 (max 1/2 (+ (abs l) (abs r)))))
+                            (dl (delay-n l 1/1000 :max 1/1000))
+                            (dr (delay-n r 1/1000 :max 1/1000)))
+                        (list (* g (- 1 bal) dl) (* g bal dr))))
+                    (balance-mono (l r (bal :range (0 1) :default 1/2)) :latency 48
+                      (let ((g (/ 1/2 (max 1/2 (+ (abs l) (abs r)))))
+                            (dl (delay-n l 1/1000 :max 1/1000))
+                            (dr (delay-n r 1/1000 :max 1/1000)))
+                        (+ (* g (- 1 bal) dl) (* g bal dr))))
+                    ;; L not delayed: wrong.
+                    (balance-early (l r (bal :range (0 1) :default 1/2)) :latency 48
+                      (let ((g (/ 1/2 (max 1/2 (+ (abs l) (abs r)))))
+                            (dl l)
+                            (dr (delay-n r 1/1000 :max 1/1000)))
+                        (list (* g (- 1 bal) dl) (* g bal dr)))))
+    (prebuild-contracts '() :width-1 '(balance balance-1 balance-mono balance-early))
+    (loop for (ugen outputs . inputs) in '((balance 2 "input channel 0 (l)" "input channel 1 (r)")
+                                           (balance-1 2 "input channel 0 (l)" "input channel 1 (r)")
+                                           (balance-mono 1 "input l" "input r"))
+          do (multiple-value-bind (failed passed) (run-check-1 ugen)
+               (is equal '() failed "~A" ugen)
+               (dolist (input inputs)
+                 (is = 1 (length (with-text passed (format nil "~A acts earlier through the other inputs, at sample 0 (" input)))
+                     "~A: ~S" ugen passed)
+                 (is = 1 (length (with-text passed (format nil "~A: " input) "sample 48 (" "declared latency 48"))
+                     "~A: ~S" ugen passed))
+               (is = outputs (length (with-text passed "an input acts earlier through the others, at sample 0 ("))
+                   "~A: ~S" ugen passed)))
+    (let ((failed (run-check-1 'balance-early)))
+      (is = 2 (length failed) "~S" failed)
+      (is = 1 (length (with-text failed "input channel 0 (l): " "output onset at sample 0 (default params)" "too early with default params")))
+      (is = 1 (length (with-text failed "output channel 0: " "earliest output onset at sample 0 (default params)"))))))
+
 (define-test contract-multichannel-bounded
   (with-test-ugens ((loud-out ((x :expand nil :width 4))
                       (list (chan x 0) (chan x 1) (chan x 2) (* 1d7 (chan x 3))))
@@ -459,6 +1130,7 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                     (nan-out ((x :expand nil :width 2) (g :range (0 1) :default 1/2 :expand nil :width 3))
                       (list (* (chan x 0) (max 0d0 (min 1d0 (+ (chan g 0) (chan g 1)))))
                             (/ (chan x 1) (+ 1d0 (chan g 2))))))
+    (prebuild-contracts '(loud-out loud-in nan-out))
     (let ((failed (run-generated-contract 'loud-out)))
       (check-only-fails failed 2 "output channel 3:" "peak |y| = ")
       (is = 32 (length failed)))
@@ -553,6 +1225,9 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                     (dry-path (in (freq :range (20 20000) :default 1000 :units "Hz"))
                       :characteristic (:cutoff freq)
                       (list (lpf in freq 0.707d0) in)))
+    (prebuild-contracts '(bank off-out off-in off-osc off-mono low-in low-mono weak-path faint-path
+                          off-second residue unreached)
+                        :width-1 '(dry-path off-one under-floor))
     (multiple-value-bind (failed passed) (run-generated-contract 'bank)
       (is equal '() failed)
       (dotimes (c 3)
@@ -601,6 +1276,7 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                     (huge-bank (in (freq :range (20 20000) :default 1000 :units "Hz"))
                       :characteristic (:cutoff freq)
                       (* 1d200 (lpf in freq 0.707d0))))
+    (prebuild-contracts '(nan-last nan-only inf-only nan-bank nan-osc huge-bank))
     (flet ((later-checks-ran (passed)
              (dolist (check '(3 5 6))
                (true (with-text passed (format nil "contract ~D (" check)) "check ~D did not run" check))))
@@ -686,19 +1362,34 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
 
 ;;; Array inputs.
 
+(defun element (array i)
+  "Element I of ARRAY as (AREF array i) reads it in a ugen: I is clamped, and
+an empty array gives 0."
+  (let ((n (length array)))
+    (if (zerop n) 0d0 (aref array (max 0 (min i (1- n)))))))
+
+(defun lengths-in (description)
+  "The lengths of the array inputs that DESCRIPTION, of a contract result,
+gives, in order: ((length [sample length]) ...)."
+  (loop for start = (search "; array input " description) then (search "; array input " description :start2 (1+ start))
+        while start
+        collect (let* ((text (subseq description start (search "; array input " description :start2 (1+ start))))
+                       (at (number-after "moved at sample " text)))
+                  (list* (number-after "length " text)
+                         (when at (list at (number-after "length " (subseq text (search "moved at" text)))))))))
+
 (define-test contract-array-input
-  ;; An array input is a parameter, neither an audio input nor channels: every
-  ;; check runs with one full array, and the contract says so.
+  ;; An array input is a parameter, neither an audio input nor channels, and
+  ;; the contract passes with arrays of every length.
   (with-test-ugens ((table ((a :type (array :max 4)) (g :range (0 1) :default 1)) (* g (mix (channels a))))
                     (table-in (in (a :type (array :max 4)) (g :range (0 1) :default 1))
                       (* in g (mix (channels a)))))
+    (prebuild-contracts '(table table-in))
     (is equal '(nil 1) (nami::ugen-input-channels (nami::find-ugen 'table)))
     (dolist (ugen '(table table-in))
       (multiple-value-bind (failed passed skips printed) (run-generated-contract ugen)
         (is equal '() failed)
-        (let ((text (format nil "contract ~(~A~): array input a: run with one fixed array of all 4 elements" ugen)))
-          (is = 1 (length (with-text passed text)))
-          (true (search text printed)))
+        (false (with-text passed "no shorter array is checked"))
         (false (search "fallback" printed))
         (is eq (eq ugen 'table) (and (with-text skips "contract 1 (" "no audio input") t))
         ;; One output and no wide input: not multichannel.
@@ -707,8 +1398,8 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
           (true (with-text passed (format nil "contract ~D (" check)) "~A: check ~D" ugen check))))))
 
 (define-test contract-arrays-full
-  ;; The arrays are full, in every run of every check, at every width; no two
-  ;; elements are equal, within an array or across the inputs.
+  ;; The arrays are full in every run of every check but 2, 7 and 8, at every
+  ;; width; no two elements are equal, within an array or across the inputs.
   (let ((elements (concatenate 'list (nami-engine/measure::contract-array 5 0)
                                (nami-engine/measure::contract-array 1024 1))))
     (is = 1029 (length (remove-duplicates elements)))
@@ -720,32 +1411,180 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                                    (declare (ignore sr))
                                    (lambda (inputs)
                                      (destructuring-bind (in a g b) inputs
-                                       (+ (* in (+ (* 5 (aref a 1)) (aref a 4))) (* g (- (aref b 0) (aref b 2)))
+                                       (+ (* in (+ (* 5 (element a 1)) (element a 4))) (* g (- (element b 0) (element b 2)))
                                           (length a) (length b)))))
                       (+ (* in (+ (* 5 (aref a 1)) (aref a 4))) (* g (- (aref b 0) (aref b 2)))
                          (length a) (length b))))
-    (let ((runs 0) (short 0))
-      (multiple-value-bind (failed passed)
-          (with-function (nami-engine/measure::run-synthdef (original lib &rest args)
-                           (incf runs)
-                           (unless (loop for (name position count) in '(("a" 0 5) ("b" 1 3))
-                                         always (equalp (loop for (k v) on (getf args :args) by #'cddr
-                                                              when (string-equal k name) return v)
-                                                        (nami-engine/measure::contract-array count position)))
-                             (incf short))
-                           (apply original lib args))
-            (run-generated-contract 'two-tables))
-        (is equal '() failed)
-        (is = 0 short "~D of ~D runs without full arrays" short runs)
-        (true (> runs 32))
-        (is = 9 (length (with-text passed "contract 5 (" "bit-identical to a width-1 run")))
-        (is = 1 (length (with-text passed "contract 7 (" "bit-identical on 8192 samples"))))))
+    (let ((check nil) (runs '()))       ; ((check a-lengths b-lengths) ...)
+      (flet ((lengths (name position args events)
+               ;; The lengths NAME has in a run, checking the elements.
+               (loop for elements in (cons (loop for (k v) on args by #'cddr when (string-equal k name) return v)
+                                           (loop for (nil k v) in events when (string-equal k name) collect v))
+                     do (is equalp (nami-engine/measure::contract-array (length elements) position) elements)
+                     collect (length elements))))
+        (multiple-value-bind (failed passed)
+            (with-function (nami-engine/measure::check-label (original number ugen)
+                             ;; Each check records its results after its runs.
+                             (setf runs (loop for (c . rest) in runs collect (cons (or c number) rest)))
+                             (funcall original number ugen))
+              (with-function (nami-engine/measure::run-synthdef (original lib &rest args)
+                               (push (list check (lengths "a" 0 (getf args :args) (getf args :events))
+                                           (lengths "b" 1 (getf args :args) (getf args :events)))
+                                     runs)
+                               (apply original lib args))
+                (run-generated-contract 'two-tables)))
+          (is equal '() failed)
+          (dolist (number '(1 3 5 6))
+            (let ((mine (remove number runs :key #'first :test-not #'eql)))
+              (true mine "check ~D did not run" number)
+              (dolist (run mine)
+                (is equal '((5) (3)) (rest run) "check ~D" number))))
+          (is = 9 (length (with-text passed "contract 5 (" "bit-identical to a width-1 run")))
+          (is = 5 (length (with-text passed "contract 7 (" "bit-identical on 8192 samples")))))))
   ;; A failure gives forms that return the elements.
-  (with-test-ugens ((loud-table (in (a :type (array :max 5)) (b :type (array :max 3))) (* 1d9 in (+ (aref a 0) (aref b 0)))))
+  (with-test-ugens ((loud-table (in (a :type (array :max 5)) (b :type (array :max 3))) (* 1d9 in (+ 1 (aref a 0) (aref b 0)))))
     (let ((failed (run-checks 'loud-table '(nami-engine/measure::check-bounded))))
-      (check-only-fails failed 2 "; array input a: (nami-engine/measure::contract-array 5 0)"
-                        "; array input b: (nami-engine/measure::contract-array 3 1)")
-      (is equalp (nami-engine/measure::contract-array 3 1) (eval (read-after "array input b: " (first failed)))))))
+      (is = 32 (length failed))
+      (check-only-fails failed 2 "; array input a: (nami-engine/measure::contract-array "
+                        "; array input b: (nami-engine/measure::contract-array ")
+      (true (with-text failed "; array input a: (nami-engine/measure::contract-array 5 0), length 5"
+                       "; array input b: (nami-engine/measure::contract-array 3 1), length 3"))
+      (is equalp (nami-engine/measure::contract-array 3 1)
+          (eval (read-after "array input b: " (first (with-text failed "contract-array 3 1")))))
+      (dolist (d failed)
+        (is equal (lengths-in d)
+            (list (list (length (eval (read-after "array input a: " d)))) (list (length (eval (read-after "array input b: " d))))))))))
+
+(define-test array-lengths-checked
+  ;; The lengths each check runs: the lists are those of the messages, and the
+  ;; wrapper got arrays of those lengths, at those samples.
+  (with-test-ugens ((one-a (in (a :type (array :max 4))) :output-range (-8 8)
+                      :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (+ (first x) (length (second x)))))
+                      (+ in (length a)))
+                    (tiny (in (a :type (array :max 1)) (b :type (array :max 1))) :output-range (-8 8)
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (lambda (x) (+ (first x) (length (second x)) (* 3 (length (third x))))))
+                      (+ in (length a) (* 3 (length b))))
+                    (three (in (a :type (array :max 4)) (b :type (array :max 4)) (c :type (array :max 2))) :output-range (-64 64)
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (lambda (x) (+ (first x) (length (second x)) (* 3 (length (third x))) (* 5 (length (fourth x))))))
+                      (+ in (length a) (* 3 (length b)) (* 5 (length c)))))
+    (prebuild-contracts '() :width-1 '(one-a tiny three))
+    (loop for (ugen . lengths)
+            in '((one-a ((4 1000 3)) ((3 1000 1)) ((1 1000 0)) ((0 1000 4)))
+                 (tiny ((1 1000 0) (1 1000 0)) ((0 1000 1) (0 1000 1))
+                       ((1 1000 0) (0 1000 1)))
+                 (three ((4 1000 3) (4 1000 3) (2 1000 1)) ((3 1000 1) (3 1000 1) (1 1000 0))
+                        ((1 1000 0) (1 1000 0) (0 1000 0)) ((0 1000 4) (0 1000 4) (0 1000 2))
+                        ;; All different, then all different again.
+                        ((4 1000 1) (3 1000 4) (2 1000 0))))
+          do (let ((runs '()))
+               (multiple-value-bind (failed passed)
+                   (with-function (nami-engine/measure::run-synthdef (original lib &rest args)
+                                    (push (loop for (k v) on (getf args :args) by #'cddr
+                                                for (at key moved) in (getf args :events)
+                                                do (is eq k key)
+                                                collect (list (length v) at (length moved)))
+                                          runs)
+                                    (apply original lib args))
+                     (run-check-7 ugen))
+                 (is equal '() failed)
+                 (is equal lengths (reverse runs) "~A" ugen)
+                 (is equal lengths (mapcar #'lengths-in (with-text passed "contract 7 (" "bit-identical on 8192 samples"))
+                     "~A" ugen))))
+    ;; Checks 2 and 8: all the arrays at max, max - 1, 1 and 0, then lengths
+    ;; drawn one by one, and in check 8 a move to the next draw's.
+    (let* ((bounded (with-text (nth-value 1 (run-checks 'three '(nami-engine/measure::check-bounded))) "peak |y|"))
+           (ranged (with-text (nth-value 1 (run-check-8 'three)) "contract 8 ("))
+           (two (mapcar #'lengths-in bounded))
+           (eight (mapcar #'lengths-in ranged)))
+      (is = 32 (length two))
+      (is equal '(((4) (4) (2)) ((3) (3) (1)) ((1) (1) (0)) ((0) (0) (0))) (subseq two 0 4))
+      (loop for position from 0 for max in '(4 4 2)
+            for drawn = (mapcar (lambda (run) (first (nth position run))) (subseq two 4))
+            do (is equal (loop for n from 0 to max collect n) (sort (remove-duplicates drawn) #'<)))
+      (true (find-if (lambda (run) (/= (first (first run)) (first (second run)))) two))
+      (is equal two (mapcar (lambda (run) (mapcar (lambda (a) (list (first a))) run)) eight))
+      (is equal (append (rest two) (list (first two)))
+          (mapcar (lambda (run) (mapcar (lambda (a) (list (third a))) run)) eight))
+      (dolist (run eight)
+        (dolist (a run) (is = 48040 (second a)))))))
+
+(define-test reference-short-arrays
+  ;; References right at full length only: each fails at a shorter one, and
+  ;; the message gives it.
+  (with-test-ugens ((by-max (in (a :type (array :max 4)))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (lambda (x) (* (first x) (loop for i below 4 sum (aref (second x) i)))))
+                      (* in (loop for x across a sum x)))
+                    ;; As BY-MAX, past the end as the ugen language reads it.
+                    (by-max-clamped (in (a :type (array :max 4)))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (lambda (x) (* (first x) (loop for i below 4 sum (element (second x) i)))))
+                      (* in (loop for x across a sum x)))
+                    (over-max (in (a :type (array :max 4)))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (lambda (x) (/ (* (first x) (reduce #'+ (second x) :initial-value 0d0)) 4)))
+                      (/ (* in (loop for x across a sum x)) (max 1 (length a))))
+                    (right (in (a :type (array :max 4)))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (lambda (x) (/ (* (first x) (reduce #'+ (second x) :initial-value 0d0))
+                                                  (max 1 (length (second x))))))
+                      (/ (* in (loop for x across a sum x)) (max 1 (length a))))
+                    ;; A's length for B's: seen only when they differ.
+                    (wrong-length (in (a :type (array :max 4)) (b :type (array :max 4)))
+                      :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (* (first x) (length (second x)))))
+                      (+ (* in (length b)) (* 0 (aref a 0))))
+                    ;; The shorter of the two, for B's: seen only while A is
+                    ;; the shorter.
+                    (shorter-length (in (a :type (array :max 4)) (b :type (array :max 4)))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (lambda (x) (* (first x) (min (length (second x)) (length (third x))))))
+                      (+ (* in (length b)) (* 0 (aref a 0))))
+                    ;; Wrong for a full array that was shorter before.
+                    (first-length (in (a :type (array :max 4)))
+                      :reference (lambda (sr) (declare (ignore sr))
+                                   (let ((n nil))
+                                     (lambda (x) (unless n (setf n (length (second x)))) (* n (first x)))))
+                      (* in (length a))))
+    (prebuild-contracts '(right by-max) :width-1 '(by-max-clamped over-max wrong-length shorter-length first-length))
+    (flet ((failures (ugen)
+             ;; The lengths of the failing runs, and their descriptions.
+             (let ((failed (run-check-7 ugen)))
+               (check-only-fails failed 7)
+               (values (mapcar #'lengths-in failed) failed))))
+      (multiple-value-bind (lengths failed) (failures 'by-max)
+        (is equal '(((4 1000 3)) ((3 1000 1)) ((1 1000 0)) ((0 1000 4))) lengths)
+        (check-only-fails failed 7 "the reference failed at sample ")
+        ;; At full length nothing is wrong: it fails at the change.
+        (true (search "failed at sample 1000: " (first failed)) "~A" (first failed))
+        (true (search "array input a: (nami-engine/measure::contract-array 3 0), length 3" (second failed))))
+      ;; No other check sees it.
+      (check-only-fails (run-generated-contract 'by-max) 7)
+      (multiple-value-bind (lengths failed) (failures 'by-max-clamped)
+        (is equal '(((4 1000 3)) ((3 1000 1)) ((1 1000 0))) lengths)
+        (true (search "first differ at sample 1000: " (first failed)) "~A" (first failed))
+        (true (search "first differ at sample 0: " (second failed)) "~A" (second failed)))
+      (is equal '(((4 1000 3)) ((3 1000 1)) ((1 1000 0))) (failures 'over-max))
+      (is equal '(((4 1000 1) (3 1000 4))) (failures 'wrong-length))
+      (multiple-value-bind (lengths failed) (failures 'shorter-length)
+        (is equal '(((4 1000 1) (3 1000 4))) lengths)
+        (true (search "first differ at sample 1000: " (first failed)) "~A" (first failed)))
+      (is equal '(((4 1000 3)) ((3 1000 1)) ((1 1000 0)) ((0 1000 4))) (failures 'first-length)))
+    (multiple-value-bind (failed passed) (run-generated-contract 'right)
+      (is equal '() failed)
+      (is = 4 (length (with-text passed "contract 7 (" "bit-identical on 8192 samples"))))))
+
+(define-test bounded-empty-array
+  (with-test-ugens ((mean (in (a :type (array :max 4))) (/ (* in (mix (channels a))) (length a)))
+                    ;; Loud at two elements, a length between the usual ones.
+                    (loud-at-two (in (a :type (array :max 4))) (select (= (length a) 2) (* 1d9 in) in)))
+    (prebuild-contracts '(mean) :width-1 '(loud-at-two))
+    (let ((failed (run-generated-contract 'mean)))
+      (check-only-fails failed 2 "peak |y| = " "; array input a: (nami-engine/measure::contract-array 0 0), length 0")
+      (true (every (lambda (d) (equal '((0)) (lengths-in d))) failed)))
+    (let ((failed (run-checks 'loud-at-two '(nami-engine/measure::check-bounded))))
+      (check-only-fails failed 2 "length 2"))))
 
 ;;; Check 7: the compiled output is the :reference's, bit for bit.
 
@@ -828,6 +1667,7 @@ which SAMPLES, a function, returns true."
                       :reference (lambda (sr) (declare (ignore sr))
                                    (lambda (x) (destructuring-bind (in (a b c)) x (declare (ignore c)) (* in (+ a b 2)))))
                       (* in (+ (chan g 0) (chan g 1) (chan g 2)))))
+    (prebuild-contracts '(four-end) :width-1 '(four-last four-middle moved moved-wide))
     (loop for (ugen channel sample) in '((four-last "output channel 3:" 0) (four-middle "output channel 1:" 0)
                                          (four-end "output channel 2:" 8191) (moved "" 1000) (moved-wide "" 1000))
           do (let ((failed (if (eq ugen 'four-end) (run-generated-contract ugen) (run-check-7 ugen))))
@@ -848,14 +1688,21 @@ which SAMPLES, a function, returns true."
                                      (lambda (inputs)
                                        (push inputs *seen*)
                                        (destructuring-bind ((x0 x1) (g0 g1 g2) in one (any0 any1) a h) inputs
-                                         (list (+ (* x0 g0) (* x1 g2) (* in h)) (+ (* one g1) (- any0 any1) (aref a 2))))))
+                                         (list (+ (* x0 g0) (* x1 g2) (* in h)) (+ (* one g1) (- any0 any1) (element a 2))))))
                         (list (+ (* (chan x 0) (chan g 0)) (* (chan x 1) (chan g 2)) (* in h))
                               (+ (* one (chan g 1)) (- (chan any 0) (chan any 1)) (aref a 2)))))
       (multiple-value-bind (failed passed) (run-check-7 'shapes '(:any 2))
         (is equal '() failed)
-        (is = 2 (length (with-text passed "contract 7 (" "white-noise (seeds 1 2 3 4 5 6 by input channel)"
+        ;; Two output channels, at array lengths 3, 2, 1 and 0.
+        (is = 8 (length (with-text passed "contract 7 (" "white-noise (seeds 1 2 3 4 5 6 by input channel)"
                           "bit-identical on 8192 samples"))))
-      (is = 8192 (length *seen*))
+      (is = (* 4 8192) (length *seen*))
+      ;; The array the closure sees is the current elements, and no others.
+      (is equalp (loop for n in '(3 2 2 1 1 0 0 3) collect (nami-engine/measure::contract-array n))
+          (loop for run from 3 downto 0
+                collect (sixth (nth (+ (* run 8192) (- 8191 999)) *seen*))
+                collect (sixth (nth (+ (* run 8192) (- 8191 1000)) *seen*))))
+      (setf *seen* (last *seen* 8192))  ; the first run
       (let ((noise (loop for s from 1 to 6 collect (aref (white-noise 1000 :seed s) 999))))
         (is equalp (list (subseq noise 0 2) '(1d0 1d0 1d0) (nth 2 noise) (nth 3 noise) (subseq noise 4)
                          (nami-engine/measure::contract-array 3) 2d0)
@@ -890,6 +1737,9 @@ which SAMPLES, a function, returns true."
                     ;; -0.0 where IN is negative, until G moves off 0.
                     (closed (in (g :range (0 1) :default 0)) :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (* (second x) (first x))))
                       (* g in)))
+    (prebuild-contracts '(signals)
+                        :width-1 '(nan-both nan-ref inf-pair no-closure short-list one-for-two nothing
+                                   integers one-list minus-zero closed))
     (progn
       (loop for (ugen count . parts)
               in '((nan-both 1 "non-finite output at sample 0: compiled NaN (#x" "reference NaN (#x")
@@ -932,7 +1782,7 @@ which SAMPLES, a function, returns true."
                                          (incf n)
                                          (setf z (* z (first x)))))))
                       (state (z 1d-290) (n 0))
-                      (let ((y (if (< n 500) (+ 1 (* 1d300 z)) 1)))
+                      (let ((y (select (< n 500) (+ 1 (* 1d300 z)) 1)))
                         (setf n (+ n 1))
                         (setf z (* z r))
                         y))
@@ -949,6 +1799,7 @@ which SAMPLES, a function, returns true."
                                    (let ((z 1d0)) (lambda (x) (prog1 (list 1d-310 z) (setf z (* z (first x)))))))
                       (state (z 1))
                       (let ((y z)) (setf z (* z r)) (list 1 y))))
+    (prebuild-contracts '() :width-1 '(decays small-state wrong nearly half))
     (let ((why "the compiled code matches the reference when run without flushing subnormal numbers to zero"))
       (let ((d (first (run-check-7 'decays))))
         (true (search why d))
@@ -974,6 +1825,7 @@ which SAMPLES, a function, returns true."
                       (* 3 (- a b)))
                     (takes-a (a b) :reference (lambda (sr) (declare (ignore sr)) #'second) (+ a (* 0 b)))
                     (loud-mono (a b (g :range (0 1) :default 0)) (+ a (* 1d8 (- b a)))))
+    (prebuild-contracts '(diff loud-mono) :width-1 '(takes-a))
     (let ((failed (run-generated-contract 'diff)))
       (is = 1 (length (with-text failed "contract 7 (" "white-noise (seeds 1 2 by input channel)" "first differ at sample 0")))
       (is = 32 (length (with-text failed "contract 8 (" "white-noise (seeds 1 2 by input channel)")))
@@ -995,7 +1847,7 @@ which SAMPLES, a function, returns true."
                                      (lambda (x) (destructuring-bind (i a r) x
                                                    (setf z (+ z (* (if (> i z) r a) (- i z))))))))
                       (state (z 0))
-                      (setf z (+ z (* (if (> in z) atk rel) (- in z))))
+                      (setf z (+ z (* (select (> in z) atk rel) (- in z))))
                       z)
                     (three-12 (in (a :range (0 1) :default 0) (b :range (0 1) :default 0) (c :range (0 1) :default 0))
                       :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (destructuring-bind (i a b c) x (+ i (* 2 b) (* 3 a) (* 5 c)))))
@@ -1013,6 +1865,7 @@ which SAMPLES, a function, returns true."
                     (many (in (p :range (0 1) :default 1/2 :expand nil :width 9) (q :range (0 1) :default 3/8 :expand nil :width 9)
                               (one :range (2 2) :default 2) (two :range (2 2) :default 2))
                       (+ in (mix p) (mix q) one two)))
+    (prebuild-contracts '() :width-1 '(follower three-12 three-23 three-13 alike))
     (dolist (ugen '(follower three-12 three-23 three-13))
       (let ((failed (run-check-7 ugen)))
         (check-only-fails failed 7 "first differ at sample 1000:")
@@ -1046,7 +1899,7 @@ which SAMPLES, a function, returns true."
                     ;; The last sample is the only other one.
                     (last-moves (in) :reference (lambda (sr) (declare (ignore sr)) (let ((i -1)) (lambda (x) (declare (ignore x)) (if (= (incf i) 8191) 2 1))))
                       (state (n 0))
-                      (let ((y (if (= n 8191) 2d0 1d0))) (setf n (+ n 1)) (+ y (* 0 in)))))
+                      (let ((y (select (= n 8191) 2d0 1d0))) (setf n (+ n 1)) (+ y (* 0 in)))))
     (multiple-value-bind (failed passed skips printed) (run-check-7 'quiet-pair)
       (declare (ignore skips))
       (is equal '() failed)
@@ -1063,14 +1916,15 @@ which SAMPLES, a function, returns true."
 (define-test output-range-escape
   (with-test-ugens (;; 1.0000001 for G above 1/2.
                     (over (in (g :range (0 1) :default 0)) :output-range (-1 1)
-                      (if (> g 0.5d0) 1.0000001d0 (* 0.5d0 in)))
+                      (select (> g 0.5d0) 1.0000001d0 (* 0.5d0 in)))
                     (under (in) :output-range (-1/2 2) in)
                     (nan-out (in) :output-range (-1 1) (/ (- in in) (- in in)))
                     (inf-out (in) :output-range (-1 1) (/ 1d0 (- in in)))
                     ;; One ulp out, on either side; and just on the bounds.
                     (ulp-over (in) :output-range (-1 1) (+ 1.0000000000000002d0 (* 0 in)))
                     (ulp-under (in) :output-range (-1 1) (- -1.0000000000000002d0 (* 0 in)))
-                    (at-bounds (in) :output-range (-1 1) (if (> in 0) 1d0 -1d0)))
+                    (at-bounds (in) :output-range (-1 1) (select (> in 0) 1d0 -1d0)))
+    (prebuild-contracts '(over) :width-1 '(under nan-out inf-out ulp-over ulp-under at-bounds))
     (multiple-value-bind (failed passed) (run-generated-contract 'over)
       (check-only-fails failed 8 "white-noise (seed 1)" "params (:g " "moved at sample 48040 to (:g " "seed 1:"
                         " is 1.0000001d0, not in the :output-range (-1.0d0 1.0d0)")
@@ -1099,14 +1953,15 @@ which SAMPLES, a function, returns true."
                     (wide-middle (in) :output-range (-1 1) (list in (* 1.5d0 in) in in))
                     (at-the-end (in) :output-range (-1 1)
                       (state (n 0))
-                      (let ((y (if (= n 56231) 1.5d0 in)))
+                      (let ((y (select (= n 56231) 1.5d0 in)))
                         (setf n (+ n 1))
                         (list in y in)))
                     (on-a-move (in (g :range (0 1) :default 0)) :output-range (-1 1)
                       (state (last -1))
-                      (let ((y (if (< last 0) in (if (= last g) in 1.5d0))))
+                      (let ((y (select (< last 0) in (select (= last g) in 1.5d0))))
                         (setf last g)
                         y)))
+    (prebuild-contracts '(at-the-end) :width-1 '(wide-last wide-middle on-a-move))
     (is = 56232 nami-engine/measure::+range-frames+)
     (loop for (ugen . parts) in '((wide-last "output channel 3: ") (wide-middle "output channel 1: ")
                                   (at-the-end "output channel 1: " ": sample 56231 is 1.5d0")
@@ -1156,8 +2011,8 @@ which SAMPLES, a function, returns true."
 (define-test library-references
   ;; Each library ugen with a :reference or an :output-range runs the check for
   ;; it and passes; the others skip it with a reason.
-  (let ((referenced '(saw sin-osc pulse lpf hpf bpf onepole db->amp amp->db delay-n delay-l delay-c))
-        (ranged '(saw sin-osc pulse white-noise rand-bipolar dust lf-noise0 lf-noise1))
+  (let ((referenced '(saw sin-osc pulse lf-saw lf-pulse lpf hpf bpf onepole db->amp amp->db delay-n delay-l delay-c))
+        (ranged '(saw sin-osc pulse lf-saw lf-pulse white-noise rand-bipolar dust lf-noise0 lf-noise1))
         (neither '(rand-uniform irand)))
     (dolist (ugen (union referenced (union ranged neither)))
       ;; The other checks of each run in its own contract test.
@@ -1207,6 +2062,7 @@ expression that returns an expression; in a synthdef cache of its own."
            (format nil "(~A * #simd[4]f64{1, 1, 1, 1.0000000000000002})" expression)
            expression))
      (lambda ()
+       (prebuild-contracts '(quad quad-sum))
        (let ((failed (run-generated-contract 'quad)))
          (check-only-fails failed 5 "output channel 3:" "SIMD and scalar first differ at sample")
          (is = 1 (length failed)))
@@ -1225,6 +2081,7 @@ expression that returns an expression; in a synthdef cache of its own."
          (is = 1 (length failed)))))
     ;; Every one of W x k channels is compared, with the scalar build and with
     ;; the width-1 run.
+    (prebuild-contracts '(tri))
     (multiple-value-bind (failed passed) (run-generated-contract 'tri)
       (is equal '() failed)
       (loop for width in '(2 3 4)
@@ -1271,6 +2128,7 @@ expression that returns an expression; in a synthdef cache of its own."
                       (list (chan x 0) (chan x 1) (chan x 2) (* (chan x 3) (white-noise))))
                     (drift-in ((x :expand nil :width 4))
                       (+ (chan x 0) (chan x 1) (chan x 2) (* (chan x 3) (white-noise)))))
+    (prebuild-contracts '(drift-out drift-in))
     ;; Each run of the block-64 wrapper gets a seed of its own, so that two
     ;; runs differ where the output is random; checks 3 and 5 see it too.
     (let ((seed 0))
@@ -1282,3 +2140,151 @@ expression that returns an expression; in a synthdef cache of its own."
             (check-only-fails failed 6 "output channel 3:" "first differ at sample")
             (is = 1 (length failed)))
           (check-only-fails (check-6 'drift-in) 6 "first differ at sample"))))))
+
+;;; Literal inputs (DEFUGEN's :one-of): every check runs for each value of each
+;;; one, the others at their defaults.
+
+(defmacro with-literal-ugens (&body body)
+  "Runs BODY with the ugens of the literal-input tests defined and what those
+tests run built: all of it in one batch, so only the first test takes long."
+  `(with-test-ugens ((li-good (in (mode :one-of (:plain :x4)) (drive :range (0 1) :default 1/2)
+                                  (n :one-of (1 2) :default 2))
+                       :output-range (-4 4)
+                       :reference (lambda (sample-rate)
+                                    (declare (ignore sample-rate))
+                                    ;; The values as the :one-of has them.
+                                    (lambda (inputs)
+                                      (destructuring-bind (in mode drive n) inputs
+                                        (ecase mode
+                                          (:plain (* n in))
+                                          (:x4 (* drive (if (eql n 1) in (* 1/2 in))))))))
+                       (ecase mode (:plain (* n in)) (:x4 (* drive (if (= n 1) in (* 1/2 in))))))
+                     ;; A fault in each mode but the first, for a check each.
+                     (li-bad (in (mode :one-of (:plain :loud :late :wrong) :default :plain))
+                       :reference (lambda (sample-rate)
+                                    (declare (ignore sample-rate))
+                                    (let ((last 0d0))
+                                      (lambda (inputs)
+                                        (destructuring-bind (in mode) inputs
+                                          (ecase mode
+                                            (:plain in)
+                                            (:loud (* 1d7 in))
+                                            (:late (shiftf last in))
+                                            (:wrong (* 2 in)))))))
+                       (ecase mode (:plain in) (:loud (* 1d7 in)) (:late (z1 in)) (:wrong (* 3 in))))
+                     (li-noisy (in (mode :one-of (:plain :noisy))) (if (eq mode :noisy) (* in (white-noise)) (* 2 in)))
+                     (li-wide ((x :expand nil) (mode :one-of (:sum :all))) (if (eq mode :sum) (mix x) (* 2 x)))
+                     (li-w ((mode :one-of (:plain :x4)) in (g :range (0 10) :default 3)
+                            (on :one-of (t nil) :default nil) (n :one-of (1 2.0d0)))
+                       (+ (if (eq mode :x4) (* 100 in) in) (* g (if on 1000 1)) (* 10000 n)))
+                     (li-osc ((freq :range (0 24000) :default 440) (shape :one-of (:sine :saw)))
+                       (if (eq shape :sine) (sin-osc freq) (lf-saw freq)))
+                     (li-clip (in (how :one-of (:none :hard) :default :none))
+                       (if (eq how :hard) (max -1/2 (min 1/2 in)) in)))
+     (prebuild-literal-ugens)
+     ,@body))
+
+(defun prebuild-literal-ugens ()
+  "Builds what the tests of WITH-LITERAL-UGENS run: the contracts' wrappers, and
+the wrappers and sweeps of the measurements."
+  (flet ((wrapper (ugen width &rest literals)
+           (nami::define-ugen-test-synthdef ugen :width width :literals literals))
+         (sweep (ugen &rest literals)
+           (let ((object (nami::find-ugen ugen)))
+             (nami-engine/measure::define-sweep-synthdef
+              object (nami-engine/measure::named-input object :freq) literals))))
+    (prebuild-contracts '(li-good li-bad li-noisy li-wide (li-wide :x 3))
+                        :width-1 '(li-w li-clip)
+                        :also (list (sweep 'lf-saw) (sweep 'sin-osc) (sweep 'li-osc) (sweep 'li-osc :shape :saw)
+                                    (wrapper 'lf-saw 2) (wrapper 'sin-osc 2)
+                                    (wrapper 'li-osc 2) (wrapper 'li-osc 2 :shape :saw)))))
+
+(define-test literal-input-contracts
+  (with-literal-ugens
+    (multiple-value-bind (failed passed) (run-generated-contract 'li-good)
+      (is equal '() failed)
+      ;; The defaults (the first value where there is none), then each other value.
+      (dolist (values '("(:mode :plain :n 2)" "(:mode :x4 :n 2)" "(:mode :plain :n 1)"))
+        (dolist (check '(1 2 3 5 6 7 8))
+          (true (with-text passed (format nil "contract ~D (" check) (format nil " li-good ~A: " values))
+                "check ~D, ~A" check values)))
+      (false (with-text passed "(:mode :x4 :n 1)"))
+      (is = (length (with-text passed "contract 2 (" "(:mode :plain :n 2)"))
+          (length (with-text passed "contract 2 (" "(:mode :x4 :n 2)"))))
+    (let ((failed (run-generated-contract 'li-bad)))
+      (loop for (mode check part) in '((":loud" 2 "peak |y|") (":late" 1 "onset at sample 1") (":wrong" 7 "first differ"))
+            for of-mode = (with-text failed (format nil "li-bad (:mode ~A):" mode))
+            do (check-only-fails of-mode check part))
+      (is equal '() (with-text failed "(:mode :plain)")))))
+
+(define-test literal-input-contracts-kinds
+  ;; Check 5 leaves out the lane-vs-width-1 comparison only for the value that
+  ;; draws random numbers; the note on a fallback width is given once.
+  (with-literal-ugens
+    (multiple-value-bind (failed passed skips) (run-generated-contract 'li-noisy)
+      (is equal '() failed)
+      (is = (+ 2 3 4) (length (with-text passed "contract 5 (" "(:mode :plain)" "bit-identical to a width-1 run")))
+      (is = (+ 2 3 4) (length (with-text passed "contract 5 (" "(:mode :noisy)" "not compared with a width-1 run")))
+      (is equal '() (with-text skips "contract 5 (" "(:mode :plain)"))
+      (is = 1 (length (with-text skips "contract 5 (" "(:mode :noisy)" "draws random numbers"))))
+    (multiple-value-bind (failed passed) (run-generated-contract 'li-wide)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "input x: run at the fallback width 1")))
+      (is = 1 (length (with-text passed "fallback width"))))
+    ;; The outputs of each value's own wrapper: one channel or three.
+    (multiple-value-bind (failed passed) (run-generated-contract 'li-wide '(:x 3))
+      (is equal '() failed)
+      (true (with-text passed "contract 6 (" "(:mode :all)" "output channel 2:"))
+      (false (with-text passed "contract 6 (" "(:mode :sum)" "output channel")))))
+
+(define-test literal-input-wrappers
+  ;; :LITERALS picks the values of a test wrapper; a value missing is the
+  ;; default, or the first one. A keyword cannot be given by position, so what
+  ;; follows it in the wrapper's call goes by name.
+  (with-literal-ugens
+    (flet ((message (literals)
+             (handler-case (progn (nami:ugen-test-synthdef 'li-w :literals literals) "")
+               (error (e) (princ-to-string e)))))
+      (loop for (want . spec) in '((10005d0) (20005d0 :n 2) (10202d0 :mode :x4 :g 2) (13002d0 :on t)
+                                   (13002d0 :on t :mode :plain :g 3))
+            do (is equalp (vector want) (ugen-output (cons 'li-w spec) 1 :inputs (list (dc 1 2))) "~S" spec))
+      (is equal '(("g" 3d0)) (nami:synthdef-params (nami:ugen-test-synthdef 'li-w :literals '(:mode :x4))))
+      (loop for (literals . parts) in '(((:mode :x8) "MODE" ":PLAIN, :X4" ":X8")
+                                        ((:g 2) "G" "literal")
+                                        ((:nope 2) "no input" "NOPE")
+                                        ((:mode :x4 :mode :x4) "MODE" "twice")
+                                        ((:mode) "plist"))
+            do (dolist (part parts)
+                 (true (search part (message literals)) "~S: ~S not in ~S" literals part (message literals)))))
+    ;; A measurement spec takes one like any other input.
+    (multiple-value-bind (name params simd literals) (ugen-spec '(li-w :mode :x4 :g 2 :n 2 :simd nil))
+      (is eq 'li-w name)
+      (is equal '(:g 2d0) params)
+      (is eq nil simd)
+      (is equal '(:mode :x4 :n 2d0) literals))
+    (loop for (spec . parts) in '(((li-w :mode :x8) "MODE" ":PLAIN, :X4" ":X8")
+                                  ((li-w :n 3) "N" "1, 2.0d0" "3")
+                                  ((li-w :mode :x4 :mode :plain) "twice")
+                                  ((li-w :g :x4) ":X4 is not a parameter name and a number"))
+          for message = (handler-case (progn (ugen-spec spec) "") (measurement-error (e) (princ-to-string e)))
+          do (dolist (part parts)
+               (true (search part message :test #'char-equal) "~S: ~S not in ~S" spec part message)))
+    (is equalp (ugen-output '(li-w :mode :x4) 64 :inputs (list (white-noise 64)))
+        (let ((n (white-noise 64))) (map 'vector (lambda (x) (+ (+ (* 100 x) 3) 10000)) n)))))
+
+(define-test literal-input-measurements
+  ;; The sweeps and the cost runs build the wrapper of the spec's values.
+  (with-literal-ugens
+    (flet ((sweep (&rest args)
+             (apply #'sweep-alias-energy (append args '(:from 2000 :seconds 1/2)))))
+      (is = (sweep '(lf-saw)) (sweep '(li-osc :shape :saw)))
+      (is = (sweep '(sin-osc)) (sweep '(li-osc)))
+      (true (< (sweep '(li-clip) :input :in) (- (sweep '(li-clip :how :hard) :input :in) 40)))
+      (dolist (args '(((li-osc) :param :shape) ((li-clip) :input :how)))
+        (let ((message (handler-case (progn (apply #'sweep args) "") (measurement-error (e) (princ-to-string e)))))
+          (true (search "literal input: it cannot be swept" message) "~A" message))))
+    (flet ((outputs (spec)
+             (first (getf (nami-engine/measure::cost-data spec :frames 480000 :block-size 64 :sample-rate 48000 :width 2)
+                          :block-outputs))))
+      (is equalp (outputs '(sin-osc)) (outputs '(li-osc)))
+      (is equalp (outputs '(lf-saw)) (outputs '(li-osc :shape :saw))))))

@@ -47,7 +47,7 @@
   (is equal '(-1d0 1d0 nil) (value-range '(sin a)))
   (is equal '(-1d0 1d0 nil) (value-range '(cos (* a 1000))))
   (is equal '(0d0 1d0 nil) (value-range '(< a time)))
-  (is equal '(-10d0 10d0 nil) (value-range '(if (< b 1/2) a (- a))))
+  (is equal '(-10d0 10d0 nil) (value-range '(select (< b 1/2) a (- a))))
   (is equal '(0d0 4d0 nil) (value-range '(min a d)))
   (is equal '(-1d0 3d0 nil) (value-range '(floor (- d 1/2))))
   (is equal '(0d0 10d0 nil) (value-range '(abs (- a))))
@@ -81,10 +81,12 @@
   (is equal '(:state nami::lpf) (third (value-range '(lpf (saw f) 1000 1))))
   (is equal '(:state nami::onepole) (third (value-range '(onepole a 100))))
   ;; Declared output ranges.
-  (is equal '(-1d0 1d0 nil) (value-range '(saw f)))
+  (is equal '(-1d0 1d0 nil) (value-range '(lf-saw f)))
+  (is equal '(-2.4d0 2.4d0 nil) (value-range '(saw f)))
   (is equal '(-1d0 1d0 nil) (value-range '(sin-osc f)))
-  (is equal '(-1d0 1d0 nil) (value-range '(pulse f 1/2)))
-  (is equal '(-1d0 1d0 nil) (value-range '(list (saw f) (saw (* f 2)))))
+  (is equal '(-1d0 1d0 nil) (value-range '(lf-pulse f 1/2)))
+  (is equal '(-2.4d0 2.4d0 nil) (value-range '(pulse f 1/2)))
+  (is equal '(-1d0 1d0 nil) (value-range '(list (lf-saw f) (lf-saw (* f 2)))))
   ;; A declared range holds for bounded inputs only.
   (is equal '(:param "time") (third (value-range '(saw time))))
   ;; Bounded through a stateless ugen's body.
@@ -93,17 +95,17 @@
   ;; Feedback, the sample rate, z1, array parameters.
   (is eq :feedback (first (third (value-range '(fb (y) (+ y a))))))
   (is equal '(0d0 10d0 nil) (value-range '(z1 a)))
-  (is equal '(:sample-rate) (third (value-range '(sample-rate))))
+  (is equal '(8000d0 192000d0 nil) (value-range '(sample-rate)))
   (nami::define-synthdef 'range-arr '((xs :type (array :max 4) :default #(1 2))) '((out 0 1)))
   (is equal '(:param "xs") (third (multiple-value-list
                                    (nami:synthdef-value-range 'range-arr '(aref xs 1)))))
   (is equal '(0d0 4d0 nil) (multiple-value-list
                             (nami:synthdef-value-range 'range-arr '(f64 (length xs)))))
   ;; Nested ugens keep their declared ranges.
-  (nami:defugen range-half (x) (* 1/2 (saw x)))
+  (nami:defugen range-half (x) (* 1/2 (lf-saw x)))
   (is equal '(-0.5d0 0.5d0 nil) (value-range '(range-half f)))
   ;; A declared range is taken as given.
-  (nami:defugen range-claim (x) :output-range (0 3) (+ 1 (saw x)))
+  (nami:defugen range-claim (x) :output-range (0 3) (+ 1 (lf-saw x)))
   (is equal '(0d0 3d0 nil) (value-range '(range-claim f))))
 
 (define-test range-ir
@@ -132,7 +134,7 @@
 
 (defparameter *range-sound-ops*
   '((+ 2) (- 2) (* 2) (/ 2) (min 2) (max 2) (abs 1) (- 1) (sqrt 1) (log 1) (sin 1)
-    (cos 1) (floor 1) (exp 1) (tan 1) (if 3) (< 2) (>= 2) (:integer 1) (:integer 1)
+    (cos 1) (floor 1) (exp 1) (tan 1) (select 3) (< 2) (>= 2) (:integer 1) (:integer 1)
     (:integer 1)))
 
 (defparameter *range-sound-integer-ops*
@@ -209,7 +211,7 @@ with an integer does not trap."
                    (tan (if (finite p) (tan p) nan))
                    (exp (cond ((nan-p p) p) ((= p (- inf)) 0d0) ((= p inf) p) (t (exp p))))
                    (floor (if (finite p) (ffloor p) p))
-                   (if (if (/= p 0) q r))
+                   (select (if (/= p 0) q r))
                    (< (if (< p q) 1d0 0d0))
                    (>= (if (>= p q) 1d0 0d0)))))
              (integer-op (op p q type)
@@ -325,3 +327,34 @@ with an integer does not trap."
                                                       (or (position #\Newline out :start at) (length out))))
                    "compiling ranges.lisp warned: ~A" (subseq out at)))))
       (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
+
+;;; Bounds that follow the sample rate (rate-ranges.lisp): each at its widest
+;;; over 8 to 192 kHz.
+
+(define-test range-worst-case
+  (flet ((bounds (range)
+           (nami::define-synthdef 'range-rate `((x 0) (time :range ,range)) '((out 0 (delay-l x time))))
+           (append (getf (second (nami:synthdef-param-info 'range-rate)) :range)
+                   ;; The delay line's maximum, in seconds.
+                   (list (sixth (find :delay (nami:synthdef-ir 'range-rate) :key #'second))))))
+    ;; High at 8 kHz, and at 192 kHz.
+    (is equal (list 0d0 (/ 480d0 8000) (/ 480d0 8000)) (bounds '(0 (/ 480 (sample-rate)))))
+    (is equal (list 0d0 1.92d0 1.92d0) (bounds '(0 (/ (sample-rate) 100000))))
+    ;; The low bound too: one that rises is lowest at 8 kHz, one that falls at 192.
+    (is equal (list 0.08d0 3d0 3d0) (bounds '((/ (sample-rate) 100000) 3)))
+    (is equal (list (/ 480d0 192000) 3d0 3d0) (bounds '((/ 480 (sample-rate)) 3)))
+    ;; Highest between the two ends of the rates: no smaller than there.
+    (destructuring-bind (lo hi max) (bounds '(0 (* 1/10000 (min (/ (sample-rate) 10) (- 20000 (/ (sample-rate) 10))))))
+      (is = 0d0 lo)
+      (true (>= hi 1d0))
+      (is = hi max)))
+  ;; The sample rate itself in a body: bounded, and it sizes what depends on it.
+  (define-range-synth)
+  (is equal '(8000d0 192000d0 nil) (value-range '(sample-rate)))
+  (is equal (list 0d0 (* 10 (/ 1d0 8000)) nil) (value-range '(* a (/ 1 (sample-rate)))))
+  (is equal '(80d0 1920d0 nil) (value-range '(f64 (i32 (/ (sample-rate) 100)))))
+  (nami::define-synthdef 'range-rate-loop '((x 1))
+    '((out 0 (loop for i below (i32 (/ (sample-rate) 1000)) sum (* x i)))))
+  (is = 192 (fourth (find :loop (nami:synthdef-ir 'range-rate-loop) :key #'second)))
+  ;; A type's range, and a ugen test wrapper's.
+  (is equal '(20d0 20000d0 nil) (value-range 'f)))

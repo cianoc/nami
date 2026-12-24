@@ -2,12 +2,12 @@
 
 You will write a lowpass filter as a ugen, give it a Lisp reference that
 the compiled code must match bit for bit, run the contract tests every ugen
-should pass, and measure its frequency response, distortion, aliasing and
-cost. You will then turn it into a cascade of a variable number of stages
-with a state array and a `loop`, write a comb filter on a delay line,
-excite it with noise that repeats from a seed, and see where to keep such
-ugens in a system of your own. Last, you play two
-of them through the engine and listen.
+should pass, and measure its frequency response, distortion, aliasing,
+intermodulation, zipper noise and cost. You will then turn it into a cascade
+of a variable number of stages with a state array and a `loop`, write a comb
+filter on a delay line, excite it with noise that repeats from a seed, and see
+where to keep such ugens in a system of your own. Last, you play two of them
+through the engine and listen.
 
 The guide assumes you have read [the getting-started
 tutorial](engine-getting-started.md), or at least know what `defsynth` and
@@ -64,7 +64,8 @@ As a ugen:
 ```
 
 Every ugen input is an f64 (or an array, for an input declared `:type
-(array :max n)`). The two inputs play different roles in testing:
+(array :max n)`, or a literal, for one declared `:one-of`: see below). The two
+inputs play different roles in testing:
 
 - `in` has no range. It is an audio input: the measurement harness feeds it
   a signal (an impulse, noise, a sine).
@@ -101,8 +102,38 @@ declared directly or through a parameter type such as `freq`:
 synth's body would compute it. The filter's output is unbounded, and the
 third value says why: it reads a state variable. That matters when a range
 has to size something, such as a delay line (see the comb filter below). A
-ugen whose output has a fixed bound whatever its state, such as an
+ugen whose output has a fixed bound whatever its state, such as a sine
 oscillator, can promise it with `:output-range (-1 1)`.
+
+The synth keeps `cutoff` in its range: a value outside it is clamped where it
+enters the synth, at the start and at every change. NaN changes nothing. A
+default outside the range is a compile error; one outside it only at some
+sample rates is clamped, with a warning, when the synth is loaded at such a
+rate. To let a parameter take any value, declare it `:clamp nil`; its range is
+then only information, for a GUI and for sizing delay lines:
+
+```lisp
+(defsynth open-voice ((cutoff :type freq :default 1000)
+                      (gain :range (0 1) :default 1/2 :clamp nil))
+  (out 0 (* gain (my-lowpass (saw 110) cutoff))))
+(mapcar (lambda (p) (getf p :clamp)) (synthdef-param-info 'open-voice))
+=> (T NIL)
+```
+
+A ugen gets no such protection from its own ranges. An argument can be any
+signal, so `my-lowpass` must behave with whatever `cutoff` it is given.
+
+For a sound, use `saw` and `pulse`, which are band-limited. To move a
+parameter, use their plain shapes `lf-saw` and `lf-pulse`: they stay within -1
+and 1 and jump at once, where the band-limited ones ring past their ends at
+every jump. Here `lf-pulse` switches the cutoff between 400 and 2000 Hz four
+times a second:
+
+```lisp
+(defsynth switched-voice ((rate :range (1/10 20) :default 4))
+  (out 0 (* 1/4 (my-lowpass (saw 110) (+ 1200 (* 800 (lf-pulse rate)))))))
+=> SWITCHED-VOICE
+```
 
 ## A Lisp reference
 
@@ -140,7 +171,8 @@ contract tests, next, do that: they run both on the same white noise and
 compare every bit of every sample.
 
 An input declared `:expand nil` that is several channels wide is a list of
-its channels' values in the closure's list, and an array input is a vector.
+its channels' values in the closure's list, and an array input is a vector
+of its current elements, whose length is the array's current length.
 A ugen with several output channels returns a list of their values.
 
 ## Contract tests
@@ -163,14 +195,31 @@ The test builds the ugen's wrapper (a synthdef with a parameter per ranged
 input and an audio input per unranged one) several ways and runs eight
 checks, each at 48 kHz and block size 64 unless it says otherwise:
 
-1. Latency: an impulse at sample 0 on the audio input gives output from
-   the sample the ugen declares with `:latency` (default 0). Skipped for a
-   ugen with no audio input.
+1. Latency: an impulse on each audio input in turn never changes the output
+   sooner than the number of samples the ugen declares with `:latency`
+   (default 0), at the default parameters, with every ranged input at its
+   minimum or with every one at its maximum, and first changes it exactly
+   that much later at one of the three. A change is a difference from the
+   same run without the impulse, so what the ugen puts out by itself doesn't
+   count. The other inputs are silent in one pair of runs, held at 1 in
+   another, where either factor of a product shows, and white noise in a
+   third, for a gain that a steady input doesn't open. The change with the
+   others silent is the input's own. If that is early at any setting, the
+   input fails. If it comes at the declared latency at one, the input passes,
+   and a note says so if it acts earlier through the others at any setting:
+   expected for a shared gain, but it can also mean that the input's own sound
+   leaks through early when another input opens the path.
+   Otherwise the earliest change of the three counts. A note names an input
+   that changes nothing. An output that no input changes fails if it is
+   silent, and gets a note if it has a signal of its own, such as noise. An
+   input declared `:align nil` (below) is not checked, and a note says that
+   too. Skipped for a ugen with no audio input.
 2. Bounded: with white noise in and 32 sets of parameters drawn from their
    ranges, the output stays finite and within `:max-output` (default 1e6).
    Then NaN, infinities, 1e300 and the smallest normal double go into each
    audio input for 64 samples, and NaN, infinities, ±1e300 and the largest
    doubles into each parameter, at the start and as an event at sample 1000.
+   The wrapper's parameters are not clamped, so they all reach the ugen.
    A non-finite output from these is printed as a note, not a failure; a
    run that does not finish fails.
 3. Block size: the output at block size 64 and at the ugen's
@@ -204,11 +253,49 @@ Every audio input has noise of its own, and every check covers every
 output channel. An input declared `:expand nil` gets the channels its
 `:width` declares, or those you give it with
 `:input-widths ((my-ugen :x 8))`. With neither it runs at one channel, and
-the test prints a note that says so.
+the test prints a note that says so. A ugen with literal inputs (below) runs
+all the checks for each of their values.
 
-An array input gets one full array, of all its `:max` elements, in every
-check, and the test prints a note that says so. How your ugen treats a
-shorter array is for a test of your own.
+An array input is full, with all its `:max` elements, in most checks. Checks
+2 and 8 vary its length over their 32 runs, from `:max` down to 0, and check
+7 runs once from each of the lengths `:max`, `:max` − 1, 1 and 0, moving to
+the next at sample 1000; with several array inputs it runs once more with
+lengths that differ. So a body or a reference that divides by the length must
+allow for an empty array, and a reference must not read past the vector it is
+given: in the body `aref` clamps its index, in Lisp it is an error. The
+messages give the lengths.
+
+`:latency` is the delay a ugen can't avoid, such as a lookahead: delay
+compensation, when plan 4 builds it, will delay the other signals to match.
+A delay that is the ugen's purpose is not latency. If a parameter can take
+it to 0, as in `delay-l`, check 1 passes. If none can, declare the input
+`:align nil`. Here the key of a ducker always arrives late:
+
+```lisp
+(defugen my-late-ducker (in
+                         (key :align nil)
+                         (time :range (1/1000 1/100) :default 1/200 :units "s"))
+  :description "IN, turned down by KEY, which arrives TIME seconds late."
+  (* in (- 1 (min 1 (abs (delay-l key time :max 1/100))))))
+=> MY-LATE-DUCKER
+```
+
+`:align nil` means more than "skip this check". It says that the input's
+timing against the others is part of the effect, because the ugen delays it
+on purpose or reads it ahead of them, so delay compensation must leave it
+alone. For an input that is late by mistake, correct the ugen or its
+`:latency`.
+
+It is also the wrong answer for an input that carries the sound as well as
+controlling it, such as either channel of a stereo look-ahead limiter: delay
+compensation would leave the sound itself out of line. Delay the sound by the
+look-ahead and declare that as `:latency`. Check 1 then passes, with a note
+that each channel acts earlier through the other, by the gain they share.
+The note is only for an early path that another audio input opens, and it
+stays a note where a parameter, such as a balance, mutes the channel itself.
+An input whose own sound gets through early at any of the three settings
+fails, as the undelayed dry signal of a dry/wet mix does, even if the mix is
+fully wet by default: delay the dry signal too.
 
 So `my-lowpass` passes with its NaN notes: NaN in gives NaN out, which the
 engine handles by muting the node. It skips check 8, since it declares no
@@ -373,6 +460,82 @@ by default.) A reading at the floor says nothing about how much lower the
 aliasing is, so measure a clean ugen of the same kind before you trust a low
 number.
 
+Music is rarely one sine at a time. Two tones through a nonlinearity also make
+tones at the sums and differences of their multiples, which are harmonics of
+neither and so sound out of tune. `measure:intermodulation` gives their power
+relative to the two tones, in dB. It takes a signal, like `thd`, and the two
+frequencies. Choose two that are no simple multiples of each other, and leave out
+the start-up:
+
+```lisp
+(defparameter *two-tones*
+  (map 'vector (lambda (a b) (/ (+ a b) 2)) (sine 57600 1013.7d0) (sine 57600 1187.3d0)))
+```
+
+```lisp
+(defun two-tone-test (spec)
+  (measure:intermodulation (subseq (measure:ugen-output spec 57600 :inputs (list *two-tones*)) 9600)
+                           48000 1013.7d0 1187.3d0))
+=> TWO-TONE-TEST
+(< (two-tone-test '(my-lowpass :freq 1000)) -200)
+=> T
+(round (two-tone-test '(my-drive :freq 1000 :drive 8)))
+=> -12
+(round (two-tone-test '(my-drive :freq 1000 :drive 1)))
+=> -20
+```
+
+A linear ugen makes no such products, so the lowpass is at the numerical floor
+(about −290 dB). The clipper makes many. It treats both signs of its input alike,
+so the strong ones have an odd order: here 2 f1 − f2 at 840.1 Hz and 2 f2 − f1 at
+1360.9 Hz, right beside the tones, where no filter gets rid of them. The second
+value lists each product with its level. `:order` (default 3) is the highest sum
+of the two multiples that counts, so compare readings of the same order, and at
+the same input level: a quieter input distorts less.
+
+So far no parameter has moved. When one jumps, as `set-param` makes it, the
+output can click, and a run of such jumps, from a slider say, is heard as zipper
+noise. `measure:zipper-noise` runs the ugen on a 1 kHz sine twice, once with the
+parameter jumping from `:from` to `:to` and once with it ramping there over 4800
+samples, and gives the power above 4 kHz of the difference, relative to the
+input:
+
+```lisp
+(round (measure:zipper-noise '(my-lowpass) :param :freq :from 1000 :to 4000))
+=> -50
+```
+
+For comparison, a bare gain that jumps from 0 to 1 reads −36 dB. The filter's
+output cannot jump, since its state doesn't, but its slope does.
+
+The sine is at its peak when the parameter jumps. That is the worst moment for a
+gain, but for a filter another may be worse. `:phase` moves the sine, in radians
+past its peak, so try the jump at several places in the cycle and take the
+highest reading:
+
+```lisp
+(round (loop for eighth below 8
+             maximize (measure:zipper-noise '(my-lowpass) :param :freq :from 1000 :to 4000
+                                                          :phase (* 2 pi eighth 1/8))))
+=> -47
+```
+
+The cure is to smooth the parameter, which `my-lowpass` can do as well as any
+one-pole:
+
+```lisp
+(defugen my-smooth-lowpass (in (freq :range (1 20000) :default 1000 :units "Hz"))
+  :description "MY-LOWPASS with its cutoff smoothed by a one-pole at 10 Hz."
+  (my-lowpass in (my-lowpass freq 10)))
+=> MY-SMOOTH-LOWPASS
+(round (measure:zipper-noise '(my-smooth-lowpass) :param :freq :from 1000 :to 4000))
+=> -101
+```
+
+The smoothing takes 51 dB off the click, at the price of a cutoff that arrives
+late. The reading depends on the jump, its moment and the other parameters, so use
+it to compare two versions of a ugen on the same jump.
+
 Last, cost: `measure:cost-ns-per-sample` times the wrapper over a million
 samples of white noise and returns the best of five runs, in nanoseconds
 per sample.
@@ -493,6 +656,115 @@ one channel wide, which is what it is meant to be:
 => :PASSED
 ```
 
+## Choosing by width: a compile-time `if`
+
+`select` chooses per sample and computes both of its values. `if` chooses
+once, while the ugen compiles, and only the branch it chooses becomes code.
+So its condition must be known then: numbers, keywords, `t`, `nil`, `let`
+variables bound to them, and lengths, compared and combined with the usual
+operators. The width of an `:expand nil` input is the call's, and the body is
+compiled for each width, so a ugen can choose by it:
+
+```lisp
+(defugen my-downmix ((x :expand nil))
+  :description "X down to one channel, each layout in its own way."
+  (case (length x)
+    (1 x)
+    (2 (* 1/2 (+ (chan x 0) (chan x 1))))
+    (t (/ (mix x) (sqrt (length x))))))
+=> MY-DOWNMIX
+(defsynth downmixes ((freq 110))
+  (out 0 (list (my-downmix (saw freq))
+               (my-downmix (saw (list freq (* 2 freq)))))))
+=> DOWNMIXES
+```
+
+`when`, `unless`, `cond` and `ecase` work the same way. As statements they can
+hold a `setf`, which happens only if it is chosen. A condition that depends on
+an input or a parameter is a compile error that points to `select`:
+
+```lisp
+(handler-case (defugen my-gate (in open) (if (> open 0) in 0))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "The condition (> OPEN 0) of IF must be known when the body compiles, but it depends on OPEN, which is known only as the synth runs. SELECT chooses per sample, computing every value: (SELECT c a b)."
+```
+
+A branch that isn't chosen isn't compiled, so a mistake in it isn't reported.
+Here `defugen` compiles `my-downmix` one channel wide, and only a call with two
+channels compiles the second clause: test a ugen at every width it treats
+differently. A ugen that would call itself only in such a branch is likewise
+refused when that width is first compiled, which may be at a later call or at
+another ugen's definition.
+
+## A mode: a literal input
+
+A ugen with several modes can take the mode as an input that is literal: it is
+declared with the values it allows, `:one-of`, and the body is compiled once
+for each of them. In the body the input is that value, so `case` can choose by
+it:
+
+```lisp
+(defugen my-shaper (in
+                    (drive :range (1 100) :default 1)
+                    (mode :one-of (:soft :hard :fold) :default :soft))
+  :description "A waveshaper with three curves."
+  :output-range (-1 1)
+  (let ((x (* drive in)))
+    (ecase mode
+      (:soft (/ x (+ 1 (abs x))))
+      (:hard (max -1 (min 1 x)))
+      (:fold (sin x)))))
+=> MY-SHAPER
+(defsynth shaped-voice ((freq :type freq) (drive :range (1 100) :default 4))
+  (out 0 (* 1/4 (my-shaper (saw freq) drive :mode :fold))))
+=> SHAPED-VOICE
+```
+
+`shaped-voice` holds only the code of `:fold`. A call gives one of the values as
+it stands, a `let` variable bound to one, or a literal input of the ugen it is
+in, which is how an outer ugen passes a mode on. A synth parameter can't be
+one, since its value comes only as the synth runs:
+
+```lisp
+(handler-case (defsynth morphing-voice ((mode 0)) (out 0 (my-shaper (saw 110) 4 :mode mode)))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "Input MODE of MY-SHAPER is literal, one of :SOFT, :HARD, :FOLD: give it one of them, a variable that LET binds to one, or a literal input of the ugen being defined, not MODE, which is known only as the synth runs."
+```
+
+Give a keyword value by name, `:mode :fold`: on its own it would read as the
+name of an input. The values can also be `t`, `nil` and numbers. A number is a
+literal in the body as well, so with `(n :one-of (1 2 4))` you can write `n` as
+the constant count of a `loop`, its `:max` or the index of `chan`. Without a
+`:default` every call must give the input.
+
+So there are two ways to choose:
+
+- `if` and `case`, by a literal input or a width: the choice is fixed when the
+  synth is compiled, and what isn't chosen costs nothing. Use them for the
+  variants of an algorithm.
+- `select` and `select-nth`, by a signal or a parameter: the choice can change
+  at any sample, and every value is computed all the time. Use them for what a
+  player switches while the sound goes on.
+
+All the values are compiled at `defugen` (with several literal inputs every
+combination, at most 64), so a mistake in any mode is an error there, unlike one
+in a branch that only another width chooses. The contract tests run every check
+for each value of each literal input, with the others at their defaults, and
+their messages name the value. A measurement takes a mode like any other input:
+
+```lisp
+(measure:define-contract-tests :ugens (my-shaper))
+=> 1
+(parachute:status (parachute:test 'contract/my-shaper :report 'parachute:quiet))
+=> :PASSED
+(measure:ugen-output '(my-shaper :drive 4 :mode :hard) 2 :inputs (list (measure:dc 2 1/2)))
+=> #(1.0d0 1.0d0)
+```
+
+A `:reference` gets the value in the input's place in its list, so it can choose
+with `ecase` too. Modes that differ in their inputs, or in `:reference`,
+`:latency` or `:characteristic`, are better as separate ugens.
+
 ## A comb filter on a delay line
 
 A feedback comb filter adds its own output back in, delayed: y = x + g
@@ -500,7 +772,7 @@ y[n − D]. Its response has peaks at multiples of sr/D, of height 1/(1 − g),
 with troughs of 1/(1 + g) between them. With a delay line:
 
 ```lisp
-(defugen my-comb (in (time :range (1/1000 1/20) :default 47/48000 :units "s")
+(defugen my-comb (in (time :range (1/2000 1/20) :default 47/48000 :units "s")
                      (g :range (0 99/100) :default 1/2))
   :description "A feedback comb: the loop's delay is TIME plus one sample."
   (fb (y) (+ in (* g (delay-l y time)))))
@@ -606,7 +878,7 @@ ugens (`white-noise`, `rand-uniform`, `rand-bipolar`, `irand`, `dust`,
 `lf-noise0` and `lf-noise1`) like any other:
 
 ```lisp
-(defugen my-noise-comb ((time :range (1/1000 1/20) :default 47/48000 :units "s")
+(defugen my-noise-comb ((time :range (1/2000 1/20) :default 47/48000 :units "s")
                         (g :range (0 99/100) :default 9/10))
   :description "White noise through MY-COMB, scaled by 1 - G."
   (* (- 1 g) (my-comb (white-noise) time g)))

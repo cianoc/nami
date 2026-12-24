@@ -14,7 +14,7 @@
 ;;;; functions SBCL's TAN, SIN, ... call for a double, so references can match
 ;;;; bit for bit.
 
-(defparameter *compiler-version* "0.26.0"
+(defparameter *compiler-version* "0.30.0"
   "The version of the defsynth compiler, a string; part of every synthdef
 hash, so a new compiler rebuilds every synthdef.
 
@@ -80,18 +80,18 @@ digits becomes _, and a leading digit gets a s_ prefix."
         (concatenate 'string "s_" id)
         id)))
 
-
 ;;; The operators of the expression language: (symbol-name arity IR-op). Each
 ;;; becomes one node (id op . operand-ids), emitted by EXPRESSION-CODE
-;;; (emit.lisp). IF takes both branches as ordinary operands, so both are
-;;; evaluated on every sample (SuperCollider's semantics).
+;;; (emit.lisp). SELECT takes both values as ordinary operands, so both are
+;;; computed on every sample (as SuperCollider's Select). SELECT-NTH, of any
+;;; number of values, is COMPILE-SELECT-NTH (graph.lisp).
 
 (defparameter *expression-operators*
   '(("MIN" 2 :min) ("MAX" 2 :max) ("ABS" 1 :abs)
     ("FLOOR" 1 :floor) ("SQRT" 1 :sqrt) ("SIN" 1 :sin) ("COS" 1 :cos)
     ("TAN" 1 :tan) ("EXP" 1 :exp) ("LOG" 1 :log)
     ("<" 2 :<) ("<=" 2 :<=) (">" 2 :>) (">=" 2 :>=) ("=" 2 :=) ("/=" 2 :/=)
-    ("IF" 3 :if)
+    ("SELECT" 3 :if)
     ("SAMPLE-RATE" 0 :sample-rate)))
 
 (defparameter *reserved-operator-names*
@@ -101,7 +101,7 @@ digits becomes _, and a leading digit gets a s_ prefix."
             "MOD" "REM" "LOGAND" "LOGIOR" "LOGXOR" "LOGNOT" "ASH" "WRAP-BITS" "CONVERT"
             "F64" "I8" "I16" "I32" "I64" "U8" "U16" "U32" "U64"
             ;; Arrays (graph.lisp) and their IR ops.
-            "AREF" "LENGTH" "CHANNELS" "PARAM-ELT" "PARAM-LEN"
+            "AREF" "LENGTH" "CHANNELS" "PARAM-ELT" "PARAM-LEN" "PARAM-RANGE"
             ;; Loops (loops.lisp) and their IR ops.
             "LOOP" "LOOP-REDUCE" "LOOP-COLLECT" "LOOP-DO" "LOOP-ELT" "LOOP-LEN" "LOOP-CARRY"
             "LOOP-NEXT" "LOOP-FINAL" "PARAM-AT" "ARRAY-AT"
@@ -109,6 +109,12 @@ digits becomes _, and a leading digit gets a s_ prefix."
             "%DELAY-LINE" "DELAY"
             ;; local-feedback (delays.lisp) and its IR ops.
             "LOCAL-FEEDBACK" "LFB-VAR" "LFB"
+            ;; SELECT-NTH (graph.lisp).
+            "SELECT-NTH"
+            ;; The forms that choose as the body compiles (conditions.lisp).
+            "IF" "WHEN" "UNLESS" "COND" "CASE" "ECASE"
+            ;; The operators of their conditions that are none here otherwise.
+            "AND" "OR" "NOT" "EQ" "EQL"
             ;; Random numbers (graph.lisp) and their IR op.
             "%RANDOM-BITS" "RNG-SEED")
           (mapcar #'first *expression-operators*))
@@ -128,8 +134,8 @@ names no ugen. The documentation is metadata: it does not change the ugen's
 code or content hash.
 
 Examples:
-(documentation 'saw 'ugen)
-=> \"Naive (aliasing) sawtooth from -1 to 1, rising.\"
+(documentation 'lf-saw 'ugen)
+=> \"Naive (aliasing) sawtooth from -1 to 1, rising, for modulation; SAW is the band-limited one.\"
 (defugen doc-thrice (x) :description \"Triples X.\" (* 3 x))
 => DOC-THRICE
 (documentation 'doc-thrice 'ugen)
@@ -142,7 +148,7 @@ Examples:
 => NIL"
   (name nil :type symbol :read-only t)
   (inputs '() :read-only t)                  ; ((name :range r :default d :units u :expand e
-                                             ;;   [:type array-type] [:width n]) ...)
+                                             ;;   [:range-form r] [:type array-type] [:width n]) ...)
   (state '() :read-only t)                   ; the names of the body's state variables
   (body '() :read-only t)                    ; the body forms, as written
   (reference nil :read-only t)               ; NIL or (lambda (sample-rate) -> (lambda (inputs) -> y))
@@ -153,14 +159,17 @@ Examples:
   (description nil)                          ; (documentation name 'ugen); not in the fingerprint
   (version 1 :read-only t)
   (output-range nil :read-only t)            ; NIL or (lo hi) in doubles, the declared output range
-  ;; Compiled IR templates (defugen.lisp) by the widths of the inputs that
-  ;; do not expand; emptied whenever any ugen is defined, as a template
-  ;; holds the ugens its body calls inlined. Not read-only only so that
-  ;; FRESH-UGEN (propagate.lisp) can give a COPY-UGEN its own table.
+  ;; Compiled IR templates (defugen.lisp) by (widths . literals), the widths
+  ;; of the inputs that do not expand and the values of the literal ones;
+  ;; emptied whenever any ugen is defined, as a template holds the ugens its
+  ;; body calls inlined. Not read-only only so that FRESH-UGEN
+  ;; (propagate.lisp) can give a COPY-UGEN its own table.
   (templates (make-hash-table :test 'equal))
-  ;; The names (strings, sorted) of the ugens its body calls, transitively,
-  ;; as compiled when it was defined (or last checked by propagate.lisp).
-  (uses '()))
+  ;; The names (strings, sorted) of the ugens its body calls itself, in any
+  ;; template compiled so far (NOTE-TEMPLATE-CALLS): for every value of its
+  ;; literal inputs at the widths of its definition, and at those of its calls,
+  ;; where a condition may choose another branch. See UGEN-USES.
+  (calls '()))
 
 ;; A ugen's body compiled (defugen.lisp).
 (defstruct (template (:constructor %make-template))
@@ -171,6 +180,8 @@ Examples:
   (dependent #() :read-only t)          ; by id: depends on an expanding input, or on state that does
   (widenable nil :read-only t)          ; true when every dependent node, and the output, is 1 wide
   (ugens '() :read-only t)              ; names of the ugens it inlines, transitively
+  (calls '() :read-only t)              ; names of the ugens the body itself calls, inlined or not
+  (held-defaults '() :read-only t)      ; *HELD-DEFAULTS* of its body and the ugens it inlines
   (declared '() :read-only t))          ; (id lo hi arg-ids): the outputs of calls in it of ugens
                                         ; with an :output-range, for range analysis (ranges.lisp)
 
@@ -196,6 +207,21 @@ synthdefs, or it waits for the LOAD it is holding up.")
   (and (symbolp symbol) symbol
        (values (gethash (symbol-name symbol) *ugens*))))
 
+(defun ugen-uses (ugen)
+  "The names (strings, sorted) of the ugens UGEN's body calls, directly or
+through other ugens, by what each one in the registry calls now (at the widths
+it has been compiled for). So a redefinition counts at once, whether or not the
+ugens that use the one redefined have been compiled again."
+  (let ((uses '()))
+    (labels ((walk (names)
+               (dolist (name names)
+                 (unless (member name uses :test #'string=)
+                   (push name uses)
+                   (let ((u (gethash name *ugens*)))
+                     (when u (walk (ugen-calls u))))))))
+      (walk (ugen-calls ugen)))
+    (sort uses #'string<)))
+
 (defmethod documentation ((name symbol) (doc-type (eql 'ugen)))
   (let ((u (find-ugen name)))
     (and u (ugen-description u))))
@@ -210,7 +236,13 @@ synthdefs, or it waits for the LOAD it is holding up.")
       (setf (ugen-description u) new-value))))
 
 (defun input-name (input) (first input))
-(defun input-range (input) (getf (rest input) :range))
+(defun input-range (input)
+  "INPUT's range, (lo hi) in doubles, at its widest over the supported sample
+rates when it uses the rate, or NIL."
+  (getf (rest input) :range))
+(defun input-range-form (input)
+  "INPUT's range as written when it uses the sample rate, else INPUT-RANGE."
+  (or (getf (rest input) :range-form) (input-range input)))
 (defun input-default (input) (getf (rest input) :default))
 (defun input-expands-p (input) (getf (rest input) :expand))
 (defun input-width (input)
@@ -221,23 +253,97 @@ synthdefs, or it waits for the LOAD it is holding up.")
   (let ((type (getf (rest input) :type)))
     (and type (getf (rest type) :max))))
 
+(defun input-aligned-p (input)
+  "Whether INPUT is delay-compensated: true unless it is declared :align nil."
+  (getf (rest input) :align t))
+
+(declaim (ftype function finite-number-p)) ; conditions.lisp
+
+;;; Literal inputs, (mode :one-of (:plain :x4) :default :plain): the body is
+;;; compiled for each combination of their values (defugen.lisp), given as a list
+;;; of one value per literal input, in the order they are declared.
+
+(defparameter *most-literal-combinations* 64
+  "The most combinations of values that the literal inputs of a ugen can have.")
+
+(defun input-one-of (input)
+  "The values that INPUT, declared :one-of, allows; NIL for any other input."
+  (getf (rest input) :one-of))
+
+(defun literal-key (x)
+  "What the value X of a literal input is compared by, with EQL: a number as in
+conditions, exactly, a float as the double the compiler would emit. What no
+literal input can have is equal to nothing: a fresh list."
+  (typecase x
+    ((or keyword boolean) x)
+    (rational x)
+    (float (if (finite-number-p x) (rational (real-to-double x)) (list x)))
+    (t (list x))))
+
+(defun one-of-value (input x)
+  "(values value found): the value of the literal INPUT that X is, as its
+:one-of has it."
+  (let ((found (member (literal-key x) (input-one-of input) :key #'literal-key)))
+    (values (first found) (and found t))))
+
+(defun input-literal-default (input)
+  "The default of the literal INPUT, or its first value when it has none, for
+where nothing gives one: UGEN-METADATA and tests."
+  (getf (rest input) :default (first (input-one-of input))))
+
+(defun input-keyword (input)
+  "INPUT's name as a keyword, as a call or a plist gives it."
+  (intern (symbol-name (input-name input)) :keyword))
+
+(defun ugen-literal-inputs (ugen)
+  (remove-if-not #'input-one-of (ugen-inputs ugen)))
+
+(defun ugen-base-literals (ugen)
+  "The values of UGEN's literal inputs where nothing gives them."
+  (mapcar #'input-literal-default (ugen-literal-inputs ugen)))
+
+(defun ugen-literal-combinations (ugen)
+  "Every combination of values of UGEN's literal inputs; (NIL), the empty one,
+when it has none."
+  (reduce (lambda (input rest)
+            (loop for value in (input-one-of input)
+                  append (mapcar (lambda (r) (cons value r)) rest)))
+          (ugen-literal-inputs ugen) :from-end t :initial-value (list '())))
+
+(defun literals-plist (ugen literals)
+  "LITERALS, values of UGEN's literal inputs, as (:mode :x4 ...)."
+  (loop for input in (ugen-literal-inputs ugen)
+        for value in literals
+        collect (input-keyword input) collect value))
+
 (defun ugen-metadata (name)
   "A plist describing ugen NAME (a symbol, matched by name), or NIL: :NAME
-:INPUTS (each (name :range :default :units :expand), then :TYPE or :WIDTH
-when declared) :STATE (the state
-variables' names) :TEMPLATE (the IR template with every input one channel
-wide, or as wide as the :WIDTH it declares, see TEMPLATE-FORM; NIL for a ugen
-whose :EXPAND NIL input declares no :WIDTH and must be wider)
-:REFERENCE :LATENCY :MIN-BLOCK-SIZE :CHARACTERISTIC :MAX-OUTPUT
-:DESCRIPTION :VERSION :LIBM (the libm functions the template calls, in
-order of first use) :OUTPUT-RANGE (NIL, or the declared (lo hi) in
-double-floats; see DEFUGEN).
+:INPUTS (each (name :range :default :units :expand), :RANGE in double-floats,
+at its widest over the supported sample rates when it uses the rate, and then
+the range as written follows as :RANGE-FORM; then :TYPE or :WIDTH when
+declared, and :ALIGN NIL when declared so; a literal input has :ONE-OF, its
+values, and :DEFAULT only when it has one, as NIL may be a value) :STATE
+(the state variables' names) :TEMPLATE (the IR template with every input one
+channel wide, or as wide as the :WIDTH it declares, see TEMPLATE-FORM; NIL for
+a ugen whose :EXPAND NIL input declares no :WIDTH and must be wider; a literal
+input is its default there, or its first value when it has none) :REFERENCE
+:LATENCY :MIN-BLOCK-SIZE :CHARACTERISTIC :MAX-OUTPUT :DESCRIPTION :VERSION
+:LIBM (the libm functions the template calls, in order of first use)
+:OUTPUT-RANGE (NIL, or the declared (lo hi) in double-floats; see DEFUGEN). An
+input's range says what the ugen accepts; a call's argument is not clamped to it,
+so no input has the :CLAMP of a parameter (SYNTHDEF-PARAM-INFO).
 
 Examples:
 (getf (ugen-metadata 'lpf) :characteristic)
 => (:CUTOFF NAMI::FREQ)
-(getf (ugen-metadata 'saw) :output-range)
+(getf (ugen-metadata 'lf-saw) :output-range)
 => (-1.0d0 1.0d0)
+(first (getf (ugen-metadata 'lf-saw) :inputs))
+=> (NAMI::FREQ :RANGE (0.0d0 96000.0d0) :DEFAULT 440.0d0 :UNITS \"Hz\" :EXPAND T :RANGE-FORM (0 (:NYQUIST 1)))
+(defugen doc-sign ((of :one-of (:plus :minus) :default :plus) x)
+  (if (eq of :plus) x (- x)))
+(first (getf (ugen-metadata 'doc-sign) :inputs))
+=> (OF :RANGE NIL :DEFAULT :PLUS :UNITS NIL :EXPAND NIL :ONE-OF (:PLUS :MINUS))
 (ugen-metadata 'no-such-ugen)
 => NIL"
   (let ((u (find-ugen name)))

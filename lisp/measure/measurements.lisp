@@ -91,28 +91,36 @@ extension a + jb, by two forward transforms."
 ;;; Running ugens through their test wrappers
 
 (defvar *wrapper-paths* (make-hash-table :test 'equal)
-  "(ugen name, block size, width, simd, input channels, cache directory) ->
-(ugen object . library path).")
+  "(ugen name, block size, width, simd, input channels, literal inputs' values,
+cache directory) -> (ugen object library-path hash).")
 
-(defun ugen-wrapper-path (ugen block-size &key (width 1) (simd t) input-widths)
+(defun ugen-wrapper-path (ugen block-size &key (width 1) (simd t) input-widths literals)
   "The library of UGEN's test wrapper of WIDTH lanes (see
-NAMI:UGEN-TEST-SYNTHDEF, also for INPUT-WIDTHS) for BLOCK-SIZE, built with
-:SIMD SIMD, once per ugen definition, block size, width, SIMD, width of each
-input and synthdef cache directory. The
+NAMI:UGEN-TEST-SYNTHDEF, also for INPUT-WIDTHS and LITERALS) for BLOCK-SIZE,
+built with :SIMD SIMD, once per ugen definition, block size, width, SIMD, width
+of each input, value of each literal input and synthdef cache directory. The
 sample rate is not part of the build; it is given when the library is
-opened."
+opened. The second value is the wrapper's hash, OPEN-SYNTHDEF-LIBRARY's :HASH."
   (let* ((object (nami::find-ugen ugen))
          (key (list (symbol-name ugen) block-size width (and simd t)
                     (nami::ugen-input-channels object input-widths)
+                    (nami::ugen-literal-values object literals)
                     (namestring (nami::synthdef-cache-directory))))
          (entry (gethash key *wrapper-paths*)))
-    (if (and entry (eq (car entry) object) (probe-file (cdr entry)))
-        (cdr entry)
-        (let ((path (nth-value 1 (nami:ugen-test-synthdef ugen :block-size block-size
-                                                             :width width :simd simd
-                                                             :input-widths input-widths))))
-          (setf (gethash key *wrapper-paths*) (cons object path))
-          path))))
+    (if (and entry (eq (first entry) object) (probe-file (second entry)))
+        (values-list (rest entry))
+        (multiple-value-bind (name path hash)
+            (nami:ugen-test-synthdef ugen :block-size block-size :width width :simd simd
+                                        :input-widths input-widths :literals literals)
+          (declare (ignore name))
+          (setf (gethash key *wrapper-paths*) (list object path hash))
+          (values path hash)))))
+
+(defun open-ugen-wrapper (ugen block-size sample-rate &rest keys)
+  "The library of UGEN-WRAPPER-PATH (KEYS are its keys) opened at SAMPLE-RATE
+to run the wrapper, whatever else a batch put in it."
+  (multiple-value-bind (path hash) (apply #'ugen-wrapper-path ugen block-size keys)
+    (open-synthdef-library path :sample-rate sample-rate :block-size block-size :hash hash)))
 
 (defun spec-double (x)
   "X as a double, by the path PLAY and RUN-SYNTHDEF use
@@ -123,14 +131,19 @@ decimal form, so 0.707 (read as a single float) means 0.707d0, not
 
 (defun ugen-spec (spec &optional (who 'ugen-spec))
   "Parses the ugen spec SPEC, (ugen-name :param value ...), e.g. (lpf :freq
-1000 :q 0.707): returns (values ugen-name plist simd), the values as
+1000 :q 0.707): returns (values ugen-name plist simd literals), the values as
 doubles (a single float as the double of the same decimal). The ugen is
-matched by name. :SIMD T or NIL (default T) is not a parameter: it chooses
-how the ugen's test wrapper is built (BUILD-SYNTHDEF's :SIMD), so the
-measurements of the spec run SIMD or scalar code. The key is reserved: an
-input named SIMD cannot be given through a spec. Signals MEASUREMENT-ERROR
-if SPEC is malformed or names no ugen. Inside DEFTEST-UGEN, (lpf :freq 1000
-:q 0.707) written as a form evaluates to such a spec.
+matched by name. A literal input (DEFUGEN's :ONE-OF) is given like any other,
+(my-shaper :mode :x4); it is no parameter, so it is not in PLIST but in
+LITERALS, a plist too, with the value as :ONE-OF has it. One that SPEC does not
+give has its default or, unlike in a call in a synth, where one without a
+default is required, its first value. :SIMD T or NIL (default T) is not a
+parameter: it chooses how the ugen's test wrapper is built (BUILD-SYNTHDEF's
+:SIMD), so the measurements of the spec run SIMD or scalar code. The key is
+reserved: an input named SIMD cannot be given through a spec. Signals
+MEASUREMENT-ERROR if SPEC is malformed, names no ugen or gives a literal input
+a value it does not take. Inside DEFTEST-UGEN, (lpf :freq 1000 :q 0.707)
+written as a form evaluates to such a spec.
 
 Examples:
 (ugen-spec '(lpf :freq 1000 :q 0.707))
@@ -138,42 +151,65 @@ Examples:
 (nth-value 1 (ugen-spec '(lpf :freq 1000 :q 0.707)))
 => (:FREQ 1000.0d0 :Q 0.707d0)
 (nth-value 2 (ugen-spec '(lpf :freq 1000 :simd nil)))
-=> NIL"
+=> NIL
+(nami:defugen doc-shaper (x (mode :one-of (:soft :hard) :default :soft))
+  (if (eq mode :soft) (/ x (+ 1 (abs x))) (max -1 (min 1 x))))
+(nth-value 3 (ugen-spec '(doc-shaper :mode :hard)))
+=> (:MODE :HARD)
+(ugen-output '(doc-shaper :mode :hard) 2 :inputs (list (dc 2 3)))
+=> #(1.0d0 1.0d0)"
   (unless (and (consp spec) (symbolp (first spec)) (first spec)
                (listp (rest spec)) (evenp (length (rest spec))))
     (measurement-error "~(~A~): ~S is not a ugen spec (ugen-name :param value ...)." who spec))
   (unless (nami:ugen-metadata (first spec))
     (measurement-error "~(~A~): no ugen named ~S." who (first spec)))
-  (let ((simd t))
+  (let ((simd t)
+        (object (nami::find-ugen (first spec)))
+        (literals '()))
     (values (first spec)
             (loop for (key value) on (rest spec) by #'cddr
                   if (eq key :simd)
                     do (unless (member value '(t nil))
                          (measurement-error "~(~A~): ~S: :simd ~S is not T or NIL." who spec value))
                        (setf simd value)
+                  else if (let ((input (named-input object key))) (and input (nami::input-one-of input)))
+                    do (setf literals (append literals (list key (literal-value spec object key value literals who))))
                   else
                     do (unless (and (symbolp key) key (realp value))
                          (measurement-error "~(~A~): ~S: ~S ~S is not a parameter name and a number."
                                             who spec key value))
                     and append (list key (spec-double value)))
-            simd)))
+            simd
+            literals)))
+
+(defun literal-value (spec ugen key value given who)
+  "VALUE as the literal input that KEY names of the UGEN object has it in its
+:one-of. A MEASUREMENT-ERROR when it is not there or KEY is in the plist GIVEN."
+  (let ((input (named-input ugen key)))
+    (when (loop for (k) on given by #'cddr thereis (string= k key))
+      (measurement-error "~(~A~): ~S gives ~S twice." who spec key))
+    (multiple-value-bind (known found) (nami::one-of-value input value)
+      (unless found
+        (measurement-error "~(~A~): ~S: ~S takes one of ~A, not ~S."
+                           who spec key (nami::literal-values-text input) value))
+      known)))
 
 (defun parse-ugen-spec (spec who)
-  "(ugen-name . param-plist) -> (values ugen-name plist simd), by UGEN-SPEC."
+  "(ugen-name . param-plist) -> (values ugen-name plist simd literals), by
+UGEN-SPEC."
   (ugen-spec spec who))
 
 (defun call-with-ugen-run (spec sample-rate frames input-fn who fn &key (seed 0))
   "Runs SPEC's test wrapper at SAMPLE-RATE for FRAMES frames, input channel
 I reading (FUNCALL INPUT-FN I), and calls FN with (values output elapsed-ns)
 of RUN-SYNTHDEF's channel 0. SEED is the node's random seed."
-  (multiple-value-bind (ugen args simd) (parse-ugen-spec spec who)
+  (multiple-value-bind (ugen args simd literals) (parse-ugen-spec spec who)
     (unless (typep frames '(integer 1))
       (measurement-error "~(~A~): ~S frames: at least 1 is needed." who frames))
     (let* ((sr (positive-rate sample-rate who))
-           (lib (open-synthdef-library (ugen-wrapper-path ugen *block-size* :simd simd)
-                                       :sample-rate sr :block-size *block-size*)))
+           (lib (open-ugen-wrapper ugen *block-size* sr :simd simd :literals literals)))
       (unwind-protect
-           (let ((num-in (synthdef-info-num-in (aref (library-defs lib) 0))))
+           (let ((num-in (synthdef-info-num-in (library-default-info lib))))
              (multiple-value-bind (outs elapsed)
                  (run-synthdef lib :frames frames :args (wide-args ugen args 1) :seed seed
                                    :inputs (loop for i below num-in collect (funcall input-fn i)))
@@ -1119,23 +1155,25 @@ several frames cover counts once: the mean of its squared residuals."
        (find (symbol-name key) (nami::ugen-inputs ugen)
              :key (lambda (i) (symbol-name (nami::input-name i))) :test #'string=)))
 
-(defun check-not-array-input (input name who)
-  "Signals when INPUT, an input of the ugen NAME or NIL, takes an array: neither
-:PARAM nor :INPUT can sweep one."
-  (when (and input (nami::input-array-max input))
-    (measurement-error "~(~A~): :~A of ~A is an array input: it cannot be swept."
-                       who (nami::input-name input) name)))
+(defun check-can-be-swept (input name who)
+  "Signals when INPUT, an input of the ugen NAME or NIL, takes an array or is
+literal: neither :PARAM nor :INPUT can sweep one."
+  (when (and input (or (nami::input-array-max input) (nami::input-one-of input)))
+    (measurement-error "~(~A~): :~A of ~A is ~:[an array~;a literal~] input: it cannot be swept."
+                       who (nami::input-name input) name (nami::input-one-of input))))
 
-(defun sweep-synthdef (ugen param simd)
-  "Defines and builds a synthdef that calls the UGEN object with its input
-PARAM (a list, as UGEN-INPUTS holds it) swept: parameters %SWEEP-FROM and
+(defun define-sweep-synthdef (ugen param &optional literals)
+  "Defines, and returns, the synthdef SWEEP-SYNTHDEF builds: one that calls the
+UGEN object, its literal inputs' values those of the plist LITERALS, with its
+input PARAM (a list, as UGEN-INPUTS holds it) swept: parameters %SWEEP-FROM and
 %SWEEP-RATIO, and the others of UGEN's test wrapper, whose other inputs it has
-too. Output 0 is the ugen's first, output 1 the frequencies. Returns the
-library's path."
-  (let ((params '()) (ranges '()) (args '()) (channel 0))
+too. Output 0 is the ugen's first, output 1 the frequencies."
+  (let ((params '()) (ranges '()) (args '()) (channel 0)
+        (literal-values (nami::ugen-literal-values ugen literals)))
     (loop for input in (nami::ugen-inputs ugen)
           for channels in (nami::ugen-input-channels ugen)
           do (cond ((eq input param) (push '%sweep args))
+                   ((nami::input-one-of input) (push (pop literal-values) args))
                    ((nami::input-array-max input)
                     (push (list (nami::input-name input)
                                 :type (list 'array :max (nami::input-array-max input)))
@@ -1147,7 +1185,7 @@ library's path."
                                   collect (if (nami::input-range input)
                                               (let ((name (nami::ugen-test-param-name input 0 1 i channels)))
                                                 (push (list name (nami::ugen-input-default input)) params)
-                                                (push (cons name (nami::input-range input)) ranges)
+                                                (push (nami::ugen-input-param-range ugen input name) ranges)
                                                 name)
                                               (prog1 `(%input ,channel) (incf channel))))))
                       (push (if (rest values) `(list ,@values) (first values)) args)))))
@@ -1157,19 +1195,25 @@ library's path."
          name
          (list* '(%sweep-from 100d0) '(%sweep-ratio 1d0) (nreverse params))
          `((out 0 (let ((%sweep (local-feedback (f :delay 1)
-                                       (if (= f 0) %sweep-from (* f %sweep-ratio)))))
-                         (list (chan (,(nami::ugen-name ugen) ,@(nreverse args)) 0) %sweep))))
+                                       (select (= f 0) %sweep-from (* f %sweep-ratio)))))
+                         (list (chan ,(nami::ugen-call-form ugen (nreverse args)) 0) %sweep))))
          :param-ranges ranges :internal t :test-wrapper t)
-        (nami:build-synthdef (nami::find-synthdef name) :block-size *block-size* :simd simd)))))
+        (nami::find-synthdef name)))))
+
+(defun sweep-synthdef (ugen param simd &optional literals)
+  "Builds DEFINE-SWEEP-SYNTHDEF's synthdef, with BUILD-SYNTHDEF's SIMD. Returns
+the library's path and the synthdef's hash, which picks it out of a library of
+several."
+  (nami:build-synthdef (define-sweep-synthdef ugen param literals) :block-size *block-size* :simd simd))
 
 (defun swept-output (ugen-spec param from ratio frames sr who)
   "Channel 0 of UGEN-SPEC for FRAMES frames with its parameter PARAM swept by
 the ramp in SWEEP-SYNTHDEF, and that ramp."
-  (multiple-value-bind (name args simd) (parse-ugen-spec ugen-spec who)
+  (multiple-value-bind (name args simd literals) (parse-ugen-spec ugen-spec who)
     (let* ((ugen (nami::find-ugen name))
            (input (named-input ugen param))
            (to (* from (expt ratio frames))))
-      (check-not-array-input input name who)
+      (check-can-be-swept input name who)
       (cond ((null input)
              (measurement-error "~(~A~): ~A has no parameter ~S; its inputs are ~{~(~A~)~^ ~}."
                                 who name param (mapcar #'nami::input-name (nami::ugen-inputs ugen))))
@@ -1181,11 +1225,12 @@ the ramp in SWEEP-SYNTHDEF, and that ramp."
                                 who param name (nami::input-width input)))
             ((loop for key in args by #'cddr thereis (string= key param))
              (measurement-error "~(~A~): ~S gives ~S a value, but the sweep drives it." who ugen-spec param))
-            ((destructuring-bind (lo hi) (nami::input-range input) (or (< from lo) (> (/ to ratio) hi)))
-             (measurement-error "~(~A~): the sweep leaves the range of ~S of ~A, ~{~F to ~F~}."
-                                who param name (nami::input-range input))))
-      (let ((lib (open-synthdef-library (sweep-synthdef ugen input simd)
-                                        :sample-rate sr :block-size *block-size*)))
+            ((multiple-value-bind (lo hi) (nami:range-at (nami::input-range-form input) sr)
+               (when (or (< from lo) (> (/ to ratio) hi))
+                 (measurement-error "~(~A~): the sweep leaves the range of ~S of ~A, ~F to ~F."
+                                    who param name lo hi)))))
+      (let ((lib (multiple-value-bind (path hash) (sweep-synthdef ugen input simd literals)
+                   (open-synthdef-library path :sample-rate sr :block-size *block-size* :hash hash))))
         (unwind-protect
              (values-list (run-synthdef lib :frames frames
                                             :args (list* :%sweep-from from :%sweep-ratio ratio
@@ -1201,7 +1246,7 @@ and silence on the others."
          (n (length phases))
          (sine (make-signal n)))
     (declare (type dvec phases))
-    (check-not-array-input swept name who)
+    (check-can-be-swept swept name who)
     (cond ((null swept)
            (measurement-error "~(~A~): ~A has no input ~S; its inputs are ~{~(~A~)~^ ~}."
                               who name input (mapcar #'nami::input-name (nami::ugen-inputs ugen))))
@@ -1211,7 +1256,7 @@ and silence on the others."
     (dotimes (i n) (setf (aref sine i) (* level (sin (* 2 pi (aref phases i))))))
     (let ((channels (loop for i in (nami::ugen-inputs ugen)
                           for width in (nami::ugen-input-channels ugen)
-                          unless (or (nami::input-range i) (nami::input-array-max i))
+                          unless (or (nami::input-range i) (nami::input-array-max i) (nami::input-one-of i))
                             append (loop repeat width collect (eq i swept)))))
       (ugen-output ugen-spec n :sample-rate sr
                                :inputs (loop for swept-p in channels
@@ -1263,6 +1308,22 @@ For the sines each step of ORDER lowers the floor by 18 dB or more, and for the
 three SVF filters half the FRAME does by about 18 dB. The saw's hardly moves
 above ORDER 2: the filter rings on after each harmonic stops at Nyquist, and
 that is no harmonic.
+A saw's harmonics end one after the other at Nyquist, at full strength until they
+do, and in a fast sweep their amplitudes move much within a FRAME. So for a
+band-limited saw or pulse the defaults read far too high. What a clean saw with
+SAW's spectrum reads, swept from 400 Hz to 10 kHz with a HOP of half a FRAME or
+less:
+
+  seconds  order  frame  reading
+  2        2      8192    -25 dB (the defaults)
+  2        3      2048    -71 dB
+  2        4      2048    -88 dB
+  2        4      1536   -100 dB
+  2        5      2048   -106 dB
+  4        4      2048   -117 dB
+
+SETTLE hardly matters once it covers SAW's 32 samples of start-up. At order 5 a
+FRAME of 2048 allows no sweep from below about 283 Hz.
 A delay reads as aliasing unless the ugen declares it as its :latency, which is
 allowed for: a sine one sample late reads about -73 dB, 16 samples late about
 -15 dB. Aliasing that falls on a harmonic, or that the fit can imitate, is
@@ -1280,7 +1341,7 @@ after SETTLE, for a FRAME too short for the harmonics, and for an output that is
 silent, nothing but an offset, or not finite.
 
 Examples:
-(> (sweep-alias-energy '(saw) :from 1000) (sweep-alias-energy '(sin-osc) :from 1000))
+(> (sweep-alias-energy '(lf-saw) :from 1000) (sweep-alias-energy '(sin-osc) :from 1000))
 => T
 (handler-case (sweep-alias-energy '(onepole :freq 1000) :input :in :to 24000)
   (measurement-error (c) (princ-to-string c)))
@@ -1336,6 +1397,417 @@ Examples:
         (measurement-error "thd+n: the signal has no component at ~F Hz." f0))
       (values (power-db (/ residual fundamental))
               (list :f0 fitted :iterations iterations :samples (length x))))))
+
+;;; Intermodulation. FIT-HARMONIC-MODEL's least squares, for frequencies that
+;;; are not one series: DC, both tones, their harmonics and the products are
+;;; fitted at once, so that a tone does not leak into a product 100 dB below it.
+;;; Over centred times the products of two columns sum to DIRICHLET-SUMS, and
+;;; those of a cosine and a sine to 0.
+
+(defun fit-sines (x omegas who)
+  "Least squares on X of DC and a sine at each of OMEGAS, radians per sample,
+all different, above 0 and below pi. Returns (values powers residual): the mean
+power of each sine, a vector, and that of what is left."
+  (declare (type dvec x))
+  (let* ((n (length x))
+         (omegas (coerce omegas 'dvec))
+         (sines (length omegas))
+         (m (1+ (* 2 sines)))
+         (centre (/ (1- n) 2d0))
+         (gram (make-signal (* m m)))
+         (row (make-signal m 1d0))
+         (rhs (make-signal m))
+         (powers (make-signal sines))
+         (residual 0d0))
+    (declare (type dvec omegas gram row rhs powers) (type fixnum n m sines)
+             (type double-float centre residual))
+    (labels ((sum (alpha) (values (dirichlet-sums (if (zerop alpha) 0 1) alpha n)))
+             (put (i j v) (setf (aref gram (+ (* i m) j)) v))
+             (fill-row (i)
+               (declare (type fixnum i))
+               (dotimes (k sines)
+                 (let ((theta (* (aref omegas k) (- i centre))))
+                   (setf (aref row (+ 1 (* 2 k))) (cos theta)
+                         (aref row (+ 2 (* 2 k))) (sin theta))))))
+      ;; The upper triangle, which SOLVE-NORMAL-EQUATIONS reads.
+      (put 0 0 (float n 1d0))
+      (dotimes (k sines)
+        (put 0 (+ 1 (* 2 k)) (sum (aref omegas k)))
+        (dotimes (j (1+ k))
+          (let ((minus (sum (abs (- (aref omegas k) (aref omegas j)))))
+                (plus (sum (+ (aref omegas k) (aref omegas j)))))
+            (put (+ 1 (* 2 j)) (+ 1 (* 2 k)) (/ (+ minus plus) 2))
+            (put (+ 2 (* 2 j)) (+ 2 (* 2 k)) (/ (- minus plus) 2)))))
+      (dotimes (i n)
+        (fill-row i)
+        (dotimes (j m) (incf (aref rhs j) (* (aref row j) (aref x i)))))
+      (let ((coefs (solve-normal-equations gram rhs m who)))
+        (declare (type dvec coefs))
+        (dotimes (i n)
+          (fill-row i)
+          (let ((e (aref x i)))
+            (declare (type double-float e))
+            (dotimes (j m) (decf e (* (aref row j) (aref coefs j))))
+            (incf residual (* e e))))
+        (dotimes (k sines)
+          (setf (aref powers k) (/ (+ (expt (aref coefs (+ 1 (* 2 k))) 2) (expt (aref coefs (+ 2 (* 2 k))) 2)) 2)))
+        (values powers (/ residual n))))))
+
+(defun combination-name (m n)
+  "How an error names the frequency |M f1 + N f2|, given that M f1 + N f2 is not
+negative: \"2 f1 - f2\"."
+  (flet ((term (k f) (format nil "~[~;~:;~:*~D ~]~A" (abs k) f)))
+    (cond ((zerop n) (term m "f1"))
+          ((zerop m) (term n "f2"))
+          ((minusp n) (format nil "~A - ~A" (term m "f1") (term n "f2")))
+          ((minusp m) (format nil "~A - ~A" (term n "f2") (term m "f1")))
+          (t (format nil "~A + ~A" (term m "f1") (term n "f2"))))))
+
+(defun intermodulation-frequencies (f1 f2 order sr samples who)
+  "What INTERMODULATION fits besides DC, as two lists of (m n hz), the frequency
+|m f1 + n f2|: f1, f2 and their harmonics; and the products. Signals when there
+is no product, or when SAMPLES samples are less than a period of f1 or f2, or
+cannot separate one of these or a product from another frequency or Nyquist."
+  (let* ((nyquist (/ sr 2))
+         (bin (/ sr samples))
+         (tones (list (list 1 0 f1) (list 0 1 f2)))
+         (harmonics '())
+         (products '()))
+    (labels ((same-p (a b) (< (abs (- a b)) (* 1d-6 bin)))
+             (known-p (hz entries) (find hz entries :key #'third :test #'same-p))
+             (multiple-p (hz f) (and (> hz (/ f 2)) (same-p hz (* f (fround hz f)))))
+             (show (hz) (/ (fround hz 1d-6) 1d6))
+             (check-apart (a a-hz b b-hz)
+               (let ((apart (abs (- a-hz b-hz))))
+                 (when (< apart (* bin (- 1 1d-6)))
+                   (measurement-error "~(~A~): ~A (~F Hz) and ~A (~F Hz) are ~F Hz apart: ~D samples are too few to separate them, at least ~D are needed."
+                                      who a (show a-hz) b (show b-hz) (show apart)
+                                      samples (ceiling sr apart)))))
+             (name (entry)
+               (destructuring-bind (m n hz) entry
+                 (declare (ignore hz))
+                 (if (minusp (+ (* m f1) (* n f2)))
+                     (combination-name (- m) (- n))
+                     (combination-name m n)))))
+      (loop for (m n f) in tones
+            do (when (< f bin)
+                 (measurement-error "~(~A~): ~D samples are less than one period of ~A, ~F Hz: at least ~D are needed."
+                                    who samples (combination-name m n) f (ceiling sr f))))
+      ;; As in FITTABLE-HARMONICS, none within one bin of Nyquist.
+      (loop for (m n f) in tones
+            do (loop for k from 2 while (< (* k f) (- nyquist bin))
+                     unless (known-p (* k f) (append tones harmonics))
+                       do (push (list (* k m) (* k n) (* k f)) harmonics)))
+      (loop for terms from 2 to order
+            do (loop for m from (1- terms) downto 1
+                     for n = (- terms m)
+                     do (dolist (n (list (- n) n))
+                          (let ((hz (abs (+ (* m f1) (* n f2)))))
+                            (unless (or (same-p hz 0) (same-p hz nyquist) (> hz nyquist)
+                                        (multiple-p hz f1) (multiple-p hz f2)
+                                        (known-p hz products))
+                              (push (list m n hz) products))))))
+      (setf harmonics (nreverse harmonics)
+            products (nreverse products))
+      (when (null products)
+        (measurement-error "~(~A~): there is no product to measure up to :order ~D of ~F and ~F Hz: each is 0 Hz, a harmonic of one of them, or not below Nyquist, ~F Hz."
+                           who order f1 f2 nyquist))
+      ;; Two harmonics may be closer: the fit then shares their energy between
+      ;; them, and no reading depends on how. A product that close to 0 Hz needs
+      ;; no check: if m f1 is so close to n f2, then (m - 1) f1 is to n f2 - f1,
+      ;; or f1 is to n f2.
+      (loop for (a . more) on (append tones harmonics products)
+            do (dolist (b more)
+                 (unless (and (member a harmonics) (member b harmonics))
+                   (check-apart (name a) (third a) (name b) (third b)))))
+      (dolist (entry (append tones products))
+        (check-apart (name entry) (third entry) "Nyquist" nyquist))
+      (values (append tones harmonics) products))))
+
+(defun intermodulation (signal sr f1 f2 &key (order 3))
+  "The intermodulation of the tones F1 and F2 in SIGNAL (sample rate SR), in dB:
+the power at the products |m F1 + n F2| and |m F1 - n F2|, m and n at least 1 and
+m + n at most ORDER, relative to the power at F1 and F2. SIGNAL is what a ugen
+makes of the sum of two sines (UGEN-OUTPUT's :INPUTS), without its start-up. A
+linear ugen makes no products.
+
+A frequency counts once, however many m and n give it. Left out are products at
+0 Hz, those that fall on F1, F2 or a harmonic of either, where they cannot be
+told from harmonic distortion (THD), and those at Nyquist or above: what folds
+back from there is aliasing, which ALIAS-ENERGY measures. So choose tones of
+which neither is a simple multiple of the other or of their difference.
+
+Method: least squares on the whole of SIGNAL, of DC, F1, F2, all their harmonics
+up to one bin (SR / samples) below Nyquist, and the products, all in one fit, so
+that the tones do not leak into the products. Tones on no bin are measured as
+exactly as any. F1 and F2 are taken as given, not refined: a sine of 1000.01 Hz
+measured as one of 1000 Hz leaves a residue near it that reads as products.
+
+Returns (values dB info), info a plist :PRODUCTS, a list of (m n Hz dB) with n
+below 0 for a difference and dB relative to F1 and F2 as well; :RESIDUAL, the
+power that the fit leaves, in the same dB; and :SAMPLES. A reading far below
+:RESIDUAL may come from noise, a mistuned tone or products above ORDER.
+
+Signals MEASUREMENT-ERROR when F1 or F2 is not between 0 and Nyquist, or both
+are the same; when no product is left; when SIGNAL is shorter than a period of
+either; when a product, F1 or F2 is less than one bin from another of the
+frequencies or Nyquist, so that SIGNAL is too short to separate them (the error
+names both, and the length they need); when F1 or F2 is not in SIGNAL, its power
+being 10 dB or more below what the fit leaves; and for a SIGNAL that is not
+finite.
+
+Examples:
+(let ((x (multitone 48000 '(1013 1187))))   ; each of amplitude 1/2
+  (format nil \"~,2F\" (intermodulation (map 'vector (lambda (v) (+ v (* 1/100 v v))) x)
+                                     48000 1013 1187)))
+=> \"-46.02\"
+(let ((x (multitone 48000 '(1013 1187))))
+  (mapcar (lambda (p) (subseq p 0 3))
+          (getf (nth-value 1 (intermodulation x 48000 1013 1187 :order 2)) :products)))
+=> ((1 -1 174.0d0) (1 1 2200.0d0))
+(handler-case (intermodulation (multitone 48000 '(1000 2000)) 48000 1000 2000)
+  (measurement-error (c) (subseq (princ-to-string c) 0 48)))
+=> \"intermodulation: there is no product to measure \""
+  (let* ((who 'intermodulation)
+         (x (signal-vector signal who))
+         (sr (positive-rate sr who))
+         (nyquist (/ sr 2)))
+    (unless (typep order '(integer 2))
+      (measurement-error "~(~A~): :order ~S is not an integer of at least 2." who order))
+    (flet ((tone (name f)
+             (unless (and (realp f) (nami::finite-number-p f) (< 0 f nyquist))
+               (measurement-error "~(~A~): ~A = ~S Hz is not between 0 and ~F Hz (Nyquist)." who name f nyquist))
+             (spec-double f)))
+      (let ((f1 (tone "f1" f1)) (f2 (tone "f2" f2)))
+        (when (= f1 f2)
+          (measurement-error "~(~A~): f1 and f2 are both ~F Hz." who f1))
+        (when (zerop (length x))
+          (measurement-error "~(~A~): empty signal." who))
+        (unless (stable-p x :bound 1d100)
+          (measurement-error "~(~A~): the signal is not finite." who))
+        (multiple-value-bind (tones products) (intermodulation-frequencies f1 f2 order sr (length x) who)
+          (multiple-value-bind (powers residual)
+              (fit-sines x (mapcar (lambda (entry) (/ (* 2 pi (third entry)) sr)) (append tones products)) who)
+            (let ((carrier (+ (aref powers 0) (aref powers 1)))
+                  (product-powers (subseq powers (length tones))))
+              ;; The second bound is for a tone missing from a signal without noise.
+              (unless (> (min (aref powers 0) (aref powers 1)) (max (/ residual 10) (* 1d-20 carrier)))
+                (multiple-value-bind (name f)
+                    (if (< (aref powers 1) (aref powers 0)) (values "f2" f2) (values "f1" f1))
+                  (measurement-error "~(~A~): the signal has no tone at ~A, ~F Hz. Both must be in it, at exactly f1 and f2."
+                                     who name f)))
+              (values (power-db (/ (reduce #'+ product-powers) carrier))
+                      (list :products (loop for (m n hz) in products for power across product-powers
+                                            collect (list m n hz (power-db (/ power carrier))))
+                            :residual (power-db (/ residual carrier))
+                            :samples (length x))))))))))
+
+;;; Zipper noise
+
+(defparameter +zipper-samples+ 4800
+  "The length of ZIPPER-NOISE's ramp, and of the segment it measures.")
+
+(defparameter +zipper-taper+ 960
+  "The length of the taper at the end of that segment. With it a 1 kHz sine that
+is still at amplitude 1 there reads -164 dB above 4 kHz, at 48 kHz; with 480
+samples, -146, and with a raised cosine of 960, -132.")
+
+(defun zipper-sine (frames at sr &optional (phase 0d0))
+  "FRAMES samples of a 1 kHz sine of amplitude 1, PHASE radians past its peak at
+sample AT."
+  (let ((x (make-signal frames)))
+    (dotimes (i frames x)
+      (setf (aref x i) (cos (+ phase (/ (* 2 pi 1000 (- i at)) sr)))))))
+
+(defun zipper-param (ugen param from to args spec sr who)
+  "The input of the UGEN object that PARAM names. Signals unless ZIPPER-NOISE can
+move it from FROM to TO at SR."
+  (let ((input (named-input ugen param))
+        (name (nami::ugen-name ugen)))
+    (cond ((null input)
+           (measurement-error "~(~A~): ~A has no parameter ~S; its inputs are ~{~(~A~)~^ ~}."
+                              who name param (mapcar #'nami::input-name (nami::ugen-inputs ugen))))
+          ((nami::input-one-of input)
+           (measurement-error "~(~A~): ~S of ~A is a literal input: it cannot change while the ugen runs."
+                              who param name))
+          ((nami::input-array-max input)
+           (measurement-error "~(~A~): ~S of ~A is an array input: only a parameter of one number can be measured."
+                              who param name))
+          ((not (nami::input-range input))
+           (measurement-error "~(~A~): ~S of ~A is an audio input, not a parameter: it has no :range."
+                              who param name))
+          ((/= 1 (or (nami::input-width input) 1))
+           (measurement-error "~(~A~): ~S of ~A is ~D channels wide: only one channel can be measured."
+                              who param name (nami::input-width input)))
+          ((loop for key in args by #'cddr thereis (string= key param))
+           (measurement-error "~(~A~): ~S gives ~S a value, but the measurement moves it." who spec param)))
+    (multiple-value-bind (lo hi) (nami:range-at (nami::input-range-form input) sr)
+      (loop for (key value) in (list (list :from from) (list :to to))
+            do (unless (and (realp value) (nami::finite-number-p value))
+                 (measurement-error "~(~A~): ~(~S~) ~S is not a number." who key value))
+               (unless (<= lo (spec-double value) hi)
+                 (measurement-error "~(~A~): ~(~S~) ~S is outside the range of ~S of ~A, ~F to ~F."
+                                    who key value param name lo hi))))
+    (when (= (spec-double from) (spec-double to))
+      (measurement-error "~(~A~): :from and :to are both ~S: nothing changes." who from))
+    input))
+
+(defun zipper-inputs (ugen sine who)
+  "The input channels of UGEN's test wrapper: SINE on the one audio input without
+a default, the others held at theirs."
+  (let* ((audio (loop for input in (nami::ugen-inputs ugen)
+                      for channels in (nami::ugen-input-channels ugen)
+                      unless (or (nami::input-range input) (nami::input-array-max input)
+                                 (nami::input-one-of input))
+                        collect (cons input channels)))
+         (required (remove-if #'nami::input-default audio :key #'car)))
+    (unless (= 1 (length required))
+      (measurement-error "~(~A~): ~A has ~:[~D audio inputs, ~{~(~A~)~^ ~}~;no audio input~2*~]: the measurement needs exactly one (an input with no :range and no :default) to feed a sine to."
+                         who (nami::ugen-name ugen) (null required) (length required)
+                         (mapcar (lambda (entry) (nami::input-name (car entry))) required)))
+    (loop for (input . channels) in audio
+          append (loop repeat channels
+                       collect (if (nami::input-default input)
+                                   (dc (length sine) (nami::input-default input))
+                                   sine)))))
+
+(defun zipper-outputs (spec param from to at frames sr who &optional (phase 0d0))
+  "Channel 0 of SPEC for FRAMES frames on ZIPPER-SINE at PHASE, PARAM stepped in one run
+and ramped in the other: (values stepped ramped sine). Both runs set PARAM at each
+of the samples AT to AT + 4799 that is below FRAMES, so that they differ in
+nothing but its values."
+  (multiple-value-bind (name args simd literals) (parse-ugen-spec spec who)
+    (let* ((ugen (nami::find-ugen name))
+           (input (zipper-param ugen param from to args spec sr who))
+           (key (intern (symbol-name (nami::input-name input)) :keyword))
+           (from (rational (spec-double from)))
+           (to (rational (spec-double to)))
+           (sine (zipper-sine frames at sr phase))
+           (inputs (zipper-inputs ugen sine who))
+           (lib (open-ugen-wrapper name *block-size* sr :simd simd :literals literals)))
+      (unwind-protect
+           (flet ((run (value)
+                    (let ((out (first (run-synthdef
+                                       lib :frames frames :inputs inputs
+                                           :args (wide-args name (list* key (float from 1d0) args) 1)
+                                           :events (loop for k below +zipper-samples+
+                                                         while (< (+ at k) frames)
+                                                         collect (list (+ at k) key (float (funcall value k) 1d0)))))))
+                      (unless (stable-p out :bound 1d100)
+                        (measurement-error "~(~A~): the output is not finite." who))
+                      out)))
+             (values (run (constantly to))
+                     (run (lambda (k) (+ from (* (- to from) (/ (1+ k) +zipper-samples+)))))
+                     sine))
+        (close-synthdef-library lib)))))
+
+(defun energy-above (x cutoff sr)
+  "The energy of X above CUTOFF Hz, by Parseval from its spectrum, padded with
+zeros to a power of two: the bins above CUTOFF, each twice but the one at Nyquist."
+  (let* ((size (next-power-of-two (length x)))
+         (padded (make-signal size)))
+    (replace padded x)
+    (multiple-value-bind (re im) (fft-real padded)
+      (let ((power (power-spectrum re im)))
+        (/ (loop for bin from 1 to (floor size 2)
+                 when (> (/ (* bin sr) size) cutoff)
+                   sum (* (if (= bin (floor size 2)) 1 2) (aref power bin)) of-type double-float)
+           size)))))
+
+(defun zipper-noise (ugen-spec &key param from to (at 4800) (frames 48000) (cutoff 4000)
+                                 (phase 0) (sample-rate *sample-rate*))
+  "The noise that a jump of a ugen's parameter adds, in dB relative to the input's
+power: the clicks, or zipper noise, of a parameter that is not smoothed.
+UGEN-SPEC is (ugen-name . param-plist), as for UGEN-OUTPUT, without PARAM; channel
+0 of the output is measured. The ugen must have exactly one audio input, not
+counting those with a :default, which are held at it.
+
+It runs twice for FRAMES samples on a 1 kHz sine of amplitude 1. PARAM is FROM up
+to sample AT. In one run it is TO from sample AT on. In the other it ramps there
+over 4800 samples, linearly in the value sent: at sample AT + k, k from 0 to 4799,
+it is FROM + (TO - FROM) (k + 1) / 4800. The reading is the energy above CUTOFF Hz
+of the difference of the two outputs in the samples AT to AT + 4799, over the
+energy of the sine in the same samples. A declared latency is allowed for: the
+output's samples are taken that much later. Nothing after them counts, so FRAMES
+only has to be at least AT + 4800.
+
+How to read it. A bare gain that jumps from 0 to 1 reads -36 dB, and half the jump
+6 dB less. Smoothed, the same gain reads (at 48 kHz):
+
+  smoothing                              reading
+  ONEPOLE at 10 Hz                        -91 dB
+  the mean of the last 4800 values       -107 dB
+  two ONEPOLEs at 10 Hz                  -144 dB
+  the mean of 2400, twice                -157 dB
+
+The first two still leave a corner in the gain at AT, though no jump. The reading
+depends on FROM, TO and the ugen's other parameters, so test the jumps that will be
+played. It is a comparison with the ramped run: a ugen that gives the same output
+for both reads -300 dB or so, which says only that. With a CUTOFF near 1 kHz or
+below it, the changing level of the sine counts too.
+
+PHASE says where in its cycle the sine is at sample AT, in radians past its peak,
+at every sample rate. At 0, the default, it is at its peak, because the click of a
+gain is as high as the sine is when the gain jumps. At (/ pi 2) it crosses zero,
+and the bare gain reads 16 dB less, -52 dB. A filter's worst moment may be
+elsewhere: try several phases and take the highest reading.
+
+The details. The difference is exactly 0 before AT, so its start in the segment
+is real, and is not windowed. Its end may be cut off while it is still large,
+which would add a click, so its last 960 samples are tapered: sample 3840 + j is
+multiplied by 10 v^3 - 15 v^4 + 6 v^5 with v = 1 - (j + 1/2) / 960. A difference
+that is still as large as the sine there reads -164 dB with the default CUTOFF at
+48 kHz, -143 dB at 96 kHz and -122 dB at 192 kHz: a floor for such ugens. The 4800
+samples are then padded with zeros to 8192, and the energy is the sum over the
+spectrum's bins above CUTOFF of the squared magnitude over 8192, twice for each but
+the one at Nyquist.
+The parameter moves by events in both runs, one a sample, as SET-PARAM sends them.
+Both runs have the same random seed.
+
+Signals MEASUREMENT-ERROR for a PARAM that the ugen does not have, that is an
+audio, literal or array input or several channels wide, or that UGEN-SPEC gives a
+value; when FROM or TO is outside PARAM's range at SAMPLE-RATE, or both are the
+same; when AT + 4800 is above FRAMES; for a CUTOFF not between 0 and Nyquist, a
+PHASE that is not a finite number, a SAMPLE-RATE of 2000 or less, a ugen without
+exactly one audio input, and an output that is not finite.
+
+Examples:
+(nami:defugen doc-gain (in (gain :range (0 1) :default 1)) (* in gain))
+(format nil \"~,1F\" (zipper-noise '(doc-gain) :param :gain :from 0 :to 1))
+=> \"-35.9\"
+(nami:defugen doc-smooth-gain (in (gain :range (0 1) :default 1)) (* in (onepole gain 10)))
+(< (zipper-noise '(doc-smooth-gain) :param :gain :from 0 :to 1)
+   (zipper-noise '(doc-gain) :param :gain :from 0 :to 1))
+=> T
+(handler-case (zipper-noise '(doc-gain) :param :gain :from 0 :to 2)
+  (measurement-error (c) (princ-to-string c)))
+=> \"zipper-noise: :to 2 is outside the range of :GAIN of DOC-GAIN, 0.0 to 1.0.\""
+  (let* ((who 'zipper-noise)
+         (sr (positive-rate sample-rate who)))
+    (unless (> sr 2000)
+      (measurement-error "~(~A~): sample rate ~S has no room for a 1 kHz sine: it must be above 2000." who sample-rate))
+    (unless (typep at '(integer 0))
+      (measurement-error "~(~A~): :at ~S is not a sample, an integer of at least 0." who at))
+    (unless (and (integerp frames) (>= frames (+ at +zipper-samples+)))
+      (measurement-error "~(~A~): :frames ~S is too short: at least ~D are needed, ~D after sample :at."
+                         who frames (+ at +zipper-samples+) +zipper-samples+))
+    (unless (and (realp cutoff) (nami::finite-number-p cutoff) (< 0 cutoff (/ sr 2)))
+      (measurement-error "~(~A~): :cutoff ~S is not between 0 and ~F Hz (Nyquist)." who cutoff (/ sr 2)))
+    (unless (and (realp phase) (nami::finite-number-p phase))
+      (measurement-error "~(~A~): :phase ~S is not a finite number of radians." who phase))
+    (let ((latency (nami::ugen-latency (nami::find-ugen (parse-ugen-spec ugen-spec who))))
+          (difference (make-signal +zipper-samples+)))
+      (multiple-value-bind (stepped ramped sine)
+          (zipper-outputs ugen-spec param from to at (+ frames latency) sr who (spec-double phase))
+        (dotimes (k +zipper-samples+)
+          (let ((v (min 1d0 (/ (- +zipper-samples+ k 0.5d0) +zipper-taper+)))
+                (i (+ at latency k)))
+            (setf (aref difference k)
+                  (* (- (aref stepped i) (aref ramped i))
+                     (* v v v (+ 10 (* v (- (* 6 v) 15))))))))
+        (power-db (/ (energy-above difference (spec-double cutoff) sr)
+                     (loop for i from at repeat +zipper-samples+
+                           sum (expt (aref sine i) 2) of-type double-float)))))))
 
 ;;; Time domain
 
@@ -1522,24 +1994,26 @@ channels' parameters."
   "Opens the library SPEC names (a ugen spec's test wrapper of WIDTH lanes, or
 a synthdef by name) built for BLOCK-SIZE with :SIMD, and calls FN with the
 library and the start arguments; closes it after."
-  (multiple-value-bind (lib-path args)
+  (multiple-value-bind (path hash args)
       (cond ((consp spec)
-             (multiple-value-bind (ugen params spec-simd) (parse-ugen-spec spec who)
+             (multiple-value-bind (ugen params spec-simd literals) (parse-ugen-spec spec who)
                (let ((given (spec-simd-given spec)))
                  (when (and simd-p (not (eq given :absent)) (not (eq given simd)))
                    (measurement-error "~(~A~): ~S has :simd ~S, and :simd ~S was given." who spec given simd))
-                 (values (ugen-wrapper-path ugen block-size :width width
-                                                            :simd (if simd-p simd spec-simd))
-                         (wide-args ugen params width)))))
+                 (multiple-value-call #'values
+                   (ugen-wrapper-path ugen block-size :width width :simd (if simd-p simd spec-simd)
+                                                      :literals literals)
+                   (wide-args ugen params width)))))
             ((and spec (symbolp spec))
              (unless (= width 1)
                (measurement-error "~(~A~): a synthdef by name (~S) has no width-~D wrapper; widths apply to ugen specs."
                                   who spec width))
-             (values (nami:build-synthdef spec :block-size block-size :simd simd) '()))
+             (nami:build-synthdef spec :block-size block-size :simd simd))
             (t (measurement-error "~(~A~): ~S is neither a ugen spec (ugen-name :param value ...) nor a synthdef name."
                                   who spec)))
-    (let ((lib (open-synthdef-library lib-path :sample-rate (positive-rate sample-rate who)
-                                               :block-size block-size)))
+    (let ((lib (open-synthdef-library path :sample-rate (positive-rate sample-rate who)
+                                           :block-size block-size :hash hash
+                                           :name (and (symbolp spec) spec))))
       (unwind-protect (funcall fn lib args)
         (close-synthdef-library lib)))))
 
@@ -1572,7 +2046,7 @@ and the wall time of the ah_run_grouped call)."
   (call-with-cost-library
    spec simd simd-p block-size sample-rate width who
    (lambda (lib args)
-     (let* ((info (aref (library-defs lib) 0))
+     (let* ((info (library-default-info lib))
             (inputs (loop for i below (synthdef-info-num-in info) collect (funcall input-fn i frames)))
             (warm-up (* +cost-warm-up-blocks+ block-size))
             (block-ns (make-array (floor frames block-size) :element-type '(unsigned-byte 64)
@@ -1611,6 +2085,22 @@ and the wall time of the ah_run_grouped call)."
                        :group-blocks group-blocks :group-ns group-ns
                        :group-outputs outputs :group-wall-ns wall))))))))))
 
+(defun cost-summary (data block-size)
+  "MEASURE-COST's plist from DATA, COST-DATA's. A group's time is that of its
+blocks together, so one of them took at least their average: the slowest
+group's, rounded up as a clock reads whole ns, counts as a block's time."
+  (let* ((counted (subseq (getf data :block-ns) +cost-warm-up-blocks+))
+         (group-blocks (getf data :group-blocks))
+         (group-ns (getf data :group-ns))
+         (per-sample (/ (median group-ns) (* group-blocks block-size))))
+    (list :ns-per-sample per-sample
+          :ns-per-block (* per-sample block-size)
+          :max-ns-per-block (max (reduce #'max counted)
+                                 (values (ceiling (reduce #'max group-ns) group-blocks)))
+          :blocks (length counted)
+          :groups (length group-ns)
+          :group-blocks group-blocks)))
+
 (defun %measure-cost (spec &rest keys &key frames block-size (who 'measure-cost) &allow-other-keys)
   (unless (and (typep block-size '(integer 1)) (zerop (logand block-size (1- block-size))))
     (measurement-error "~(~A~): block size ~S is not a power of two." who block-size))
@@ -1618,17 +2108,7 @@ and the wall time of the ah_run_grouped call)."
     (unless (and (typep frames '(integer 1)) (zerop (mod frames block-size)) (>= frames minimum))
       (measurement-error "~(~A~): ~S frames: a whole number of ~D-frame blocks is needed, at least ~D (~D warm-up blocks and ~D groups of at least 1 block)."
                          who frames block-size minimum +cost-warm-up-blocks+ +cost-min-groups+)))
-  (let* ((data (apply #'cost-data spec keys))
-         (counted (subseq (getf data :block-ns) +cost-warm-up-blocks+))
-         (group-blocks (getf data :group-blocks))
-         (group-ns (getf data :group-ns))
-         (per-sample (/ (median group-ns) (* group-blocks block-size))))
-    (list :ns-per-sample per-sample
-          :ns-per-block (* per-sample block-size)
-          :max-ns-per-block (reduce #'max counted)
-          :blocks (length counted)
-          :groups (length group-ns)
-          :group-blocks group-blocks)))
+  (cost-summary (apply #'cost-data spec keys) block-size))
 
 (defun measure-cost (spec &key (frames 480000) (block-size *block-size*) (sample-rate *sample-rate*)
                             (simd t simd-p) (ftz t))
@@ -1641,7 +2121,7 @@ every audio input, the spec's parameters as start arguments, with
 flush-to-zero when FTZ (RUN-SYNTHDEF's :FTZ), twice on fresh instances. The
 first 16 blocks of each run are a warm-up and are not counted. The first run
 times each block's `process` call (ah_run_timed, monotonic clock); from it
-come :MAX-NS-PER-BLOCK and the group size: enough consecutive blocks to take
+comes the group size: enough consecutive blocks to take
 at least about 10 us on this machine (from the faster half of the blocks,
 enlarged once if the groups' median falls short). The second run times whole
 groups (ah_run_grouped: one clock read before and one after each group's
@@ -1649,7 +2129,9 @@ groups (ah_run_grouped: one clock read before and one after each group's
 :NS-PER-SAMPLE, the median over groups of group time / group frames (per
 frame: for a wrapper of several channels, all of them);
 :NS-PER-BLOCK, that times BLOCK-SIZE;
-:MAX-NS-PER-BLOCK, the slowest counted block (per block, not per group);
+:MAX-NS-PER-BLOCK, the slowest counted block of the first run, or, when that
+is more, the slowest group's average per block, rounded up: some block took at
+least so long, and it is never below :NS-PER-BLOCK;
 :BLOCKS, the number of blocks counted (FRAMES / BLOCK-SIZE - 16);
 :GROUPS, the number of groups timed (blocks after the last whole group are
 not run in the grouped run); :GROUP-BLOCKS, blocks per group.

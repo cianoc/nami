@@ -31,6 +31,8 @@
 - **Runs worked out mid-edit at mixes** (D3) are fine.
 - **New known mismatch** (found with the model fix, and there before it): a join puts the start of loop B right before the end of loop A. When A is then put together again from its own frames, reversed, the code takes it for B, so replacing it with the original A gives a false "did not survive" warning. Three checks in `step-that-changes-nothing-tests` (`reference-model-tests.lisp`) are skipped for it.
   - *Answer:* fix it in Task 5 and turn those three skips back into normal checks there. That is the only edit to the model file this plan makes.
+- **Q6, open: which of two tied loop copies keeps its name** (Appendix C). Found while rerunning the baseline on `bb579c7`; the model from before the fix gives the same. Two whole copies of a loop start at the same frame, both split off once, and both come from the same channel of a merge. The rules decide by start, then standing, then channel, so they don't settle this. The model keeps the name on the copy that had it before the merge. The code gives it to the copy with the lower number, and so misses a warning one edit later.
+  - *Recommendation:* the model is right: a merge shouldn't move a loop's name between copies that were already on one channel. Count it as known and fix it in Task 5. Needed before Task 5, not before.
 - **Added: cut speed.** Try to recover S1a's speed for one cut (11.3 ms on 16,000 copies, now 29–30 ms), and report absolute times at every stage. See D8.
 
 Two notes:
@@ -66,6 +68,8 @@ Two notes:
 | Moving region stretches, per step (50 / 200 steps) | 1.86 ms | 3.04 ms |
 
 S1b made a cut about 2.5 times slower than S1a. The ratio guard can't see that, so every stage reports these absolute times as well. A profile of the cut on 16,000 copies shows why: it allocates 31.8 MB (S1a: 11.7 MB), and about a third of the time goes on the `equal` keys that match runs across channels (`%item-equiv-key` with `%coalesce-spans` 18%, `gethash` on them 14%).
+
+**Again on `bb579c7`:** suite 2,955 passed, 0 failed, 12 skipped. The same 113,000 chains plus 93,800 on fresh seeds: the Q1 mismatch is gone, and two others turned up besides Q3's. One is a region at a mix (piece chains, seed 540001, trial 1564). It has the same cause as Q3 and `region-scaled-then-channels-mixed`: matching the k-th of several alike slivers in `shared-p` clears both. The other is Q6.
 
 ## Decisions
 
@@ -110,7 +114,7 @@ Each check runs at the end of every task from Task 2 on.
 - **E2. Against the model:** `test.sh stress model SEED`: about 50,000 chains in about a minute, with fresh seeds at every stage. Task 6 runs at least 500,000. Required: 0 mismatches outside the list below.
 - **E3. Against the old code:** `test.sh stress log SEED FILE` writes a line for each version made. It is run once on `8c6b4ce`, exported with `git archive` to the scratchpad, and once on the branch, with the same seeds; then the two files are compared. E3 sees what the model can't: order, spans, cut-off loop parts, copies, names, metadata and segment maps. Each differing line must be one where the old code disagrees with the model and the new code agrees. Any other difference stops the task. Both sides use the corrected model file, since the generators live in it.
 
-The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand-off`, case 3, the chain in Q3, and the loop put together again after a join (`step-that-changes-nothing-tests`). The chain in Q1 isn't on it: the model is corrected. Each log line ends with the model's verdict, so the comparison applies this rule itself. Each report says how many the old code got wrong on those seeds and how many are left.
+The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand-off`, case 3, the chain in Q3, and the loop put together again after a join (`step-that-changes-nothing-tests`). The chain in Q1 isn't on it: the model is corrected. Q6's is reported separately until it is answered. Each log line ends with the model's verdict, so the comparison applies this rule itself. Each report says how many the old code got wrong on those seeds and how many are left.
 
 ## Expected size
 
@@ -308,3 +312,19 @@ S has 6 stereo frames, all in one region. After this, the model has a region at 
 ```
 
 Before the mix, channel 1 has two alike slivers at one boundary where channel 0 has one. The second should go to channel 1's own copy, but `shared-p` (`segments.lisp:616`) only looks for *a* sliver like it on channel 0, so it stays with the original.
+
+## Appendix C: two tied loop copies (Q6)
+
+S has 4 stereo frames with a loop on [2, 4). In the result of the region function, copies at [0, 1) and [0, 8) compete for the name of S's loop. The model leaves it with [0, 1), which had it one step earlier. The code gives it to [0, 8), so when S is inserted at frame 1, the code finds that name in S and doesn't warn that [0, 8) is lost.
+
+```lisp
+(:replace-region
+ (:edit-region (:join s s) nil nil nil
+  ((:split (0) (0))
+   (:edit-region (0) (2 5 nil ((:scale (0) (1)) (:join (0 1) ()) (:scale-reversed (2) (17)))))
+   (:edit-region (2) (nil nil nil ((:repeat (0) ()) (:trim (1) (24 28)) (:scale (2) (44))
+                                   (:merge (1 3) ()) (:split (4) (0)))))
+   (:scale (3) (8))
+   (:merge (1 4) ())))
+ s 1 1)
+```

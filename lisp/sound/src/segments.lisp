@@ -111,13 +111,13 @@ it and those before it, so that a segment can go straight to the items it meets.
   "The part of one item span that one segment carries to the output. MASK has a
 bit for each output channel it's on."
   start length dir cov-start cov-end mask object objects origins origin-intervals
-  stretch origin side src-pos src-heard-p)
+  stretch origin side src-pos src-heard-p seq)
 
 (defstruct run
   "Pieces joined into one region, label or loop of the output. SPANS are as in
 annotations.lisp, but in reverse order until the run is finished. OBJECTS are
 what it's made of, in no order; FIRST-OBJECT is where its first part is from."
-  start end spans mask objects origins origin-intervals first-object origin side)
+  start end spans mask objects origins origin-intervals first-object origin side seq)
 
 (defun %full-mask (channels) (1- (ash 1 channels)))
 
@@ -440,7 +440,8 @@ runs. PIECES are in output order and don't overlap."
                               :origin-intervals (copy-list p-ivs)
                               :first-object (piece-object p)
                               :origin (piece-origin p)
-                              :side (piece-side p))
+                              :side (piece-side p)
+                              :seq (piece-seq p))
                     runs))
             (if (and run
                      (= start (run-end run))
@@ -523,7 +524,9 @@ that is the same on several channels is one run."
                        (if same
                            (setf (run-mask same) (logior (run-mask same) (run-mask run))
                                  (run-objects same) (union (run-objects same) (run-objects run))
-                                 (run-origins same) (union (run-origins same) (run-origins run) :test #'eq))
+                                 (run-origins same) (union (run-origins same) (run-origins run) :test #'eq)
+                                 (run-origin-intervals same)
+                                 (append (run-origin-intervals same) (run-origin-intervals run)))
                            (push (setf (gethash key same-runs) run) runs)))))
           (nreverse runs)))))
 
@@ -654,7 +657,9 @@ don't double labels or loops. Returns a list of (COPY RUN)."
         (if same
             (setf (run-mask same) (logior (run-mask same) (run-mask run))
                   (run-objects same) (union (run-objects same) (run-objects run) :test #'eq)
-                  (run-origins same) (union (run-origins same) (run-origins run) :test #'eq))
+                  (run-origins same) (union (run-origins same) (run-origins run) :test #'eq)
+                  (run-origin-intervals same)
+                  (append (run-origin-intervals same) (run-origin-intervals run)))
             (push (setf (gethash key seen) run) unique))))
     (setf unique (nreverse unique))
     (let ((lowest (reduce #'min unique :key (lambda (run) (%lowest-channel (run-mask run))))))
@@ -700,19 +705,16 @@ origin so later swaps or mixes treat them as the same sliver."
                                            (gethash nkey named) orig))))))))))))
              by-pos)))
 
-(defun %settle-sliver-sides (buckets order channels)
+(defun %settle-sliver-sides (buckets order all-slivers channels)
   "Where an edit used both sides of a cut that had a sliver in it, leaves the
-sliver on the side that comes first in the output (per channel, per cut)."
-  (let ((all-slivers '()))
-    (dolist (key order)
-      (dolist (p (gethash key buckets))
-        (when (and (zerop (piece-length p)) (piece-side p))
-          (push p all-slivers))))
-    (when all-slivers
-      (setf all-slivers (stable-sort (nreverse all-slivers) #'< :key #'piece-start))
+sliver on the side that comes first in the output (per channel, per cut).
+ALL-SLIVERS is in segment emission order so earlier segments win ties at the
+same output boundary even across different copies."
+  (when all-slivers
+    (let ((ordered (stable-sort (copy-list all-slivers) #'< :key #'piece-start)))
       (dotimes (c channels)
         (let ((kept (make-hash-table :test #'eq)))
-          (dolist (p all-slivers)
+          (dolist (p ordered)
             (when (logbitp c (piece-mask p))
               (let ((oid (car (piece-origin p)))
                     (side (piece-side p)))
@@ -728,6 +730,8 @@ sliver on the side that comes first in the output (per channel, per cut)."
 of (ID COPY RUN)."
   (let ((buckets (make-hash-table :test #'equal))
         (order '())
+        (all-slivers '())
+        (seq 0)
         (items (make-hash-table :test #'eq)))
     (dolist (source (%map-sources map))
       (setf (gethash source items) (%index-items (funcall items-of source))))
@@ -765,15 +769,18 @@ of (ID COPY RUN)."
                      (setf seg-entries (nreverse seg-entries)))
                    (dolist (entry seg-entries)
                      (let ((key (car entry)) (piece (cdr entry)))
+                       (setf (piece-seq piece) (incf seq))
                        (unless (gethash key buckets) (push key order))
-                       (push piece (gethash key buckets))))))))
+                       (push piece (gethash key buckets))
+                       (when (and (zerop (piece-length piece)) (piece-side piece))
+                         (push piece all-slivers))))))))
     (setf order (nreverse order))
     (dolist (key order)
       (setf (gethash key buckets) (nreverse (gethash key buckets))))
     (when defer-p
       (%name-new-slivers buckets order channels))
     (unless defer-p
-      (%settle-sliver-sides buckets order channels))
+      (%settle-sliver-sides buckets order (nreverse all-slivers) channels))
     (loop for key in order
           for copy-pieces = (gethash key buckets)
           for runs = (and copy-pieces (%runs-of-copy copy-pieces channels (eq kind :loop) defer-p))
@@ -875,7 +882,7 @@ repeats of an annotation at one position."
                                    :start (run-start run) :end (run-end run)
                                    :spans (reverse (run-spans run)))
           do (if (= (run-start run) (run-end run))
-                 (push (%record-sliver-meta made run) slivers)
+                 (push (cons (run-seq run) (%record-sliver-meta made run)) slivers)
                  (push made heard)))
     (let ((points (loop for (r position mask)
                           in (%follow-points map channels :region
@@ -890,7 +897,7 @@ repeats of an annotation at one position."
                                                                        channels)
                                               :start position :end position))))
       (values (stable-sort (nconc (nreverse heard) points) #'< :key #'region-start)
-              (nreverse slivers)))))
+              (mapcar #'cdr (stable-sort (nreverse slivers) #'< :key #'car))))))
 
 (defun %derive-labels (map channels namer &optional defer-p)
   "Returns (VALUES LABELS PENDING-SLIVERS)."
@@ -917,7 +924,7 @@ repeats of an annotation at one position."
                                   :start (run-start run) :end (run-end run)
                                   :spans (reverse (run-spans run)))
           do (if (= (run-start run) (run-end run))
-                 (push (%record-sliver-meta made run) slivers)
+                 (push (cons (run-seq run) (%record-sliver-meta made run)) slivers)
                  (push made heard)))
     (let ((points (loop for (l position)
                           in (%follow-points map channels :label
@@ -929,7 +936,7 @@ repeats of an annotation at one position."
                                              :name (label-name l) :text (label-text l)
                                              :start position :end position))))
       (values (stable-sort (nconc (nreverse heard) points) #'< :key #'label-start)
-              (nreverse slivers)))))
+              (mapcar #'cdr (stable-sort (nreverse slivers) #'< :key #'car))))))
 
 (defun %derive-marks (map channels)
   (loop for (m position)
@@ -1021,14 +1028,21 @@ if it isn't whole in the result, whichever versions of it the steps used."
   "Returns the loop tracks for the output, whole and cut off, and reports each
 loop that is lost: with a warning, or to the edit that this is a step of."
   (let ((runs (stable-sort
-               (%follow-spans map channels :loop
-                              (lambda (source &aux (source (%raw source)))
-                                (loop for tr in (sound-loop-tracks source)
-                                      collect (make-item tr (loop-track-id tr) (loop-track-copy tr)
-                                                         (loop-track-start tr) (loop-track-end tr)
-                                                         (loop-track-spans tr) nil
-                                                         (%sliver-origin tr) (%sliver-side tr))))
-                              namer defer-p)
+               (stable-sort
+                (%follow-spans map channels :loop
+                               (lambda (source &aux (source (%raw source)))
+                                 (loop for tr in (sound-loop-tracks source)
+                                       collect (make-item tr (loop-track-id tr) (loop-track-copy tr)
+                                                          (loop-track-start tr) (loop-track-end tr)
+                                                          (loop-track-spans tr) nil
+                                                          (%sliver-origin tr) (%sliver-side tr))))
+                               namer defer-p)
+                (if defer-p
+                    (lambda (a b)
+                      (let ((sa (run-seq (third a)))
+                            (sb (run-seq (third b))))
+                        (and sa sb (< sa sb))))
+                    (lambda (a b) (< (second a) (second b)))))
                #'< :key (lambda (entry) (run-start (third entry)))))
         (names (make-hash-table))
         (kept (make-hash-table :test #'eq)))

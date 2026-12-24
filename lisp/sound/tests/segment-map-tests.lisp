@@ -1382,6 +1382,54 @@ SRC/stretch ops exist."
                               collect (list (region-start r) (region-end r)))))
     (is equal '((0 2)) ch1-regions)))
 
+(define-test model3-regression-tests
+  :parent nami-sound/tests
+  ;; 1. Merging two copies of a loop onto one stereo sound keeps both loops'
+  ;;    origin intervals so neither triggers a false lost-loop warning.
+  (let ((rep (repeat (looped-sound 1 '(0 1)) 2)))
+    (multiple-value-bind (out warnings)
+        (collecting-warnings
+          (apply-to-region
+           rep nil
+           (lambda (x)
+             (merge-channels (list (trim x (fr 0) (fr 1))
+                                   (trim x (fr 1) (fr 2)))))))
+      (is equal '((0 1)) (loop-spans out))
+      (is equal '() warnings)))
+
+  ;; 2. Unmatched sliver at the edge of a mid-edit channel mix settles in
+  ;;    segment emission order across copies, dropping the later :after side.
+  (let* ((s (add-region (silent-sound 2 :channels 2) :all (fr 0) (fr 2)))
+         (out (apply-to-region
+               s nil
+               (lambda (x)
+                 (let ((y (apply-to-region
+                           x (make-selection 1 2 :channels '(1))
+                           (lambda (sub) (test-scale-sound (join-sounds (list sub sub)) 1))
+                           :crossfade 0)))
+                   (apply-to-region
+                    y (span 0 1)
+                    (lambda (sub) (remix sub '((0.8d0 0.2d0) (0.2d0 0.8d0))))
+                    :crossfade 0))))))
+    (is equal '((:all 0 2 nil)) (region-rows out)))
+
+  ;; 3. When two copies of a loop start at the same frame, the lower channel's
+  ;;    copy keeps its identity so replacing [0, 1) drops [0, 1), not [0, 2).
+  (let* ((s (looped-sound 2 '(0 2)))
+         (v1 (apply-to-region
+              s nil
+              (lambda (x)
+                (let* ((j (join-sounds (list x x)))
+                       (c1 (test-scale-sound j 1))
+                       (ins (insert c1 (silent-sound 1) (fr 1)))
+                       (m (merge-channels (list x ins))))
+                  (first (split-channels m)))))))
+    (multiple-value-bind (out warnings)
+        (collecting-warnings
+          (apply-to-region v1 (span 0 1) (constantly s) :crossfade 0))
+      (is equal '((0 2)) (loop-spans out))
+      (is equal (list (loop-warning 0 1)) warnings))))
+
 (define-test reversed-marks-mirror-tests
   :parent nami-sound/tests
   ;; Reversed marks use the true mirror of forward scaling: scale-then-reverse

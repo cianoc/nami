@@ -160,7 +160,8 @@ Examples:
 
 (define-condition synth-width-error (synth-compile-error) ()
   (:documentation "A compile error in a ugen body that comes from the width of
-an input declared :EXPAND NIL (defugen.lisp): CHAN past its last channel.
+an input declared :EXPAND NIL (defugen.lisp): CHAN past its last channel, or a
+condition on the width, or a form it chose, that is an error at this one.
 Another width of that input may compile."))
 
 (define-condition single-float-literal (style-warning)

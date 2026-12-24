@@ -796,6 +796,34 @@ FORM as the variable RESULT."
                      (true result)))))
         (am:close-synthdef-library library)))))
 
+(define-test opens-libraries-of-other-sessions
+  ;; A library can hold synthdefs that this Lisp never hashed: built by another
+  ;; process, or in a batch that an earlier session left in the cache. It opens
+  ;; and runs, with warnings only for those it knows.
+  (at::with-scratch-synthdef-cache (cache)
+    (nami::define-synthdef 'elsewhere-one '((f :type freq :default 5000)) '((out 0 f)))
+    (nami::define-synthdef 'elsewhere-two '((f :type freq :default 5000)) '((out 0 (* 3 f))))
+    (let ((hash (nami:synthdef-hash 'elsewhere-two 64))
+          (path (first (first (nami:build-synthdefs '(elsewhere-one elsewhere-two) :block-size 64))))
+          (nami::*default-checks* (make-hash-table :test 'equal :synchronized t)))
+      (flet ((opens (warned &rest args)
+               (with-default-warnings (warnings)
+                   (apply #'am:open-synthdef-library path :sample-rate 8000 :block-size 64 args)
+                 (is = 2 (length (am:library-defs result)))
+                 (is = 11760 (aref (first (am:run-synthdef
+                                           result :frames 1
+                                                  :def (position hash (am:library-defs result)
+                                                                 :key #'am:synthdef-info-name :test #'string=)))
+                                   0))
+                 (am:close-synthdef-library result)
+                 (is equal warned (mapcar #'first warnings)))))
+        (opens '())
+        (opens '() :hash hash)
+        (opens '() :hash hash :name 'elsewhere-two)
+        ;; This session hashes one of the two.
+        (is equal hash (nami:synthdef-hash 'elsewhere-two 64))
+        (opens '(elsewhere-two))))))
+
 (define-test default-held-in-engine
   ;; The client warns when it loads the synthdef, once, at the engine's rate.
   (at::with-scratch-synthdef-cache (cache)

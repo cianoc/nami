@@ -1199,7 +1199,8 @@ from sample 8192 on, ~,4F and ~,4F dB~%"
         (fail (am::sweep-alias-energy-of-signal x f p 48000d0) am:measurement-error)))))
 
 ;;; The band-limited oscillators, SAW and PULSE (ugen-library-blep.lisp), and the
-;;; naive LF-SAW and LF-PULSE. M1 to M5 of plan 3b3 are printed.
+;;; naive LF-SAW and LF-PULSE. M1 to M5 and M8 of plan 3b3 are printed,
+;;; and asserted against the limits approved there.
 
 (define-test lf-names
   ;; LF-SAW and LF-PULSE are the SAW and PULSE of before plan 3b3's Task 10: the

@@ -496,13 +496,15 @@ one undeclared.")
 (defun default-checks-of (hash name)
   "The synthdef of HASH and the DEFAULT-CHECKs to warn of: (values name checks), those
 of NAME if it was hashed as HASH. Else those of the one synthdef that was, or, when
-there are several, NIL and the checks that all of them have."
+there are several, NIL and the checks that all of them have. NIL and NIL for a HASH
+that this Lisp never computed, as in a library built by another process."
   (let* ((entries (gethash hash *default-checks*))
          (entry (or (assoc name entries) (and (null (rest entries)) (first entries)))))
     (if entry
         (values (car entry) (cdr entry))
-        (values nil (reduce (lambda (a b) (intersection a b :test #'same-default-p))
-                            entries :key #'cdr)))))
+        (values nil (and entries
+                         (reduce (lambda (a b) (intersection a b :test #'same-default-p))
+                                 entries :key #'cdr))))))
 
 (defun compute-synthdef-hash (synthdef block-size env)
   "The content hash of SYNTHDEF for BLOCK-SIZE under the build environment snapshot

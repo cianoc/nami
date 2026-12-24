@@ -157,7 +157,9 @@ zero-order hold."
   "Changes the duration of SOUND (or REGION) by RATIO without changing pitch,
 returning a new lazy SOUND version. RATIO > 1 lengthens; 0 < RATIO < 1 shortens.
 METHOD selects the algorithm:
-- :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback;
+- :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback
+  (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
+  slightly from later ones);
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — drops or repeats whole blocks (:BLOCK-SIZE, default 15 ms);
@@ -235,7 +237,9 @@ Examples:
   "Shifts the pitch of SOUND (or REGION) by AMOUNT in UNIT (:SEMITONES default,
 :CENTS, or :RATIO) without changing duration, returning a new lazy SOUND
 version. METHOD selects the algorithm:
-- :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback;
+- :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback
+  (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
+  slightly from later ones);
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — block drop/repeat stretch + zero-order resample (:BLOCK-SIZE);

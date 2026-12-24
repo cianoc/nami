@@ -23,20 +23,37 @@
     (true (some (lambda (p) (< 0.0d0 p 1.0d0)) seen-rs))
     (is = 1.0d0 (first seen-rs)))
 
-  ;; 2. Region-scoped runs report intermediate progress throughout Rubber Band's work,
-  ;;    monotonically non-decreasing, and eval-async completes cleanly.
-  (let* ((s (add-region (make-sine-sound 440.0d0 2.0d0 :sample-rate 48000 :amplitude 0.5d0)
-                        :mid (engine:samples 4800) (engine:samples 86400)))
-         (st-reg (time-stretch s 1.5d0 :region :mid :crossfade 0))
-         (seen-reg '()))
-    (nami-sound::pull-frames st-reg 0 (sound-frames st-reg)
-                             :progress-fn (lambda (p) (push p seen-reg)))
-    (let ((asc (nreverse seen-reg)))
-      ;; Multiple intermediate progress updates inside the stretched chunk
-      (true (>= (count-if (lambda (p) (< 0.0d0 p 1.0d0)) asc) 5))
-      (is = 1.0d0 (car (last asc)))
-      ;; Strictly non-decreasing (never jumps backwards)
-      (true (loop for (a b) on asc while b always (<= a b)))))
+  ;; 2. Region-scoped runs report real progress throughout Rubber Band's and
+  ;;    libsamplerate's work: at least 10 distinct values spanning at least 50
+  ;;    percentage points while the DSP engine is actively running, monotonically
+  ;;    non-decreasing (approved bound).
+  (let* ((s (add-region (make-sine-sound 440.0d0 3.0d0 :sample-rate 48000 :amplitude 0.5d0)
+                        :mid (engine:samples 24000) (engine:samples 120000)))
+         (cases (list (cons :stretch (time-stretch s 1.5d0 :region :mid :crossfade 0))
+                      (cons :pitch   (pitch-shift s 5 :region :mid :crossfade 0))
+                      (cons :vari    (varispeed s 1.5d0 :region :mid :crossfade 0)))))
+    (dolist (c cases)
+      (let* ((op (cdr c))
+             (seen '())
+             (dsp-distinct '()))
+        (nami-sound::pull-frames
+         op 0 (sound-frames op)
+         :progress-fn (lambda (p)
+                        (push p seen)
+                        (when (and nami-sound::*in-whole-buffer-dsp*
+                                   (or (null dsp-distinct)
+                                       (> (abs (- p (first dsp-distinct))) 1.0d-9)))
+                          (push p dsp-distinct))))
+        (let* ((asc (nreverse seen))
+               (vals (nreverse dsp-distinct))
+               (span (if vals (- (car (last vals)) (first vals)) 0.0d0)))
+          ;; Strictly non-decreasing and ends at 1.0
+          (is = 1.0d0 (car (last asc)))
+          (true (loop for (a b) on asc while b always (<= a b)))
+          ;; Approved bound: >= 10 distinct values spanning >= 50 percentage points
+          ;; while the DSP engine itself is running.
+          (true (>= (length vals) 10))
+          (true (>= span 0.50d0))))))
   (let* ((s (add-region (make-sine-sound 440.0d0 0.2d0 :sample-rate 48000 :amplitude 0.5d0)
                         :mid (engine:samples 2400) (engine:samples 7200)))
          (st-reg (time-stretch s 1.5d0 :region :mid :crossfade 0))
@@ -90,21 +107,22 @@
       (true (nami-sound::sound-whole-computed-p st))
       (is equalp (aref ref-v 0) (aref v 0))))
 
-  ;; 5. Mid-run cancellation of a region-scoped stretch aborts cleanly and re-evaluates identically.
+  ;; 5. Mid-run cancellation of a region-scoped stretch triggers *while* Rubber Band
+  ;;    is actively running (*in-whole-buffer-dsp*), aborts cleanly, and re-evaluates identically.
   (let* ((s (add-region (make-sine-sound 440.0d0 1.0d0 :sample-rate 48000 :amplitude 0.5d0)
                         :mid (engine:samples 4800) (engine:samples 43200)))
          (st-reg (time-stretch s 1.5d0 :region :mid :crossfade 0))
          (ref-v (sound-samples (time-stretch s 1.5d0 :region :mid :crossfade 0)))
          (should-cancel nil)
-         (saw-progress nil))
+         (cancelled-in-dsp nil))
     (fail (nami-sound::pull-frames
            st-reg 0 (sound-frames st-reg)
            :progress-fn (lambda (p)
-                          (when (> p 0.05d0)
-                            (setf saw-progress t should-cancel t)))
+                          (when (and nami-sound::*in-whole-buffer-dsp* (> p 0.15d0))
+                            (setf cancelled-in-dsp t should-cancel t)))
            :cancel-check-fn (lambda () should-cancel))
           sound-cancelled)
-    (true saw-progress)
+    (true cancelled-in-dsp)
     (is equalp (aref ref-v 0) (aref (sound-samples st-reg) 0)))
 
   ;; 6. Loading a wrong shared library signals sound-error (missing required symbol),

@@ -1,9 +1,7 @@
 (in-package #:nami-sound/tests)
 
-;;;; Tests for S1b Task 5: libsamplerate lazy CFFI loader and RESAMPLE
-;;;; (:best, :medium, :fastest, :linear, :drop, :zero-order).
-;;;; Measured passband flatness, SNR, and stopband aliasing bounds are added
-;;;; after Cian approves the measured numbers.
+;;;; Tests for S1b Tasks 5 & 6: libsamplerate lazy CFFI loader, RESAMPLE, and
+;;;; VARISPEED, with approved flatness, SNR, aliasing, imaging, and accuracy bounds.
 
 (define-test samplerate-loader-tests
   :parent nami-sound/tests
@@ -302,7 +300,7 @@ and refining around the peak via golden-section search."
   ;;   :zero-order SNR measured ~25-30 dB (approved <= 35 dB);
   ;;   both crude methods alias attenuation measured <= 0.2 dB (approved <= 1.0 dB)
   ;; - Pitch accuracy measured <= 0.0001 cents (approved +/- 0.05 cents) and
-  ;;   length error measured <= 0.3 frames (approved +/- 1 frame) at 0.5x, 1.5x,
+  ;;   length error measured <= 0.017 frames (approved +/- 1 frame) at 0.5x, 1.5x,
   ;;   and 1.0594631 (one semitone) for all methods
   (let* ((sr 48000)
          (s997 (make-sine-sound 997.0d0 0.5d0 :sample-rate sr :amplitude 0.5d0))

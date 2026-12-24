@@ -1,9 +1,7 @@
 (in-package #:nami-sound/tests)
 
-;;;; Tests for S1b Task 3: True-peak look-ahead limiter (LIMIT-TRUE-PEAK).
-;;;; Structural, transparency, linking, region, and exactness tests live here;
-;;;; measured true-peak compliance bounds are added after Cian approves the
-;;;; measured numbers.
+;;;; Tests for S1b Task 3: True-peak look-ahead limiter (LIMIT-TRUE-PEAK),
+;;;; including approved combined-detector compliance bounds.
 
 (define-test limiter-basic-and-transparency-tests
   :parent nami-sound/tests
@@ -140,7 +138,7 @@ polyphase FIR (32 taps/phase) so limiter ceiling checks are not circular."
   ;;   * Tones, impulses, bursts (incl. fs/4 pi/16 & pi/32): measured <= +0.0419 dB;
   ;;     approved <= ceiling + 0.06 dB
   ;;   * Broadband noise (LP 20 kHz white +0.0669/+0.0592, pink +0.0179, full-band
-  ;;     white +0.0682/+0.0683 dB at 48/44.1 kHz): approved <= ceiling + 0.09 dB
+  ;;     white 0.5 s +0.0641/+0.0642 dB at 48/44.1 kHz): approved <= ceiling + 0.09 dB
   ;; - Release recovery: measured err <= 0.001 linear gain (approved +/- 0.005)
   (flet ((db->lin (db) (expt 10.0d0 (/ db 20.0d0)))
          (check-ceiling (lim ceil &key (max-16x 0.06d0) (lower-on-16x nil))

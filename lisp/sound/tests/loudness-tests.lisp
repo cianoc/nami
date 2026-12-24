@@ -1,8 +1,7 @@
 (in-package #:nami-sound/tests)
 
-;;;; Tests for S1b Task 2: EBU R128 loudness, 4x true-peak, and normalize-loudness.
-;;;; Structural, edge-case, and qualitative tests live here; measured calibration
-;;;; bounds are added after Cian approves the measured numbers.
+;;;; Tests for S1b Task 2: EBU R128 loudness, 4x true-peak, LRA, and
+;;;; normalize-loudness, with approved measured calibration bounds.
 
 (defun make-sine-sound (freq duration &key (sample-rate 48000) (amplitude 1.0d0)
                                            (channels 1) (phase 0.0d0))

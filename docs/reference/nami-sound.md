@@ -839,14 +839,15 @@ Examples:
 
 `(sound &key (ceiling -1.0d0) (lookahead 0.005d0) (release 0.05d0) region (crossfade *default-crossfade*))`
 
-Applies a stereo/multi-channel linked true-peak look-ahead brickwall limiter
-to SOUND (or REGION) so true peaks stay at or below CEILING (dBTP, default
--1.0). Peak detection takes the maximum of an 8x 32-tap Kaiser-windowed sinc
-detector and the standard 4x 16-tap BS.1770 true-peak detector (the same filter
-used by TRUE-PEAK), keeping output compliant on standard 4x meters and close to
-ideal band-limited reconstruction. LOOKAHEAD (default 5 ms) and RELEASE
-(default 50 ms) may be seconds or NAMI:SAMPLES. Signals below CEILING pass
-unchanged (gain 1.0). Evaluated as :ANALYSE-LOCAL; exactness is dropped.
+Applies a stereo/multi-channel linked look-ahead brickwall limiter to SOUND
+(or REGION) using the maximum of an 8x 32-tap Kaiser-windowed sinc detector and
+the standard 4x 16-tap BS.1770 true-peak detector (the same filter used by
+TRUE-PEAK). Keeps BS.1770 4x true-peak within CEILING (dBTP, default -1.0); an
+ideal reconstruction can still go up to about 0.4 dB over on material with
+strong high frequencies (more for full-band noise), so a ceiling such as
+-1 dBTP leaves sensible headroom. LOOKAHEAD (default 5 ms) and RELEASE (default
+50 ms) may be seconds or NAMI:SAMPLES. Signals below CEILING pass unchanged
+(gain 1.0). Evaluated as :ANALYSE-LOCAL; exactness is dropped.
 
 Examples:
 
@@ -1274,7 +1275,9 @@ Examples:
 Shifts the pitch of SOUND (or REGION) by AMOUNT in UNIT (:SEMITONES default,
 :CENTS, or :RATIO) without changing duration, returning a new lazy SOUND
 version. METHOD selects the algorithm:
-- :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback;
+- :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback
+  (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
+  slightly from later ones);
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — block drop/repeat stretch + zero-order resample (:BLOCK-SIZE);
@@ -1688,6 +1691,8 @@ Examples:
 
 Returns the Rubber Band engine keyword used by the loaded librubberband:
 :R3 (Finer) when supported (Rubber Band 3.0+), or :R2 (Faster) fallback.
+Note: on macOS, R2's first stretch in a process can differ slightly from later
+ones; R3 repeats exactly.
 
 Examples:
 
@@ -2113,7 +2118,9 @@ Examples:
 Changes the duration of SOUND (or REGION) by RATIO without changing pitch,
 returning a new lazy SOUND version. RATIO > 1 lengthens; 0 < RATIO < 1 shortens.
 METHOD selects the algorithm:
-- :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback;
+- :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback
+  (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
+  slightly from later ones);
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — drops or repeats whole blocks (:BLOCK-SIZE, default 15 ms);

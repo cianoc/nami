@@ -176,6 +176,8 @@ R2 (Faster) engine instead of R3 (Finer).")
 (defun rubberband-engine-version ()
   "Returns the Rubber Band engine keyword used by the loaded librubberband:
 :R3 (Finer) when supported (Rubber Band 3.0+), or :R2 (Faster) fallback.
+Note: on macOS, R2's first stretch in a process can differ slightly from later
+ones; R3 repeats exactly.
 
 Examples:
 (member (rubberband-engine-version) '(:r3 :r2))

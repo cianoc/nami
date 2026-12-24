@@ -1,8 +1,8 @@
 (in-package #:nami-sound/tests)
 
-;;;; Tests for S1b Task 7: librubberband lazy CFFI loader, TIME-STRETCH, and
-;;;; PITCH-SHIFT. Measured length and pitch accuracy bounds are added after
-;;;; Cian approves the measured numbers.
+;;;; Tests for S1b Tasks 7 & 8: librubberband lazy CFFI loader, TIME-STRETCH,
+;;;; PITCH-SHIFT, and characterful methods, with approved length, pitch, and
+;;;; formant bounds.
 
 (define-test rubberband-loader-tests
   :parent nami-sound/tests
@@ -110,7 +110,7 @@
   ;; Approved bounds: time-stretch length within +/- 1 frame, pitch-shift length
   ;; exact (verified on actual retrieved library frames, not just preallocated),
   ;; and pitch within +/- 0.5 cents on R3 (measured <= 0.004 cents) or +/- 15 cents
-  ;; on R2 fallback (measured <= 9.5 cents on 997 Hz tone).
+  ;; on R2 fallback (measured 9.5 cents macOS, 10.9 cents Linux on 997 Hz tone).
   (let* ((sr 48000)
          (s (make-sine-sound 997.0d0 0.5d0 :sample-rate sr :amplitude 0.5d0))
          (in-f (sound-frames s))
@@ -215,7 +215,8 @@
 (define-test rubberband-r2-and-formants-tests
   :parent nami-sound/tests
   ;; 1. Forced R2 fallback engine: length within +/- 1 frame / exact (retrieved),
-  ;;    pitch within +/- 15 cents (approved; measured <= 9.5 cents on 997 Hz tone).
+  ;;    pitch within +/- 15 cents (approved; measured 9.5 cents macOS, 10.9 cents Linux
+  ;;    on 997 Hz tone).
   (let* ((sr 48000)
          (s (make-sine-sound 997.0d0 0.5d0 :sample-rate sr :amplitude 0.5d0))
          (in-f (sound-frames s))
@@ -250,16 +251,27 @@
             (is = in-f retrieved)
             (true (<= (abs cents) 15.0d0))))))
     ;; Engine recorded at construction is passed through to evaluation even if
-    ;; *force-rubberband-engine* changes before evaluation.
-    (let ((st-r2 (let ((nami-sound::*force-rubberband-engine* :r2))
-                   (time-stretch s 1.5d0)))
-          (ps-r2 (let ((nami-sound::*force-rubberband-engine* :r2))
-                   (pitch-shift s 7 :unit :semitones))))
+    ;; *force-rubberband-engine* changes before evaluation. Compare actual samples
+    ;; against a forced R2 run (and confirm they differ from R3 when R3 is present),
+    ;; so ignoring :engine at evaluation fails this test.
+    (let* ((st-r2-ref (let ((nami-sound::*force-rubberband-engine* :r2))
+                        (aref (sound-samples (time-stretch s 1.5d0)) 0)))
+           (ps-r2-ref (let ((nami-sound::*force-rubberband-engine* :r2))
+                        (aref (sound-samples (pitch-shift s 7 :unit :semitones)) 0)))
+           (st-r2 (let ((nami-sound::*force-rubberband-engine* :r2))
+                    (time-stretch s 1.5d0)))
+           (ps-r2 (let ((nami-sound::*force-rubberband-engine* :r2))
+                    (pitch-shift s 7 :unit :semitones))))
       (is eq :r2 (getf (sound-metadata st-r2) :rubberband-engine))
       (is eq :r2 (getf (sound-metadata ps-r2) :rubberband-engine))
       (let ((nami-sound::*force-rubberband-engine* nil))
-        (is = 36000 (length (aref (sound-samples st-r2) 0)))
-        (is = 24000 (length (aref (sound-samples ps-r2) 0))))))
+        (let ((st-out (aref (sound-samples st-r2) 0))
+              (ps-out (aref (sound-samples ps-r2) 0)))
+          (is equalp st-r2-ref st-out)
+          (is equalp ps-r2-ref ps-out)
+          (when (eq (rubberband-engine-version) :r3)
+            (false (equalp st-out (aref (sound-samples (time-stretch s 1.5d0)) 0)))
+            (false (equalp ps-out (aref (sound-samples (pitch-shift s 7 :unit :semitones)) 0))))))))
 
   ;; 2. Formant preservation (:keep vs :shift) on a band-limited 220 Hz saw through
   ;;    a 1000 Hz Q=4 +18 dB peaking filter, pitch-shifted +7 semitones.
@@ -309,10 +321,10 @@
                                (band-db p-keep f-shifted-formant)))
                  (shift-diff (- (band-db p-shift f-shifted-formant)
                                 (band-db p-shift f-orig-formant))))
-            ;; :shift moves the formant up so 1648 Hz is above 989 Hz (measured +4.2 dB on R3)
+            ;; :shift moves the formant up so 1648 Hz is above 989 Hz (measured +4.25 dB on R3)
             (true (>= shift-diff 2.0d0))
-            ;; :keep preserves the lower formant relative to :shift
+            ;; :keep preserves the lower formant relative to :shift (R3 only; R2 shifts less cleanly)
             (when (eq (rubberband-engine-version) :r3)
-              (true (>= keep-diff 6.0d0)))
-            (true (>= (+ keep-diff shift-diff) 10.0d0))))))
+              (true (>= keep-diff 6.0d0))
+              (true (>= (+ keep-diff shift-diff) 10.0d0)))))))
     (clear-cache)))

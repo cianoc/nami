@@ -1554,6 +1554,157 @@ SRC/stretch ops exist."
          (c (muffling (cut s (fr 4) (fr 6)))))
     (is equal '() (loop-spans c))))
 
+;;; Lanes, on their own
+
+(defun lane-from (copy place &rest rows)
+  "A lane of annotation 1 with a part for each (START LENGTH DIR COV-START COV-END) in ROWS."
+  (nami-sound::make-lane
+   :id 1 :copy copy :place place
+   :parts (coerce (loop for (start length dir cov-start cov-end) in rows
+                        for seq from 0
+                        collect (nami-sound::make-part :start start :length length :dir dir :seq seq
+                                                       :cov-start cov-start :cov-end cov-end))
+                  'simple-vector)))
+
+(defun lane-rows (lane)
+  "The parts of LANE as LANE-FROM takes them."
+  (loop for part across (nami-sound::lane-parts lane)
+        collect (list (nami-sound::part-start part) (nami-sound::part-length part)
+                      (nami-sound::part-dir part)
+                      (nami-sound::part-cov-start part) (nami-sound::part-cov-end part))))
+
+(define-test lane-append-tests
+  :parent nami-sound/tests
+  (flet ((appended (row next &optional stretch next-stretch)
+           (let ((parts '()))
+             (loop for part across (nami-sound::lane-parts (lane-from 0 0 row next))
+                   for tag in (list stretch next-stretch)
+                   do (setf (nami-sound::part-stretch part) tag
+                            parts (nami-sound::%append-part parts part)))
+             (length parts))))
+    (is = 1 (appended '(0 2 1 0 1) '(2 4 1 1 3)))
+    (is = 1 (appended '(0 2 -1 2 3) '(2 4 -1 0 2)))
+    (is = 1 (appended '(0 2 1 0 1) '(2 4 1 1 3) (list :scaling 0) (list :scaling 0)))
+    (is = 2 (appended '(0 2 1 0 1) '(2 4 1 1 3) (list :scaling 0) (list :scaling 2)) "another stretch")
+    (is = 2 (appended '(0 2 1 0 1) '(2 4 1 1 4)) "another rate")
+    (is = 2 (appended '(0 2 1 0 1) '(2 4 -1 1 3)) "another direction")
+    (is = 2 (appended '(0 2 1 0 1) '(3 4 1 1 3)) "later")
+    (is = 2 (appended '(0 2 1 0 1) '(2 4 1 2 4)) "further on in the original")
+    (is = 2 (appended '(0 2 1 0 1) '(2 0 1 1 2)) "a sliver")))
+
+(define-test lane-hand-off-tests
+  :parent nami-sound/tests
+  (flet ((handed-off (keep-slivers-p &rest rows)
+           (lane-rows (nami-sound::%hand-off (apply #'lane-from 0 0 rows) keep-slivers-p))))
+    ;; Of three slivers between two heard parts the middle one is as near to both, so the
+    ;; earlier part gets it.
+    (is equal '((0 2 1 0 4) (2 2 1 4 7))
+        (handed-off nil '(0 2 1 0 2) '(2 0 1 2 3) '(2 0 1 3 4) '(2 0 1 4 5) '(2 2 1 5 7)))
+    ;; Backward, the coverage goes down.
+    (is equal '((0 2 -1 4 7) (2 2 -1 0 4))
+        (handed-off nil '(0 2 -1 5 7) '(2 0 -1 4 5) '(2 0 -1 3 4) '(2 2 -1 0 3)))
+    ;; A sliver that nothing plays on to has no heard part in its chain.
+    (let ((rows '((0 2 1 0 2) (2 0 1 5 6) (2 2 1 2 4))))
+      (is equal '((0 2 1 0 2) (2 2 1 2 4)) (apply #'handed-off nil rows))
+      (is equal rows (apply #'handed-off t rows)))))
+
+(define-test lane-channel-tests
+  :parent nami-sound/tests
+  (flet ((groups (layout)
+           (loop for group in (nami-sound::%same-on-channels layout)
+                 collect (loop for (channels nil parts) in group
+                               collect (cons channels (mapcar #'nami-sound::part-start parts)))))
+         (separated (layout &rest options)
+           (let ((new (apply #'nami-sound::%separate-copies layout
+                             (lambda (key channel copy)
+                               (declare (ignore key copy))
+                               (+ 100 channel))
+                             options)))
+             (loop for lanes across new
+                   collect (loop for lane in lanes
+                                 collect (cons (nami-sound::lane-copy lane) (lane-rows lane)))))))
+    ;; Channel 0 has a run of two rates and one sliver. Channels 1 and 2, which share a lane,
+    ;; have the same run, two slivers like that one, and a run of their own.
+    (let* ((left (lane-from 0 0 '(0 2 1 0 2) '(2 1 1 2 6) '(3 0 1 6 7)))
+           (right (lane-from 0 1 '(0 2 1 0 2) '(2 1 1 2 6) '(3 0 1 6 7) '(3 0 1 6 7) '(5 2 1 0 2)))
+           (layout (vector (list left) (list right) (list right))))
+      (is equal '((((0) 0 2) ((1 2) 0 2)) (((0) 3) ((1 2) 3)) (((1 2) 3)) (((1 2) 5)))
+          (groups layout))
+      ;; The second sliver and the run of its own go to a copy named after channel 1.
+      (let ((own '(101 (3 0 1 6 7) (5 2 1 0 2)))
+            (shared '(0 (0 2 1 0 2) (2 1 1 2 6) (3 0 1 6 7))))
+        (is equal `((,shared) (,shared ,own) (,shared ,own)) (separated layout))
+        (is equal `((,shared ,own) (,shared ,own) (,shared ,own)) (separated layout :spread t)))
+      ;; A copy that isn't on channel 0 stays what it was.
+      (is equal '(((0 (1 2 1 0 2))) ((0 (1 2 1 0 2))))
+          (separated (vector '() (list (lane-from 0 0 '(1 2 1 0 2)))) :spread t))))
+  ;; Channels that play the same share their lanes, also when they're merged from two sounds.
+  (let* ((s (repeat (add-label (silent-sound 4) :l (fr 0) :end (fr 3)) 3))
+         (stereo (merge-channels (list s s))))
+    (dolist (sound (list stereo (cut stereo (fr 1) (fr 2))))
+      (let ((layout (nami-sound::%place-lanes (nami-sound::sound-segment-map sound) 2 :label
+                                              #'nami-sound::%label-layout #'list)))
+        (is = 1 (length (aref layout 0)))
+        (is eq (aref layout 0) (aref layout 1))))))
+
+(define-test snapshot-in-an-edit-keeps-slivers-tests
+  :parent nami-sound/tests
+  ;; A step that leaves the audio unchanged passes on what the edit hasn't settled yet.
+  ;; 4 frames, label [0, 3). A region function scales [2, 4) to 1 frame, so that the label's
+  ;; last frame gets none, cuts there, joins the two pieces and scales up.
+  (let ((s (add-label (silent-sound 4) :l (fr 0) :end (fr 3))))
+    (flet ((edited (swapped-p snapshots)
+             (flet ((kept (name sound) (if (member name snapshots) (snapshot sound name) sound)))
+               (apply-to-region
+                s nil
+                (lambda (x)
+                  (let* ((y (apply-to-region x (span 2 4) (lambda (sub) (test-scale-sound sub 1))
+                                             :crossfade 0))
+                         (before (kept :before (trim (kept :first y) (fr 0) (fr 2))))
+                         (after (kept :after (trim (kept :second y) (fr 2) (fr 3))))
+                         (joined (join-sounds (if swapped-p
+                                                  (list after before)
+                                                  (list before after)))))
+                    (test-scale-sound (kept :joined joined) 6)))))))
+      (dolist (snapshots '(() (:first) (:second) (:first :second) (:before) (:after) (:joined)
+                           (:first :second :before :after :joined)))
+        ;; The original's last frame goes on from the label only if the label doesn't have
+        ;; that frame already, from the sliver. The side of the cut that comes first has it.
+        (loop for (swapped-p . rows) in '((nil (:l 0 4) (:l 6 7)) (t (:l 2 7)))
+              do (multiple-value-bind (out warnings)
+                     (collecting-warnings
+                       (join-sounds (list (edited swapped-p snapshots) (trim s (fr 2) (fr 3)))))
+                   (is equal rows (label-spans out) "swapped ~A, snapshots ~A" swapped-p snapshots)
+                   (is equal '() warnings)))))))
+
+(define-test labels-keep-their-order-tests
+  :parent nami-sound/tests
+  ;; The order in which SOUND-LABELS lists labels that start together.
+  (flet ((label (s name start end) (add-label s name (fr start) :end (fr end)))
+         (names (s) (mapcar #'label-name (sound-labels s))))
+    ;; Where an edit makes them start together, they stay in the order they were listed in,
+    ;; and are the other way round if it's reversed.
+    (let ((s (label (label (label (silent-sound 12) :c 4 10) :a 0 9) :b 2 10)))
+      (is equal '(:c :a :b) (names (trim s (fr 6) (fr 12))))
+      (is equal '(:a :b :c) (names (trim (trim s (fr 0) (fr 11)) (fr 6) (fr 11)))) ; listed by start
+      (is equal '(:c :b :a) (names (reverse-sound s)))
+      (is equal '(:c :a :b)
+          (names (apply-to-region s nil (lambda (x) (trim (snapshot x :x) (fr 6) (fr 12)))))))
+    ;; A label that a step adds is listed after the others by the next step, though :B
+    ;; starts later.
+    (let ((s (label (label (silent-sound 12) :a 0 9) :b 4 10)))
+      (is equal '(:a :b :c)
+          (names (apply-to-region s nil (lambda (x) (trim (label (trim x (fr 0) (fr 11)) :c 2 9)
+                                                          (fr 6) (fr 11)))))))
+    ;; :P is in the first of two sounds added together, but :Q begins first. At frame 6 both
+    ;; start. The first sound's label is listed first, and in a region function :Q is.
+    (let* ((p (label (silent-sound 4) :p 0 4)) (q (label (silent-sound 6) :q 0 6))
+           (first (join-sounds (list (silent-sound 2) p p))) (second (join-sounds (list q q))))
+      (flet ((both (x) (overlay x second)))
+        (is equal '((:q 0 6) (:p 2 6) (:p 6 10) (:q 6 12)) (label-spans (both first)))
+        (is equal '((:q 0 6) (:p 2 6) (:q 6 12) (:p 6 10))
+            (label-spans (apply-to-region first nil #'both)))))))
+
 (define-test moving-region-stretches-speed-tests
   :parent nami-sound/tests
   ;; Denominator growth under repeated moving region stretches is accepted for now,

@@ -35,7 +35,8 @@ applies FN to the whole SOUND.
 
 Whatever FN does counts as one edit. A file loop survives if it's whole in the
 result, even if a step in FN cut into it; otherwise it's dropped with one
-warning.
+warning. Edit grouping is dynamic per thread, so steps run in another thread
+inside FN settle early as separate edits.
 
 Examples:
 (let* ((s (make-sound-from-arrays #(1.0d0 1.0d0 1.0d0 1.0d0) :format :f64))

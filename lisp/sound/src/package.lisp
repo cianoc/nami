@@ -28,6 +28,20 @@
    #:unload-sndfile-library
    #:sndfile-version
    #:sndfile-supported-formats
+   ;; libsamplerate loader & sample-rate conversion (ffi-samplerate.lisp, resample.lisp)
+   #:*libsamplerate-path*
+   #:load-samplerate-library
+   #:unload-samplerate-library
+   #:samplerate-version
+   #:resample
+   #:varispeed
+   ;; librubberband loader & time-stretch / pitch-shift (ffi-rubberband.lisp, stretch.lisp)
+   #:*librubberband-path*
+   #:load-rubberband-library
+   #:unload-rubberband-library
+   #:rubberband-engine-version
+   #:time-stretch
+   #:pitch-shift
    ;; Time conversion (time.lisp)
    #:time->frames
    #:frames->seconds
@@ -78,6 +92,7 @@
    ;; Dither & file I/O (dither.lisp, io.lisp)
    #:dither
    #:dither-tpdf
+   #:dither-noise-shaped
    #:read-file-info
    #:read-sound
    #:write-sound
@@ -147,10 +162,14 @@
    #:pan
    #:to-mono
    #:to-stereo
-   ;; Levels, fades & silence (levels.lisp)
+   ;; Levels, fades, loudness & silence (levels.lisp, loudness.lisp)
    #:gain
    #:normalize-peak
    #:normalize-rms
+   #:loudness
+   #:true-peak
+   #:normalize-loudness
+   #:limit-true-peak
    #:fade
    #:fade-in
    #:fade-out

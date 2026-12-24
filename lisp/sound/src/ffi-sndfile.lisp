@@ -137,7 +137,8 @@ Examples:
   (dolist (name +sndfile-exports+)
     (let ((ptr (cffi:foreign-symbol-pointer name)))
       (when (or (null ptr) (cffi:null-pointer-p ptr))
-        (unload-sndfile-library)
+        (ignore-errors (sb-alien:unload-shared-object loaded-path))
+        (clear-sndfile-state)
         (error 'sound-error
                :message (format nil "Loaded libsndfile (~A) is missing required symbol ~A."
                                 loaded-path name)))

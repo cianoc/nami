@@ -1556,10 +1556,12 @@ and NIL, variables LET or LET* binds to such values, and (length x) of a
 fixed-size array or a flat signal, with =, /=, <, <=, >, >=, eq, eql, not, and, or, +,
 -, *, /, min, max, abs, mod, rem and floor, computed exactly, a float as the
 double it stands for. NIL is false, T and keywords are true, and a number as
-the condition is a compile error: compare it, as in (/= n 0). A condition
+the condition, or as an argument that not, and or or tests (any but the last
+of and and or), is a compile error: compare it, as in (/= n 0). A condition
 that depends on a parameter, a signal or (sample-rate) is a compile error
-too; SELECT chooses by those. When no form is chosen there is no value, a
-compile error where one is used, and so is an ecase without a match.
+too; SELECT chooses by those. When no form is chosen, or a cond clause that
+has only a condition, there is no value, a compile error where one is used,
+and so is an ecase without a match.
 
 Numeric types: signals are f64 unless converted with (i8 x), (i16 x),
 (i32 x), (i64 x), (u8 x), (u16 x), (u32 x), (u64 x) or back with (f64 x).
@@ -1711,11 +1713,14 @@ such an input X is its number of channels, an i64 constant (F64 converts
 it, as integer division truncates); of an input that expands it is 1, as
 each channel is an instance of its own. So IF, CASE and their like (see
 DEFSYNTH) can choose by it. The errors of a branch that only another width
-chooses are found at a call of that width, not at definition. A LOOP over
-(length x) needs no :MAX, but is a runtime loop, not one of constant count,
-with a runtime loop's limits: no random ugen, delay line or other runtime loop in its body,
-for example. CHAN takes a literal index, so not (length x). An :EXPAND NIL input may declare
-:WIDTH n, a positive integer: every call must give it exactly n channels,
+chooses are found when the ugen is first compiled at that width, not at its
+definition; so is a branch through which the ugen would call itself, and
+that may be at a later call, or at the definition of a ugen making one. A
+LOOP over (length x) needs no :MAX, but is a runtime loop, not one of
+constant count, with a runtime loop's limits: no random ugen, delay line or
+other runtime loop in its body, for example. CHAN takes a literal index, so
+not (length x). An :EXPAND NIL input may declare :WIDTH n, a positive
+integer: every call must give it exactly n channels,
 else a compile error names the input and both widths, and the body is
 compiled at that width at definition. With N above 1 every call must give
 the input, as its DEFAULT, one number, is one channel. An input declared :TYPE
@@ -1739,10 +1744,11 @@ starting at INIT (a constant or init-rate expression: constants and
 (sample-rate) only; (var init :type u32) gives the variable a numeric type,
 f64 or an integer type, else it has INIT's), and (setf var expr) at the
 body's top level (or in the body of a LET or LET* there, or a form that an
-IF, WHEN, UNLESS, COND, CASE or ECASE chooses there, but not in an argument, such as SELECT's, or a binding's value), after which later forms of
-the same sample see the new value, and so does the next sample (EXPR must
-have the variable's type: an integer literal takes it, and an integer given
-to an f64 variable is converted). A state array, (var #(init ...)) (with
+IF, WHEN, UNLESS, COND, CASE or ECASE chooses there, but not in an argument,
+such as SELECT's, or a binding's value), after which later forms of the same
+sample see the new value, and so does the next sample (EXPR must have the
+variable's type: an integer literal takes it, and an integer given to an f64
+variable is converted). A state array, (var #(init ...)) (with
 :type as for a variable; the inits are literal numbers), is a variable per
 element, read as an array of their current values (AREF, LENGTH,
 CHANNELS) and set an element at a time with (setf (aref var i) expr), I

@@ -2396,7 +2396,7 @@ through conversions to f64; NIL when it is not a constant."
                   (= (- (+ 1d300 1) 1d300) 1) (= 0.5d0 1/2) (eql 1 1d0)
                   ;; Known without its unknown part.
                   (or t (> x 1)) (not (and nil (> x 1)))
-                  (eq (and 1 :a) :a) (eql (or nil 4) 4) (eql (or (and t 8) 4) 8)
+                  (eq (and t :a) :a) (eql (or nil 4) 4) (eql (or nil (and t 8)) 8)
                   ;; Lengths.
                   (= (length #(1 2 3)) 3) (= (length (list x freq x)) 3) (= (length x) 1)
                   (= (length (saw (list 1 2))) 2) (= (length (channels #(1 2 3 4))) 4)
@@ -2499,7 +2499,12 @@ through conversions to f64; NIL when it is not a constant."
                                 ((unless (+ 1 2) 1) "(/= (+ 1 2) 0)")
                                 ((cond (0.5d0 1)) "(/= 0.5d0 0)")
                                 ((if (or nil 4) 1 2) "(/= (OR NIL 4) 0)")
-                                ((if (not 0) 1 2) "(/= 0 0)"))
+                                ((if (not 0) 1 2) "The argument 0 of NOT" "(/= 0 0)")
+                                ;; AND and OR test every argument but the last.
+                                ((if (and 1 :a) 1 2) "The argument 1 of AND" "(/= 1 0)")
+                                ((if (and t (length x) nil) 1 2) "The argument (LENGTH X) of AND" "(/= (LENGTH X) 0)")
+                                ((case (or 3 4) (3 1)) "The argument 3 of OR" "(/= 3 0)")
+                                ((if (or (and t 8) t) 1 2) "The argument (AND T 8) of OR" "(/= (AND T 8) 0)"))
         for message = (form-error form)
         do (dolist (part (cons "number" parts))
              (true (and message (search part message)) "~S: ~S not in ~A" form part message))))
@@ -2519,6 +2524,12 @@ through conversions to f64; NIL when it is not a constant."
                ((if (= (floor 1 2 3) 0) 1 2) "FLOOR takes 1 or 2 arguments, got 3")
                ((if (<) 1 2) "< takes at least 1 argument, got 0")
                ((if (= (length 3) 0) 1 2) "LENGTH takes an array")
+               ;; Literals of other kinds.
+               ((if (= "a" 1) 1 2) "The literal \"a\" cannot be used in a condition")
+               ((if (= #c(1 2) 1) 1 2) "The literal #C(1 2) cannot be used in a condition")
+               ((if #(1 2) 1 2) "The literal #(1 2) cannot be used in a condition")
+               ((if (eq 'a :a) 1 2) "(QUOTE A)" "use a keyword, as in :A")
+               ((if (eq '(1) :a) 1 2) "The literal (QUOTE (1)) cannot be used in a condition")
                ;; Malformed forms.
                ((if t) "IF takes a condition and 1 or 2 forms")
                ((if t 1 2 3) "IF takes a condition and 1 or 2 forms")
@@ -2596,6 +2607,93 @@ through conversions to f64; NIL when it is not a constant."
                   (ugen-error '(nami:defugen bad-ugen ((x :expand nil))
                                 (+ (ecase (length x) (2 (chan x 1))) undefined-thing)))))))
 
+;; Arrays and other values that a width chooses.
+(define-test if-arrays-chosen-by-width
+  ;; Each compiles at its definition, one channel wide, though only a wider
+  ;; call has the array it needs, and works at two widths.
+  (with-scratch-ugens (aw-if aw-ecase aw-channels aw-across aw-in aw-input aw-count aw-collect aw-pick aw-user)
+    (with-scratch-synthdef-cache (cache)
+      (flet ((value (form)
+               (define-internal 'aw-synth `(out 0 ,form))
+               (first (render-mono 'aw-synth 128)))
+             (no-match (form) (search "matches none" (or (form-error form) ""))))
+        (eval '(nami:defugen aw-if ((x :expand nil))
+                (let ((a (if (= (length x) 1) #(1) (if (= (length x) 2) #(1 2) #(1 2 3)))))
+                  (ecase (length a) (2 (chan x 1)) (3 (chan x 2))))))
+        (is = 6d0 (value '(aw-if (list 5 6))))
+        (is = 7d0 (value '(aw-if (list 5 6 7))))
+        (true (no-match '(aw-if 5)))
+        (eval '(nami:defugen aw-ecase ((x :expand nil))
+                (let ((a (ecase (length x) (2 #(1 2)) (4 #(3 4 5 6))))) (* (chan x 0) (aref a 0)))))
+        (is = 7d0 (value '(aw-ecase (list 7 8))))
+        (is = 21d0 (value '(aw-ecase (list 7 8 9 10))))
+        (true (no-match '(aw-ecase (list 1 2 3))))
+        (true (no-match '(aw-ecase 1)))
+        (eval '(nami:defugen aw-channels ((x :expand nil))
+                (chan (channels (ecase (length x) (2 #(1 2)) (4 #(3 4 5 6)))) 1)))
+        (is = 2d0 (value '(aw-channels (list 8 9))))
+        (is = 4d0 (value '(aw-channels (list 6 7 8 9))))
+        (true (no-match '(aw-channels (list 7 8 9))))
+        (eval '(nami:defugen aw-across ((x :expand nil))
+                (let ((a (ecase (length x) (2 #(1 2)) (4 #(3 4 5 6))))) (loop for v across a maximize v))))
+        (is = 2d0 (value '(aw-across (list 8 9))))
+        (is = 6d0 (value '(aw-across (list 6 7 8 9))))
+        (true (no-match '(aw-across (list 7 8 9))))
+        ;; Given to an array input, also one too long for it at one channel.
+        (eval '(nami:defugen aw-in ((a :type (array :max 4))) (aref a 0)))
+        (eval '(nami:defugen aw-input ((x :expand nil))
+                (+ (aw-in (ecase (length x) (2 #(1 2)) (4 #(3 4 5 6)))) (aw-in (if (= (length x) 1) #(1 2 3 4 5) #(7))))))
+        (is = 8d0 (value '(aw-input (list 8 9))))
+        (is = 10d0 (value '(aw-input (list 6 7 8 9))))
+        (true (no-match '(aw-input (list 7 8 9))))
+        ;; A LOOP whose count, or source, a width chooses.
+        (eval '(nami:defugen aw-count ((x :expand nil))
+                (let* ((n (if (= (length x) 1) 1 3)) (a (loop for i below n collect (* 2 i))))
+                  (ecase (length a) (3 (chan (channels a) 2))))))
+        (is = 4d0 (value '(aw-count (list 8 9))))
+        (true (no-match '(aw-count 1)))
+        (eval '(nami:defugen aw-count ((x :expand nil))
+                (let ((a (loop for i below (if (= (length x) 1) 1 3) collect (* 2 i))))
+                  (ecase (length a) (3 (chan (channels a) 2))))))
+        (is = 4d0 (value '(aw-count (list 8 9))))
+        (eval '(nami:defugen aw-collect ((x :expand nil))
+                (let ((a (loop for v across (ecase (length x) (2 #(1 2))) collect 5)))
+                  (ecase (length a) (2 (chan x 1))))))
+        (is = 9d0 (value '(aw-collect (list 8 9))))
+        ;; Through another ugen's choice.
+        (eval '(nami:defugen aw-pick ((x :expand nil)) (if (= (length x) 1) 5 (list 1 2))))
+        (eval '(nami:defugen aw-user ((x :expand nil)) (chan (aw-pick x) 1)))
+        (is = 2d0 (value '(aw-user (list 8 9))))
+        (true (search "out of range" (form-error '(aw-user 1))))))))
+
+(define-test if-width-errors-of-others-stay
+  ;; An error that no width-chosen value has a part in is one at definition,
+  ;; though the same node is also chosen by width, or is in the same form.
+  (with-scratch-ugens (bad-ugen two gain-two)
+    (eval '(nami:defugen two ((x :expand nil :width 2)) (chan x 1)))
+    (eval '(nami:defugen gain-two (g (x :expand nil :width 2)) (* g (chan x 1))))
+    (dolist (body '((+ (if (= (length x) 1) y 0) (chan y 3))
+                    (let ((v (if (= (length x) 1) y 0))) (+ v (chan y 3)))
+                    (let ((v (if (= (length x) 1) y 0))) (chan y 3))
+                    (progn-1 (if (= (length x) 1) y 0) (chan y 3))
+                    (+ (fb (z) (+ (* 1/2 z) (if (= (length x) 1) (* y 3) 0))) (chan (* y 7) 3))
+                    (+ (if (= (length x) 1) y 0) (two y))
+                    (gain-two (if (= (length x) 1) y 0) y)))
+      (let ((message (ugen-error `(nami:defugen bad-ugen ((x :expand nil) y)
+                                   ,@(if (eq (first body) 'progn-1) (rest body) (list body))))))
+        (true message "~S" body)))
+    ;; A LOOP's DO is compiled twice, first on a copy of the graph whose
+    ;; nodes are numbered otherwise: what waits there marks no node here.
+    (true (search "index 3 is out of range"
+                  (or (ugen-error '(nami:defugen bad-ugen ((x :expand nil) (y :range (0 4)))
+                                    (state (s 0) (r 0))
+                                    (loop for i below (i64 y) :max 4
+                                          do (setf s (+ (* y 7) (chan x 1)) r (+ r 1)))
+                                    (+ s (chan (* y 7) 3))))
+                      "")))
+    ;; The same with the value chosen by the width itself waits.
+    (false (ugen-error '(nami:defugen bad-ugen ((x :expand nil) y) (two (if (= (length x) 1) y (list y y))))))))
+
 (define-test if-single-float-warning
   ;; A single float in a condition counts as the double the compiler would
   ;; emit, 0.1d0 and not the single's own value, and warns, once.
@@ -2669,6 +2767,9 @@ through conversions to f64; NIL when it is not a constant."
         '(out 0 (loop for i below (i64 (+ 5 (sin 0))) :max 8 when (> i 2) sum (when t (* 10 i)))))
     (is equal '(120d0) (remove-duplicates (render-mono 'loop-when-1 128)))
     (is equal '(70d0) (remove-duplicates (render-mono 'loop-when-2 128))))
+  ;; Its test is no condition of this kind: a known one is computed too, and
+  ;; an iteration variable is no error.
+  (true (ir-ops (form-ir '(loop for i below 4 when (> 2 1) sum (* x i))) :if))
   (true (ir-ops (form-ir '(loop for i below 4 when (> x i) sum i)) :if)))
 
 ;;; Propagation (Task 13): redefining a ugen rebuilds every synthdef that
@@ -2838,6 +2939,92 @@ through conversions to f64; NIL when it is not a constant."
     (false (form-error '(rw-c (list 1 2))))
     (let ((message (ugen-error '(nami:defugen rw-d (x) (rw-c (list x x))))))
       (true (and message (search "RW-D calls RW-C, which calls RW-D" message)) "~A" message))))
+
+(define-test refused-redefinition-leaves-no-trace
+  ;; NT-IN is redefined two channels wide: NT-S then calls NT-MID at a width it
+  ;; had not been compiled for, where it calls NT-IN, and NT-MONO refuses the
+  ;; change. Nothing compiled with the refused definition stays behind.
+  (dolist (mode '(:auto :explicit))
+    (with-propagation-scratch (:ugens (nt-in nt-mid nt-mono) :synthdefs (nt-s nt-m nt-w))
+      (with-scratch-synthdef-cache (cache)
+        (let ((nami:*profile-overrides* (list :propagate mode)))
+          (flet ((state ()
+                   (loop for n in '(nt-in nt-mid nt-mono)
+                         for u = (nami::find-ugen n)
+                         collect (list u (copy-list (nami::ugen-calls u))
+                                       (loop for w being the hash-keys of (nami::ugen-templates u)
+                                               using (hash-value v)
+                                             collect (cons w v)))))
+                 (refused (thunk)
+                   (handler-case (progn (funcall thunk) nil) (nami:ugen-propagation-error () t))))
+            (eval '(nami:defugen nt-in (x) (* 2 x)))
+            (eval '(nami:defugen nt-mid ((x :expand nil)) (if (= (length x) 2) (nt-in (chan x 1)) (chan x 0))))
+            (eval '(nami:defugen nt-mono ((x :expand nil :width 1)) (* 1 x)))
+            (define-internal 'nt-s '(out 0 (nt-mid (nt-in 1))))
+            (define-internal 'nt-m '(out 0 (nt-mono (nt-in 1))))
+            (define-internal 'nt-w '(out 0 (nt-in (list 1 2))))
+            (cond ((eq mode :auto)
+                   (let ((before (state)))
+                     (true (refused (lambda () (eval '(nami:defugen nt-in (x) (list (* 3 x) (* 5 x)))))))
+                     (is equalp before (state)))
+                   (is equal (form-ir '(let ((l (list 7 8))) (* 2 (chan l 1)))) (form-ir '(nt-mid (list 7 8)))))
+                  (t
+                   ;; There the definition is installed, and only its use
+                   ;; waits; NT-W calls it at a width it is not compiled for.
+                   (eval '(nami:defugen nt-in ((x :expand nil)) (list (* 3 (chan x 0)) (* 5 (chan x 0)))))
+                   (let ((before (state)))
+                     (true (refused (lambda () (nami:propagate-ugen 'nt-in))))
+                     (is equalp before (state)))))))))))
+
+(define-test accepted-redefinition-leaves-no-old-template
+  ;; As above, with nothing to refuse it: every template left is what its
+  ;; ugen compiles to now, also under :EXPLICIT, before the change propagates.
+  (dolist (mode '(:auto :explicit))
+    (with-propagation-scratch (:ugens (nt-in nt-mid nt-side) :synthdefs (nt-s nt-w))
+      (with-scratch-synthdef-cache (cache)
+        (let ((nami:*profile-overrides* (list :propagate mode)))
+          (eval '(nami:defugen nt-in (x) (* 2 x)))
+          (eval '(nami:defugen nt-mid ((x :expand nil)) (if (= (length x) 2) (nt-in (chan x 1)) (chan x 0))))
+          (eval '(nami:defugen nt-side (x) (nt-mid (list x x))))
+          (define-internal 'nt-s '(out 0 (nt-mid (nt-in 1))))
+          (define-internal 'nt-w '(out 0 (nt-side 1)))
+          (dolist (definition '((nami:defugen nt-in (x) (list (* 3 x) (* 5 x))) (nami:defugen nt-in (x) (* 7 x))))
+            (eval definition)
+            (loop for u being the hash-values of nami::*ugens*
+                  do (loop for w being the hash-keys of (nami::ugen-templates u) using (hash-value v)
+                           do (is equal (nami::template-nodes (nami::compile-template u w)) (nami::template-nodes v)
+                                  "~S ~S ~S" mode (nami::ugen-name u) w)))
+            (is equal '("NT-IN") (nami::ugen-uses (nami::find-ugen 'nt-mid)))
+            (is equal '("NT-IN" "NT-MID") (nami::ugen-uses (nami::find-ugen 'nt-side))))
+          (is equal (form-ir '(let ((l (list 7 8))) (* 7 (chan l 1)))) (form-ir '(nt-mid (list 7 8)))))))))
+
+(define-test call-found-by-a-change-is-a-dependency
+  ;; Only the change makes a synthdef reach NT-IN through NT-MID; the next
+  ;; change knows it, and its report names that call.
+  (with-propagation-scratch (:ugens (nt-in nt-mid) :synthdefs (nt-s))
+    (with-scratch-synthdef-cache (cache)
+      (let ((nami:*profile-overrides* (list :propagate :auto)))
+        (eval '(nami:defugen nt-in (x) (* 2 x)))
+        (eval '(nami:defugen nt-mid ((x :expand nil)) (if (= (length x) 2) (nt-in (chan x 1)) (chan x 0))))
+        (define-internal 'nt-s '(out 0 (nt-mid (nt-in 1))))
+        (eval '(nami:defugen nt-in (x) (list (* 3 x) (* 5 x))))
+        (is equal '("NT-IN") (nami::ugen-uses (nami::find-ugen 'nt-mid)))
+        (let ((e (handler-case (progn (eval '(nami:defugen nt-in (x y) (* x y))) nil)
+                   (nami:ugen-propagation-error (e) e))))
+          (true e)
+          (when e
+            (is equal '((nt-mid (nt-in 1)) (nt-in 1))
+                (getf (find 'nt-s (nami:ugen-propagation-error-failures e) :key (lambda (f) (getf f :name)))
+                      :forms))))))))
+
+(define-test condition-operators-are-reserved
+  ;; So a condition never reads a call differently from the signal language.
+  (dolist (name (append '("AND" "OR" "LENGTH") (mapcar #'first nami::*condition-operators*)
+                        nami::*conditional-operators*))
+    (true (member name nami::*reserved-operator-names* :test #'string=) "~A" name))
+  (dolist (name '(and or not eq eql))
+    (true (handler-case (progn (eval `(nami:defugen ,name (a b) (* a b))) nil) (error () t)) "~S" name)
+    (false (nami::find-ugen name) "~S" name)))
 
 (define-test random-at-another-width
   ;; A ugen that draws random numbers at some width is a random one.

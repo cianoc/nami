@@ -188,7 +188,8 @@ Examples:
 (defvar *single-floats*)                ; single-float literals seen, for the warning
 (defvar *internal-ops* nil)             ; true while compiling an internal synthdef (wrap.lisp)
 (defvar *narrow-args* '())              ; ids of the nodes whose width a call may change (NARROW-VALUE-P)
-(defvar *narrow-choices* '())           ; ids of the values chosen by such a width (COMPILE-CONDITIONAL)
+(defvar *choice-narrow* nil)            ; true once the form being compiled used a value such a width chose (NOTE-CHOICE)
+(defvar *choice-bindings* '())          ; GRAPH-PARAMS entries of LET variables bound to such values
 (defvar *width-check* nil)              ; a cons whose car is set on a width error, while checking
 (defvar *let-literals* '())             ; (binding . integer): GRAPH-PARAMS entries of LET-bound integer literals
 (defvar *let-known* '())                ; (binding . known): GRAPH-PARAMS entries of LET-bound known forms (conditions.lisp)
@@ -210,9 +211,8 @@ Examples:
 (defun narrow-value-p (graph value)
   "True when VALUE (a node id or a nested list of them) depends on an
 :expand nil input of the ugen being compiled that declares no :width, or on
-the placeholder of a ugen call that needs one wider (*NARROW-ARGS*), or was
-chosen by such an input's width (*NARROW-CHOICES*): its width may change with
-that input's."
+the placeholder of a ugen call that needs one wider (*NARROW-ARGS*): its
+width may change with that input's."
   (and *narrow-args*
        (let ((seen (make-hash-table)))
          (labels ((walk (id)
@@ -221,16 +221,31 @@ that input's."
                           known
                           (setf (gethash id seen)
                                 (destructuring-bind (op &rest operands) (rest (graph-node graph id))
-                                  (cond ((member id *narrow-choices*) t)
-                                        (t (case op
-                                             ((:arg :const) (member id *narrow-args*))
-                                             ((:sample-rate :param :param-elt :param-len :input :fb-var
-                                               :lfb-var :rng-seed)
-                                              nil)
-                                             (:chan (walk (first operands)))
-                                             (t (some #'walk (node-operand-ids op operands)))))))))))
+                                  (case op
+                                    ((:arg :const) (member id *narrow-args*))
+                                    ((:sample-rate :param :param-elt :param-len :input :fb-var :lfb-var :rng-seed) nil)
+                                    (:chan (walk (first operands)))
+                                    (t (some #'walk (node-operand-ids op operands)))))))))
                   (value (v) (if (consp v) (some #'value v) (walk v))))
            (value value)))))
+
+;;; A value that an IF or its like chose by a call's width (conditions.lisp)
+;;; may be another one at another width, of any width or length of its own,
+;;; which its nodes don't show: the value 5, say. So each form knows whether it
+;;; used one (*CHOICE-NARROW*), and so does each LET variable; the same node
+;;; used in another form is not concerned.
+
+(defun note-choice (narrow)
+  "When NARROW, notes that the form being compiled used a value that a call's
+width chose."
+  (when narrow (setf *choice-narrow* t)))
+
+(defun call-noting-choice (fn)
+  "(values v narrow): the value of FN, and whether it used a value that a
+call's width chose, which is not noted for the form being compiled."
+  (let* ((*choice-narrow* nil)
+         (value (funcall fn)))
+    (values value *choice-narrow*)))
 
 (defun width-placeholder (graph)
   "Marks the check of a ugen's body at definition as limited by the width of an
@@ -239,16 +254,18 @@ call can give. That 0 is a node of its own, in *NARROW-ARGS*: it is no literal
 (ZERO-DIVISOR-CHECK), and its width may change, as a call at another width may
 have several channels."
   (setf (car *width-check*) t)
+  (note-choice t)
   (let ((placeholder (add-node graph :const (list 0d0) :intern nil)))
     (push placeholder *narrow-args*)
     placeholder))
 
 (defun compile-width-error (graph value form control &rest args)
   "An error from the width of VALUE: a SYNTH-WIDTH-ERROR when VALUE depends
-on an :expand nil input (while checking a ugen's body at definition, no
+on an :expand nil input, or the form being compiled used a value that such an
+input's width chose (while checking a ugen's body at definition, no
 error: a WIDTH-PLACEHOLDER stands for the result), else an ordinary compile
 error."
-  (cond ((not (narrow-value-p graph value))
+  (cond ((not (or *choice-narrow* (narrow-value-p graph value)))
          (apply #'compile-error form control args))
         (*width-check* (width-placeholder graph))
         (t
@@ -547,10 +564,18 @@ literal: here f64), its length a constant i64."
   (let ((*array-allowed* t))
     (compile-expression graph form)))
 
+(defun value-array (graph value)
+  "VALUE when it is an array; one of a single element when it is a
+WIDTH-PLACEHOLDER, which may stand for an array; else NIL."
+  (cond ((array-value-p value) value)
+        ((and *width-check* (integerp value) (member value *narrow-args*)
+              (eq (second (graph-node graph value)) :const))
+         (make-array-value (list value) (add-node graph :const (list 1 :i64)) 1 :f64 1))))
+
 (defun compile-array (graph form operator)
   "The ARRAY-VALUE of FORM, the array argument of OPERATOR (a string)."
-  (let ((v (compile-value graph form)))
-    (unless (array-value-p v)
+  (let ((v (value-array graph (compile-value graph form))))
+    (unless v
       (compile-error form "~A takes an array (a vector literal such as #(1 2 3), an array ~
                            parameter or an array input), not ~S." operator form))
     v))
@@ -676,7 +701,9 @@ allowed only when *VALUE-DROPPED* is true."
         (*array-allowed* nil)
         (*value-dropped* nil)
         (start (fill-pointer (graph-nodes graph))))
-    (let ((value (compile-form graph form statement allowed dropped)))
+    (multiple-value-bind (value narrow)
+        (call-noting-choice (lambda () (compile-form graph form statement allowed dropped)))
+      (note-choice narrow)
       (when (and (array-value-p value) (not allowed))
         (array-error form))
       (note-forms graph start form)
@@ -686,12 +713,15 @@ allowed only when *VALUE-DROPPED* is true."
   "Compiles FORMS in order, as a body; returns the last one's value, an array
 only when ARRAY-ALLOWED. They are statements (SETF is allowed in them) when
 STATEMENT is true. Only the last one's value is used, or none when DROPPED."
-  (let ((value nil))
+  (let ((value nil)
+        (narrow nil))
     (loop for (form . more) on forms
-          do (setf value (let ((*statement* statement)
-                               (*array-allowed* (and array-allowed (null more)))
-                               (*value-dropped* (or dropped (and more t))))
-                           (compile-expression graph form))))
+          do (multiple-value-setq (value narrow)
+               (let ((*statement* statement)
+                     (*array-allowed* (and array-allowed (null more)))
+                     (*value-dropped* (or dropped (and more t))))
+                 (call-noting-choice (lambda () (compile-expression graph form))))))
+    (note-choice narrow)
     value))
 
 (defun unbound-variable-error (symbol)
@@ -705,6 +735,7 @@ STATEMENT is true. Only the last one's value is used, or none when DROPPED."
      (literal-array graph form))
     ((valid-variable-p form)
      (let ((p (assoc form (graph-params graph))))
+       (note-choice (member p *choice-bindings* :test #'eq))
        (cond ((and p (state-array-p (cdr p))) (state-array-value graph (cdr p)))
              ((and p (known-p (cdr p))) (known-as-signal-error form (cdr p)))
              (p (binding-value (cdr p)))
@@ -966,6 +997,7 @@ variable one channel wide, then with it as wide as that gives."
                      ;; compile error.
                      (handler-case
                          (let ((*single-floats* *single-floats*) ; warned once, by the real compile
+                               (*narrow-args* *narrow-args*) ; its placeholders are the trial's
                                (trial (copy-graph graph)))
                            (graph-width trial (nth-value 1 (compile-body trial width))))
                        (synth-compile-error (e) (values nil e)))))
@@ -1018,20 +1050,26 @@ conditions can compute is known to them (COMPILE-LET-VALUE, conditions.lisp)."
         (push (first binding) bound))
       (let ((new '())
             (*let-literals* *let-literals*)
-            (*let-known* *let-known*))
+            (*let-known* *let-known*)
+            (*choice-bindings* *choice-bindings*))
         (dolist (binding (second form))
-          (multiple-value-bind (value known) (compile-let-value graph (second binding))
-            (let ((entry (cons (first binding) value))
-                  ;; A variable bound to an integer literal counts as that
-                  ;; literal (LITERAL-INTEGER).
-                  (literal (literal-integer graph (second binding))))
-              (when literal
-                (push (cons entry literal) *let-literals*))
-              (when known
-                (push (cons entry known) *let-known*))
-              (if sequential
-                  (push entry (graph-params graph))
-                  (push entry new)))))
+          (let ((entry (list (first binding)))
+                (known nil)
+                (literal nil))
+            (when (nth-value 1 (call-noting-choice
+                                (lambda ()
+                                  (setf (values (cdr entry) known) (compile-let-value graph (second binding))
+                                        ;; A variable bound to an integer literal
+                                        ;; counts as that literal (LITERAL-INTEGER).
+                                        literal (literal-integer graph (second binding))))))
+              (push entry *choice-bindings*))
+            (when literal
+              (push (cons entry literal) *let-literals*))
+            (when known
+              (push (cons entry known) *let-known*))
+            (if sequential
+                (push entry (graph-params graph))
+                (push entry new))))
         (dolist (b (reverse new)) (push b (graph-params graph)))
         (prog1 (compile-forms graph (cddr form) statement array-allowed dropped)
           (setf (graph-params graph) outer))))))

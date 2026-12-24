@@ -158,8 +158,10 @@ that naming or choosing a constant never changes the arithmetic."
                 (chosen (chosen-form graph form)))
            (and (not (eq chosen form)) (literal-integer graph chosen))))
         ((and form (symbolp form))
-         (let ((binding (assoc form (graph-params graph))))
-           (and binding (cdr (assoc binding *let-literals* :test #'eq)))))))
+         (let* ((binding (assoc form (graph-params graph)))
+                (literal (and binding (cdr (assoc binding *let-literals* :test #'eq)))))
+           (note-choice (and literal (member binding *choice-bindings* :test #'eq)))
+           literal))))
 
 (defun literal-integers (graph forms)
   "LITERAL-INTEGER of each of FORMS."

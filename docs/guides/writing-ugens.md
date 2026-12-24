@@ -583,7 +583,9 @@ an input or a parameter is a compile error that points to `select`:
 A branch that isn't chosen isn't compiled, so a mistake in it isn't reported.
 Here `defugen` compiles `my-downmix` one channel wide, and only a call with two
 channels compiles the second clause: test a ugen at every width it treats
-differently.
+differently. A ugen that would call itself only in such a branch is likewise
+refused when that width is first compiled, which may be at a later call or at
+another ugen's definition.
 
 ## A comb filter on a delay line
 

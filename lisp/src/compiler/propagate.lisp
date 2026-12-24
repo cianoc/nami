@@ -7,8 +7,9 @@
 ;;;; through other ugens (their templates hold it inlined), and the
 ;;;; registered synthdefs that inline it (SYNTHDEF-DEPENDENCIES). A change is
 ;;;; staged in a copy of the ugen registry, bound to *UGENS* on the caller's
-;;;; thread, holding the new ugen and a fresh copy (with an empty template
-;;;; cache) of each dependent ugen: every dependent ugen is compiled again
+;;;; thread, holding the new ugen, a fresh copy (with an empty template
+;;;; cache) of each dependent ugen and a copy of every other one (with its
+;;;; templates; a synthdef may newly need another): every dependent ugen is compiled again
 ;;;; there, every dependent synthdef compiled again from its stored source,
 ;;;; and the synthdefs built with BUILD-SYNTHDEFS (the uncached ones in one
 ;;;; batch) for the block size of each server where any of them is loaded,
@@ -250,6 +251,16 @@ a symbol named by one of NAMES (strings)."
           (ugen-calls copy) '())
     copy))
 
+(defun staged-ugen (ugen)
+  "A copy of UGEN with a template cache of its own that holds UGEN's
+templates: what is compiled for the copy doesn't reach UGEN."
+  (let ((copy (copy-ugen ugen))
+        (templates (make-hash-table :test 'equal)))
+    (loop for widths being the hash-keys of (ugen-templates ugen) using (hash-value template)
+          do (setf (gethash widths templates) template))
+    (setf (ugen-templates copy) templates)
+    copy))
+
 (defun by-name (items key)
   (sort (copy-list items) #'string< :key (lambda (x) (symbol-name (funcall key x)))))
 
@@ -320,6 +331,10 @@ fails. The caller holds *DEFINITION-LOCK*."
                         collect d))
          (dependents (by-name (remove-if #'%synthdef-test-wrapper users) #'%synthdef-name))
          (wrappers (remove-if-not #'%synthdef-test-wrapper users))
+         (ugen (bt2:with-lock-held (*ugens-lock*) (staged-ugen ugen))) ; PROPAGATE-UGEN's is live
+         ;; Every ugen as it will be. A synthdef may now call one that does
+         ;; not use UGEN at a width where it does, so all are copies: a
+         ;; refused change leaves no template and no call behind.
          (staged (make-hash-table :test 'equal))
          (failures '()))
     (flet ((fail (kind symbol forms error)
@@ -328,7 +343,7 @@ fails. The caller holds *DEFINITION-LOCK*."
              (call-sites (second (%synthdef-source d)) changed)))
       (bt2:with-lock-held (*ugens-lock*)
         (loop for k being the hash-keys of *ugens* using (hash-value v)
-              do (setf (gethash k staged) v)))
+              do (setf (gethash k staged) (staged-ugen v))))
       (dolist (u (cons ugen dependent-ugens))
         (setf (gethash (symbol-name (ugen-name u)) staged) u))
       ;; Compiled again with the new ugen. Single-float literals warned at
@@ -353,6 +368,12 @@ fails. The caller holds *DEFINITION-LOCK*."
                                             (lambda (f) (getf f :name))))))
         ;; Every one compiled and built: switch them all.
         (install-ugens (cons ugen dependent-ugens))
+        ;; The others stay, without templates; what they were found to call
+        ;; is kept, for UGEN-USES.
+        (loop for k being the hash-keys of staged using (hash-value u)
+              for live = (gethash k *ugens*)
+              unless (eq live u)
+                do (note-calls live (ugen-calls u)))
         (let ((load-failures (install-staged-synthdefs compiled wrappers)))
           (when load-failures
             (warn 'propagation-load-failed :ugen (ugen-name ugen) :failures load-failures)))

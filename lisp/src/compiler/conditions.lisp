@@ -21,15 +21,16 @@
 ;;;; compiler would emit for it. No computed value reaches the emitted code.
 ;;;;
 ;;;; NIL is false, T and keywords are true, and a number as a condition is an
-;;;; error. AND and OR give the values Lisp's give, from left to right, and stop
-;;;; as they do, so (and nil x) is known whatever X is.
+;;;; error, as an argument of NOT and as one that AND or OR tests: any but the
+;;;; last. Otherwise AND and OR give the values Lisp's give, from left to right,
+;;;; and stop as they do: (and nil x) is known whatever X is, and (or nil 3) is 3.
 ;;;;
 ;;;; In a ugen, (length x) of an :expand nil input is the call's width. A choice
 ;;;; that fails because of that width (an ECASE without a match, a division by
 ;;;; zero, no form chosen where a value is needed) is a SYNTH-WIDTH-ERROR: at
 ;;;; the ugen's definition, where the input is one channel wide, it is left to
 ;;;; the calls (COMPILE-WIDTH-ERROR). So is an error from the width of a value
-;;;; chosen that way (*NARROW-CHOICES*).
+;;;; chosen that way (NOTE-CHOICE).
 
 (defparameter *condition-operators*
   '(("=" 1 nil = t) ("/=" 1 nil /= t) ("<" 1 nil < t) ("<=" 1 nil <= t) (">" 1 nil > t) (">=" 1 nil >= t)
@@ -83,9 +84,10 @@ an error in any case, such as (/ 1 0), signals it."
   (cond ((realp form) (values (exact-value form form) t))
         ((typep form '(or keyword boolean)) (values form t))
         ((symbolp form) (known-variable graph form))
-        ((not (consp form)) (values nil nil form))
+        ((not (consp form)) (literal-error form))
         ((not (proper-list-p form)) (choice-error form "~S is not a proper list." form))
         ((not (symbolp (car form))) (choice-error form "~S is not an operator." (car form)))
+        ((eq (car form) 'quote) (literal-error form))
         ((conditional-form-p form)
          (multiple-value-bind (chosen narrow) (chosen-forms graph form)
            (when narrow (setf *depends-on-width* t))
@@ -105,6 +107,13 @@ an error in any case, such as (/ 1 0), signals it."
                  (t (choice-error form "Unknown operator ~S in a condition; it can use LENGTH, AND, OR, ~
                                         ~{~A~^, ~}."
                                   (car form) (mapcar #'first *condition-operators*))))))))
+
+(defun literal-error (form)
+  "FORM is a literal that no condition can use: a string, an array, 'a."
+  (if (and (consp form) (rest form) (symbolp (second form)))
+      (choice-error form "~S is no value of a condition: use a keyword, as in :~A." form (second form))
+      (choice-error form "The literal ~S cannot be used in a condition, which takes numbers, ~
+                          keywords, T and NIL." form)))
 
 (defun exact-value (x form)
   "The rational of the literal X in FORM: that of the double emitted for a
@@ -132,11 +141,16 @@ float, whose single-float warning it gives too (LITERAL-DOUBLE)."
 (defun compute-and-or (graph form and)
   "AND (else OR) of FORM's arguments."
   (let ((value and))
-    (dolist (arg (rest form) (values value t))
-      (multiple-value-bind (v known-p culprit) (compute-known graph arg)
-        (cond ((not known-p) (return (values nil nil culprit)))
-              ((if and (not v) v) (return (values v t))))
-        (setf value v)))))
+    (loop for (arg . more) on (rest form)
+          do (multiple-value-bind (v known-p culprit) (compute-known graph arg)
+               (unless known-p
+                 (return-from compute-and-or (values nil nil culprit)))
+               (when (and more (realp v))
+                 (number-condition-error form "argument" (symbol-name (first form)) arg))
+               (when (if and (not v) v)
+                 (return-from compute-and-or (values v t)))
+               (setf value v)))
+    (values value t)))
 
 (defun compute-operator (graph form operator)
   "FORM, a call of OPERATOR (an entry of *CONDITION-OPERATORS*)."
@@ -169,15 +183,13 @@ length, or of channels of a flat signal. X is compiled on a copy of GRAPH, so it
 leaves no nodes."
   (let* ((graph (copy-graph graph))
          (*single-floats* *single-floats*) ; X is not emitted
-         (*narrow-args* *narrow-args*)     ; its nodes are the copy's
-         (*narrow-choices* *narrow-choices*)
-         (value (length-argument graph form)))
-    (cond ((not (array-value-p value))
-           (when (narrow-value-p graph value)
-             (setf *depends-on-width* t))
-           (values (graph-width graph value) t))
-          ((array-value-literal-length value) (values (array-value-literal-length value) t))
-          (t (values nil nil form)))))
+         (*narrow-args* *narrow-args*))    ; its placeholders are the copy's
+    (multiple-value-bind (value narrow) (call-noting-choice (lambda () (length-argument graph form)))
+      (when (or narrow (and (not (array-value-p value)) (narrow-value-p graph value)))
+        (setf *depends-on-width* t))
+      (cond ((not (array-value-p value)) (values (graph-width graph value) t))
+            ((array-value-literal-length value) (values (array-value-literal-length value) t))
+            (t (values nil nil form))))))
 
 ;;; Choosing
 
@@ -190,8 +202,8 @@ leaves no nodes."
        t))
 
 (defun number-condition-error (form what operator test)
-  "WHAT, the condition of OPERATOR (or the argument of NOT), is a number: 0 is
-true in Lisp and false in SELECT, so it is neither."
+  "WHAT, the condition of OPERATOR (or an argument of NOT, AND or OR), is a
+number: 0 is true in Lisp and false in SELECT, so it is neither."
   (choice-error form "The ~A ~S of ~A is a number, not true or false: compare it, as in (/= ~S 0)."
                 what test operator test))
 
@@ -288,13 +300,16 @@ of known values, or T for CASE's last clause when it takes any key."
 for the places where a literal or a LIST counts as written."
   (if (not (conditional-form-p form))
       form
-      (let* ((floats *single-floats*)
-             (chosen (handler-case (chosen-forms graph form)
-                       (synth-width-error (e) (if *width-check* '() (error e))))))
-        (cond ((and chosen (null (rest chosen))) (chosen-form graph (first chosen)))
-              ;; FORM is compiled as it is, with its warnings.
-              (t (setf *single-floats* floats)
-                 form)))))
+      (let ((floats *single-floats*))
+        (multiple-value-bind (chosen narrow)
+            (handler-case (chosen-forms graph form)
+              (synth-width-error (e) (if *width-check* '() (error e))))
+          (cond ((and chosen (null (rest chosen)))
+                 (note-choice narrow)
+                 (chosen-form graph (first chosen)))
+                ;; FORM is compiled as it is, with its warnings.
+                (t (setf *single-floats* floats)
+                   form))))))
 
 ;;; Compiling
 
@@ -310,13 +325,8 @@ is DROPPED, else a compile error."
               (return-from compile-conditional (width-placeholder graph))
               (error e))))
     (cond (chosen
-           (let ((value (compile-forms graph chosen statement array-allowed dropped)))
-             ;; Another width may choose another value, as wide as it likes.
-             (when (and narrow value (not (array-value-p value)))
-               (labels ((mark (v)
-                          (if (consp v) (mapc #'mark v) (pushnew v *narrow-choices*))))
-                 (mark value)))
-             value))
+           (note-choice narrow)
+           (compile-forms graph chosen statement array-allowed dropped))
           (dropped nil)
           ((and narrow *width-check*) (width-placeholder graph))
           (t (let ((*depends-on-width* narrow))
@@ -349,8 +359,7 @@ in both places."
   (cond ((consp form)
          (handler-case
              (let ((*single-floats* *single-floats*)
-                   (*narrow-args* *narrow-args*)
-                   (*narrow-choices* *narrow-choices*))
+                   (*narrow-args* *narrow-args*))
                (compile-value (copy-graph graph) form)
                nil)
            (synth-compile-error (e) (synth-compile-error-message e))))

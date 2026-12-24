@@ -442,7 +442,8 @@ has random calls of its own, also those that do not read a variable."
                                                    (lambda () (compile-test-and-term graph spec)))))
              (values values (expansion-dependents graph start (reduce #'append bases) vars
                                                   (list (car values) (cdr values)) n)))))
-    (when (let ((*single-floats* *single-floats*)) ; warned once, by the real compile
+    (when (let ((*single-floats* *single-floats*) ; warned once, by the real compile
+                (*narrow-args* *narrow-args*)) ; its placeholders are the trial's
             (let ((trial (copy-graph graph)))
               (and (nth-value 1 (compile-expanded trial))
                    (= (graph-random-calls trial) (graph-random-calls graph)))))
@@ -597,7 +598,8 @@ their last values after the loop. Returns 0."
                     (*setf-log* (list '())))
                 (unwind-protect
                      (let ((trial (copy-graph graph))
-                           (*single-floats* *single-floats*))
+                           (*single-floats* *single-floats*)
+                           (*narrow-args* *narrow-args*))
                        (call-with-loop-bindings trial bindings
                                                 (lambda () (compile-statements trial forms statement)))
                        (car *setf-log*))

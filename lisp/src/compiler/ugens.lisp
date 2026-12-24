@@ -113,6 +113,8 @@ digits becomes _, and a leading digit gets a s_ prefix."
             "SELECT-NTH"
             ;; The forms that choose as the body compiles (conditions.lisp).
             "IF" "WHEN" "UNLESS" "COND" "CASE" "ECASE"
+            ;; The operators of their conditions that are none here otherwise.
+            "AND" "OR" "NOT" "EQ" "EQL"
             ;; Random numbers (graph.lisp) and their IR op.
             "%RANDOM-BITS" "RNG-SEED")
           (mapcar #'first *expression-operators*))

@@ -343,7 +343,8 @@ width-limited). CHECK: a width error from an :expand nil input does not
 signal, and WIDTH-LIMITED is then true (the template is not usable)."
   (let* ((name (symbol-name (ugen-name ugen)))
          (*narrow-args* '())
-         (*narrow-choices* '())
+         (*choice-narrow* nil)
+         (*choice-bindings* '())
          (*width-check* (and check (list nil)))
          (*single-floats* '())
          (*graph-name* (ugen-name ugen))
@@ -419,9 +420,12 @@ defined.)"
 (defun note-template-calls (ugen template)
   "Adds the ugens that TEMPLATE, one of UGEN's, calls to UGEN-CALLS: templates
 of other widths may call others."
+  (note-calls ugen (template-calls template)))
+
+(defun note-calls (ugen names)
+  "Adds NAMES to UGEN-CALLS of UGEN."
   (bt2:with-lock-held (*ugens-lock*)
-    (setf (ugen-calls ugen)
-          (sort (union (ugen-calls ugen) (template-calls template) :test #'string=) #'string<))))
+    (setf (ugen-calls ugen) (sort (union (ugen-calls ugen) names :test #'string=) #'string<))))
 
 (defun ugen-base-widths (ugen)
   "The input widths of UGEN's template at its definition: an array input's
@@ -624,7 +628,8 @@ another call on the same values must not share this one."
 (defun ugen-call-arguments (graph form ugen)
   "The values of FORM's arguments, a call of UGEN, one per input in
 declaration order: inputs positionally, then keyword arguments for the
-rest; a missing input is its default (a constant)."
+rest; a missing input is its default (a constant). Second value: per input,
+whether its value is, or used, one that a call's width chose (NOTE-CHOICE)."
   (let* ((inputs (ugen-inputs ugen))
          (name (symbol-name (ugen-name ugen)))
          (args (rest form))
@@ -651,9 +656,12 @@ rest; a missing input is its default (a constant)."
                  (setf (aref given i) (list (pop args))))))
     (loop for input in inputs
           for g across given
-          collect (cond (g (let ((v (compile-value graph (first g))))
+          for narrow = nil
+          collect (cond (g (let ((v nil))
+                             (setf (values v narrow)
+                                   (call-noting-choice (lambda () (compile-value graph (first g)))))
                              (cond ((input-array-max input)
-                                    (unless (array-value-p v)
+                                    (unless (setf v (value-array graph v))
                                       (compile-error form "Input ~A of ~A is declared :type (array ~
                                                            :max ~D): it takes an array, as in #(1 2 3) ~
                                                            or an array parameter, not ~S."
@@ -668,22 +676,29 @@ rest; a missing input is its default (a constant)."
                              v))
                         ((input-default input) (const-node graph (input-default input)))
                         (t (compile-error form "~A: input ~(~A~) is required (it has no default)."
-                                          name (input-name input)))))))
+                                          name (input-name input))))
+            into values
+          collect narrow into narrows
+          finally (return (values values narrows)))))
 
 (defun array-argument (graph form ugen input array)
   "The flat value an array INPUT of UGEN receives for ARRAY: its elements as
-f64, padded with zeros to the input's :max."
+f64, padded with zeros to the input's :max. When ARRAY holds more, a compile
+error, or while checking a body a value that stands for the call's, the
+second value then true (see COMPILE-WIDTH-ERROR)."
   (let ((max (input-array-max input)))
-    (when (> (array-value-max array) max)
-      (compile-error form "Input ~A of ~A holds at most ~D elements (:max ~D); the array given ~
-                           holds up to ~D."
-                     (symbol-name (input-name input)) (symbol-name (ugen-name ugen)) max max
-                     (array-value-max array)))
-    (list-value graph (append (mapcar (lambda (e) (convert-node graph e :f64))
-                                      (array-value-elements array))
-                              (loop repeat (- max (array-value-max array))
-                                    collect (const-node graph 0d0)))
-                :form form)))
+    (if (> (array-value-max array) max)
+        (values (compile-width-error graph (array-value-elements array) form
+                                     "Input ~A of ~A holds at most ~D elements (:max ~D); the array ~
+                                      given holds up to ~D."
+                                     (symbol-name (input-name input)) (symbol-name (ugen-name ugen))
+                                     max max (array-value-max array))
+                t)
+        (list-value graph (append (mapcar (lambda (e) (convert-node graph e :f64))
+                                          (array-value-elements array))
+                                  (loop repeat (- max (array-value-max array))
+                                        collect (const-node graph 0d0)))
+                    :form form))))
 
 (defun recursive-call-chain (name)
   "When the ugen NAME (a string), called in the body being compiled, is the
@@ -730,45 +745,62 @@ the :MAX of a delay ugen's call (COMPILE-DELAY-CALL)."
   (let ((name (symbol-name (ugen-name ugen))))
     (check-not-recursive form name)
     (pushnew name *ugens-called* :test #'string=)
-    (let* ((expands (mapcar #'input-expands-p (ugen-inputs ugen)))
-           (lengths '())
-           ;; Ugen inputs are f64: integer arguments are converted. An array
-           ;; argument becomes its elements, padded to the input's :max, and
-           ;; its length, passed after the inputs.
-           (values (loop for v in (ugen-call-arguments graph form ugen)
-                         for input in (ugen-inputs ugen)
-                         for max = (input-array-max input)
-                         collect (if max
-                                     (progn
-                                       (push (array-value-length v) lengths)
-                                       (array-argument graph form ugen input v))
-                                     (value-to-f64 graph v)))))
-      (loop for v in values
-            for input in (ugen-inputs ugen)
-            unless (or (input-expands-p input) (integerp v))
-              do (compile-error form "Input ~A of ~A does not expand, so its value cannot be nested."
-                                (symbol-name (input-name input)) name))
-      (loop for v in values
-            for input in (ugen-inputs ugen)
-            for placeholder = (and (input-width input) (check-input-width graph form ugen input v))
-            when placeholder
-              do (return-from compile-ugen-call placeholder))
-      (setf values (append values (reverse lengths))
-            expands (append expands (make-list (length lengths))))
-      (expand-call graph values expands
-                   (lambda (flat)
-                     ;; Identical calls are inlined once, but each call of a
-                     ;; ugen that draws random numbers has its own.
-                     (let ((key (if delay-max
-                                    (list* :call name :max delay-max flat)
-                                    (list* :call name flat))))
-                       (or (gethash key (graph-table graph))
-                           (multiple-value-bind (value random)
-                               (inline-ugen graph ugen form flat delay-max)
-                             (unless random
-                               (setf (gethash key (graph-table graph)) value))
-                             value))))
-                   :form form))))
+    (multiple-value-bind (arguments narrows) (ugen-call-arguments graph form ugen)
+      (note-choice (some #'identity narrows))
+      (let* ((expands (mapcar #'input-expands-p (ugen-inputs ugen)))
+             (lengths '())
+             ;; Ugen inputs are f64: integer arguments are converted. An array
+             ;; argument becomes its elements, padded to the input's :max, and
+             ;; its length, passed after the inputs.
+             (values (loop for v in arguments
+                           for narrow in narrows
+                           for input in (ugen-inputs ugen)
+                           collect (if (input-array-max input)
+                                       (multiple-value-bind (value placeholder)
+                                           (let ((*choice-narrow* narrow)) ; this argument's
+                                             (array-argument graph form ugen input v))
+                                         (when placeholder
+                                           (return-from compile-ugen-call value))
+                                         (push (array-value-length v) lengths)
+                                         value)
+                                       (value-to-f64 graph v)))))
+        (loop for v in values
+              for input in (ugen-inputs ugen)
+              unless (or (input-expands-p input) (integerp v))
+                do (compile-error form "Input ~A of ~A does not expand, so its value cannot be nested."
+                                  (symbol-name (input-name input)) name))
+        (loop for v in values
+              for narrow in narrows
+              for input in (ugen-inputs ugen)
+              for placeholder = (and (input-width input)
+                                     (let ((*choice-narrow* narrow))
+                                       (check-input-width graph form ugen input v)))
+              when placeholder
+                do (return-from compile-ugen-call placeholder))
+        ;; A call's width that gives UGEN its own may choose UGEN's value.
+        (note-choice (loop for v in values
+                           for input in (ugen-inputs ugen)
+                             thereis (and (not (input-expands-p input)) (not (input-array-max input))
+                                          (not (input-width input)) (narrow-value-p graph v))))
+        (setf values (append values (reverse lengths))
+              expands (append expands (make-list (length lengths))))
+        (let ((*choice-narrow* (loop for narrow in narrows ; for INLINE-UGEN's width errors
+                                     for input in (ugen-inputs ugen)
+                                       thereis (and narrow (not (input-expands-p input))))))
+          (expand-call graph values expands
+                       (lambda (flat)
+                         ;; Identical calls are inlined once, but each call of a
+                         ;; ugen that draws random numbers has its own.
+                         (let ((key (if delay-max
+                                        (list* :call name :max delay-max flat)
+                                        (list* :call name flat))))
+                           (or (gethash key (graph-table graph))
+                               (multiple-value-bind (value random)
+                                   (inline-ugen graph ugen form flat delay-max)
+                                 (unless random
+                                   (setf (gethash key (graph-table graph)) value))
+                                 value))))
+                       :form form))))))
 
 ;;; Definition
 
@@ -943,11 +975,14 @@ such an input X is its number of channels, an i64 constant (F64 converts
 it, as integer division truncates); of an input that expands it is 1, as
 each channel is an instance of its own. So IF, CASE and their like (see
 DEFSYNTH) can choose by it. The errors of a branch that only another width
-chooses are found at a call of that width, not at definition. A LOOP over
-(length x) needs no :MAX, but is a runtime loop, not one of constant count,
-with a runtime loop's limits: no random ugen, delay line or other runtime loop in its body,
-for example. CHAN takes a literal index, so not (length x). An :EXPAND NIL input may declare
-:WIDTH n, a positive integer: every call must give it exactly n channels,
+chooses are found when the ugen is first compiled at that width, not at its
+definition; so is a branch through which the ugen would call itself, and
+that may be at a later call, or at the definition of a ugen making one. A
+LOOP over (length x) needs no :MAX, but is a runtime loop, not one of
+constant count, with a runtime loop's limits: no random ugen, delay line or
+other runtime loop in its body, for example. CHAN takes a literal index, so
+not (length x). An :EXPAND NIL input may declare :WIDTH n, a positive
+integer: every call must give it exactly n channels,
 else a compile error names the input and both widths, and the body is
 compiled at that width at definition. With N above 1 every call must give
 the input, as its DEFAULT, one number, is one channel. An input declared :TYPE
@@ -971,10 +1006,11 @@ starting at INIT (a constant or init-rate expression: constants and
 (sample-rate) only; (var init :type u32) gives the variable a numeric type,
 f64 or an integer type, else it has INIT's), and (setf var expr) at the
 body's top level (or in the body of a LET or LET* there, or a form that an
-IF, WHEN, UNLESS, COND, CASE or ECASE chooses there, but not in an argument, such as SELECT's, or a binding's value), after which later forms of
-the same sample see the new value, and so does the next sample (EXPR must
-have the variable's type: an integer literal takes it, and an integer given
-to an f64 variable is converted). A state array, (var #(init ...)) (with
+IF, WHEN, UNLESS, COND, CASE or ECASE chooses there, but not in an argument,
+such as SELECT's, or a binding's value), after which later forms of the same
+sample see the new value, and so does the next sample (EXPR must have the
+variable's type: an integer literal takes it, and an integer given to an f64
+variable is converted). A state array, (var #(init ...)) (with
 :type as for a variable; the inits are literal numbers), is a variable per
 element, read as an array of their current values (AREF, LENGTH,
 CHANNELS) and set an element at a time with (setf (aref var i) expr), I

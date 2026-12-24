@@ -30,11 +30,11 @@ need_engine() {
     fi
   done
 }
-heap=
+heap=2GB
 if [ "${1:-}" = stress ]; then
   shift
   set -- stress "$from" "$@"
-  heap="--dynamic-space-size 3GB"
+  heap=3GB
   form='(progn (let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :nami-sound/stress)) (uiop:symbol-call :nami-sound/tests :stress-main (rest (member "stress" sb-ext:*posix-argv* :test (function string=)))))'
 elif [ "${1:-}" = engine ]; then
   need_engine
@@ -44,9 +44,8 @@ elif [ "${1:-}" = docs ]; then
 else
   form='(handler-case (asdf:test-system :nami-sound) (error (c) (format *error-output* "~&ERROR: ~A~%" c) (finish-output) (sb-ext:exit :code 1 :abort t)))'
 fi
-[ -n "$heap" ] || set -- # only stress takes arguments
-# shellcheck disable=SC2086 # no heap option is no argument
-exec "$SBCL" $heap --noinform --non-interactive \
+[ "${1:-}" = stress ] || set -- # only stress takes arguments
+exec "$SBCL" --dynamic-space-size "$heap" --noinform --non-interactive \
   --eval '(require :asdf)' \
   --eval '(let ((s (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))) (when (and (probe-file s) (not (find-package :ql))) (load s)))' \
   --eval '(handler-bind ((error (lambda (c) (format *error-output* "~&ERROR: ~A~%" c) (sb-ext:exit :code 1 :abort t)))) (dolist (f (list "lisp/tools/nami-doc-tools.asd" "lisp/nami-engine.asd" "lisp/patterns/nami-scales.asd" "lisp/patterns/nami-patterns.asd" "lisp/patterns/nami-play.asd" "lisp/sound/nami-sound.asd")) (asdf:load-asd (merge-pathnames f (uiop:getcwd)))))' \

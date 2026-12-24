@@ -31,13 +31,13 @@ each synthdef of the batch has a name of its own."
   (let ((nami:*simd* (and simd t)))
     (nami:build-synthdefs names :block-size block-size)))
 
-(defun contract-wrappers (ugen)
+(defun contract-wrappers (ugen &optional input-widths)
   "The test wrappers a whole contract of UGEN runs for the values of its literal
 inputs in NAMI-ENGINE/MEASURE::*LITERALS*, as (width block-size simd) lists:
 check 3's two block sizes, and what CHECK-SIMD compares."
   (let* ((object (nami::find-ugen ugen))
          (expands (some #'nami::input-expands-p (nami::ugen-inputs object)))
-         (multichannel (nami-engine/measure::multichannel-p ugen nil))
+         (multichannel (nami-engine/measure::multichannel-p ugen input-widths))
          (widths (append (when (and multichannel (or (not expands) (nami-engine/measure::random-p ugen))) '(1))
                          (when expands '(2 3 4)))))
     (list* (list 1 64 t)
@@ -45,27 +45,31 @@ check 3's two block sizes, and what CHECK-SIMD compares."
            (loop for width in widths
                  collect (list width 64 t) collect (list width 64 nil)))))
 
-(defun prebuild-contracts (ugens &key width-1)
+(defun prebuild-contracts (ugens &key width-1 also)
   "PREBUILD-SYNTHDEFS for the test wrappers that the contracts of UGENS run,
 and for the width-1 wrappers of the ugens WIDTH-1, whose other checks (3 and
 5) are not run, all for every value of their literal inputs that a contract
-runs. A wrapper this misses is built when it is run."
-  (let ((batches '()))                  ; ((block-size simd) . synthdefs)
-    (flet ((add (ugen width block-size simd)
+runs. One of UGENS may be (ugen :input width ...), for a contract with those
+input widths. ALSO: other SYNTHDEF objects, for 64-sample blocks, with SIMD. A
+wrapper this misses is built when it is run."
+  (let ((batches (list (list* '(64 t) (copy-list also))))) ; ((block-size simd) . synthdefs)
+    (flet ((add (ugen width block-size simd &optional input-widths)
              (let ((key (list block-size simd)))
                (unless (assoc key batches :test #'equal)
                  (push (list key) batches))
-               (push (nami::define-ugen-test-synthdef ugen :width width
+               (push (nami::define-ugen-test-synthdef ugen :width width :input-widths input-widths
                                                            :literals nami-engine/measure::*literals*)
                      (rest (assoc key batches :test #'equal))))))
-      (dolist (ugen ugens)
-        (dolist (nami-engine/measure::*literals* (nami-engine/measure::literal-variants ugen))
-          (loop for (width block-size simd) in (contract-wrappers ugen)
-                do (add ugen width block-size simd))))
+      (loop for entry in ugens
+            for (ugen . input-widths) = (if (consp entry) entry (list entry))
+            do (dolist (nami-engine/measure::*literals* (nami-engine/measure::literal-variants ugen))
+                 (loop for (width block-size simd) in (contract-wrappers ugen input-widths)
+                       do (add ugen width block-size simd input-widths))))
       (dolist (ugen width-1)
         (dolist (nami-engine/measure::*literals* (nami-engine/measure::literal-variants ugen))
           (add ugen 1 64 t))))
     (loop for ((block-size simd) . synthdefs) in batches
+          when synthdefs
           do (prebuild-synthdefs synthdefs :block-size block-size :simd simd))))
 
 ;;; Every registered ugen: contract/saw, contract/lpf, ...
@@ -2033,33 +2037,63 @@ expression that returns an expression; in a synthdef cache of its own."
 ;;; Literal inputs (DEFUGEN's :one-of): every check runs for each value of each
 ;;; one, the others at their defaults.
 
+(defmacro with-literal-ugens (&body body)
+  "Runs BODY with the ugens of the literal-input tests defined and what those
+tests run built: all of it in one batch, so only the first test takes long."
+  `(with-test-ugens ((li-good (in (mode :one-of (:plain :x4)) (drive :range (0 1) :default 1/2)
+                                  (n :one-of (1 2) :default 2))
+                       :output-range (-4 4)
+                       :reference (lambda (sample-rate)
+                                    (declare (ignore sample-rate))
+                                    ;; The values as the :one-of has them.
+                                    (lambda (inputs)
+                                      (destructuring-bind (in mode drive n) inputs
+                                        (ecase mode
+                                          (:plain (* n in))
+                                          (:x4 (* drive (if (eql n 1) in (* 1/2 in))))))))
+                       (ecase mode (:plain (* n in)) (:x4 (* drive (if (= n 1) in (* 1/2 in))))))
+                     ;; A fault in each mode but the first, for a check each.
+                     (li-bad (in (mode :one-of (:plain :loud :late :wrong) :default :plain))
+                       :reference (lambda (sample-rate)
+                                    (declare (ignore sample-rate))
+                                    (let ((last 0d0))
+                                      (lambda (inputs)
+                                        (destructuring-bind (in mode) inputs
+                                          (ecase mode
+                                            (:plain in)
+                                            (:loud (* 1d7 in))
+                                            (:late (shiftf last in))
+                                            (:wrong (* 2 in)))))))
+                       (ecase mode (:plain in) (:loud (* 1d7 in)) (:late (z1 in)) (:wrong (* 3 in))))
+                     (li-noisy (in (mode :one-of (:plain :noisy))) (if (eq mode :noisy) (* in (white-noise)) (* 2 in)))
+                     (li-wide ((x :expand nil) (mode :one-of (:sum :all))) (if (eq mode :sum) (mix x) (* 2 x)))
+                     (li-w ((mode :one-of (:plain :x4)) in (g :range (0 10) :default 3)
+                            (on :one-of (t nil) :default nil) (n :one-of (1 2.0d0)))
+                       (+ (if (eq mode :x4) (* 100 in) in) (* g (if on 1000 1)) (* 10000 n)))
+                     (li-osc ((freq :range (0 24000) :default 440) (shape :one-of (:sine :saw)))
+                       (if (eq shape :sine) (sin-osc freq) (saw freq)))
+                     (li-clip (in (how :one-of (:none :hard) :default :none))
+                       (if (eq how :hard) (max -1/2 (min 1/2 in)) in)))
+     (prebuild-literal-ugens)
+     ,@body))
+
+(defun prebuild-literal-ugens ()
+  "Builds what the tests of WITH-LITERAL-UGENS run: the contracts' wrappers, and
+the wrappers and sweeps of the measurements."
+  (flet ((wrapper (ugen width &rest literals)
+           (nami::define-ugen-test-synthdef ugen :width width :literals literals))
+         (sweep (ugen &rest literals)
+           (let ((object (nami::find-ugen ugen)))
+             (nami-engine/measure::define-sweep-synthdef
+              object (nami-engine/measure::named-input object :freq) literals))))
+    (prebuild-contracts '(li-good li-bad li-noisy li-wide (li-wide :x 3))
+                        :width-1 '(li-w li-clip)
+                        :also (list (sweep 'saw) (sweep 'sin-osc) (sweep 'li-osc) (sweep 'li-osc :shape :saw)
+                                    (wrapper 'saw 2) (wrapper 'sin-osc 2)
+                                    (wrapper 'li-osc 2) (wrapper 'li-osc 2 :shape :saw)))))
+
 (define-test literal-input-contracts
-  (with-test-ugens ((li-good (in (mode :one-of (:plain :x4)) (drive :range (0 1) :default 1/2)
-                                 (n :one-of (1 2) :default 2))
-                      :output-range (-4 4)
-                      :reference (lambda (sample-rate)
-                                   (declare (ignore sample-rate))
-                                   ;; The values as the :one-of has them.
-                                   (lambda (inputs)
-                                     (destructuring-bind (in mode drive n) inputs
-                                       (ecase mode
-                                         (:plain (* n in))
-                                         (:x4 (* drive (if (eql n 1) in (* 1/2 in))))))))
-                      (ecase mode (:plain (* n in)) (:x4 (* drive (if (= n 1) in (* 1/2 in))))))
-                    ;; A fault in each mode but the first, for a check each.
-                    (li-bad (in (mode :one-of (:plain :loud :late :wrong) :default :plain))
-                      :reference (lambda (sample-rate)
-                                   (declare (ignore sample-rate))
-                                   (let ((last 0d0))
-                                     (lambda (inputs)
-                                       (destructuring-bind (in mode) inputs
-                                         (ecase mode
-                                           (:plain in)
-                                           (:loud (* 1d7 in))
-                                           (:late (shiftf last in))
-                                           (:wrong (* 2 in)))))))
-                      (ecase mode (:plain in) (:loud (* 1d7 in)) (:late (z1 in)) (:wrong (* 3 in)))))
-    (prebuild-contracts '(li-good li-bad))
+  (with-literal-ugens
     (multiple-value-bind (failed passed) (run-generated-contract 'li-good)
       (is equal '() failed)
       ;; The defaults (the first value where there is none), then each other value.
@@ -2079,9 +2113,7 @@ expression that returns an expression; in a synthdef cache of its own."
 (define-test literal-input-contracts-kinds
   ;; Check 5 leaves out the lane-vs-width-1 comparison only for the value that
   ;; draws random numbers; the note on a fallback width is given once.
-  (with-test-ugens ((li-noisy (in (mode :one-of (:plain :noisy))) (if (eq mode :noisy) (* in (white-noise)) (* 2 in)))
-                    (li-wide ((x :expand nil) (mode :one-of (:sum :all))) (if (eq mode :sum) (mix x) (* 2 x))))
-    (prebuild-contracts '(li-noisy))
+  (with-literal-ugens
     (multiple-value-bind (failed passed skips) (run-generated-contract 'li-noisy)
       (is equal '() failed)
       (is = (+ 2 3 4) (length (with-text passed "contract 5 (" "(:mode :plain)" "bit-identical to a width-1 run")))
@@ -2102,9 +2134,7 @@ expression that returns an expression; in a synthdef cache of its own."
   ;; :LITERALS picks the values of a test wrapper; a value missing is the
   ;; default, or the first one. A keyword cannot be given by position, so what
   ;; follows it in the wrapper's call goes by name.
-  (with-test-ugens ((li-w ((mode :one-of (:plain :x4)) in (g :range (0 10) :default 3) (on :one-of (t nil) :default nil)
-                           (n :one-of (1 2.0d0)))
-                      (+ (if (eq mode :x4) (* 100 in) in) (* g (if on 1000 1)) (* 10000 n))))
+  (with-literal-ugens
     (flet ((message (literals)
              (handler-case (progn (nami:ugen-test-synthdef 'li-w :literals literals) "")
                (error (e) (princ-to-string e)))))
@@ -2137,8 +2167,7 @@ expression that returns an expression; in a synthdef cache of its own."
 
 (define-test literal-input-measurements
   ;; The sweeps and the cost runs build the wrapper of the spec's values.
-  (with-test-ugens ((li-osc ((freq :range (0 24000) :default 440) (shape :one-of (:sine :saw))) (if (eq shape :sine) (sin-osc freq) (saw freq)))
-                    (li-clip (in (how :one-of (:none :hard) :default :none)) (if (eq how :hard) (max -1/2 (min 1/2 in)) in)))
+  (with-literal-ugens
     (flet ((sweep (&rest args)
              (apply #'sweep-alias-energy (append args '(:from 2000 :seconds 1/2)))))
       (is = (sweep '(saw)) (sweep '(li-osc :shape :saw)))

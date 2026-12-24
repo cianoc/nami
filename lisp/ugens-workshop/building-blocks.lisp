@@ -445,8 +445,7 @@ is smoothed, OUTPUT maps the smoothed value to the output."
     (in (attack :range (1/100000 100) :default 1/100 :units "s")
         (release :range (1/100000 100) :default 1/10 :units "s"))
     ()
-  (peak :description "Peak follower with attack and release times."
-        :reference (ar-reference #'abs #'identity)
+  (peak :reference (ar-reference #'abs #'identity)
         :documentation "Ugen: the level of IN, |IN| smoothed by a one-pole
 whose time constant is ATTACK (seconds) while |IN| is above the output and
 RELEASE while it is below (TAU->COEFF of each). A DC step from 0 to 1 reaches
@@ -457,8 +456,7 @@ Examples:
 (format nil \"~,3F\" (aref (measure:ugen-output '(env-follow-ar-peak :attack 1/100) 480 :inputs (list (measure:dc 480 -1))) 479))
 => \"0.632\""
         (ar-smoother (abs in) attack release))
-  (rms :description "RMS follower with attack and release times."
-       :reference (ar-reference (lambda (x) (* x x)) #'sqrt)
+  (rms :reference (ar-reference (lambda (x) (* x x)) #'sqrt)
        :documentation "Ugen: the RMS level of IN: IN² smoothed as in
 ENV-FOLLOW-AR-PEAK (time constant ATTACK while rising, RELEASE while
 falling), then its square root. For a steady sine of amplitude A it settles

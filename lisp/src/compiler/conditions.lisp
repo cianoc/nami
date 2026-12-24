@@ -72,6 +72,19 @@ condition (*LET-KNOWN*)."
 
 ;;; Known values
 
+(defun finite-number-p (x)
+  "True when conditions, which compute exactly, can use the number X: it is no
+infinity and no NaN."
+  (or (rationalp x)
+      (not (or (sb-ext:float-infinity-p x) (sb-ext:float-nan-p x)))))
+
+(defun known-symbol-p (graph symbol)
+  "True when SYMBOL stands for something in a condition: a keyword, T or NIL, a
+variable in scope (whose value may still not be known) or pi."
+  (or (typep symbol '(or keyword boolean))
+      (and (assoc symbol (graph-params graph)) t)
+      (string= (symbol-name symbol) "PI")))
+
 (defun known-value (graph form)
   "Computes FORM, a condition or a part of one, by the rules above: (values
 value known-p culprit narrow). VALUE is a rational, a keyword, T or NIL.
@@ -136,7 +149,7 @@ float, whose single-float warning it gives too (LITERAL-DOUBLE)."
   (if (rationalp x)
       x
       (let ((double (literal-double x form)))
-        (when (or (sb-ext:float-infinity-p double) (sb-ext:float-nan-p double))
+        (unless (finite-number-p x)
           (choice-error form "A condition computes exactly, so it cannot use ~S." x))
         (rational double))))
 
@@ -150,7 +163,7 @@ float, whose single-float warning it gives too (LITERAL-DOUBLE)."
            (when (known-narrow known)
              (setf *depends-on-width* t))
            (values (known-result known) t))
-          ((string= (symbol-name symbol) "PI") (values (exact-value pi symbol) t))
+          ((known-symbol-p graph symbol) (values (exact-value pi symbol) t))
           (t (unbound-variable-error symbol)))))
 
 (defun compute-and-or (graph form and)

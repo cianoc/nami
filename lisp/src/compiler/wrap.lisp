@@ -54,6 +54,27 @@ is one channel wide, else NAME/CHANNEL for CHANNEL of its CHANNELS."
         (intern (format nil "~A/~D" (symbol-name (input-name input)) index) '#:nami)
         (input-name input))))
 
+(defun input-plist-entries (ugen plist option to)
+  "PLIST, the OPTION (\":literals\") of UGEN's test wrapper, from input name,
+matched by name, TO something (\"value\"), as a list of (input . value), in
+PLIST's order. Signals an error when it is malformed, or names no input or one
+twice."
+  (let ((name (symbol-name (ugen-name ugen)))
+        (entries '()))
+    (unless (and (proper-list-p plist) (evenp (length plist)))
+      (error "The ~A ~S of ~A must be a plist from input name to ~A." option plist name to))
+    (loop for (key value) on plist by #'cddr
+          for input = (and (symbolp key) (find (symbol-name key) (ugen-inputs ugen)
+                                               :key (lambda (i) (symbol-name (input-name i)))
+                                               :test #'string=))
+          do (cond ((null input)
+                    (error "~A: ~A has no input ~S; its inputs are ~{~(~A~)~^ ~}."
+                           option name key (mapcar #'input-name (ugen-inputs ugen))))
+                   ((assoc input entries)
+                    (error "~A gives input ~A of ~A twice." option (symbol-name key) name)))
+             (push (cons input value) entries))
+    (nreverse entries)))
+
 (defun ugen-input-channels (ugen &optional input-widths)
   "The channels each input of the UGEN object has in one lane of its test
 wrapper, in declaration order: 1 for an input that expands, NIL for an array
@@ -63,35 +84,21 @@ declared :expand nil its :width, else its width in the plist INPUT-WIDTHS
 INPUT-WIDTHS is malformed, names something other than an :expand nil input of
 UGEN, or differs from a declared :width."
   (let ((name (symbol-name (ugen-name ugen)))
-        (seen '()))
-    (unless (and (proper-list-p input-widths) (evenp (length input-widths)))
-      (error "The :input-widths ~S of ~A must be a plist from input name to width." input-widths name))
-    (loop for (key width) on input-widths by #'cddr
-          for input = (and (symbolp key) (find (symbol-name key) (ugen-inputs ugen)
-                                               :key (lambda (i) (symbol-name (input-name i)))
-                                               :test #'string=))
-          do (cond ((null input)
-                    (error ":input-widths: ~A has no input ~S; its inputs are ~{~(~A~)~^ ~}."
-                           name key (mapcar #'input-name (ugen-inputs ugen))))
-                   ((member input seen)
-                    (error ":input-widths gives input ~A of ~A twice." (symbol-name key) name))
-                   ((or (input-expands-p input) (input-array-max input) (input-one-of input))
+        (given (input-plist-entries ugen input-widths ":input-widths" "width")))
+    (loop for (input . width) in given
+          for input-name = (symbol-name (input-name input))
+          do (cond ((or (input-expands-p input) (input-array-max input) (input-one-of input))
                     (error ":input-widths: input ~A of ~A is not declared :expand nil, so it takes no width."
-                           (symbol-name key) name))
+                           input-name name))
                    ((not (typep width '(integer 1)))
                     (error ":input-widths gives input ~A of ~A the width ~S; expected a positive integer."
-                           (symbol-name key) name width))
+                           input-name name width))
                    ((and (input-width input) (/= width (input-width input)))
                     (error ":input-widths gives input ~A of ~A the width ~D, but it is declared :width ~D."
-                           (symbol-name key) name width (input-width input))))
-             (push input seen))
+                           input-name name width (input-width input)))))
     (loop for input in (ugen-inputs ugen)
           collect (unless (or (input-array-max input) (input-one-of input))
-                    (or (input-width input)
-                        (loop for (key width) on input-widths by #'cddr
-                              when (string= (symbol-name key) (symbol-name (input-name input)))
-                                return width)
-                        1)))))
+                    (or (input-width input) (cdr (assoc input given)) 1)))))
 
 (defun ugen-literal-values (ugen plist)
   "The value of each literal input of the UGEN object, in declaration order, as
@@ -100,25 +107,17 @@ else its default, else its first value. Signals an error when PLIST is
 malformed, or names another input, or one twice, or gives a value that the
 input does not take."
   (let ((name (symbol-name (ugen-name ugen)))
-        (given '()))
-    (unless (and (proper-list-p plist) (evenp (length plist)))
-      (error "The :literals ~S of ~A must be a plist from input name to value." plist name))
-    (loop for (key x) on plist by #'cddr
-          for input = (and (symbolp key) (find (symbol-name key) (ugen-inputs ugen)
-                                               :key (lambda (i) (symbol-name (input-name i)))
-                                               :test #'string=))
-          do (cond ((null input)
-                    (error ":literals: ~A has no input ~S; its inputs are ~{~(~A~)~^ ~}."
-                           name key (mapcar #'input-name (ugen-inputs ugen))))
-                   ((not (input-one-of input))
-                    (error ":literals: input ~A of ~A is not literal (:one-of)." (symbol-name key) name))
-                   ((assoc input given)
-                    (error ":literals gives input ~A of ~A twice." (symbol-name key) name)))
+        (given (input-plist-entries ugen plist ":literals" "value")))
+    (loop for entry in given
+          for (input . x) = entry
+          for input-name = (symbol-name (input-name input))
+          do (unless (input-one-of input)
+               (error ":literals: input ~A of ~A is not literal (:one-of)." input-name name))
              (multiple-value-bind (value found) (one-of-value input x)
                (unless found
                  (error "Input ~A of ~A takes one of ~A, not ~S."
-                        (symbol-name key) name (literal-values-text input) x))
-               (push (cons input value) given)))
+                        input-name name (literal-values-text input) x))
+               (setf (cdr entry) value)))
     (loop for input in (ugen-literal-inputs ugen)
           for entry = (assoc input given)
           collect (if entry (cdr entry) (input-literal-default input)))))
@@ -132,7 +131,7 @@ position."
             (subseq args 0 n)
             (loop for input in (nthcdr n (ugen-inputs ugen))
                   for arg in (nthcdr n args)
-                  collect (intern (symbol-name (input-name input)) :keyword) collect arg))))
+                  collect (input-keyword input) collect arg))))
 
 (defun ugen-output-channels (ugen &optional input-widths literals)
   "The number of output channels of the UGEN object in one lane of its test

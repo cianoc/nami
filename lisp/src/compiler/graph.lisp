@@ -198,14 +198,15 @@ Examples:
 (defvar *choice-narrow* nil)            ; true once the form being compiled used a value such a width chose (NOTE-CHOICE)
 (defvar *choice-bindings* '())          ; GRAPH-PARAMS entries of LET variables bound to such values
 (defvar *width-check* nil)              ; a cons whose car is set on a width error, while checking
-(defvar *let-literals* '())             ; (binding . integer): GRAPH-PARAMS entries of LET-bound integer literals and literal inputs
+(defvar *let-literals* '())             ; (binding . number): GRAPH-PARAMS entries of LET variables and literal inputs that are numbers
 (defvar *let-known* '())                ; (binding . known): GRAPH-PARAMS entries of LET-bound known forms (conditions.lisp) and literal inputs
 (defvar *value-dropped* nil)            ; true while compiling a form whose value nothing uses (COMPILE-FORMS)
 (defvar *array-allowed* nil)            ; true while compiling a form whose value may be an array (COMPILE-VALUE)
 (defvar *setf-log* nil)                 ; NIL, or a cons whose car collects the state bindings SETF sets
 
 (declaim (ftype function node-element node-operand-ids typed-flat-call unify-operands
-                convert-node value-to-f64 literal-integer literal-integers integer-operator-p
+                convert-node value-to-f64 literal-number literal-integer literal-integers written-number
+                written-number-advice integer-operator-p
                 compile-integer-form chosen-value-advice) ; types.lisp
          (ftype function state-array-p state-array-value) ; defugen.lisp
          (ftype function width-decides-p known-p known-as-signal-error conditional-form-p chosen-form
@@ -913,13 +914,15 @@ seed + K (the :rng-seed nodes)."
           result)))))
 
 (defun compile-chan (graph form)
-  "(chan value i), I a literal: element I of a nested value, channel I of a flat one."
+  "(chan value i), I a literal (WRITTEN-NUMBER): element I of a nested value,
+channel I of a flat one."
   (unless (and (proper-list-p form) (= (length form) 3))
     (compile-error form "CHAN takes 2 arguments (a value and a literal index), got ~D."
                    (1- (length form))))
-  (let ((index (third form)))
+  (let ((index (written-number graph (third form))))
     (unless (typep index '(integer 0 #.most-positive-fixnum))
-      (compile-error form "The index of CHAN must be a literal non-negative integer, not ~S." index))
+      (compile-error form "The index of CHAN must be a literal non-negative integer, not ~S.~A"
+                     index (written-number-advice graph index)))
     (let* ((value (compile-expression graph (second form)))
            (count (if (consp value) (length value) (graph-width graph value))))
       (cond ((>= index count)
@@ -1089,9 +1092,9 @@ conditions can compute is known to them (COMPILE-LET-VALUE, conditions.lisp)."
             (when (nth-value 1 (call-noting-choice
                                 (lambda ()
                                   (setf (values (cdr entry) known) (compile-let-value graph (second binding))
-                                        ;; A variable bound to an integer literal
-                                        ;; counts as that literal (LITERAL-INTEGER).
-                                        literal (literal-integer graph (second binding))))))
+                                        ;; A variable bound to a literal number
+                                        ;; counts as that number (LITERAL-NUMBER).
+                                        literal (literal-number graph (second binding))))))
               (push entry *choice-bindings*))
             (when literal
               (push (cons entry literal) *let-literals*))

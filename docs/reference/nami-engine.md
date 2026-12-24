@@ -1628,6 +1628,10 @@ channels, an i64 constant; (mix signal) sums the channels left to right;
 the channels across two, as SuperCollider's Splay.ar. OUT takes a flat
 signal only.
 
+Where a literal number is asked for (:MAX of a delay line or a LOOP, the index
+of CHAN, the D of LOCAL-FEEDBACK), a variable that LET or LET* binds to one
+counts as that number.
+
 Arrays: a vector literal #(400 800 1200) is one constant array and never
 expands; so is an array parameter's name. An array is taken only by LET
 and LET* bindings, (aref a i) (I an integer literal or integer value,
@@ -1755,11 +1759,12 @@ it stands for. A keyword is given by name, (shaper x :mode :x4), as by position
 it would read as the name of an input. The body is compiled separately for each
 combination of values of the literal inputs, and in it each is a variable bound
 to its value, as VALUES has it: IF, CASE and their like can choose by it, and a
-number can be a constant LOOP's count or a factor. A literal input is no signal
-and no parameter, and takes no part in expansion. Every combination is compiled
-at the definition, at most 64, so an error in any is found then, and names the
-values; and a redefinition that takes away a value in use is refused like any
-other that breaks a dependent (below).
+number counts as if it were written there, for instance as a LOOP's constant
+count or its :MAX, or as the index of CHAN. A literal input is no signal and no
+parameter, and takes no part in expansion. Every combination is compiled at the
+definition, at most 64, so an error in any is found then, and names the values;
+and a redefinition that takes away a value in use is refused like any other
+that breaks a dependent (below).
 
 An input declared :ALIGN NIL is not delay-compensated, as :ALIGN NIL means on
 a bus: the ugen delays it on purpose (an echo that gives only the delayed

@@ -1237,13 +1237,15 @@ Parses the ugen spec SPEC, (ugen-name :param value ...), e.g. (lpf :freq
 doubles (a single float as the double of the same decimal). The ugen is
 matched by name. A literal input (DEFUGEN's :ONE-OF) is given like any other,
 (my-shaper :mode :x4); it is no parameter, so it is not in PLIST but in
-LITERALS, a plist too, with the value as :ONE-OF has it. :SIMD T or NIL
-(default T) is not a parameter: it chooses how the ugen's test wrapper is built
-(BUILD-SYNTHDEF's :SIMD), so the measurements of the spec run SIMD or scalar
-code. The key is reserved: an input named SIMD cannot be given through a spec.
-Signals MEASUREMENT-ERROR if SPEC is malformed, names no ugen or gives a
-literal input a value it does not take. Inside DEFTEST-UGEN, (lpf :freq 1000 :q
-0.707) written as a form evaluates to such a spec.
+LITERALS, a plist too, with the value as :ONE-OF has it. One that SPEC does not
+give has its default or, unlike in a call in a synth, where one without a
+default is required, its first value. :SIMD T or NIL (default T) is not a
+parameter: it chooses how the ugen's test wrapper is built (BUILD-SYNTHDEF's
+:SIMD), so the measurements of the spec run SIMD or scalar code. The key is
+reserved: an input named SIMD cannot be given through a spec. Signals
+MEASUREMENT-ERROR if SPEC is malformed, names no ugen or gives a literal input
+a value it does not take. Inside DEFTEST-UGEN, (lpf :freq 1000 :q 0.707)
+written as a form evaluates to such a spec.
 
 Examples:
 

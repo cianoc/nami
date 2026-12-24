@@ -50,12 +50,11 @@ Examples:
         (multiple-value-bind (options forms-of-mode) (split-options body)
           (let* ((member (family-member-name name mode-name))
                  (documentation (getf options :documentation))
-                 (options (if documentation
-                              (list* :description documentation
-                                     (loop for (k v) on options by #'cddr
-                                           unless (member k '(:documentation :description))
-                                             append (list k v)))
-                              options)))
+                 (options (append (and documentation (list :description documentation))
+                                  (loop for (k v) on options by #'cddr
+                                        unless (or (eq k :documentation)
+                                                   (and documentation (eq k :description)))
+                                          append (list k v)))))
             (push member names)
             (push `(defugen ,member ,inputs
                      ,@options

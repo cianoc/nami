@@ -9,7 +9,8 @@
 ;;;;         for x across array     x = each element, up to the current length
 ;;;;         ...                    several FOR clauses run in parallel and
 ;;;;                                stop at the shortest
-;;;;         [:max m]               M a literal positive integer, at most 4096
+;;;;         [:max m]               M a literal positive integer (WRITTEN-NUMBER),
+;;;;                                at most 4096
 ;;;;         [when test]            only the iterations where TEST is not 0
 ;;;;         sum expr | maximize expr | minimize expr | collect expr | do form ...)
 ;;;;
@@ -104,7 +105,7 @@ runtime count's range gives (above that, :MAX is needed).")
                 (member (symbol-name (car form)) '("RETURN" "RETURN-FROM" "LOOP-FINISH") :test #'string=))
            (and (proper-list-p form) (some #'loop-exit-form-p form)))))
 
-(defun parse-loop (form)
+(defun parse-loop (graph form)
   "FORM, a LOOP, as a LOOP-SPEC; a compile error listing the subset when it
 is not in it."
   (unless (proper-list-p form)
@@ -144,9 +145,10 @@ is not in it."
             (loop-syntax-error form "It has no FOR clause.")))
       (when (and tokens (loop-word-p (first tokens) "MAX"))
         (pop tokens)
-        (setf max (next ":MAX's value"))
+        (setf max (written-number graph (next ":MAX's value")))
         (unless (typep max '(integer 1))
-          (loop-syntax-error form ":MAX takes a literal positive integer, not ~S." max))
+          (loop-syntax-error form ":MAX takes a literal positive integer, not ~S.~A"
+                             max (written-number-advice graph max)))
         (when (> max +max-loop-count+)
           (compile-error form ":MAX ~D in ~A is above ~D, the most a LOOP's maximum can be."
                          max (let ((*print-pretty* nil)) (prin1-to-string form)) +max-loop-count+)))
@@ -310,7 +312,7 @@ and array, with the bindings outside the loop."
 (defun compile-loop (graph form statement)
   "The value of FORM, a LOOP (see the file comment). STATEMENT: DO's forms
 are statements (SETF is allowed in them)."
-  (let* ((spec (parse-loop form))
+  (let* ((spec (parse-loop graph form))
          (clauses (mapcar (lambda (c) (compile-loop-clause graph form c)) (loop-spec-clauses spec)))
          (max (loop-spec-max spec)))
     (when (notany (lambda (c) (or (loop-clause-constant c) (loop-clause-count c))) clauses)

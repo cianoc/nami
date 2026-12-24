@@ -147,21 +147,38 @@ in the order of *ELEMENT-TYPES*."
   "The name in the synth language of the IR op OP, for errors."
   (if (eq op :if) "select" (string-downcase (symbol-name op))))
 
-(defun literal-integer (graph form)
-  "The integer FORM stands for as a literal, else NIL: FORM itself when it is
-an integer literal, the literal a variable FORM was bound to by LET or LET*
-(see *LET-LITERALS*), or the one a conditional FORM chooses (CHOSEN-FORM), so
-that naming or choosing a constant never changes the arithmetic."
-  (cond ((integerp form) form)
+(defun literal-number (graph form)
+  "The number FORM stands for as a literal, else NIL: FORM itself when it is a
+number, the one a variable FORM was bound to by LET or LET* or, for a literal
+input, by the call (see *LET-LITERALS*), or the one a conditional FORM chooses
+(CHOSEN-FORM), so that naming or choosing a constant never changes the
+arithmetic."
+  (cond ((realp form) form)
         ((conditional-form-p form)
          (let* ((*single-floats* *single-floats*) ; warned when FORM is compiled
                 (chosen (chosen-form graph form)))
-           (and (not (eq chosen form)) (literal-integer graph chosen))))
+           (and (not (eq chosen form)) (literal-number graph chosen))))
         ((and form (symbolp form))
          (let* ((binding (assoc form (graph-params graph)))
                 (literal (and binding (cdr (assoc binding *let-literals* :test #'eq)))))
            (note-choice (and literal (member binding *choice-bindings* :test #'eq)))
            literal))))
+
+(defun literal-integer (graph form)
+  "LITERAL-NUMBER of FORM when it is an integer, else NIL."
+  (let ((n (literal-number graph form)))
+    (and (integerp n) n)))
+
+(defun written-number (graph form)
+  "What FORM counts as where only a written number will do, such as the index of
+CHAN: its LITERAL-NUMBER, else FORM itself, which is none."
+  (or (literal-number graph form) form))
+
+(defun written-number-advice (graph form)
+  "What the error that FORM is no written number adds: CHOSEN-VALUE-ADVICE."
+  (if (and *width-check* (or (conditional-form-p form) (assoc form (graph-params graph))))
+      (chosen-value-advice graph (list (compile-value graph form)) nil)
+      ""))
 
 (defun literal-integers (graph forms)
   "LITERAL-INTEGER of each of FORMS."
@@ -344,14 +361,10 @@ arguments, folded left), LOGNOT or WRAP-BITS."
          (apply-op graph :lognot (compile-args) :form form :literals (literal-integers graph args)))
         (t                              ; WRAP-BITS
          (arity 2)
-         (let ((n (or (literal-integer graph (second args)) (second args))))
+         (let ((n (written-number graph (second args))))
            (unless (typep n '(integer 1 64))
              (compile-error form "The bit count of WRAP-BITS must be a literal integer from 1 to 64, ~
-                                  not ~S.~A" n
-                            (if (and *width-check*
-                                     (or (conditional-form-p n) (assoc n (graph-params graph))))
-                                (chosen-value-advice graph (list (compile-value graph n)) nil)
-                                "")))
+                                  not ~S.~A" n (written-number-advice graph n)))
            (expand-call graph (list (compile-expression graph (first args))) '(t)
                         (lambda (flat)
                           (require-integer graph form :wrap-bits (first flat)

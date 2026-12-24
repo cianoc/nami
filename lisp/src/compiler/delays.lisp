@@ -148,7 +148,8 @@ given (NIL)."
 
 (defun compile-delay-call (graph form ugen)
   "The value of FORM, a call of the delay ugen UGEN: (name in time &key
-max); MAX, a literal positive number of seconds, sizes its line."
+max); MAX, a literal positive number of seconds (WRITTEN-NUMBER), sizes its
+line."
   (let ((args (rest form))
         (max nil))
     (unless (proper-list-p args)
@@ -159,14 +160,17 @@ max); MAX, a literal positive number of seconds, sizes its line."
             do (let ((key (pop args)))
                  (unless args
                    (compile-error form "~A: keyword ~S has no value." (symbol-name (ugen-name ugen)) key))
-                 (let ((value (pop args)))
+                 (let* ((arg (pop args))
+                        (value (if (eq key :max) (written-number graph arg) arg)))
                    (cond ((eq key :max)
                           (when max
                             (compile-error form "~A: :MAX is given twice." (symbol-name (ugen-name ugen))))
                           (unless (and (realp value) (plusp value))
-                            (compile-error form "~A: :MAX takes a literal positive number of seconds, not ~S."
-                                           (symbol-name (ugen-name ugen)) value))
-                          (setf max (literal-double value form)))
+                            (compile-error form "~A: :MAX takes a literal positive number of seconds, not ~S.~A"
+                                           (symbol-name (ugen-name ugen)) value
+                                           (written-number-advice graph value)))
+                          ;; A variable's single float warned where it was bound.
+                          (setf max (if (symbolp arg) (real-to-double value) (literal-double value form))))
                          (t (setf keys (append keys (list key value))))))))
       (compile-ugen-call graph (list* (first form) (append positional keys)) ugen :delay-max max))))
 
@@ -249,11 +253,12 @@ none is in a runtime loop's body. Compile errors name the delay's form."
 ;;;; Spec note: local-feedback inside a runtime loop's body is a compile
 ;;;; error, lifted when first needed (as for delay lines).
 
-(defun local-feedback-delay (form option)
+(defun local-feedback-delay (graph form option)
   "The delay of the local-feedback FORM from its variable's OPTION list
-(the list after the variable): an integer of 1 or more, or :BLOCK."
+(the list after the variable): an integer of 1 or more (WRITTEN-NUMBER), or
+:BLOCK."
   (flet ((bad (control &rest args)
-           (apply #'compile-error form
+           (apply #'choice-error form
                   (concatenate 'string control " Write (LOCAL-FEEDBACK (y :DELAY d) body...), d a ~
                                                 literal positive integer of samples or (SAMPLES d), ~
                                                 or (LOCAL-FEEDBACK (y :BLOCK) body...).")
@@ -265,13 +270,12 @@ none is in a runtime loop's body. Compile errors name the delay's form."
            (bad "LOCAL-FEEDBACK needs :DELAY d or :BLOCK after its variable, not ~S." option))
           (t
            (let* ((d (second option))
-                  (n (if (and (consp d) (symbolp (first d)) (string= (symbol-name (first d)) "SAMPLES")
-                              (proper-list-p d) (= (length d) 2))
-                         (second d)
-                         d)))
+                  (samples (and (consp d) (symbolp (first d)) (string= (symbol-name (first d)) "SAMPLES")
+                                (proper-list-p d) (= (length d) 2)))
+                  (n (written-number graph (if samples (second d) d))))
              (unless (typep n '(integer 1))
                (bad "The delay of LOCAL-FEEDBACK must be a literal positive integer of samples, ~
-                     not ~S." d))
+                     not ~S.~A" (if samples (list (first d) n) n) (written-number-advice graph n)))
              (when (> n +max-delay-line-samples+)
                (compile-error form "The delay of LOCAL-FEEDBACK, ~D samples, is above ~D (2^22, ~
                                     32 MB), the most a line holds."
@@ -288,7 +292,7 @@ none is in a runtime loop's body. Compile errors name the delay's form."
   (destructuring-bind (variable &rest option) (second form)
     (unless (valid-variable-p variable)
       (compile-error form "The variable of LOCAL-FEEDBACK must be a symbol, not ~S." variable))
-    (let ((d (local-feedback-delay form option)))
+    (let ((d (local-feedback-delay graph form option)))
       (if (eql d 1)
           ;; One sample: fb.
           (compile-feedback graph form "LOCAL-FEEDBACK" variable (cddr form) :fb

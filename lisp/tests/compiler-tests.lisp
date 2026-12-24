@@ -3280,7 +3280,7 @@ through conversions to f64; NIL when it is not a constant."
     ;; Infinities and NaN are no value either.
     (dolist (bits '(#x7ff00000 -524288))
       (let ((x (sb-kernel:make-double-float bits 0)))
-      (true (search "Input N of LI-NEED takes one of" (or (form-error `(li-need x :n ,x)) "")))))
+        (true (search "Input N of LI-NEED takes one of" (or (form-error `(li-need x :n ,x)) "")))))
     ;; In the body it is that literal: a keyword is no signal, and SETF sets
     ;; state only.
     (true (search "only a condition can use" (ugen-error '(nami:defugen bad-ugen (x (mode :one-of (:a))) (* x mode)))))
@@ -3372,6 +3372,108 @@ through conversions to f64; NIL when it is not a constant."
                  (handler-bind ((nami:single-float-literal #'muffle-warning)) (form-ir `(li-half freq ,g)))
                  "~S" g))
     (true (search "takes one of" (or (form-error '(li-half x 1/10)) "")))))
+
+;;; Where the language asks for a written integer (or, for a delay ugen's :MAX, a
+;;; number), a literal input and a LET variable bound to a literal count as one.
+
+(defparameter *written-number-places*
+  '((((chan (list x (* 2 x)) n)) (0 1)
+     (2 "index 2 is out of range") (-1 "non-negative integer, not -1") (1/2 "non-negative integer, not 1/2"))
+    (((loop for i below (i32 x) :max n sum (* i x))) (2 5)
+     (0 ":MAX takes a literal positive integer, not 0") (3/2 "positive integer, not 3/2") (5000 ":MAX 5000 in"))
+    (((loop for i below 4 :max n sum (* i x))) (2 3)
+     (-2 "positive integer, not -2"))
+    (((local-feedback (y :delay n) (+ x (* 1/2 y)))) (1 37)
+     (0 "samples, not 0") (4194305 "4194305 samples, is above"))
+    (((local-feedback (y :delay (samples n)) (+ x (* 1/2 y)))) (1 37)
+     (0 "samples, not (SAMPLES 0)") (5/2 "samples, not (SAMPLES 5/2)"))
+    (((state (i n :type i8)) (setf i (+ i 1)) (* x (f64 i))) (3 -4)
+     (200 "200"))
+    (((f64 (wrap-bits (i32 x) n))) (8 12)
+     (65 "from 1 to 64, not 65") (1/2 "from 1 to 64, not 1/2"))
+    (((delay-n x 1/1000 :max n)) (1 1/4)
+     (0 "number of seconds, not 0"))
+    ;; These clamp or take any integer.
+    (((aref #(5 6 7) n)) (0 2))
+    (((loop for i below n sum (* i x))) (2 3))
+    (((loop for i from n below 6 sum (* i x))) (2 3))
+    (((f64 (ash (i32 x) n))) (1 -2)))
+  "(body good-values (bad-value error-part) ...) each.")
+
+(defun form-ir-once (form)
+  "FORM-IR of FORM, forgotten again: the ugens it calls can then be redefined."
+  (unwind-protect (form-ir form)
+    (remhash 'form-ir nami::*synthdefs*)))
+
+(define-test literal-input-as-written
+  (with-scratch-ugens (wn-lit wn-let wn-written)
+    (loop for (body good . bad) in *written-number-places*
+          for state = (string= (symbol-name (car (first body))) "STATE")
+          do ;; The code is that of the number written there.
+             (is eq nil (ugen-error `(nami:defugen wn-lit (x (n :one-of ,good)) ,@body)) "~S" body)
+             (dolist (n good)
+               (let ((written (subst n 'n body)))
+                 (is eq nil (ugen-error `(nami:defugen wn-written (x (n :one-of ,good)) ,@written)) "~S" written)
+                 (is equal (form-ir-once `(wn-written freq :n ,n)) (form-ir-once `(wn-lit freq :n ,n)) "~S, ~S" body n)
+                 ;; A STATE form comes before any LET.
+                 (unless state
+                   (is eq nil (ugen-error `(nami:defugen wn-let (x) (let ((n ,n)) ,@body))) "~S" body)
+                   (is eq nil (ugen-error `(nami:defugen wn-written (x) (let ((n ,n)) ,@written))) "~S" written)
+                   (is equal (form-ir-once '(wn-written freq)) (form-ir-once '(wn-let freq)) "~S, LET ~S" body n))))
+             ;; One bad value is an error at the definition, which names it and
+             ;; says what it says of a written one.
+             (loop for (n part) in bad
+                   do (flet ((report (inputs body)
+                               (princ-to-string
+                                (compile-error-of (lambda () (eval `(nami:defugen wn-lit ,inputs ,@body)))))))
+                        (let ((message (report `(x (n :one-of (,(first good) ,n))) body))
+                              (written (report '(x) (subst n 'n body))))
+                          (true (search (format nil "WN-LIT with :N ~S: " n) message) "~S, ~S: ~A" body n message)
+                          (true (search part message) "~S, ~S: ~A" body n message)
+                          (true (search part written) "~S, ~S written: ~A" body n written)))))
+    ;; What is no number is refused as before.
+    (loop for (part . body) in '(("non-negative integer, not MODE" (chan (list x x) mode))
+                                 ("positive integer, not X" (loop for i below 4 :max x sum i))
+                                 ("samples, not (+ 1 1)" (local-feedback (y :delay (+ 1 1)) (+ x y)))
+                                 ("number of seconds, not X" (delay-n x 1/1000 :max x)))
+          for message = (ugen-error `(nami:defugen wn-lit (x (mode :one-of (:a))) ,@body))
+          do (true (and message (search part message)) "~S: ~A" body message))))
+
+(define-test written-number-chosen-by-width
+  ;; A number that a call's width chose: its errors wait for the call.
+  (with-scratch-ugens (wc-ugen)
+    (flet ((constant (form)
+             ;; The constant that FORM's :out node writes.
+             (let* ((ir (form-ir-once form)) (out (find :out ir :key #'second)))
+               (third (assoc (fourth out) ir)))))
+      (loop for (value error body)
+              in '((20d0 "index 5 is out of range" (let ((n (case (length x) (1 5) (t 1)))) (chan (list 10 20) n)))
+                   (20d0 "index 2 is out of range"
+                    (let ((n (case (length x) (1 1) (t 3))))
+                      (chan (channels (loop for a across #(0 10 20 30) :max n collect (f64 a))) 2))))
+            do (is eq nil (ugen-error `(nami:defugen wc-ugen ((x :expand nil)) ,body)) "~S" body)
+               (is eql value (constant '(wc-ugen (list 1 2))) "~S" body)
+               (true (search error (princ-to-string (compile-error-of (lambda () (form-ir-once '(wc-ugen 1))))))
+                     "~S" body)))
+    ;; When the definition's width chooses none: say what helps.
+    (dolist (body '((chan (list 1 2) n) (loop for i below 4 :max n sum i)
+                    (local-feedback (y :delay n) (+ 1 y)) (delay-n 1 1/1000 :max n)))
+      (let ((message (ugen-error `(nami:defugen wc-ugen ((x :expand nil))
+                                    (let ((n (ecase (length x) (2 1) (3 1)))) ,body)))))
+        (true (search "add a clause for one channel." (or message "")) "~S: ~A" body message)))))
+
+(define-test written-number-single-float
+  ;; A variable's single float warns where it is bound, not again at :MAX.
+  (flet ((warned (form)
+           (let ((values '()))
+             (handler-bind ((nami:single-float-literal
+                              (lambda (w)
+                                (setf values (append values (nami::single-float-literal-values w)))
+                                (muffle-warning w))))
+               (form-ir-once form))
+             values)))
+    (is equal '(0.25f0) (warned '(delay-n freq 1/1000 :max 0.25f0)))
+    (is equal '(0.25f0) (warned '(let ((m 0.25f0)) (delay-n freq 1/1000 :max m))))))
 
 (define-test literal-input-range
   ;; A call's declared :OUTPUT-RANGE holds while its inputs are finite; a literal

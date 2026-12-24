@@ -1180,7 +1180,7 @@ current elements, as *ARRAY-LENGTHS* says, or a literal input's value, that of
       (loop for input in (nami::ugen-inputs (nami::find-ugen ugen))
             for channels in (input-channels ugen input-widths)
             collect (cond ((nami::input-one-of input)
-                           (constantly (getf *literals* (intern (symbol-name (nami::input-name input)) :keyword))))
+                           (constantly (getf *literals* (nami::input-keyword input))))
                           ((null channels) (array-reader input (incf array-position)))
                           (t
                            (let ((readers (channel-readers input channels)))

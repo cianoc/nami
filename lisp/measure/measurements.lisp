@@ -135,13 +135,15 @@ decimal form, so 0.707 (read as a single float) means 0.707d0, not
 doubles (a single float as the double of the same decimal). The ugen is
 matched by name. A literal input (DEFUGEN's :ONE-OF) is given like any other,
 (my-shaper :mode :x4); it is no parameter, so it is not in PLIST but in
-LITERALS, a plist too, with the value as :ONE-OF has it. :SIMD T or NIL
-(default T) is not a parameter: it chooses how the ugen's test wrapper is built
-(BUILD-SYNTHDEF's :SIMD), so the measurements of the spec run SIMD or scalar
-code. The key is reserved: an input named SIMD cannot be given through a spec.
-Signals MEASUREMENT-ERROR if SPEC is malformed, names no ugen or gives a
-literal input a value it does not take. Inside DEFTEST-UGEN, (lpf :freq 1000 :q
-0.707) written as a form evaluates to such a spec.
+LITERALS, a plist too, with the value as :ONE-OF has it. One that SPEC does not
+give has its default or, unlike in a call in a synth, where one without a
+default is required, its first value. :SIMD T or NIL (default T) is not a
+parameter: it chooses how the ugen's test wrapper is built (BUILD-SYNTHDEF's
+:SIMD), so the measurements of the spec run SIMD or scalar code. The key is
+reserved: an input named SIMD cannot be given through a spec. Signals
+MEASUREMENT-ERROR if SPEC is malformed, names no ugen or gives a literal input
+a value it does not take. Inside DEFTEST-UGEN, (lpf :freq 1000 :q 0.707)
+written as a form evaluates to such a spec.
 
 Examples:
 (ugen-spec '(lpf :freq 1000 :q 0.707))
@@ -1160,13 +1162,12 @@ literal: neither :PARAM nor :INPUT can sweep one."
     (measurement-error "~(~A~): :~A of ~A is ~:[an array~;a literal~] input: it cannot be swept."
                        who (nami::input-name input) name (nami::input-one-of input))))
 
-(defun sweep-synthdef (ugen param simd &optional literals)
-  "Defines and builds a synthdef that calls the UGEN object, its literal inputs'
-values those of the plist LITERALS, with its input PARAM (a list, as UGEN-INPUTS
-holds it) swept: parameters %SWEEP-FROM and %SWEEP-RATIO, and the others of
-UGEN's test wrapper, whose other inputs it has too. Output 0 is the ugen's
-first, output 1 the frequencies. Returns the library's path and the synthdef's
-hash, which picks it out of a library of several."
+(defun define-sweep-synthdef (ugen param &optional literals)
+  "Defines, and returns, the synthdef SWEEP-SYNTHDEF builds: one that calls the
+UGEN object, its literal inputs' values those of the plist LITERALS, with its
+input PARAM (a list, as UGEN-INPUTS holds it) swept: parameters %SWEEP-FROM and
+%SWEEP-RATIO, and the others of UGEN's test wrapper, whose other inputs it has
+too. Output 0 is the ugen's first, output 1 the frequencies."
   (let ((params '()) (ranges '()) (args '()) (channel 0)
         (literal-values (nami::ugen-literal-values ugen literals)))
     (loop for input in (nami::ugen-inputs ugen)
@@ -1197,7 +1198,13 @@ hash, which picks it out of a library of several."
                                        (select (= f 0) %sweep-from (* f %sweep-ratio)))))
                          (list (chan ,(nami::ugen-call-form ugen (nreverse args)) 0) %sweep))))
          :param-ranges ranges :internal t :test-wrapper t)
-        (nami:build-synthdef (nami::find-synthdef name) :block-size *block-size* :simd simd)))))
+        (nami::find-synthdef name)))))
+
+(defun sweep-synthdef (ugen param simd &optional literals)
+  "Builds DEFINE-SWEEP-SYNTHDEF's synthdef, with BUILD-SYNTHDEF's SIMD. Returns
+the library's path and the synthdef's hash, which picks it out of a library of
+several."
+  (nami:build-synthdef (define-sweep-synthdef ugen param literals) :block-size *block-size* :simd simd))
 
 (defun swept-output (ugen-spec param from ratio frames sr who)
   "Channel 0 of UGEN-SPEC for FRAMES frames with its parameter PARAM swept by

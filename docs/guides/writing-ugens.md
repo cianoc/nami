@@ -626,8 +626,9 @@ one, since its value comes only as the synth runs:
 
 Give a keyword value by name, `:mode :fold`: on its own it would read as the
 name of an input. The values can also be `t`, `nil` and numbers. A number is a
-literal in the body as well, so `(n :one-of (1 2 4))` can set the constant
-count of a `loop`. Without a `:default` every call must give the input.
+literal in the body as well, so with `(n :one-of (1 2 4))` you can write `n` as
+the constant count of a `loop`, its `:max` or the index of `chan`. Without a
+`:default` every call must give the input.
 
 So there are two ways to choose:
 

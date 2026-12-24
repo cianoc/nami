@@ -228,8 +228,10 @@ GRAPH and binds them; returns their STATE-BINDINGs in order."
                                                                 (element-named (fourth spec))))
                                       bindings))
             (let* ((element (and (= (length spec) 4) (element-named (fourth spec))))
-                   (init (if (and element (integer-element-p element) (integerp (second spec)))
-                             (integer-literal-node graph spec (second spec) element)
+                   (literal (and element (integer-element-p element)
+                                 (literal-integer graph (second spec))))
+                   (init (if literal
+                             (integer-literal-node graph spec literal element)
                              (compile-expression graph (second spec)))))
               (unless (flat-width-1-p graph init)
                 (compile-error spec "The init of state variable ~S must be one channel." name))
@@ -357,7 +359,7 @@ COMPILE-LET binds a variable to that literal."
     (multiple-value-bind (binding known) (compile-let-value graph value)
       (setf (cdr entry) binding)
       (push (cons entry known) *let-known*))
-    (when (integerp value)
+    (when (realp value)
       (push (cons entry value) *let-literals*))
     (push entry (graph-params graph))))
 
@@ -692,10 +694,9 @@ variable that conditions know."
                               name ugen-name (literal-values-text input) arg
                               (and why (not (eq culprit arg)) (format nil ", as it depends on ~S" culprit))
                               why)))
-      (cond ((and (realp arg) (consp (literal-key arg))) ; an infinity or a NaN
+      (cond ((and (realp arg) (not (finite-number-p arg)))
              (not-allowed nil arg))
-            ((and arg (symbolp arg) (not (typep arg '(or keyword boolean)))
-                  (not (assoc arg (graph-params graph))) (string/= (symbol-name arg) "PI"))
+            ((and (symbolp arg) (not (known-symbol-p graph arg)))
              (not-literal arg "not bound"))
             ((not (or (realp arg) (symbolp arg)))
              (not-literal arg nil))
@@ -1190,11 +1191,12 @@ it stands for. A keyword is given by name, (shaper x :mode :x4), as by position
 it would read as the name of an input. The body is compiled separately for each
 combination of values of the literal inputs, and in it each is a variable bound
 to its value, as VALUES has it: IF, CASE and their like can choose by it, and a
-number can be a constant LOOP's count or a factor. A literal input is no signal
-and no parameter, and takes no part in expansion. Every combination is compiled
-at the definition, at most 64, so an error in any is found then, and names the
-values; and a redefinition that takes away a value in use is refused like any
-other that breaks a dependent (below).
+number counts as if it were written there, for instance as a LOOP's constant
+count or its :MAX, or as the index of CHAN. A literal input is no signal and no
+parameter, and takes no part in expansion. Every combination is compiled at the
+definition, at most 64, so an error in any is found then, and names the values;
+and a redefinition that takes away a value in use is refused like any other
+that breaks a dependent (below).
 
 An input declared :ALIGN NIL is not delay-compensated, as :ALIGN NIL means on
 a bus: the ugen delays it on purpose (an echo that gives only the delayed

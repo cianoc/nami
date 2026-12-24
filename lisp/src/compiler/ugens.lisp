@@ -250,6 +250,8 @@ ugens that use the one redefined have been compiled again."
   "Whether INPUT is delay-compensated: true unless it is declared :align nil."
   (getf (rest input) :align t))
 
+(declaim (ftype function finite-number-p)) ; conditions.lisp
+
 ;;; Literal inputs, (mode :one-of (:plain :x4) :default :plain): the body is
 ;;; compiled for each combination of their values (defugen.lisp), given as a list
 ;;; of one value per literal input, in the order they are declared.
@@ -268,10 +270,7 @@ literal input can have is equal to nothing: a fresh list."
   (typecase x
     ((or keyword boolean) x)
     (rational x)
-    (float (let ((double (real-to-double x)))
-             (if (or (sb-ext:float-infinity-p double) (sb-ext:float-nan-p double))
-                 (list x)
-                 (rational double))))
+    (float (if (finite-number-p x) (rational (real-to-double x)) (list x)))
     (t (list x))))
 
 (defun one-of-value (input x)
@@ -284,6 +283,10 @@ literal input can have is equal to nothing: a fresh list."
   "The default of the literal INPUT, or its first value when it has none, for
 where nothing gives one: UGEN-METADATA and tests."
   (getf (rest input) :default (first (input-one-of input))))
+
+(defun input-keyword (input)
+  "INPUT's name as a keyword, as a call or a plist gives it."
+  (intern (symbol-name (input-name input)) :keyword))
 
 (defun ugen-literal-inputs (ugen)
   (remove-if-not #'input-one-of (ugen-inputs ugen)))
@@ -304,7 +307,7 @@ when it has none."
   "LITERALS, values of UGEN's literal inputs, as (:mode :x4 ...)."
   (loop for input in (ugen-literal-inputs ugen)
         for value in literals
-        collect (intern (symbol-name (input-name input)) :keyword) collect value))
+        collect (input-keyword input) collect value))
 
 (defun ugen-metadata (name)
   "A plist describing ugen NAME (a symbol, matched by name), or NIL: :NAME

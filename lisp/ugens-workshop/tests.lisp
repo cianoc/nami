@@ -59,10 +59,14 @@ has as a function too."
           (a x)
           (b :description "Its own." (* 2 x))
           (c :description "Its own." :documentation "Its documentation." (* 3 x))
-          (d :documentation "Its documentation." (* 4 x))))
-  (is equal '("Shared." "Its own." "Its documentation." "Its documentation.")
+          (d :documentation "Its documentation." (* 4 x))
+          ;; NIL is as if not given.
+          (e :documentation nil (* 5 x))
+          (f :description "Its own." :documentation nil (* 6 x))))
+  (is equal '("Shared." "Its own." "Its documentation." "Its documentation." "Shared." "Its own.")
       (mapcar (lambda (s) (documentation s 'nami:ugen))
-              '(test-family-doc-a test-family-doc-b test-family-doc-c test-family-doc-d))))
+              '(test-family-doc-a test-family-doc-b test-family-doc-c test-family-doc-d
+                test-family-doc-e test-family-doc-f))))
 
 ;;; Contract tests, from each ugen's metadata. They compare a ugen with its
 ;;; :REFERENCE at 48 kHz, 64-sample blocks, on noise and at two values of each

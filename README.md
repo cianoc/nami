@@ -142,9 +142,11 @@ display name is an error.
 
 ### Writing ugens
 
-Ugens are written in Lisp with `defugen`; the built-ins (`saw`, `sin-osc`,
-`pulse`, `lpf`, `hpf`, `bpf`, `onepole`) are defined this way in
-`lisp/src/compiler/ugen-library.lisp`. A one-pole lowpass:
+Ugens are written in Lisp with `defugen`; the built-ins (`sin-osc`, `lpf`,
+`hpf`, `bpf`, `onepole`, and the naive `lf-saw` and `lf-pulse`, for modulation)
+are defined this way in `lisp/src/compiler/ugen-library.lisp`, and the
+band-limited `saw` and `pulse` in `ugen-library-blep.lisp` beside it. A one-pole
+lowpass:
 
     (nami:defugen leaky (in (coef :range (0d0 1d0) :default 0.5d0))
       :description "One-pole lowpass."

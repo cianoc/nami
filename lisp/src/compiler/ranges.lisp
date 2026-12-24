@@ -647,7 +647,7 @@ Examples:
 (defsynth doc-ranged ((a :range (0 10)) (time 1)) (out 0 a))
 (multiple-value-list (synthdef-value-range 'doc-ranged '(* (+ a 1) 2)))
 => (2.0d0 22.0d0 NIL)
-(multiple-value-list (synthdef-value-range 'doc-ranged '(saw (* a 100))))
+(multiple-value-list (synthdef-value-range 'doc-ranged '(lf-saw (* a 100))))
 => (-1.0d0 1.0d0 NIL)
 (third (multiple-value-list (synthdef-value-range 'doc-ranged '(/ 1 a))))
 => (:DIVISION (/ 1 A))

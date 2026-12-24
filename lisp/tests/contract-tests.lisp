@@ -76,7 +76,7 @@ wrapper this misses is built when it is run."
 
 (define-contract-tests)
 
-(defparameter *built-in-ugens* '(saw sin-osc pulse lpf hpf bpf onepole db->amp amp->db))
+(defparameter *built-in-ugens* '(saw sin-osc pulse lf-saw lf-pulse lpf hpf bpf onepole db->amp amp->db))
 
 (define-test contract-tests-generated
   (dolist (ugen *built-in-ugens*)
@@ -2011,8 +2011,8 @@ which SAMPLES, a function, returns true."
 (define-test library-references
   ;; Each library ugen with a :reference or an :output-range runs the check for
   ;; it and passes; the others skip it with a reason.
-  (let ((referenced '(saw sin-osc pulse lpf hpf bpf onepole db->amp amp->db delay-n delay-l delay-c))
-        (ranged '(saw sin-osc pulse white-noise rand-bipolar dust lf-noise0 lf-noise1))
+  (let ((referenced '(saw sin-osc pulse lf-saw lf-pulse lpf hpf bpf onepole db->amp amp->db delay-n delay-l delay-c))
+        (ranged '(saw sin-osc pulse lf-saw lf-pulse white-noise rand-bipolar dust lf-noise0 lf-noise1))
         (neither '(rand-uniform irand)))
     (dolist (ugen (union referenced (union ranged neither)))
       ;; The other checks of each run in its own contract test.
@@ -2178,7 +2178,7 @@ tests run built: all of it in one batch, so only the first test takes long."
                             (on :one-of (t nil) :default nil) (n :one-of (1 2.0d0)))
                        (+ (if (eq mode :x4) (* 100 in) in) (* g (if on 1000 1)) (* 10000 n)))
                      (li-osc ((freq :range (0 24000) :default 440) (shape :one-of (:sine :saw)))
-                       (if (eq shape :sine) (sin-osc freq) (saw freq)))
+                       (if (eq shape :sine) (sin-osc freq) (lf-saw freq)))
                      (li-clip (in (how :one-of (:none :hard) :default :none))
                        (if (eq how :hard) (max -1/2 (min 1/2 in)) in)))
      (prebuild-literal-ugens)
@@ -2195,8 +2195,8 @@ the wrappers and sweeps of the measurements."
               object (nami-engine/measure::named-input object :freq) literals))))
     (prebuild-contracts '(li-good li-bad li-noisy li-wide (li-wide :x 3))
                         :width-1 '(li-w li-clip)
-                        :also (list (sweep 'saw) (sweep 'sin-osc) (sweep 'li-osc) (sweep 'li-osc :shape :saw)
-                                    (wrapper 'saw 2) (wrapper 'sin-osc 2)
+                        :also (list (sweep 'lf-saw) (sweep 'sin-osc) (sweep 'li-osc) (sweep 'li-osc :shape :saw)
+                                    (wrapper 'lf-saw 2) (wrapper 'sin-osc 2)
                                     (wrapper 'li-osc 2) (wrapper 'li-osc 2 :shape :saw)))))
 
 (define-test literal-input-contracts
@@ -2277,7 +2277,7 @@ the wrappers and sweeps of the measurements."
   (with-literal-ugens
     (flet ((sweep (&rest args)
              (apply #'sweep-alias-energy (append args '(:from 2000 :seconds 1/2)))))
-      (is = (sweep '(saw)) (sweep '(li-osc :shape :saw)))
+      (is = (sweep '(lf-saw)) (sweep '(li-osc :shape :saw)))
       (is = (sweep '(sin-osc)) (sweep '(li-osc)))
       (true (< (sweep '(li-clip) :input :in) (- (sweep '(li-clip :how :hard) :input :in) 40)))
       (dolist (args '(((li-osc) :param :shape) ((li-clip) :input :how)))
@@ -2287,4 +2287,4 @@ the wrappers and sweeps of the measurements."
              (first (getf (nami-engine/measure::cost-data spec :frames 480000 :block-size 64 :sample-rate 48000 :width 2)
                           :block-outputs))))
       (is equalp (outputs '(sin-osc)) (outputs '(li-osc)))
-      (is equalp (outputs '(saw)) (outputs '(li-osc :shape :saw))))))
+      (is equalp (outputs '(lf-saw)) (outputs '(li-osc :shape :saw))))))

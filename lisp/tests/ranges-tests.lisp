@@ -81,10 +81,12 @@
   (is equal '(:state nami::lpf) (third (value-range '(lpf (saw f) 1000 1))))
   (is equal '(:state nami::onepole) (third (value-range '(onepole a 100))))
   ;; Declared output ranges.
-  (is equal '(-1d0 1d0 nil) (value-range '(saw f)))
+  (is equal '(-1d0 1d0 nil) (value-range '(lf-saw f)))
+  (is equal '(-2.4d0 2.4d0 nil) (value-range '(saw f)))
   (is equal '(-1d0 1d0 nil) (value-range '(sin-osc f)))
-  (is equal '(-1d0 1d0 nil) (value-range '(pulse f 1/2)))
-  (is equal '(-1d0 1d0 nil) (value-range '(list (saw f) (saw (* f 2)))))
+  (is equal '(-1d0 1d0 nil) (value-range '(lf-pulse f 1/2)))
+  (is equal '(-2.4d0 2.4d0 nil) (value-range '(pulse f 1/2)))
+  (is equal '(-1d0 1d0 nil) (value-range '(list (lf-saw f) (lf-saw (* f 2)))))
   ;; A declared range holds for bounded inputs only.
   (is equal '(:param "time") (third (value-range '(saw time))))
   ;; Bounded through a stateless ugen's body.
@@ -100,10 +102,10 @@
   (is equal '(0d0 4d0 nil) (multiple-value-list
                             (nami:synthdef-value-range 'range-arr '(f64 (length xs)))))
   ;; Nested ugens keep their declared ranges.
-  (nami:defugen range-half (x) (* 1/2 (saw x)))
+  (nami:defugen range-half (x) (* 1/2 (lf-saw x)))
   (is equal '(-0.5d0 0.5d0 nil) (value-range '(range-half f)))
   ;; A declared range is taken as given.
-  (nami:defugen range-claim (x) :output-range (0 3) (+ 1 (saw x)))
+  (nami:defugen range-claim (x) :output-range (0 3) (+ 1 (lf-saw x)))
   (is equal '(0d0 3d0 nil) (value-range '(range-claim f))))
 
 (define-test range-ir

@@ -1227,7 +1227,7 @@ class, and one edge from each operand to the node that reads it. Each region
 nodes, :input nodes included; the other nodes are at top level. Nodes are in
 id order, so the output is the same on every call.
 
-  (defsynth tone ((freq 220d0)) (out 0 (* 0.1d0 (saw freq))))
+  (defsynth tone ((freq 220d0)) (out 0 (* 0.1d0 (lf-saw freq))))
   (synthdef-graphviz 'tone)
   ;; digraph "tone" {
   ;;   node [shape=box];
@@ -1384,7 +1384,7 @@ a local-feedback has :CHUNKS T beside the others.
 Examples:
 
 ```lisp
-(defsynth doc-pair ((freq 220)) (out 0 (list (saw freq) (z1 (saw freq)))))
+(defsynth doc-pair ((freq 220)) (out 0 (list (lf-saw freq) (z1 (lf-saw freq)))))
 (mapcar (lambda (region) (list (getf region :kind) (getf region :width)))
         (synthdef-regions 'doc-pair))
 => ((:PER-SAMPLE 1))
@@ -1416,7 +1416,7 @@ Examples:
 (defsynth doc-ranged ((a :range (0 10)) (time 1)) (out 0 a))
 (multiple-value-list (synthdef-value-range 'doc-ranged '(* (+ a 1) 2)))
 => (2.0d0 22.0d0 NIL)
-(multiple-value-list (synthdef-value-range 'doc-ranged '(saw (* a 100))))
+(multiple-value-list (synthdef-value-range 'doc-ranged '(lf-saw (* a 100))))
 => (-1.0d0 1.0d0 NIL)
 (third (multiple-value-list (synthdef-value-range 'doc-ranged '(/ 1 a))))
 => (:DIVISION (/ 1 A))
@@ -1449,9 +1449,9 @@ Examples:
 ```lisp
 (getf (ugen-metadata 'lpf) :characteristic)
 => (:CUTOFF NAMI::FREQ)
-(getf (ugen-metadata 'saw) :output-range)
+(getf (ugen-metadata 'lf-saw) :output-range)
 => (-1.0d0 1.0d0)
-(first (getf (ugen-metadata 'saw) :inputs))
+(first (getf (ugen-metadata 'lf-saw) :inputs))
 => (NAMI::FREQ :RANGE (0.0d0 96000.0d0) :DEFAULT 440.0d0 :UNITS "Hz" :EXPAND T :RANGE-FORM (0 (:NYQUIST 1)))
 (defugen doc-sign ((of :one-of (:plus :minus) :default :plus) x)
   (if (eq of :plus) x (- x)))
@@ -1923,7 +1923,8 @@ IR-RANGES) takes it as given for each call, instead of the range of the
 inlined body, which is unbounded when it reads a state variable; a call
 with an unbounded input is unbounded. It changes emitted code only where a
 range sizes something, such as a delay line fed from the output. The
-built-in oscillators saw, sin-osc and pulse declare (-1 1). It is a promise
+built-in oscillators sin-osc, lf-saw and lf-pulse declare (-1 1), and the
+band-limited saw and pulse, whose edges ring, (-2.4 2.4). It is a promise
 about the output value, which is attached to the node holding it; identical
 nodes are shared, so a ugen that returns its input unchanged gives that
 input the declared range everywhere it is used.
@@ -3351,8 +3352,8 @@ code or content hash.
 Examples:
 
 ```lisp
-(documentation 'saw 'ugen)
-=> "Naive (aliasing) sawtooth from -1 to 1, rising."
+(documentation 'lf-saw 'ugen)
+=> "Naive (aliasing) sawtooth from -1 to 1, rising, for modulation; SAW is the band-limited one."
 (defugen doc-thrice (x) :description "Triples X." (* 3 x))
 => DOC-THRICE
 (documentation 'doc-thrice 'ugen)

@@ -20,8 +20,8 @@
   ;; 0.707 and 0.25 are single floats here, so defsynth warns; keep the log quiet.
   (handler-bind ((nami:single-float-literal #'muffle-warning))
     (nami:defsynth test-tone ((freq 220) (cutoff 1000) (q 0.707) (amp 0.25))
-      (out 0 (list (* amp (lpf (saw freq) cutoff q))
-                   (* amp (lpf (saw freq) cutoff q)))))))
+      (out 0 (list (* amp (lpf (lf-saw freq) cutoff q))
+                   (* amp (lpf (lf-saw freq) cutoff q)))))))
 
 ;;; Real-time scheduling needs the engine rendering before the clock is read.
 (defun wait-until-rendering ()

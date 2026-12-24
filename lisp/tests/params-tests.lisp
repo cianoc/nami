@@ -1021,7 +1021,7 @@ FORM as the variable RESULT."
   ;; block, in the engine and in the harness: the same bits.
   (at::with-scratch-synthdef-cache (cache)
     (nami::define-synthdef 'clamp-both '((f :type freq) (g :type amp) (n :type :int :range (1 4)))
-      '((out 0 (* g n (saw f)))))
+      '((out 0 (* g n (lf-saw f)))))
     (let ((wav (at::scratch-wav "clamp-both"))
           (changes '((100 :f 1d9) (100 :g -3) (217 :g 7) (301 :n 99) (333 :f -5d0)))
           (args '(:f 5d0 :g 40 :n -2)))

@@ -535,7 +535,7 @@ ASDF:SYSTEM-SOURCE-DIRECTORY it made."
                                  (nami:repository-root)))
          (nami:*synthdef-cache-directory* cache)
          (wav (scratch-wav "batch-load")))
-    (nami:defsynth batch-play-a ((freq 330d0)) (out 0 (* 0.2d0 (saw freq))))
+    (nami:defsynth batch-play-a ((freq 330d0)) (out 0 (* 0.2d0 (lf-saw freq))))
     (nami:defsynth batch-play-b ((freq 550d0)) (out 1 (* 0.3d0 (sin-osc freq))))
     (unwind-protect
          (with-null-server (s)
@@ -1430,13 +1430,13 @@ fewer), so a running engine cannot make it loop forever."
            (progn
              (let ((nami::*build-environment-read-hook* (lambda () (error "no odin here"))))
                (counting (lambda ()
-                           (nami:defsynth warn-once-a ((freq 330d0)) (out 0 (* 0.2d0 (saw freq))))
-                           (nami:defsynth warn-once-b ((freq 330d0)) (out 0 (* 0.2d0 (saw freq))))))
+                           (nami:defsynth warn-once-a ((freq 330d0)) (out 0 (* 0.2d0 (lf-saw freq))))
+                           (nami:defsynth warn-once-b ((freq 330d0)) (out 0 (* 0.2d0 (lf-saw freq))))))
                (is = 1 warnings "~D warnings" warnings))
              ;; A different message warns again.
              (let ((nami::*build-environment-read-hook* (lambda () (error "still no odin"))))
                (counting (lambda ()
-                           (nami:defsynth warn-once-c ((freq 330d0)) (out 0 (* 0.2d0 (saw freq))))))
+                           (nami:defsynth warn-once-c ((freq 330d0)) (out 0 (* 0.2d0 (lf-saw freq))))))
                (is = 2 warnings "~D warnings" warnings)
                (is = 2 (length nami::*build-environment-warned*)))
              ;; A successful refresh clears the list; the first message warns again.
@@ -1444,7 +1444,7 @@ fewer), so a running engine cannot make it loop forever."
              (is = 0 (length nami::*build-environment-warned*))
              (let ((nami::*build-environment-read-hook* (lambda () (error "no odin here"))))
                (counting (lambda ()
-                           (nami:defsynth warn-once-a ((freq 330d0)) (out 0 (* 0.2d0 (saw freq))))))
+                           (nami:defsynth warn-once-a ((freq 330d0)) (out 0 (* 0.2d0 (lf-saw freq))))))
                (is = 3 warnings "~D warnings" warnings)))
         (dolist (name '(warn-once-a warn-once-b warn-once-c))
           (remhash name nami::*synthdefs*))))))

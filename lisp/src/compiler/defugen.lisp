@@ -1308,7 +1308,8 @@ IR-RANGES) takes it as given for each call, instead of the range of the
 inlined body, which is unbounded when it reads a state variable; a call
 with an unbounded input is unbounded. It changes emitted code only where a
 range sizes something, such as a delay line fed from the output. The
-built-in oscillators saw, sin-osc and pulse declare (-1 1). It is a promise
+built-in oscillators sin-osc, lf-saw and lf-pulse declare (-1 1), and the
+band-limited saw and pulse, whose edges ring, (-2.4 2.4). It is a promise
 about the output value, which is attached to the node holding it; identical
 nodes are shared, so a ugen that returns its input unchanged gives that
 input the declared range everywhere it is used.

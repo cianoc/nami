@@ -653,7 +653,7 @@ region of width 2 or more across its channels (see *SIMD*). A region with
 a local-feedback has :CHUNKS T beside the others.
 
 Examples:
-(defsynth doc-pair ((freq 220)) (out 0 (list (saw freq) (z1 (saw freq)))))
+(defsynth doc-pair ((freq 220)) (out 0 (list (lf-saw freq) (z1 (lf-saw freq)))))
 (mapcar (lambda (region) (list (getf region :kind) (getf region :width)))
         (synthdef-regions 'doc-pair))
 => ((:PER-SAMPLE 1))

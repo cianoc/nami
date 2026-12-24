@@ -14,7 +14,7 @@
 ;;;; functions SBCL's TAN, SIN, ... call for a double, so references can match
 ;;;; bit for bit.
 
-(defparameter *compiler-version* "0.29.0"
+(defparameter *compiler-version* "0.30.0"
   "The version of the defsynth compiler, a string; part of every synthdef
 hash, so a new compiler rebuilds every synthdef.
 
@@ -134,8 +134,8 @@ names no ugen. The documentation is metadata: it does not change the ugen's
 code or content hash.
 
 Examples:
-(documentation 'saw 'ugen)
-=> \"Naive (aliasing) sawtooth from -1 to 1, rising.\"
+(documentation 'lf-saw 'ugen)
+=> \"Naive (aliasing) sawtooth from -1 to 1, rising, for modulation; SAW is the band-limited one.\"
 (defugen doc-thrice (x) :description \"Triples X.\" (* 3 x))
 => DOC-THRICE
 (documentation 'doc-thrice 'ugen)
@@ -336,9 +336,9 @@ so no input has the :CLAMP of a parameter (SYNTHDEF-PARAM-INFO).
 Examples:
 (getf (ugen-metadata 'lpf) :characteristic)
 => (:CUTOFF NAMI::FREQ)
-(getf (ugen-metadata 'saw) :output-range)
+(getf (ugen-metadata 'lf-saw) :output-range)
 => (-1.0d0 1.0d0)
-(first (getf (ugen-metadata 'saw) :inputs))
+(first (getf (ugen-metadata 'lf-saw) :inputs))
 => (NAMI::FREQ :RANGE (0.0d0 96000.0d0) :DEFAULT 440.0d0 :UNITS \"Hz\" :EXPAND T :RANGE-FORM (0 (:NYQUIST 1)))
 (defugen doc-sign ((of :one-of (:plus :minus) :default :plus) x)
   (if (eq of :plus) x (- x)))

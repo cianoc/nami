@@ -9,9 +9,10 @@
 ;;;; UPDATE or every sample).
 
 ;;; Oscillators. The phase p starts at 0 and, after each sample's output, is
-;;; updated as p += freq / sr, then p -= floor(p).
+;;; updated as p += freq / sr, then p -= floor(p). The band-limited SAW and PULSE
+;;; are in ugen-library-blep.lisp.
 
-(defugen saw ((freq :range (0 (:nyquist 1)) :default 440d0 :units "Hz"))
+(defugen lf-saw ((freq :range (0 (:nyquist 1)) :default 440d0 :units "Hz"))
   ;; Phase starts at 0. Each sample: y = 2*phase - 1, then phase += freq / sr,
   ;; then phase -= floor(phase).
   :reference (lambda (sr)
@@ -26,7 +27,7 @@
                      (decf phase (ffloor phase))
                      y))))
   :characteristic (:fundamental freq)
-  :description "Naive (aliasing) sawtooth from -1 to 1, rising."
+  :description "Naive (aliasing) sawtooth from -1 to 1, rising, for modulation; SAW is the band-limited one."
   :output-range (-1 1)
   (state (phase 0d0))
   (let ((y (- (* 2d0 phase) 1d0)))
@@ -56,8 +57,8 @@
     (setf phase (- phase (floor phase)))
     y))
 
-(defugen pulse ((freq :range (0 (:nyquist 1)) :default 440d0 :units "Hz")
-                (width :range (0d0 1d0) :default 0.5d0))
+(defugen lf-pulse ((freq :range (0 (:nyquist 1)) :default 440d0 :units "Hz")
+                   (width :range (0d0 1d0) :default 0.5d0))
   ;; Each sample: y = 1 if phase < width else -1, then the phase update.
   :reference (lambda (sr)
                (let ((sr (coerce sr 'double-float))
@@ -73,7 +74,7 @@
                          (decf phase (ffloor phase))
                          y))))))
   :characteristic (:fundamental freq)
-  :description "Naive (aliasing) pulse wave: 1 for the first WIDTH of each period, else -1."
+  :description "Naive (aliasing) pulse wave, 1 for the first WIDTH of each period, else -1, for modulation; PULSE is the band-limited one."
   :output-range (-1 1)
   (state (phase 0d0))
   (let ((y (select (< phase width) 1d0 -1d0)))

@@ -853,7 +853,7 @@ returns their names."
     '((out 0 (fb (y) (+ (* 0.5d0 y) (list (%input 0) (%input 1))))))
     :internal t)
   (nami::define-synthdef 'pin-splay '((freq 220d0))
-    '((out 0 (splay (list (saw freq) (sin-osc freq) (pulse freq))))))
+    '((out 0 (splay (list (lf-saw freq) (sin-osc freq) (lf-pulse freq))))))
   (nami::define-synthdef 'pin-vector '((k 0.25d0))
     '((out 0 (let ((x (%input 0)))
                (select (< x 0d0)
@@ -866,7 +866,7 @@ returns their names."
       (out 5 (mix (hpf (list (%input 0) (%input 1) (%input 2)) (list 200d0 300d0 400d0))))
       (out 6 (bpf (onepole (%input 0) 300d0) 900d0 2d0)))
     :internal t)
-  (let ((wrappers (loop for u in '(saw sin-osc pulse lpf hpf bpf onepole)
+  (let ((wrappers (loop for u in '(lf-saw sin-osc lf-pulse lpf hpf bpf onepole)
                         collect (nami::define-ugen-test-synthdef u)
                         collect (nami::define-ugen-test-synthdef u :width 3))))
     (nami-engine/contract-tests::prebuild-synthdefs wrappers)
@@ -895,13 +895,13 @@ without SIMD."
           (source nil))))
 
 (defparameter *f64-pins*
-  '(("TEST-TONE" "527bca9452fda89c0e3d45e0c05cabb3329105939484db2dba807adcbda6fe47"
+  '(("TEST-TONE" "27ab26ecff38dde9b79e0c437ce5617c710c8fe511965007fbaf817bbf2ff182"
      "dc80aa0519d1091fe860a58e49ec153b9c382485c23b60d9a1d4513b5d38c580"
      "dc80aa0519d1091fe860a58e49ec153b9c382485c23b60d9a1d4513b5d38c580")
     ("PIN-FB-STEREO" "dde25adad787b903d8b43dad6d8856b013957f6201cbccb4c0b2b63a5e42c6e2"
      "f7450c10f861962d5425a564032a8a0a1f5c8c531270cd28ff70500c0ed8faf1"
      "158f687b4ca52d64f94cca5fbad2b6a3380eee22a50cccf0b6a32c7e35be374a")
-    ("PIN-SPLAY" "a4cbb0caebe9a5148f4d1df019ca69ee00d6f0ef23ee38b8cfdd317c8e384b3b"
+    ("PIN-SPLAY" "c4c14a27e03f883f61c91c7200d15606f35d7c2070e547f798ee1aa61f5026f2"
      "40eb2be66f2803ec0a4e2b8e02b714bc6c0f2246a5c1fa9152815c08b1c2c77e"
      "8fe38fe0e4b592ad99e0c137c86b257b73d911baa59da1b831dc25f9d983aaa5")
     ("PIN-VECTOR" "248949557624113beba8c52a45c6685326e91e88db8449ad70d19c78c0450e9d"
@@ -910,24 +910,24 @@ without SIMD."
     ("PIN-WIDE" "795bea37d4abbb163a7b9044a6f51c26ec2bf9fa781fff2e6c8342f4178f36d5"
      "dc83eb884f40b1717282d1ee5fa55c0cb9effee4f0ba556c0ca14e60aaa7a17a"
      "828d7ff131e14998bd374c7f82d2971e6382feb4aeef842526461d7a34d84484")
-    ("UGEN-TEST/SAW" "fa52ac8b80020e87d50cea56bdd3d0aa34e7b48ee0eadd8a6477cd8956ebc7db"
-     "6cb10817e2b652461a9b8061f0e191b6907091d8f1c8a68eacbd598bbeb21941"
-     "6cb10817e2b652461a9b8061f0e191b6907091d8f1c8a68eacbd598bbeb21941")
-    ("UGEN-TEST/SAW/3" "9e3240f93e18bc4f26cedca817703233e38a520f69616d525646c3778743ac2e"
-     "65b9650154beaa8d4a1f89c8aec46f12f96df42ed8b0a7bbbfe15096da4a2236"
-     "6a522fb6fd2deac32d2e354d2d178390ed6477ff84d2d1c99dc02bcd2c48fcb9")
+    ("UGEN-TEST/LF-SAW" "158941114dc940cfc60d2704c0fcbf79bd43fe205a1518bdb1ace249c45f0edb"
+     "4673afec0c86536cff130d6e0ec053e9244f00249e21ca42d5094d63737e7931"
+     "4673afec0c86536cff130d6e0ec053e9244f00249e21ca42d5094d63737e7931")
+    ("UGEN-TEST/LF-SAW/3" "77e2a192e59791ce5674c8ecf9e06a4bfc27cdcd1e813a89f808222e32212255"
+     "64d8f60d4f924f8d7019c01f4da3ac23a9c1aae650d09e7f8a36a22f5cd2063f"
+     "557702c5d8d92e2a8d5b9b335f3258bbfa84ec6a858b696dd413a877ed635ecd")
     ("UGEN-TEST/SIN-OSC" "a738e54ceccba3a74bea7b01a1097810eee8fae8720ff636697464843cb62bae"
      "18da35eb339fc48853429b1733ed333bd63f50739933f5abe412c2b47d5cf538"
      "18da35eb339fc48853429b1733ed333bd63f50739933f5abe412c2b47d5cf538")
     ("UGEN-TEST/SIN-OSC/3" "80f06a9d6e05743cd1e83952d75cb938bb6cd0327d7afa3c98eeec3f50d4b9ec"
      "141308c18109585905f66aca7a1208c193873f1c09e7d6d033c4816a72fdc27f"
      "cb6acf41871d93ca65c921565efb9ddcd49fc02596842959264c4d42107466de")
-    ("UGEN-TEST/PULSE" "d0aa68121b23fd5d1059697b4fc405a78d32f990710fd874c33e783e2142c098"
-     "451cd2da1564139b06b5bdb473bb15a83ddafd79641a72a84052bf75168f7da3"
-     "451cd2da1564139b06b5bdb473bb15a83ddafd79641a72a84052bf75168f7da3")
-    ("UGEN-TEST/PULSE/3" "afb2acafc8d731783a45b456a56a4ed980865677730ac4da0fc2325a16155549"
-     "80704768d7baa91238356062e6cbc27a887fbd3f5d33044b42c06d55a4774282"
-     "5678e347a4ba0267137755ff7e9638ddc77c8bf0e67c5297b20e382c306e611e")
+    ("UGEN-TEST/LF-PULSE" "3eaaa236024b0844cb391488f81cd0b6acd0689ecac9a0719f53a22db5084803"
+     "ff520aef274aafe7e86d97c3957d5d7306475a1e2bdc845def9dd122a8afe19a"
+     "ff520aef274aafe7e86d97c3957d5d7306475a1e2bdc845def9dd122a8afe19a")
+    ("UGEN-TEST/LF-PULSE/3" "f5d504802efda1d63c3c92f85397289204d3b10cab016c5a253d0f593f69d842"
+     "882a9bc4da8d2b97f5d2d3e962dbdaa9d22f2edf155e01ebf1d2c348f3ea7ea9"
+     "ea0514c9f741556a6dbe25b679d9051b68c18e1114989198aaff682506cc34b1")
     ("UGEN-TEST/LPF" "5e80e75a2fb775fce8a12831e3b5d0e83d6f83229db666936e1f3281df7b7583"
      "1f200299d2c128061a6dcf9f8447e9b52c4fdb4b8988d7daef7944ee737cd863"
      "1f200299d2c128061a6dcf9f8447e9b52c4fdb4b8988d7daef7944ee737cd863")
@@ -974,7 +974,10 @@ the old digests. The 42 of the test wrappers were recorded again in plan 3b3
 Task 9 (compiler 0.29.0), as the user approved: their parameters are not clamped,
 and those bounds, which LOAD now computes only for clamping, are gone from their
 IR and source. F64-PINS-CLAMPING-TRANSITION puts them back and checks the digests
-from before.")
+from before. 14 were recorded again in plan 3b3 Task 10 (compiler 0.30.0), with the
+user's approval: the naive SAW and PULSE that these synthdefs use are now named LF-SAW
+and LF-PULSE, and only names changed. F64-PINS-LF-NAMES-TRANSITION puts the old names
+back and checks the digests from before.")
 
 (define-test f64-unchanged
   (at::with-scratch-synthdef-cache (cache)
@@ -984,6 +987,62 @@ from before.")
       (loop for name in names
             for want in *f64-pins*
             do (is equal want (f64-pin name) "~A changed" (symbol-name name))))))
+
+;;; Plan 3b3 Task 10: SAW and PULSE became band-limited. The pinned synthdefs use
+;;; the naive ugens, now named LF-SAW and LF-PULSE. Their bodies are as they were:
+;;; only names changed, in the fingerprints and in the wrappers' source.
+
+(defparameter *f64-pins-before-lf-names*
+  '(("TEST-TONE" "527bca9452fda89c0e3d45e0c05cabb3329105939484db2dba807adcbda6fe47"
+     "dc80aa0519d1091fe860a58e49ec153b9c382485c23b60d9a1d4513b5d38c580"
+     "dc80aa0519d1091fe860a58e49ec153b9c382485c23b60d9a1d4513b5d38c580")
+    ("PIN-SPLAY" "a4cbb0caebe9a5148f4d1df019ca69ee00d6f0ef23ee38b8cfdd317c8e384b3b"
+     "40eb2be66f2803ec0a4e2b8e02b714bc6c0f2246a5c1fa9152815c08b1c2c77e"
+     "8fe38fe0e4b592ad99e0c137c86b257b73d911baa59da1b831dc25f9d983aaa5")
+    ("UGEN-TEST/SAW" "fa52ac8b80020e87d50cea56bdd3d0aa34e7b48ee0eadd8a6477cd8956ebc7db"
+     "6cb10817e2b652461a9b8061f0e191b6907091d8f1c8a68eacbd598bbeb21941"
+     "6cb10817e2b652461a9b8061f0e191b6907091d8f1c8a68eacbd598bbeb21941")
+    ("UGEN-TEST/SAW/3" "9e3240f93e18bc4f26cedca817703233e38a520f69616d525646c3778743ac2e"
+     "65b9650154beaa8d4a1f89c8aec46f12f96df42ed8b0a7bbbfe15096da4a2236"
+     "6a522fb6fd2deac32d2e354d2d178390ed6477ff84d2d1c99dc02bcd2c48fcb9")
+    ("UGEN-TEST/PULSE" "d0aa68121b23fd5d1059697b4fc405a78d32f990710fd874c33e783e2142c098"
+     "451cd2da1564139b06b5bdb473bb15a83ddafd79641a72a84052bf75168f7da3"
+     "451cd2da1564139b06b5bdb473bb15a83ddafd79641a72a84052bf75168f7da3")
+    ("UGEN-TEST/PULSE/3" "afb2acafc8d731783a45b456a56a4ed980865677730ac4da0fc2325a16155549"
+     "80704768d7baa91238356062e6cbc27a887fbd3f5d33044b42c06d55a4774282"
+     "5678e347a4ba0267137755ff7e9638ddc77c8bf0e67c5297b20e382c306e611e"))
+  "The entries of *F64-PINS* that plan 3b3 Task 10 is about, as they were before it.")
+
+(defun before-lf-names (text)
+  "TEXT, a ugen's or a test wrapper's name or emitted code, with SAW for LF-SAW and
+PULSE for LF-PULSE, also as emitted code spells them."
+  (loop for (new old) in '(("LF-SAW" "SAW") ("lf-saw" "saw") ("lf_saw" "saw")
+                           ("LF-PULSE" "PULSE") ("lf-pulse" "pulse") ("lf_pulse" "pulse"))
+        do (setf text (uiop:frob-substrings text (list new) old)))
+  text)
+
+(defun fingerprints-before-lf-names (fingerprints)
+  "FINGERPRINTS (%SYNTHDEF-UGEN-FINGERPRINTS), which are in the order of the
+ugens' names, with the old names."
+  (sort (loop for (name . rest) in fingerprints collect (cons (before-lf-names name) rest))
+        #'string< :key #'first))
+
+(define-test f64-pins-lf-names-transition
+  ;; With the old names every digest is the one from before Task 10.
+  (at::with-scratch-synthdef-cache (cache)
+    (is = 6 (length *f64-pins-before-lf-names*))
+    (dolist (name (define-f64-pin-synthdefs))
+      (let ((old-name (before-lf-names (symbol-name name))))
+        (is equal (or (assoc old-name *f64-pins-before-lf-names* :test #'string=)
+                      (assoc old-name *f64-pins* :test #'string=))
+            (let ((nami:*compiler-version* "0.17.0"))
+              (list* old-name
+                     (f64-ir-digest (nami:synthdef-ir name)
+                                    (fingerprints-before-lf-names
+                                     (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name))))
+                     (loop for nami:*simd* in '(t nil)
+                           collect (nami::sha-256-hex (before-lf-names (at::emitted-source name))))))
+            "~A" name)))))
 
 (defparameter *f64-pins-before-arrays*
   '(("TEST-TONE" "5007e18124f5963c1384b18422b895c83c2ee9d8e05d56a8b7d3c4cfe2bd6263"
@@ -1049,7 +1108,7 @@ parameter event mapped back to their form before EVENT_PARAM gained a count."
       (is = (length *f64-pins-before-arrays*) (length names))
       (loop for name in names
             for (want-name want-simd want-scalar) in *f64-pins-before-arrays*
-            do (is string= want-name (symbol-name name))
+            do (is string= want-name (before-lf-names (symbol-name name)))
                (define-with-rate-bounds name)
                (flet ((old (simd)
                         (let ((nami:*compiler-version* "0.17.0")
@@ -1057,7 +1116,8 @@ parameter event mapped back to their form before EVENT_PARAM gained a count."
                           (nami::sha-256-hex
                            (source-before-arrays
                             (source-before-rate-ranges
-                             name (source-before-clamping (at::emitted-source name))))))))
+                             name (source-before-clamping
+                                   (before-lf-names (at::emitted-source name)))))))))
                  (is string= want-simd (old t) "~A (SIMD)" want-name)
                  (is string= want-scalar (old nil) "~A (scalar)" want-name))))))
 
@@ -1145,7 +1205,7 @@ parameter's max is 24000 for 96000. Nothing else is changed."
 (define-test bounds-only-in-load
   ;; A line of a bound outside LOAD stays, so that F64-PINS-TRANSITION fails.
   (at::with-scratch-synthdef-cache (cache)
-    (let* ((name (nami::%synthdef-name (nami::define-ugen-test-synthdef 'saw)))
+    (let* ((name (nami::%synthdef-name (nami::define-ugen-test-synthdef 'lf-saw)))
            (source (progn (define-with-rate-bounds name)
                           (source-before-clamping (at::emitted-source name))))
            (line (find-if (lambda (line) (search " := ieee_min(" line))
@@ -1184,11 +1244,13 @@ before it; it left the other two alone.")
     (dolist (name (define-f64-pin-synthdefs))
       (define-with-rate-bounds name)
       (let ((synthdef (nami::find-synthdef name))
-            (want (second (or (assoc (symbol-name name) *f64-ir-pins-before-rate-ranges* :test #'string=)
-                              (assoc (symbol-name name) *f64-pins* :test #'string=)))))
+            (want (second (loop with old-name = (before-lf-names (symbol-name name))
+                                for pins in (list *f64-ir-pins-before-rate-ranges* *f64-pins-before-lf-names* *f64-pins*)
+                                  thereis (assoc old-name pins :test #'string=)))))
         (is string= want
             (f64-ir-digest (ir-before-rate-ranges (nami:synthdef-ir name))
-                           (fingerprints-before-rate-ranges (nami::%synthdef-ugen-fingerprints synthdef)))
+                           (fingerprints-before-rate-ranges
+                            (fingerprints-before-lf-names (nami::%synthdef-ugen-fingerprints synthdef))))
             "~A" name)))))
 
 ;;; Plan 3b3 Task 9: a parameter with a range is clamped to it in the synth. The
@@ -1296,7 +1358,7 @@ no CLAMP_PARAM."
           (nami:*simd* t))
       (is = 14 (length *f64-pins-before-clamping*))
       (dolist (name names)
-        (let ((want (assoc (symbol-name name) *f64-pins-before-clamping* :test #'string=))
+        (let ((want (assoc (before-lf-names (symbol-name name)) *f64-pins-before-clamping* :test #'string=))
               (today (nami:synthdef-ir name)))
           (flet ((sources ()
                    (loop for nami:*simd* in '(t nil) collect (at::emitted-source name))))
@@ -1309,8 +1371,10 @@ no CLAMP_PARAM."
                      (sources (mapcar #'source-before-clamping (sources))))
                 (cond (want
                        (is equal (rest want)
-                           (cons (f64-ir-digest ir (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name)))
-                                 (mapcar #'nami::sha-256-hex sources))
+                           (cons (f64-ir-digest ir (fingerprints-before-lf-names
+                                                    (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name))))
+                                 (loop for source in sources
+                                       collect (nami::sha-256-hex (before-lf-names source))))
                            "~A" name)
                        (is equal today (subseq ir 0 (bound-nodes-start ir)))
                        (loop for source in sources

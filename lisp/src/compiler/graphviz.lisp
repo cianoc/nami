@@ -49,7 +49,7 @@ class, and one edge from each operand to the node that reads it. Each region
 nodes, :input nodes included; the other nodes are at top level. Nodes are in
 id order, so the output is the same on every call.
 
-  (defsynth tone ((freq 220d0)) (out 0 (* 0.1d0 (saw freq))))
+  (defsynth tone ((freq 220d0)) (out 0 (* 0.1d0 (lf-saw freq))))
   (synthdef-graphviz 'tone)
   ;; digraph \"tone\" {
   ;;   node [shape=box];

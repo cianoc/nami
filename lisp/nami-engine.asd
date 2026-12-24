@@ -27,6 +27,7 @@
                (:file "compiler/defugen")
                (:file "compiler/delays")
                (:file "compiler/ugen-library")
+               (:file "compiler/ugen-library-blep")
                (:file "compiler/ugen-library-random")
                (:file "compiler/params")
                (:file "compiler/defsynth")

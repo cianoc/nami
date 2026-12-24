@@ -30,14 +30,14 @@
 
 (defun define-test-tone-1 ()
   (nami:defsynth test-tone ((freq 220) (cutoff 1000) (q 0.707) (amp 0.25))
-    (out 0 (list (* amp (lpf (saw freq) cutoff q))
-                 (* amp (lpf (saw freq) cutoff q))))))
+    (out 0 (list (* amp (lpf (lf-saw freq) cutoff q))
+                 (* amp (lpf (lf-saw freq) cutoff q))))))
 
 (define-test ir-shape
   (define-test-tone)
   (let ((ir (nami:synthdef-ir 'test-tone)))
     ;; Ugens are inlined (defugen.lisp): no node is a ugen call. The two
-    ;; identical (lpf (saw freq) cutoff q) are inlined once: one saw (one
+    ;; identical (lpf (lf-saw freq) cutoff q) are inlined once: one saw (one
     ;; state variable, its phase) and one lpf (two: ic1 and ic2).
     (is = 0 (count-if (lambda (node) (nami::find-ugen (second node))) ir))
     (is = 3 (length (ir-ops ir :fb-var)))
@@ -87,7 +87,7 @@
     (handler-bind ((style-warning (lambda (c)
                                     (setf warning c)
                                     (muffle-warning c))))
-      (nami:defsynth single-float-tone () (out 0 (saw 440.1))))
+      (nami:defsynth single-float-tone () (out 0 (lf-saw 440.1))))
     (true warning)
     (when warning
       (true (search "*READ-DEFAULT-FLOAT-FORMAT*" (princ-to-string warning))))
@@ -199,10 +199,10 @@
   ;; Arithmetic on constants only: as a ugen input, as an output, and as an
   ;; audio-rate lpf's freq and q (its input is audio, so its coefficients are
   ;; computed per sample).
-  (nami:defsynth const-saw-freq () (out 0 (saw (+ 100 200))))
+  (nami:defsynth const-saw-freq () (out 0 (lf-saw (+ 100 200))))
   (nami:defsynth const-output () (out 0 (* 0.5d0 0.5d0)))
   (nami:defsynth const-lpf-args ((f 1d0))
-    (out 0 (lpf (saw (+ 100d0 (* 50d0 (saw f)))) (* 2d0 500d0) (+ 0.5d0 0.5d0))))
+    (out 0 (lpf (lf-saw (+ 100d0 (* 50d0 (lf-saw f)))) (* 2d0 500d0) (+ 0.5d0 0.5d0))))
   (with-scratch-synthdef-cache (cache)
     (with-null-server (s)
       (dolist (name '(const-saw-freq const-output const-lpf-args))
@@ -321,8 +321,8 @@ to the closing brace in column 0."
 (define-test constant-cutoff-hoisted
   ;; Single floats here: 0.7 warns. Quiet.
   (handler-bind ((nami:single-float-literal #'muffle-warning))
-    (nami:defsynth hoist-constant-cutoff () (out 0 (lpf (saw 100) 1000 0.7)))
-    (nami:defsynth hoist-param-cutoff ((cutoff 1000)) (out 0 (lpf (saw 100) cutoff 0.7))))
+    (nami:defsynth hoist-constant-cutoff () (out 0 (lpf (lf-saw 100) 1000 0.7)))
+    (nami:defsynth hoist-param-cutoff ((cutoff 1000)) (out 0 (lpf (lf-saw 100) cutoff 0.7))))
   (let ((source (emitted-source 'hoist-constant-cutoff)))
     (is = 1 (count-of "m_tan(" (proc-text source "load")))
     (is = 1 (count-of "m_tan(" source) "m_tan is called outside load"))
@@ -365,9 +365,9 @@ server; returns bus 0's samples."
 (defun define-tone-pair ()
   "Defines TONE-A and TONE-B with identical bodies: amp * saw(freq) on two channels."
   (nami:defsynth tone-a ((freq 220d0) (amp 0.25d0))
-    (out 0 (list (* amp (saw freq)) (* amp (saw freq)))))
+    (out 0 (list (* amp (lf-saw freq)) (* amp (lf-saw freq)))))
   (nami:defsynth tone-b ((freq 220d0) (amp 0.25d0))
-    (out 0 (list (* amp (saw freq)) (* amp (saw freq))))))
+    (out 0 (list (* amp (lf-saw freq)) (* amp (lf-saw freq))))))
 
 (define-test shared-library-for-identical-bodies
   (define-tone-pair)
@@ -488,7 +488,7 @@ string) of UGEN's metadata."
              (list (first c) (symbol-name (second c)))))
          (input (ugen name key)
            (getf (rest (ugen-input ugen name)) key)))
-    (dolist (u '(sin-osc saw pulse lpf hpf bpf onepole))
+    (dolist (u '(sin-osc saw pulse lf-saw lf-pulse lpf hpf bpf onepole))
       (true (nami:ugen-metadata u) "~A is not defined" u)
       (is = 0 (getf (nami:ugen-metadata u) :latency) "~A latency" u))
     (is equal '(:fundamental "FREQ") (characteristic 'sin-osc))
@@ -512,7 +512,7 @@ string) of UGEN's metadata."
     (is equal '("IN" "FREQ")
         (mapcar (lambda (i) (symbol-name (first i))) (getf (nami:ugen-metadata 'onepole) :inputs)))
     (is equal '(1d0 96000d0) (input 'onepole "freq" :range))
-    (dolist (u '(sin-osc saw pulse lpf hpf bpf onepole))
+    (dolist (u '(sin-osc saw pulse lf-saw lf-pulse lpf hpf bpf onepole))
       (dolist (i (getf (nami:ugen-metadata u) :inputs))
         (false (member :role (rest i)) "~A: ~S has a role" u i)))))
 
@@ -1294,7 +1294,7 @@ declaration line."
   ;; 0.5 is a single float here; keep the log quiet.
   (handler-bind ((nami:single-float-literal #'muffle-warning))
     (nami:defsynth two-group-probe ((a 100) (b 200))
-      (out 0 (lpf (saw (* a 2)) (+ (* a 3) b) 0.5)))))
+      (out 0 (lpf (lf-saw (* a 2)) (+ (* a 3) b) 0.5)))))
 
 (define-test update-groups-ordered-by-dependencies
   ;; (* a 2) and (* a 3) depend on {a}; the cutoff and the lpf's coefficients
@@ -1342,7 +1342,7 @@ tan((pi * min(freq, 0.49 sr)) / sr)."
     (third min)))
 
 (define-test multichannel-expansion-ir
-  (nami:defsynth expand-ugen-ir () (out 0 (lpf (saw 100) (list 500 1000 2000) 0.7d0)))
+  (nami:defsynth expand-ugen-ir () (out 0 (lpf (lf-saw 100) (list 500 1000 2000) 0.7d0)))
   (let* ((ir (nami:synthdef-ir 'expand-ugen-ir))
          (tans (ir-ops ir :tan))
          (vars (ir-ops ir :fb-var))
@@ -1433,8 +1433,8 @@ tan((pi * min(freq, 0.49 sr)) / sr)."
   ;; and two channels wide. The second's g, from its one freq, is one
   ;; channel; its state (ic1, ic2) two.
   (nami:defsynth expand-flat-and-nested-lpf ()
-    (out 0 (chan (lpf (saw 100) (list 500 1000) (list 0.5d0 (list 0.7d0 0.9d0))) 0))
-    (out 1 (chan (lpf (saw 100) (list 500 1000) (list 0.5d0 (list 0.7d0 0.9d0))) 1)))
+    (out 0 (chan (lpf (lf-saw 100) (list 500 1000) (list 0.5d0 (list 0.7d0 0.9d0))) 0))
+    (out 1 (chan (lpf (lf-saw 100) (list 500 1000) (list 0.5d0 (list 0.7d0 0.9d0))) 1)))
   (let* ((ir (nami:synthdef-ir 'expand-flat-and-nested-lpf))
          (tans (ir-ops ir :tan)))
     (is equal '(1 1) (mapcar (lambda (n) (node-width ir (first n))) tans))
@@ -1537,10 +1537,10 @@ non-expanding input, left to right."
   ;; input (stateless). 0.7 and 0.5 are single floats here: quiet.
   (handler-bind ((nami:single-float-literal #'muffle-warning))
     (nami::define-synthdef 'regions-two '()
-                         '((out 0 (list (lpf (saw 100) 1000 0.7) (* (%input 0) 0.5))))
+                         '((out 0 (list (lpf (lf-saw 100) 1000 0.7) (* (%input 0) 0.5))))
                          :internal t)
     (nami::define-synthdef 'regions-joined '()
-                         '((out 0 (+ (lpf (saw 100) 1000 0.7) (* (%input 0) 0.5))))
+                         '((out 0 (+ (lpf (lf-saw 100) 1000 0.7) (* (%input 0) 0.5))))
                          :internal t))
   (let* ((ir (nami:synthdef-ir 'regions-two))
          (regions (nami:synthdef-regions 'regions-two))
@@ -1965,7 +1965,7 @@ through conversions to f64; NIL when it is not a constant."
       ;; integer channels.
       (loop for (body width) in '(((length (list 1 2 3)) 3)
                                   ((let ((x (list 1 2 3 4))) (length x)) 4)
-                                  ((length (saw (list 100 200))) 2)
+                                  ((length (lf-saw (list 100 200))) 2)
                                   ((length (list (i32 (%input 0)) (i32 (%input 1)))) 2))
             do (define-internal 'len-body `(out 0 ,body))
                (is equal (list width :i64) (output-constant (nami:synthdef-ir 'len-body)) "~S" body))
@@ -2339,34 +2339,34 @@ through conversions to f64; NIL when it is not a constant."
 (define-test if-chooses-branch
   ;; Only the chosen branch is compiled, and the IR is that of the branch: the
   ;; other one may call a ugen that does not exist.
-  (let ((saw (form-ir '(saw 100))))
-    (dolist (form '((if (> 3 2) (saw 100) (no-such-ugen))
-                    (if (< 3 2) (no-such-ugen) (saw 100))
-                    (if t (saw 100))
-                    (if :any-keyword (saw 100) (no-such-ugen))
-                    (if nil (no-such-ugen) (saw 100))
-                    (when (> 3 2) (saw 100))
-                    (unless (> 2 3) (saw 100))
-                    (cond ((> 2 3) (no-such-ugen)) ((> 3 2) (saw 100)) ((no-such-test) 1))
-                    (cond (nil (no-such-ugen)) (t (saw 100)))
+  (let ((saw (form-ir '(lf-saw 100))))
+    (dolist (form '((if (> 3 2) (lf-saw 100) (no-such-ugen))
+                    (if (< 3 2) (no-such-ugen) (lf-saw 100))
+                    (if t (lf-saw 100))
+                    (if :any-keyword (lf-saw 100) (no-such-ugen))
+                    (if nil (no-such-ugen) (lf-saw 100))
+                    (when (> 3 2) (lf-saw 100))
+                    (unless (> 2 3) (lf-saw 100))
+                    (cond ((> 2 3) (no-such-ugen)) ((> 3 2) (lf-saw 100)) ((no-such-test) 1))
+                    (cond (nil (no-such-ugen)) (t (lf-saw 100)))
                     ;; A clause of several forms, whose value is the last one's.
-                    (cond ((> 2 3)) (t (when nil 1) (if nil 2) (saw 100)))
-                    (case 2 (1 (no-such-ugen)) (2 (saw 100)) (3 (no-such-ugen)))
-                    (case (+ 1 2) ((1 2) (no-such-ugen)) ((3 4) (saw 100)))
-                    (case :b (:a (no-such-ugen)) ((:b :c) (saw 100)) (t (no-such-ugen)))
-                    (case :z (:a (no-such-ugen)) (t (saw 100)))
-                    (case :z (:a (no-such-ugen)) (otherwise (saw 100)))
-                    (case nil (nil (no-such-ugen)) ((nil) (saw 100)))
-                    (case t ((nil) (no-such-ugen)) ((t) (saw 100)))
-                    (case 1/2 (0.5d0 (saw 100)))
-                    (ecase 2 (1 (no-such-ugen)) ((2 3) (saw 100)))
-                    (ecase t ((nil) (no-such-ugen)) (t (saw 100)))
+                    (cond ((> 2 3)) (t (when nil 1) (if nil 2) (lf-saw 100)))
+                    (case 2 (1 (no-such-ugen)) (2 (lf-saw 100)) (3 (no-such-ugen)))
+                    (case (+ 1 2) ((1 2) (no-such-ugen)) ((3 4) (lf-saw 100)))
+                    (case :b (:a (no-such-ugen)) ((:b :c) (lf-saw 100)) (t (no-such-ugen)))
+                    (case :z (:a (no-such-ugen)) (t (lf-saw 100)))
+                    (case :z (:a (no-such-ugen)) (otherwise (lf-saw 100)))
+                    (case nil (nil (no-such-ugen)) ((nil) (lf-saw 100)))
+                    (case t ((nil) (no-such-ugen)) ((t) (lf-saw 100)))
+                    (case 1/2 (0.5d0 (lf-saw 100)))
+                    (ecase 2 (1 (no-such-ugen)) ((2 3) (lf-saw 100)))
+                    (ecase t ((nil) (no-such-ugen)) (t (lf-saw 100)))
                     ;; One in another.
-                    (if (> 3 2) (case 1 (1 (saw 100))) (no-such-ugen))))
+                    (if (> 3 2) (case 1 (1 (lf-saw 100))) (no-such-ugen))))
       (is equal saw (form-ir form) "~S" form)))
   ;; In place: a chosen literal is that literal, whatever it meets.
   (loop for (form want)
-          in '(((let ((k 1)) (if (= k 1) (saw 100) (no-such-ugen))) (let ((k 1)) (saw 100)))
+          in '(((let ((k 1)) (if (= k 1) (lf-saw 100) (no-such-ugen))) (let ((k 1)) (lf-saw 100)))
                ((+ (i32 x) (if t 3 4)) (+ (i32 x) 3))
                ((+ (i32 x) (let ((k (if nil 3 4))) k)) (+ (i32 x) (let ((k 4)) k)))
                ((aref #(5 6 7) (case :b (:a 0) (:b 1))) (aref #(5 6 7) 1))
@@ -2399,7 +2399,7 @@ through conversions to f64; NIL when it is not a constant."
                   (eq (and t :a) :a) (eql (or nil 4) 4) (eql (or nil (and t 8)) 8)
                   ;; Lengths.
                   (= (length #(1 2 3)) 3) (= (length (list x freq x)) 3) (= (length x) 1)
-                  (= (length (saw (list 1 2))) 2) (= (length (channels #(1 2 3 4))) 4)
+                  (= (length (lf-saw (list 1 2))) 2) (= (length (channels #(1 2 3 4))) 4)
                   (> pi 3))
                  (:else
                   nil (= 1 2) (/= 1 1) (/= 1 2 1) (< 1 1) (< 1 3 2) (<= 2 1) (> 1 1) (>= 1 2)
@@ -3202,17 +3202,17 @@ through conversions to f64; NIL when it is not a constant."
     (eval '(nami:defugen li-outer ((quality :one-of (:x4 :plain)) x) (li-mode x :mode quality)))
     (eval '(nami:defugen li-on (x (on :one-of (t nil) :default nil)) (if on (fb (y) (+ (sin x) (* 1/2 y))) (* 3 x))))
     (loop for (want . forms)
-            in '(((li-a (saw freq))
-                  (li-mode (saw freq)) (li-mode (saw freq) :mode :plain) (li-mode :mode :plain :x (saw freq))
-                  (let ((m :plain)) (li-mode (saw freq) :mode m))
-                  (li-outer :quality :plain :x (saw freq))
-                  (li-on (saw freq)) (li-on (saw freq) nil) (li-on (saw freq) :on nil))
-                 ((li-b (saw freq))
-                  (li-mode (saw freq) :mode :x4)
-                  (let* ((a :x4) (m a)) (li-mode (saw freq) :mode m))
-                  (li-outer :quality :x4 :x (saw freq))
-                  (li-on (saw freq) t))
-                 ((let ((on (> 2 1))) (li-b (saw freq))) (let ((on (> 2 1))) (li-on (saw freq) :on on)))
+            in '(((li-a (lf-saw freq))
+                  (li-mode (lf-saw freq)) (li-mode (lf-saw freq) :mode :plain) (li-mode :mode :plain :x (lf-saw freq))
+                  (let ((m :plain)) (li-mode (lf-saw freq) :mode m))
+                  (li-outer :quality :plain :x (lf-saw freq))
+                  (li-on (lf-saw freq)) (li-on (lf-saw freq) nil) (li-on (lf-saw freq) :on nil))
+                 ((li-b (lf-saw freq))
+                  (li-mode (lf-saw freq) :mode :x4)
+                  (let* ((a :x4) (m a)) (li-mode (lf-saw freq) :mode m))
+                  (li-outer :quality :x4 :x (lf-saw freq))
+                  (li-on (lf-saw freq) t))
+                 ((let ((on (> 2 1))) (li-b (lf-saw freq))) (let ((on (> 2 1))) (li-on (lf-saw freq) :on on)))
                  ;; It takes no part in expansion, and calls with different
                  ;; values are different calls; the same call is shared.
                  ((li-b (list x freq x)) (li-mode (list x freq x) :mode :x4))
@@ -4209,7 +4209,7 @@ node lines from there up to the cluster's closing `  }` line, in order."
 (define-test graphviz-docstring-example
   ;; Every line of SYNTHDEF-GRAPHVIZ's docstring example other than "..."
   ;; is a line of the real output for its synthdef, in order.
-  (nami:defsynth tone ((freq 220d0)) (out 0 (* 0.1d0 (saw freq))))
+  (nami:defsynth tone ((freq 220d0)) (out 0 (* 0.1d0 (lf-saw freq))))
   (unwind-protect
        (let* ((doc (documentation 'nami:synthdef-graphviz 'function))
               (example (loop for l in (uiop:split-string doc :separator '(#\Newline))

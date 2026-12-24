@@ -102,7 +102,7 @@ declared directly or through a parameter type such as `freq`:
 synth's body would compute it. The filter's output is unbounded, and the
 third value says why: it reads a state variable. That matters when a range
 has to size something, such as a delay line (see the comb filter below). A
-ugen whose output has a fixed bound whatever its state, such as an
+ugen whose output has a fixed bound whatever its state, such as a sine
 oscillator, can promise it with `:output-range (-1 1)`.
 
 The synth keeps `cutoff` in its range: a value outside it is clamped where it
@@ -122,6 +122,18 @@ then only information, for a GUI and for sizing delay lines:
 
 A ugen gets no such protection from its own ranges. An argument can be any
 signal, so `my-lowpass` must behave with whatever `cutoff` it is given.
+
+For a sound, use `saw` and `pulse`, which are band-limited. To move a
+parameter, use their plain shapes `lf-saw` and `lf-pulse`: they stay within -1
+and 1 and jump at once, where the band-limited ones ring past their ends at
+every jump. Here `lf-pulse` switches the cutoff between 400 and 2000 Hz four
+times a second:
+
+```lisp
+(defsynth switched-voice ((rate :range (1/10 20) :default 4))
+  (out 0 (* 1/4 (my-lowpass (saw 110) (+ 1200 (* 800 (lf-pulse rate)))))))
+=> SWITCHED-VOICE
+```
 
 ## A Lisp reference
 

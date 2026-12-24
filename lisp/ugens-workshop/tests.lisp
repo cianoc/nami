@@ -238,7 +238,7 @@ output channel; or NIL."
                                 (* 1/2 (saw 333.1d0)) (sin-osc 1234.5d0)))
             (w:tanh-fast ((* 5 (sin-osc 1234.5d0))))
             (w:adaa-1 ((* 5 (sin-osc 1234.5d0))))
-            (w:phase-advance ((* 3000 (sin-osc 1.7d0)) (saw 37.1d0))))))
+            (w:phase-advance ((* 3000 (sin-osc 1.7d0)) (lf-saw 37.1d0))))))
     (loop for (ugen sources) in cases
           do (loop for (sample-rate block-size) in *grid*
                    do (false (synth-reference-mismatch ugen sources :sample-rate sample-rate

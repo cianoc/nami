@@ -1062,6 +1062,22 @@ For the sines each step of ORDER lowers the floor by 18 dB or more, and for the
 three SVF filters half the FRAME does by about 18 dB. The saw's hardly moves
 above ORDER 2: the filter rings on after each harmonic stops at Nyquist, and
 that is no harmonic.
+A saw's harmonics end one after the other at Nyquist, at full strength until they
+do, and in a fast sweep their amplitudes move much within a FRAME. So for a
+band-limited saw or pulse the defaults read far too high. What a clean saw with
+SAW's spectrum reads, swept from 400 Hz to 10 kHz with a HOP of half a FRAME or
+less:
+
+  seconds  order  frame  reading
+  2        2      8192    -25 dB (the defaults)
+  2        3      2048    -71 dB
+  2        4      2048    -88 dB
+  2        4      1536   -100 dB
+  2        5      2048   -106 dB
+  4        4      2048   -117 dB
+
+SETTLE hardly matters once it covers SAW's 32 samples of start-up. At order 5 a
+FRAME of 2048 allows no sweep from below about 283 Hz.
 A delay reads as aliasing unless the ugen declares it as its :latency, which is
 allowed for: a sine one sample late reads about -73 dB, 16 samples late about
 -15 dB. Aliasing that falls on a harmonic, or that the fit can imitate, is
@@ -1081,7 +1097,7 @@ silent, nothing but an offset, or not finite.
 Examples:
 
 ```lisp
-(> (sweep-alias-energy '(saw) :from 1000) (sweep-alias-energy '(sin-osc) :from 1000))
+(> (sweep-alias-energy '(lf-saw) :from 1000) (sweep-alias-energy '(sin-osc) :from 1000))
 => T
 (handler-case (sweep-alias-energy '(onepole :freq 1000) :input :in :to 24000)
   (measurement-error (c) (princ-to-string c)))

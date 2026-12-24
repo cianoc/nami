@@ -487,7 +487,10 @@ Examples:
         (loop for start from 0 below n by csize
               do (let* ((end (min n (+ start csize)))
                         (len (- end start))
-                        (ch (pull-frames sound start end)))
+                        ;; Suppress inner chunk-loop progress so pulling a :local or
+                        ;; :remap parent doesn't jump the analysis progress bar to 100%.
+                        (ch (let ((*current-progress-fn* nil))
+                              (pull-frames sound start end))))
                    (dotimes (c nch)
                      (let ((v (aref ch c))
                            (hist (aref histories c)))

@@ -23,15 +23,18 @@
     (true (some (lambda (p) (< 0.0d0 p 1.0d0)) seen-rs))
     (is = 1.0d0 (first seen-rs)))
 
-  ;; 2. Region-scoped runs report real progress throughout Rubber Band's and
-  ;;    libsamplerate's work: at least 10 distinct values spanning at least 50
-  ;;    percentage points while the DSP engine is actively running, monotonically
-  ;;    non-decreasing (approved bound).
+  ;; 2. Region-scoped, splice, and mix runs report smooth progress throughout the
+  ;;    whole-buffer evaluation (input pull + DSP engine; Rubber Band itself covers
+  ;;    about 45 percentage points of the >= 50-point span), monotonically
+  ;;    non-decreasing (approved bound: >= 10 distinct values spanning >= 50 pts).
   (let* ((s (add-region (make-sine-sound 440.0d0 3.0d0 :sample-rate 48000 :amplitude 0.5d0)
                         :mid (engine:samples 24000) (engine:samples 120000)))
+         (a (make-sine-sound 440.0d0 1.0d0 :sample-rate 48000 :amplitude 0.5d0))
          (cases (list (cons :stretch (time-stretch s 1.5d0 :region :mid :crossfade 0))
                       (cons :pitch   (pitch-shift s 5 :region :mid :crossfade 0))
-                      (cons :vari    (varispeed s 1.5d0 :region :mid :crossfade 0)))))
+                      (cons :vari    (varispeed s 1.5d0 :region :mid :crossfade 0))
+                      (cons :splice  (splice a (time-stretch a 1.5d0) :crossfade 0.01d0))
+                      (cons :mix     (mix (list a (time-stretch a 1.5d0)))))))
     (dolist (c cases)
       (let* ((op (cdr c))
              (seen '())
@@ -51,9 +54,65 @@
           (is = 1.0d0 (car (last asc)))
           (true (loop for (a b) on asc while b always (<= a b)))
           ;; Approved bound: >= 10 distinct values spanning >= 50 percentage points
-          ;; while the DSP engine itself is running.
+          ;; across the whole-buffer evaluation (input pull + DSP engine).
           (true (>= (length vals) 10))
           (true (>= span 0.50d0))))))
+  ;; 2b. Laziness: a small progress-reporting pull that does not touch a stretched
+  ;;     span must not evaluate the stretch (sound-whole-computed-p stays NIL).
+  (flet ((find-whole-buffer-nodes (sound)
+           (let ((seen (make-hash-table :test #'eql))
+                 (out '()))
+             (labels ((walk (s)
+                        (when (and s (not (gethash (nami-sound::sound-id s) seen)))
+                          (setf (gethash (nami-sound::sound-id s) seen) t)
+                          (when (eq (nami-sound::sound-op-kind s) :whole-buffer)
+                            (push s out))
+                          (walk (nami-sound::sound-parent s))
+                          (dolist (layer (nami-sound::sound-segment-map s))
+                            (dolist (seg layer)
+                              (walk (nami-sound::pos-segment-source seg)))))))
+               (walk sound)
+               out))))
+    (let* ((s (make-sine-sound 440.0d0 4.0d0 :sample-rate 48000 :amplitude 0.5d0))
+           ;; Case 1: stretch on [2s, 3.5s), then gain on [1s, 1.5s); pull [0, 0.5s)
+           (st1 (time-stretch s 1.5d0 :region (list 2.0d0 3.5d0)))
+           (g1 (gain st1 -3.0d0 :region (list 1.0d0 1.5d0)))
+           ;; Case 2: two region stretches [2s, 3.5s) then [1s, 1.5s); pull [0, 0.5s)
+           (st2a (time-stretch s 1.5d0 :region (list 2.0d0 3.5d0)))
+           (st2b (time-stretch st2a 1.5d0 :region (list 1.0d0 1.5d0)))
+           ;; Case 3 & 4: splice / mix with a join containing a late stretch; pull [0, 0.5s)
+           (a (make-sine-sound 440.0d0 1.0d0 :sample-rate 48000 :amplitude 0.5d0))
+           (late-st3 (time-stretch a 1.5d0))
+           (sp (splice a (join-sounds (list a late-st3)) :crossfade 0.01d0))
+           (late-st4 (time-stretch a 1.5d0))
+           (mx (mix (list a (join-sounds (list a late-st4))))))
+      (dolist (snd (list g1 st2b sp mx))
+        (let ((wbs (find-whole-buffer-nodes snd)))
+          (true (plusp (length wbs)))
+          (await-sound (eval-async snd :start (engine:samples 0) :end (engine:samples 24000)))
+          (dolist (wb wbs)
+            (false (nami-sound::sound-whole-computed-p wb)))))))
+  ;; 2c. Limiter reports smooth progress during analysis both after gain and with :region.
+  (let* ((s (make-sine-sound 440.0d0 3.0d0 :sample-rate 48000 :amplitude 1.5d0))
+         (lim-gain (limit-true-peak (gain s -1.0d0) :ceiling -1.0d0))
+         (lim-reg  (limit-true-peak s :ceiling -1.0d0 :region (list 0.5d0 2.5d0))))
+    (dolist (op (list lim-gain lim-reg))
+      (let ((seen '())
+            (distinct '()))
+        (nami-sound::pull-frames op 0 (sound-frames op)
+                                 :progress-fn (lambda (p)
+                                                (push p seen)
+                                                (when (and (< 0.0d0 p 0.90d0)
+                                                           (or (null distinct)
+                                                               (> (abs (- p (first distinct))) 1.0d-9)))
+                                                  (push p distinct))))
+        (let* ((asc (nreverse seen))
+               (vals (nreverse distinct))
+               (span (if vals (- (car (last vals)) (first vals)) 0.0d0)))
+          (is = 1.0d0 (car (last asc)))
+          (true (loop for (a b) on asc while b always (<= a b)))
+          (true (>= (length vals) 5))
+          (true (>= span 0.40d0))))))
   (let* ((s (add-region (make-sine-sound 440.0d0 0.2d0 :sample-rate 48000 :amplitude 0.5d0)
                         :mid (engine:samples 2400) (engine:samples 7200)))
          (st-reg (time-stretch s 1.5d0 :region :mid :crossfade 0))
@@ -107,22 +166,29 @@
       (true (nami-sound::sound-whole-computed-p st))
       (is equalp (aref ref-v 0) (aref v 0))))
 
-  ;; 5. Mid-run cancellation of a region-scoped stretch triggers *while* Rubber Band
-  ;;    is actively running (*in-whole-buffer-dsp*), aborts cleanly, and re-evaluates identically.
+  ;; 5. Mid-run cancellation of a region-scoped stretch triggers at > 0.50 (inside
+  ;;    Rubber Band itself, past the 0..0.45 input-pull phase), stops immediately
+  ;;    with no further progress increases after cancellation, and re-evaluates identically.
   (let* ((s (add-region (make-sine-sound 440.0d0 1.0d0 :sample-rate 48000 :amplitude 0.5d0)
                         :mid (engine:samples 4800) (engine:samples 43200)))
          (st-reg (time-stretch s 1.5d0 :region :mid :crossfade 0))
          (ref-v (sound-samples (time-stretch s 1.5d0 :region :mid :crossfade 0)))
          (should-cancel nil)
-         (cancelled-in-dsp nil))
+         (cancel-p nil)
+         (saw-higher-after-cancel nil))
     (fail (nami-sound::pull-frames
            st-reg 0 (sound-frames st-reg)
            :progress-fn (lambda (p)
-                          (when (and nami-sound::*in-whole-buffer-dsp* (> p 0.15d0))
-                            (setf cancelled-in-dsp t should-cancel t)))
+                          (cond
+                            (should-cancel
+                             (when (> p (+ cancel-p 1.0d-9))
+                               (setf saw-higher-after-cancel t)))
+                            ((and nami-sound::*in-whole-buffer-dsp* (> p 0.50d0))
+                             (setf cancel-p p should-cancel t))))
            :cancel-check-fn (lambda () should-cancel))
           sound-cancelled)
-    (true cancelled-in-dsp)
+    (true cancel-p)
+    (false saw-higher-after-cancel)
     (is equalp (aref ref-v 0) (aref (sound-samples st-reg) 0)))
 
   ;; 6. Loading a wrong shared library signals sound-error (missing required symbol),

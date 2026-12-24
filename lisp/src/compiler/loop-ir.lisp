@@ -69,7 +69,7 @@ loop (LOOP-OUTER-READS); a :loop-final node reads its loop."
     (case op
       ((:arg :const :param :param-elt :param-len :input :sample-rate :fb-var :lfb-var :rng-seed) '())
       (:chan (list (first operands)))
-      ((:out :param-range) (rest operands))
+      ((:out :param-range :param-default) (rest operands))
       ((:loop-reduce :loop-collect :loop-do) (loop-outer-reads node))
       (:loop-final (list (second operands)))
       (t (node-operand-ids op operands)))))
@@ -168,7 +168,7 @@ the store into a state variable that is live."
              (unless (aref live id)
                (setf (aref live id) t changed t))))
       (loop for node across nodes
-            when (member (second node) '(:out :param-range)) do (mark (first node)))
+            when (member (second node) '(:out :param-range :param-default)) do (mark (first node)))
       (loop while changed
             do (setf changed nil)
                (loop for node across nodes
@@ -211,7 +211,7 @@ body (computed by the node that runs the loop)."
                       ;; Set in START, from the node's seed.
                       ((eq op :rng-seed) :block)
                       ((eq op :input) :sample)
-                      ((member op '(:out :param-range)) nil)
+                      ((member op '(:out :param-range :param-default)) nil)
                       ((alias-op-p op)
                        (reduce (lambda (a b) (if (slower-rate-p a b) b a)) (input-rates)))
                       ((feedback-op-p op) :sample)

@@ -117,7 +117,7 @@ INIT's type; an fb form's variable, without init, is :f64."
       (:rng-seed :u64)
       ;; An array input's length placeholder is (:arg i 1 :i64).
       (:arg (or (third operands) :f64))
-      ((:out :param-range) nil)
+      ((:out :param-range :param-default) nil)
       (:convert (first operands))
       ((:< :<= :> :>= := :/= :floor :sqrt :sin :cos :tan :exp :log) :f64)
       (:if (of (second operands)))

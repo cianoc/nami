@@ -514,9 +514,27 @@ number) and contains every string of PARTS."
       (true (with-text passed "contract 7" "default params with (:f 240.0), moved at")))
     (true (with-text (nth-value 1 (run-check-1 'off-range))
             "onset at sample 0 (default params with (:f 240.0))")))
-  ;; One outside the range at a rate DEFUGEN checks cannot be defined.
-  (fail (eval '(nami:defugen off-range (x (g :range (1 (:nyquist 1/2)) :default 20000 :expand nil)) (+ x g))))
+  ;; One outside the range at every rate DEFUGEN checks cannot be defined.
+  (fail (eval '(nami:defugen off-range (x (g :range (1 (:nyquist 1/2)) :default 100000 :expand nil)) (+ x g))))
   (false (nami::find-ugen 'off-range)))
+
+(define-test contract-default-held
+  ;; A default outside its range at 8 kHz: the wrapper and the reference are given
+  ;; what a call that leaves the input out gets.
+  (with-test-ugens ((held-range (x (f :range (20 (:nyquist 98/100)) :default 5000))
+                      :reference (lambda (sr)
+                                   (declare (ignore sr))
+                                   (lambda (in) (+ (first in) (second in))))
+                      (+ x f)))
+    (loop for (*sample-rate* f warned) in '((8000 3920d0 t) (48000 5000d0 nil))
+          for noise = (nami-engine/measure::noise-inputs 'held-range '() 1100 1)
+          for warnings = 0
+          for out = (handler-bind ((nami:default-clamped (lambda (c) (incf warnings) (muffle-warning c))))
+                      (first (nami-engine/measure::reference-run 'held-range 1 64 '() :frames 1100)))
+          for readers = (nami-engine/measure::reference-input-readers 'held-range '() noise 1000)
+          do (is = f (funcall (second readers) 999))
+             (is = (+ (aref (first noise) 999) f) (aref out 999) "~D Hz" *sample-rate*)
+             (is eq warned (plusp warnings)))))
 
 (define-test contract-default-faults
   ;; A fault only near a declared default, not at the ends of the range.

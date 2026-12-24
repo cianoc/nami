@@ -385,6 +385,7 @@ template is not usable)."
          (*inlining* (cons name *inlining*))
          (*ugens-used* '())
          (*ugens-called* '())
+         (*held-defaults* '())
          (graph (make-graph))
          (body (ugen-body ugen))
          (expands (mapcar #'input-expands-p (ugen-inputs ugen))))
@@ -434,6 +435,7 @@ template is not usable)."
                                 never (and (aref dependent id) (> (aref node-widths id) 1))))
           :ugens (sort (copy-list *ugens-used*) #'string<)
           :calls (sort (copy-list *ugens-called*) #'string<)
+          :held-defaults (reverse *held-defaults*)
           :declared (loop for id being the hash-keys of (graph-declared graph)
                             using (hash-value declared)
                           collect (destructuring-bind (lo hi args) declared
@@ -638,6 +640,7 @@ share this one."
                    (error e))))))
     (dolist (name (cons (symbol-name (ugen-name ugen)) (template-ugens template)))
       (pushnew name *ugens-used* :test #'string=))
+    (mapc #'note-held-default (template-held-defaults template))
     (when (> width 1)
       (check-loop-counts-one-channel graph ugen form template flat input-expands))
     (values
@@ -797,12 +800,24 @@ Fourth value: NIL, or a value that stands for the call's (LITERAL-ARGUMENT)."
                                                          (AREF a i), or pass (CHANNELS a)."
                                                    (symbol-name (input-name input)) name (first g))))
                              v))
-                        ((input-default input) (const-node graph (input-default input)))
+                        ((input-default input) (default-node graph ugen input))
                         (t (compile-error form "~A: input ~(~A~) is required (it has no default)."
                                           name (input-name input))))
             into values
           collect narrow into narrows
           finally (return (values values narrows (nreverse literals) stand-in)))))
+
+(defun default-node (graph ugen input)
+  "The value of INPUT of UGEN in a call that leaves it out: its default, held in
+its range, and noted for the warning, when some supported sample rate puts it
+outside."
+  (let ((default (input-default input))
+        (check (input-default-check ugen input)))
+    (cond (check
+           (note-held-default check)
+           (multiple-value-bind (lo hi) (range-bound-nodes graph (default-check-range check))
+             (add-node graph :min (list (add-node graph :max (list (const-node graph default) lo)) hi))))
+          (t (const-node graph default)))))
 
 (defun array-argument (graph form ugen input array)
   "The flat value an array INPUT of UGEN receives for ARRAY: its elements as
@@ -1026,13 +1041,12 @@ input with :one-of is NORMALIZE-LITERAL-INPUT's."
               (mapcar #'real-to-double range)
               (check-rate-range range (lambda (control &rest args)
                                         (error "defugen ~S: input ~S: ~?" ugen-name name control args))))
-        (when (and range default)
-          (check-default-in-range default (getf (rest spec) :range) range-form
-                                  (lambda (control &rest args)
-                                    ;; Formatted now, the range on one line.
-                                    (error "~A" (let ((*print-pretty* nil))
-                                                  (format nil "defugen ~S: input ~S ~?"
-                                                          ugen-name name control args))))))
+        (when (and range default
+                   (eq :always (default-outside default (getf (rest spec) :range) range-form)))
+          (error "~A" (let ((*print-pretty* nil)) ; the range on one line
+                        (format nil "defugen ~S: input ~S has default ~S, outside its range ~S~
+                                     ~:[~; at every supported sample rate~]."
+                                ugen-name name default (getf (rest spec) :range) range-form))))
         (list* name
                :range range
                :default (and default (real-to-double default))
@@ -1172,9 +1186,11 @@ required. Returns NAME.
 An INPUT-SPEC is NAME, (NAME &key range default units (expand t) type width
 (align t)) or, for a literal input, (NAME :one-of values [:default value]):
 RANGE is (lo hi), each bound a number or an expression of numbers and
-(sample-rate), as in (0 (:nyquist 1)) (see RANGE-AT); DEFAULT is a number in
-RANGE, an error otherwise; when the range uses the sample rate, it must be in it
-at each of 8, 44.1, 48, 88.2, 96, 176.4 and 192 kHz. An
+(sample-rate), as in (0 (:nyquist 1)) (see RANGE-AT); DEFAULT is a number.
+A default outside RANGE at every supported sample rate (8, 44.1, 48, 88.2, 96,
+176.4 and 192 kHz) is an error; one outside it only at some rates is held in it,
+in a call that leaves the input out, when the synth is loaded at such a rate, with
+a warning (DEFAULT-CLAMPED). An
 input declared :EXPAND NIL takes no part
 in multichannel expansion: the body gets its whole value, and is compiled for
 its width at each call (a body that needs it wider than one channel is checked
@@ -1308,9 +1324,9 @@ Examples:
 => DOC-RAMP
 (getf (ugen-metadata 'doc-ramp) :state)
 => (PHASE)
-(handler-case (defugen doc-dull (x (freq :range (20 (:nyquist 1)) :default 5000)) (lpf x freq))
+(handler-case (defugen doc-dull (x (freq :range (20 (:nyquist 1)) :default 100000)) (lpf x freq))
   (error (c) (princ-to-string c)))
-=> \"defugen DOC-DULL: input FREQ has default 5000, outside its range (20 (:NYQUIST 1)) at 8000 Hz, where it is 20.0 to 4000.0.\"
+=> \"defugen DOC-DULL: input FREQ has default 100000, outside its range (20 (:NYQUIST 1)) at every supported sample rate.\"
 (defugen doc-lfsr ()
   :description \"A 17-bit LFSR, taps 17 and 14, from 1 to 131071.\"
   (state (s 1 :type u32))

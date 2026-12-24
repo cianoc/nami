@@ -181,6 +181,7 @@ Examples:
   (widenable nil :read-only t)          ; true when every dependent node, and the output, is 1 wide
   (ugens '() :read-only t)              ; names of the ugens it inlines, transitively
   (calls '() :read-only t)              ; names of the ugens the body itself calls, inlined or not
+  (held-defaults '() :read-only t)      ; *HELD-DEFAULTS* of its body and the ugens it inlines
   (declared '() :read-only t))          ; (id lo hi arg-ids): the outputs of calls in it of ugens
                                         ; with an :output-range, for range analysis (ranges.lisp)
 

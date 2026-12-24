@@ -64,6 +64,13 @@
    #:synthdef-num-outputs
    ;; Ranges that follow the sample rate (compiler/rate-ranges.lisp)
    #:range-at
+   #:default-clamped
+   #:default-clamped-synthdef
+   #:default-clamped-ugen
+   #:default-clamped-parameter
+   #:default-clamped-sample-rate
+   #:default-clamped-default
+   #:default-clamped-value
    #:+min-sample-rate+
    #:+max-sample-rate+
    ;; Range analysis (compiler/ranges.lisp)

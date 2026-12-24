@@ -15,6 +15,7 @@
   (test-wrapper nil :read-only t)       ; true for UGEN-TEST-SYNTHDEF's wrappers, which
                                         ; propagation drops instead of compiling again
   (range-notes nil :read-only t)        ; GRAPH-RANGE-NOTES of its graph, for IR-RANGES
+  (default-checks '() :read-only t)     ; DEFAULT-CHECKs, for the warning when it is loaded
   (library-name nil))                   ; SYNTHDEF-LIBRARY-NAME, made at its first use
 
 (defvar *synthdefs* (make-hash-table :test 'eq :synchronized t)
@@ -30,14 +31,15 @@
 (defun compile-synthdef (name params body &key param-ranges internal test-wrapper)
   "Synthdef NAME compiled from its source with the ugens of *UGENS*, not
 registered. Signals SYNTH-COMPILE-ERROR (see BUILD-GRAPH)."
-  (multiple-value-bind (ir parsed-params num-outputs ugens range-notes)
+  (multiple-value-bind (ir parsed-params num-outputs ugens range-notes held)
       (build-graph name params body :param-ranges param-ranges :internal internal)
     (let ((ugens (mapcar (lambda (u) (gethash u *ugens*)) ugens)))
       (%make-synthdef :name name :ir ir :params parsed-params :num-outputs num-outputs
                       :ugen-fingerprints (mapcar #'ugen-fingerprint ugens)
                       :ugens (mapcar #'ugen-name ugens)
                       :source (list params body :param-ranges param-ranges :internal internal)
-                      :test-wrapper test-wrapper :range-notes range-notes))))
+                      :test-wrapper test-wrapper :range-notes range-notes
+                      :default-checks held))))
 
 (declaim (ftype function read-build-environment-if-possible)) ; build.lisp
 
@@ -77,7 +79,8 @@ parameter with no type is an f64). In the body an :int or :enum parameter
 is an i64, converted from the f64 sent (truncated toward zero, saturated,
 NaN 0; an enum value is its member's index), a :bool is 1 or 0, and a type's
 :convert ugen is applied to the value at the parameter, so the conversion
-runs when the parameter changes, not every sample. The engine gets each
+runs when the parameter changes, not every sample. A default outside its range at
+every supported sample rate is a compile error. The engine gets each
 parameter's kind, range and default; the rest is kept in Lisp
 (SYNTHDEF-PARAM-INFO). PLAY and SET-PARAM check values by kind
 (PARAM-TYPE-ERROR). A buffer or bus type is a compile error until plan 3c.

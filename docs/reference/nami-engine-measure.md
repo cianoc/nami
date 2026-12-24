@@ -601,7 +601,9 @@ power of two: `load` is given it in Load_Env.block_size, it is recorded, and
 RUN-SYNTHDEF refuses any other. HASH, a synthdef's content hash
 (BUILD-SYNTHDEF's second value), chooses the synthdef that runs when no :DEF
 is given: a library built in a batch (BUILD-SYNTHDEFS) holds several, and
-without HASH running it needs :DEF. Returns a HARNESS-LIBRARY. Signals
+without HASH running it needs :DEF. Warns (NAMI:DEFAULT-CLAMPED), for that synthdef
+or without HASH for each, of a declared default that SAMPLE-RATE clamps, if the
+synthdef was built or hashed in this Lisp. Returns a HARNESS-LIBRARY. Signals
 HARNESS-ERROR for a missing or invalid BLOCK-SIZE or SAMPLE-RATE, a library
 the harness cannot open, or one without a synthdef of HASH.
 

@@ -482,6 +482,22 @@ instead of signalling PRINT-NOT-READABLE."
                :block-size block-size
                :target (target-string)))))))
 
+(defvar *default-checks* (make-hash-table :test 'equal :synchronized t)
+  "The name and DEFAULT-CHECKs of the synthdef last hashed, by its hash, for a
+synthdef that has any: what the harness, which opens a library by its path, warns
+with.")
+
+(defun compute-synthdef-hash (synthdef block-size env)
+  "The content hash of SYNTHDEF for BLOCK-SIZE under the build environment snapshot
+ENV; notes its DEFAULT-CHECKs under it (*DEFAULT-CHECKS*)."
+  (let* ((synthdef (find-synthdef synthdef))
+         (hash (sha-256-hex (synthdef-hash-input synthdef block-size env)))
+         (checks (%synthdef-default-checks synthdef)))
+    (if checks
+        (setf (gethash hash *default-checks*) (cons (%synthdef-name synthdef) checks))
+        (remhash hash *default-checks*))
+    hash))
+
 (defun synthdef-hash (name block-size)
   "The content hash of synthdef NAME built for BLOCK-SIZE: lowercase hex
 SHA-256 of its graph IR, the fingerprint (version, inputs and body) of every
@@ -502,7 +518,7 @@ Examples:
 (string= (synthdef-hash 'doc-gain 64) (synthdef-hash 'doc-gain 128))
 => NIL"
   (check-type block-size (integer 1))
-  (sha-256-hex (synthdef-hash-input name block-size (current-build-environment))))
+  (compute-synthdef-hash name block-size (current-build-environment)))
 
 ;;; PLAY's memo: each synthdef version's hash for each block size.
 
@@ -548,8 +564,7 @@ the hash and the snapshot it was computed under."
     (if (and memo (hash-memo-valid-p memo))
         (values (hash-memo-hash memo) (hash-memo-environment memo))
         (let* ((env (current-build-environment))
-               (hash (coerce (sha-256-hex (synthdef-hash-input synthdef block-size env))
-                             'simple-string))
+               (hash (coerce (compute-synthdef-hash synthdef block-size env) 'simple-string))
                (memo (make-hash-memo block-size hash env (and *simd* t)
                                      (and *simd* *vectorize-across-time* t)
                                      *compiler-version*)))
@@ -741,7 +756,7 @@ holds no user-chosen name. HASH, if given, is the synthdef's hash under ENV
 (as MEMOIZED-SYNTHDEF-HASH gives it), so it is not computed again."
   (let* ((synthdef (find-synthdef name))
          (flags-text (build-environment-flags-text env))
-         (hash (or hash (sha-256-hex (synthdef-hash-input synthdef block-size env))))
+         (hash (or hash (compute-synthdef-hash synthdef block-size env)))
          (dir (hash-directory hash))
          (library (merge-pathnames (format nil "synth.~A" (shared-library-extension)) dir)))
     (let ((cached (cached-library hash)))
@@ -788,8 +803,7 @@ ENV is the build environment snapshot to hash and build with."
   (let* ((synthdefs (mapcar #'find-synthdef names))
          (flags-text (build-environment-flags-text env))
          (loop-irs (mapcar (lambda (d) (lower-to-loop-ir (%synthdef-ir d))) synthdefs))
-         (hashes (mapcar (lambda (d) (sha-256-hex (synthdef-hash-input d block-size env)))
-                         synthdefs))
+         (hashes (mapcar (lambda (d) (compute-synthdef-hash d block-size env)) synthdefs))
          (key (sha-256-hex (format nil "~{~A~}" hashes)))
          (library (if path
                       (merge-pathnames path)

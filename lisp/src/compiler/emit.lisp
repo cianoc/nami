@@ -871,6 +871,9 @@ library."
                                  ((eq (aref rates id) :block) (format nil "s.~A" (channel-base lir id k)))
                                  (t (channel-base lir id k)))))))
          (initial-values (loop-ir-state-initial-values lir))
+         ;; The parameters whose default is held in its range, ((index lo hi) ...).
+         (held (loop for (nil op . operands) in ir
+                     when (eq op :param-default) collect operands))
          ;; The random generators' state words, ((field call word) ...).
          (seeded-fields (loop-ir-seeded-fields lir))
          (shared-fields (loop-ir-shared-fields lir))
@@ -884,6 +887,11 @@ library."
          (lines (or delay-lines feedback-lines)))
     (labels ((out (control &rest args)
                (apply #'format stream (substitute-prefix control prefix) args))
+             (default-bound (id)
+               ;; For LOAD, which has an init value as a local.
+               (if (eq (aref rates id) :constant)
+                   (format nil "$c~D" id)
+                   (first (node-channel-bases lir id))))
              (reads-of (steps)
                (sort (remove-duplicates (loop for step in steps append (step-reads lir step))) #'<))
              (emit-constant-locals (ids &key opaque)
@@ -1050,6 +1058,10 @@ library."
       (dolist (f shared-fields) (out "	sh.~A = ~A~%" f f))
       (when params
         (out "	for i in 0 ..< $NUM_PARAMS {sh.image.p[i] = opaque($params[i].default_value)}~%"))
+      (loop for (index lo hi) in held
+            do (out (format nil "	sh.image.p[~~D] = ieee_min(ieee_max(sh.image.p[~~:*~~D], ~A), ~A)~~%"
+                            (default-bound lo) (default-bound hi))
+                    index))
       ;; An array parameter's default: its elements and length.
       (loop for p in params
             when (eq (nth 7 p) :array)
@@ -1090,7 +1102,10 @@ library."
          (out "			if idx := int(args.indices[i]); idx < $NUM_PARAMS {s.p[idx] = args.values[i]}~%")
          (out "		}~%")
          (out "		for i in 0 ..< $NUM_PARAMS {~%")
-         (out "			if transmute(u64)s.p[i] != transmute(u64)$params[i].default_value {$update(s, (^$Shared)(shared), i)}~%")
+         (if held
+             ;; The image's value: LOAD may have held the default.
+             (out "			if transmute(u64)s.p[i] != transmute(u64)(^$Shared)(shared).image.p[i] {$update(s, (^$Shared)(shared), i)}~%")
+             (out "			if transmute(u64)s.p[i] != transmute(u64)$params[i].default_value {$update(s, (^$Shared)(shared), i)}~%"))
          (out "		}~%")
          (out "	}~%"))
         (params
@@ -1108,7 +1123,9 @@ library."
          (out "			at += n~%")
          (out "		}~%")
          (out "		for i in 0 ..< $NUM_PARAMS {~%")
-         (out "			if transmute(u64)s.p[i] != transmute(u64)$params[i].default_value {$update(s, sh, i)}~%")
+         (out (if held
+                  "			if transmute(u64)s.p[i] != transmute(u64)sh.image.p[i] {$update(s, sh, i)}~%"
+                  "			if transmute(u64)s.p[i] != transmute(u64)$params[i].default_value {$update(s, sh, i)}~%"))
          (out "		}~%")
          (loop for (index max) in arrays
                do (out "		if s.a~D_len != sh.image.a~D_len || transmute([~D]u64)s.a~D != transmute([~D]u64)sh.image.a~D {$update(s, sh, ~D)}~%"

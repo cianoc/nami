@@ -1185,7 +1185,7 @@ too. Output 0 is the ugen's first, output 1 the frequencies."
                                   collect (if (nami::input-range input)
                                               (let ((name (nami::ugen-test-param-name input 0 1 i channels)))
                                                 (push (list name (nami::ugen-input-default input)) params)
-                                                (push (cons name (nami::input-range-form input)) ranges)
+                                                (push (nami::ugen-input-param-range ugen input name) ranges)
                                                 name)
                                               (prog1 `(%input ,channel) (incf channel))))))
                       (push (if (rest values) `(list ,@values) (first values)) args)))))

@@ -158,7 +158,7 @@ at most one (the longer ones first)."
 
 (defun hash-under (env name block-size)
   "SYNTHDEF-HASH of NAME for BLOCK-SIZE under the build environment snapshot ENV."
-  (sha-256-hex (synthdef-hash-input name block-size env)))
+  (compute-synthdef-hash name block-size env))
 
 (defun build-synthdefs (names &key (block-size (default-block-size))
                                 (jobs (resolve-compile-jobs (profile-setting :compile-jobs)))

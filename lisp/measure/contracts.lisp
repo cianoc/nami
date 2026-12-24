@@ -152,17 +152,19 @@ all are the same, else \"(seeds 1 2 3 by input channel)\"."
     (and range (multiple-value-list (nami:range-at range sample-rate)))))
 
 (defun input-test-default (input &optional (sample-rate *sample-rate*))
-  "The value of the ranged INPUT in a run at SAMPLE-RATE that gives it none: its
-declared default, as it is, even outside the range, for a call that omits INPUT
-plays that; without one, 0 held in the range at SAMPLE-RATE."
-  (or (nami::input-default input)
-      (destructuring-bind (lo hi) (input-range-now input sample-rate)
-        (max lo (min hi 0d0)))))
+  "The value of the ranged INPUT in a run at SAMPLE-RATE that gives it none, what a
+call that omits INPUT plays: its default, held in the range at SAMPLE-RATE if a
+call holds it (NAMI::DEFAULT-NODE); without one, 0 held in the range."
+  (let ((default (nami::input-default input)))
+    (if (and default (not (nami::default-held-p default (nami::input-range-form input))))
+        default
+        (destructuring-bind (lo hi) (input-range-now input sample-rate)
+          (max lo (min hi (or default 0d0)))))))
 
 (defun chosen-defaults (ugen input-widths &key (width 1) (sample-rate *sample-rate*))
   "The parameters of UGEN's wrapper of WIDTH lanes that have another value at
 SAMPLE-RATE (INPUT-TEST-DEFAULT) than the wrapper's own default, a plist from
-name to value: only ones without a declared default."
+name to value: only ones whose range follows the rate."
   (loop for param in (wrapper-params ugen input-widths)
         for input = (wrapper-param-input param)
         for value = (input-test-default input sample-rate)

@@ -36,7 +36,7 @@ Examples:
 
 (defparameter *checked-sample-rates* '(8000 44100 48000 88200 96000 176400 192000)
   "The sample rates at which a range's low bound must not be above its high one,
-nor a ugen input's default outside its range.")
+and for which a default is checked against its range (DEFAULT-OUTSIDE).")
 
 (defparameter *bound-operators*
   '(("+" . :+) ("-" . :-) ("*" . :*) ("/" . :/) ("MIN" . :min) ("MAX" . :max)))
@@ -188,20 +188,17 @@ Examples:
                   range)
         (values lo (bound-operation :max hi lo))))))
 
-(defun check-default-in-range (default range follows-rate fail)
-  "Calls FAIL, as for BOUND-TREE, when the number DEFAULT, as a double, is
-outside RANGE, a range as written: when it FOLLOWS-RATE, at any of
-*CHECKED-SAMPLE-RATES*."
-  (dolist (sample-rate (if follows-rate *checked-sample-rates* '(nil)))
-    (multiple-value-bind (lo hi) (range-at range (or sample-rate +min-sample-rate+))
-      (unless (<= lo (real-to-double default) hi)
-        (funcall fail "has default ~S, outside its range ~S~@[ at ~D Hz, where it is ~F to ~F~]."
-                 default range sample-rate lo hi)))))
+(defun add-range-nodes (graph index range &key default-only)
+  "Adds to GRAPH the bounds of RANGE, the range as written of the parameter
+INDEX, and the :param-range node that names them, or, for DEFAULT-ONLY, the
+:param-default node, which holds the default between them (graph.lisp)."
+  (multiple-value-bind (lo hi) (range-bound-nodes graph range)
+    (add-node graph (if default-only :param-default :param-range) (list index lo hi))))
 
-(defun add-range-nodes (graph index range)
-  "Adds to GRAPH the bounds of RANGE, the range as written of parameter INDEX,
-one that uses the sample rate: init-rate nodes (a constant for a bound that
-doesn't), and the :param-range node that keeps them (graph.lisp)."
+(defun range-bound-nodes (graph range)
+  "Nodes of GRAPH for the bounds of RANGE, a range as written: (values lo hi),
+constants, or, when RANGE uses the sample rate, init-rate nodes (a constant for
+a low bound that doesn't)."
   (labels ((op (op &rest operands) (add-node graph op operands))
            (tree-node (tree)
              (cond ((eq tree :sample-rate)
@@ -209,6 +206,140 @@ doesn't), and the :param-range node that keeps them (graph.lisp)."
                         (const-node graph +max-sample-rate+)))
                    ((atom tree) (const-node graph tree))
                    (t (apply #'op (first tree) (mapcar #'tree-node (rest tree)))))))
-    (destructuring-bind (lo hi)
-        (mapcar (lambda (bound) (tree-node (bound-tree bound #'error))) range)
-      (op :param-range index lo (op :max hi lo)))))
+    (let ((trees (mapcar (lambda (bound) (bound-tree bound #'error)) range)))
+      (destructuring-bind (lo hi) (mapcar #'tree-node trees)
+        (values lo (if (some #'uses-sample-rate-p trees) (op :max hi lo) hi))))))
+
+;;; Defaults outside their range (docs/spec.md, "Clamping"). One outside at every
+;;; checked rate is a compile error. One outside only at some compiles, and Lisp
+;;; warns when it loads the synthdef at a rate where the synth clamps it.
+
+(defun default-outside (default range follows-rate)
+  "Whether the number DEFAULT, as a double, is outside RANGE, a range as written:
+:ALWAYS when it is at every one of *CHECKED-SAMPLE-RATES*, :SOMETIMES when at some,
+NIL at none. When RANGE does not follow the rate (FOLLOWS-RATE false), it is the
+same at every one."
+  (let ((outside (loop with x = (real-to-double default)
+                       for rate in (if follows-rate *checked-sample-rates* (list +min-sample-rate+))
+                       collect (multiple-value-bind (lo hi) (range-at range rate)
+                                 (not (<= lo x hi))))))
+    (cond ((notany #'null outside) :always)
+          ((some #'identity outside) :sometimes))))
+
+(defun default-held-p (default range)
+  "Whether DEFAULT is held in RANGE, a range as written, in the synth: when it is
+outside at some of the supported sample rates. (Outside at all is an error.)"
+  (and (notevery #'realp range) (default-outside default range t) t))
+
+(defstruct default-check
+  "A declared default that the synth clamps, and Lisp warns of
+(WARN-CLAMPED-DEFAULTS), at a sample rate where it is outside its range."
+  (ugen nil :read-only t)               ; for a ugen's input, the ugen's name, a symbol
+  (parameter nil :read-only t)          ; the parameter's or input's name, a symbol
+  (default 0d0 :read-only t)            ; a double
+  (range nil :read-only t))             ; as written
+
+(defun input-default-check (ugen input)
+  "The DEFAULT-CHECK of INPUT of UGEN when its declared default is held in its
+range, else NIL."
+  (let ((default (input-default input)))
+    (and default (input-range input) (default-held-p default (input-range-form input))
+         (make-default-check :ugen (ugen-name ugen) :parameter (input-name input)
+                             :default default :range (input-range-form input)))))
+
+(defun note-held-default (check)
+  "Adds CHECK to *HELD-DEFAULTS*, once for each ugen's input."
+  (pushnew check *held-defaults*
+           :test (lambda (a b)
+                   (and (eq (default-check-ugen a) (default-check-ugen b))
+                        (eq (default-check-parameter a) (default-check-parameter b))))))
+
+(define-condition default-clamped (warning)
+  ((synthdef :initarg :synthdef :reader default-clamped-synthdef)
+   (ugen :initarg :ugen :initform nil :reader default-clamped-ugen)
+   (parameter :initarg :parameter :reader default-clamped-parameter)
+   (sample-rate :initarg :sample-rate :reader default-clamped-sample-rate)
+   (default :initarg :default :reader default-clamped-default)
+   (value :initarg :value :reader default-clamped-value))
+  (:documentation "Signalled (with WARN) when a synthdef is loaded, by PLAY, by a
+redefinition or by the measurement harness, at a sample rate where the declared
+default of a parameter, or of a ugen's input that a call leaves out, is outside its
+range, which follows the rate: the synth uses the nearer end of the range. Once
+for each such default and load. A default outside its range at every supported
+rate is a compile error (see DEFSYNTH and DEFUGEN). DEFAULT-CLAMPED-SYNTHDEF,
+-UGEN (NIL for a parameter of the synthdef), -PARAMETER, -SAMPLE-RATE, -DEFAULT
+and -VALUE read the names, the rate, the default and the value used.
+
+Examples:
+(princ-to-string (make-condition 'default-clamped :synthdef 'voice :parameter 'cutoff
+                                                  :sample-rate 8000 :default 5000d0 :value 3920d0))
+=> \"Synthdef VOICE: the default of parameter CUTOFF, 5000.0, is outside its range at 8000 Hz; 3920.0 is used.\"")
+  (:report (lambda (c s)
+             (let ((*print-pretty* nil))
+               (format s "Synthdef ~S: the default of ~:[parameter~;~:*input ~S of the ugen~] ~S, ~
+                          ~F, is outside its range at ~A Hz; ~F is used."
+                       (default-clamped-synthdef c)
+                       (and (default-clamped-ugen c) (default-clamped-parameter c))
+                       (or (default-clamped-ugen c) (default-clamped-parameter c))
+                       (default-clamped-default c) (sample-rate-text (default-clamped-sample-rate c))
+                       (default-clamped-value c))))))
+
+(defun sample-rate-text (rate)
+  "RATE, a real, as 44100 or 11025.5."
+  (multiple-value-bind (whole fraction) (round rate)
+    (if (zerop fraction) (format nil "~D" whole) (format nil "~F" rate))))
+
+(setf (documentation 'default-clamped-synthdef 'function)
+      "Returns the name of the synthdef loaded, a symbol, from the DEFAULT-CLAMPED
+condition C.
+
+Examples:
+(default-clamped-synthdef (make-condition 'default-clamped :synthdef 'voice))
+=> VOICE"
+      (documentation 'default-clamped-ugen 'function)
+      "Returns the name of the ugen whose input's default is clamped, a symbol, or
+NIL when it is a parameter's, from the DEFAULT-CLAMPED condition C.
+
+Examples:
+(default-clamped-ugen (make-condition 'default-clamped :ugen 'hum :parameter 'freq))
+=> HUM"
+      (documentation 'default-clamped-parameter 'function)
+      "Returns the name of the parameter, or ugen's input, whose default is clamped, a
+symbol, from the DEFAULT-CLAMPED condition C.
+
+Examples:
+(default-clamped-parameter (make-condition 'default-clamped :parameter 'cutoff))
+=> CUTOFF"
+      (documentation 'default-clamped-sample-rate 'function)
+      "Returns the sample rate the synthdef was loaded for, a real, from the
+DEFAULT-CLAMPED condition C.
+
+Examples:
+(default-clamped-sample-rate (make-condition 'default-clamped :sample-rate 8000))
+=> 8000"
+      (documentation 'default-clamped-default 'function)
+      "Returns the default as declared, a double-float, from the DEFAULT-CLAMPED
+condition C.
+
+Examples:
+(default-clamped-default (make-condition 'default-clamped :default 5000d0))
+=> 5000.0d0"
+      (documentation 'default-clamped-value 'function)
+      "Returns the value the synth uses in place of the default, a double-float, from
+the DEFAULT-CLAMPED condition C.
+
+Examples:
+(default-clamped-value (make-condition 'default-clamped :value 3920d0))
+=> 3920.0d0")
+
+(defun warn-clamped-defaults (synthdef-name checks sample-rate)
+  "Signals a DEFAULT-CLAMPED warning for each of CHECKS (DEFAULT-CHECKs of the
+synthdef SYNTHDEF-NAME) whose default is outside its range at SAMPLE-RATE."
+  (dolist (check checks)
+    (let ((default (default-check-default check)))
+      (multiple-value-bind (lo hi) (range-at (default-check-range check) sample-rate)
+        (unless (<= lo default hi)
+          (warn 'default-clamped :synthdef synthdef-name :ugen (default-check-ugen check)
+                                 :parameter (default-check-parameter check)
+                                 :sample-rate sample-rate :default default
+                                 :value (if (< default lo) lo hi)))))))

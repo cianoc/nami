@@ -361,7 +361,7 @@ shared struct, or the IR for a constant. NAME has no delay line."
     (nami::define-synthdef 'range-bounds
         (loop for range in *rate-ranges*
               for i from 0
-              collect (list (intern (format nil "P~D" i)) :range range :default 1))
+              collect (list (intern (format nil "P~D" i)) :range range))
       '((out 0 (* p0 p1 p2 p3 p4 p5 p6))))
     (let ((info (nami:synthdef-param-info 'range-bounds)))
       (dolist (rate (list* 10000 45750 *bound-rates*))
@@ -451,8 +451,8 @@ shared struct, or the IR for a constant. NAME has no delay line."
   (is eq nil (nami:find-param-type 'range-bad)))
 
 (define-test ugen-default-in-range
-  ;; DEFUGEN refuses a default outside the input's own range, naming both, and
-  ;; the rate for a range that follows it.
+  ;; DEFUGEN refuses a default outside the input's own range at every supported
+  ;; rate, naming both.
   (flet ((message (input)
            (unwind-protect
                 (handler-case (progn (nami::register-ugen 'default-bad (list input) '(f)) nil)
@@ -463,23 +463,145 @@ shared struct, or the IR for a constant. NAME has no delay line."
                   "defugen DEFAULT-BAD: input F has default 1, outside its range (0 1/2).")
                  ((f :range (0 1) :default -1d-9)
                   "defugen DEFAULT-BAD: input F has default -1.0d-9, outside its range (0 1).")
-                 ((f :range (1 (:nyquist 1/2)) :default 2001)
-                  "defugen DEFAULT-BAD: input F has default 2001, outside its range (1 (:NYQUIST 1/2)) at 8000 Hz, where it is 1.0 to 2000.0.")
-                 ((f :range ((/ (sample-rate) 1000) 1000) :default 100)
-                  "defugen DEFAULT-BAD: input F has default 100, outside its range ((/ (SAMPLE-RATE) 1000) 1000) at 176400 Hz, where it is 176.4 to 1000.0."))
+                 ((f :range (1 (:nyquist 1/2)) :default 48001)
+                  "defugen DEFAULT-BAD: input F has default 48001, outside its range (1 (:NYQUIST 1/2)) at every supported sample rate.")
+                 ((f :range ((/ (sample-rate) 1000) 1000) :default 7)
+                  "defugen DEFAULT-BAD: input F has default 7, outside its range ((/ (SAMPLE-RATE) 1000) 1000) at every supported sample rate."))
           do (is equal text (message input)))
-    ;; At a rate in the middle alone.
+    ;; Inside at one rate is enough, whichever it is.
     (dolist (rate '(8000 44100 48000 88200 96000 176400 192000))
-      (let ((message (message `(f :range (0 (max (- (sample-rate) ,rate) (- ,rate (sample-rate)))) :default 1))))
-        (true (search (format nil "at ~D Hz" rate) (or message "")) "~D Hz: ~A" rate message)))
+      (is eq nil (message `(f :range ((max (- (sample-rate) ,rate) (- ,rate (sample-rate))) 1000000) :default 0))))
     ;; A default equal to a bound, as a double, is in the range; so is any
     ;; value of an input without a range, and 0 is not taken for a default that
     ;; is not declared.
     (dolist (input '((f :range (0 1/3) :default 1/3) (f :range (-1 0) :default -1)
-                     (f :range (1 (:nyquist 1/2)) :default 2000) (f :range (0 1) :default -0d0)
+                     (f :range (1 (:nyquist 1/2)) :default 48000) (f :range (0 1) :default -0d0)
                      (f :range (0 0.1f0) :default 0.1d0)
                      (f :default 1d300) (f :range (5 10)) (f :range ((/ (sample-rate) 1000) 1000))))
       (is eq nil (message input) "~S" input))))
+
+;;; A default outside its range at some rates only (spec, "Clamping")
+
+(defmacro with-default-warnings ((warnings) form &body body)
+  "Runs BODY with WARNINGS bound to what each DEFAULT-CLAMPED warning of FORM
+names, (synthdef ugen parameter rate default value) in order, and the values of
+FORM as the variable RESULT."
+  `(let* ((,warnings '())
+          (result (handler-bind
+                      ((nami:default-clamped
+                         (lambda (c)
+                           (push (list (nami:default-clamped-synthdef c) (nami:default-clamped-ugen c)
+                                       (nami:default-clamped-parameter c)
+                                       (nami:default-clamped-sample-rate c)
+                                       (nami:default-clamped-default c) (nami:default-clamped-value c))
+                                 ,warnings)
+                           (muffle-warning c))))
+                    ,form)))
+     (setf ,warnings (nreverse ,warnings))
+     ,@body))
+
+(defun outputs-at-start (name rate &rest args)
+  "The first sample of each output of the synthdef NAME at RATE."
+  (mapcar (lambda (out) (aref out 0)) (am:run-synthdef name :frames 1 :sample-rate rate :args args)))
+
+(define-test ugen-default-held
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (progn
+           (nami:defugen held-tone (x (f :range (20 (:nyquist 98/100)) :default 5000)) (+ x f))
+           (nami:defugen held-outer (x) (* 2 (held-tone x)))
+           (nami:defugen held-block (x (f :range (20 (:nyquist 98/100)) :default 5000)) (+ x (* 2 f)))
+           (nami:defugen held-never (x (f :range (20 (:nyquist 98/100)) :default 3920)) (+ x f))
+           ;; Always outside: an error.
+           (fail (eval '(nami:defugen held-bad (x (f :range (20 (:nyquist 98/100)) :default 100000)) (+ x f))))
+           (nami::define-synthdef 'held-synth '((a 0))
+             '((out 0 (list (held-tone a) (held-tone (+ a 1)) (held-outer a) (held-never a)))))
+           (nami::define-synthdef 'held-inside '((a 0))
+             '((out 0 (list (held-tone a 100) (held-never a)))))
+           (nami::define-synthdef 'held-nested '((a 0)) '((out 0 (held-outer a))))
+           (nami-engine/contract-tests::prebuild-synthdefs '(held-synth held-inside held-nested) :block-size 64)
+           ;; Two calls and one in another ugen: one warning, and all are held.
+           (with-default-warnings (warnings) (outputs-at-start 'held-synth 8000)
+             (is equal '(3920d0 3921d0 7840d0 3920d0) result)
+             (is equal '((held-synth held-tone f 8000 5000d0 3920d0)) warnings))
+           (with-default-warnings (warnings) (outputs-at-start 'held-synth 48000)
+             (is equal '(5000d0 5001d0 10000d0 3920d0) result)
+             (is equal '() warnings))
+           (with-default-warnings (warnings) (outputs-at-start 'held-nested 8000)
+             (is equal '(7840d0) result)
+             (is equal '((held-nested held-tone f 8000 5000d0 3920d0)) warnings))
+           ;; None when the call gives the input, or the default is inside at
+           ;; every rate; and no code for it.
+           (with-default-warnings (warnings) (outputs-at-start 'held-inside 8000)
+             (is equal '(100d0 3920d0) result)
+             (is equal '() warnings))
+           (false (search "sample_rate" (string-downcase (prin1-to-string (nami::synthdef-ir (nami::find-synthdef 'held-inside))))))
+           ;; The test wrapper gives what the call gets.
+           (loop for (rate want) in '((8000 3920d0) (48000 5000d0))
+                 do (with-default-warnings (warnings)
+                        (am:ugen-output '(held-tone) 1 :sample-rate rate :inputs (list (am:dc 1 0)))
+                      (is equalp (vector want) result)
+                      (is = (if (= rate 8000) 1 0) (length warnings))
+                      (is eq 'held-tone (if warnings (second (first warnings)) 'held-tone))))
+           ;; Its parameter still takes any value, the declared default included,
+           ;; and its block values follow.
+           (with-default-warnings (warnings)
+               (loop for f in '(5000 1d9)
+                     collect (aref (am:ugen-output `(held-block :f ,f) 1 :sample-rate 8000 :inputs (list (am:dc 1 0)))
+                                   0))
+             (is equal '(10000d0 2d9) result)))
+      (dolist (u '("HELD-TONE" "HELD-OUTER" "HELD-BLOCK" "HELD-NEVER" "HELD-BAD"))
+        (remhash u nami::*ugens*)))))
+
+(define-test param-default-in-range
+  ;; Always outside: an error, :CLAMP NIL or not.
+  (loop for (param text)
+          in '(((f :range (20 (:nyquist 98/100)) :default 100000)
+                "Parameter F: the default 100000.0 is outside its range (20 (:NYQUIST 49/50)) at every supported sample rate.")
+               ((f :range (0 1) :default 5) "Parameter F: the default 5.0 is outside its range (0.0 1.0).")
+               ((f :range (0 1) :default 5 :clamp nil)
+                "Parameter F: the default 5.0 is outside its range (0.0 1.0).")
+               ((f :type :int :range (0 7) :default 9) "Parameter F: the default 9 is outside its range (0.0 7.0).")
+               ((f :type freq :range (0 10))
+                "Parameter F: the default 440.0 of its type FREQ is outside its range (0.0 10.0); give it a :DEFAULT."))
+        do (is equal text (param-compile-message (list param) '((out 0 0)))))
+  (fail (nami:defparam-type held-bad-type :range (0 1) :default 5))
+  (is eq nil (nami:find-param-type 'held-bad-type)))
+
+(define-test param-default-in-range
+  ;; Always outside: an error.
+  (loop for (param text)
+          in '(((f :range (20 (:nyquist 98/100)) :default 100000)
+                "Parameter F: the default 100000.0 is outside its range (20 (:NYQUIST 49/50)) at every supported sample rate.")
+               ((f :range (0 1) :default 5) "Parameter F: the default 5.0 is outside its range (0.0 1.0).")
+               ((f :type :int :range (0 7) :default 9) "Parameter F: the default 9 is outside its range (0.0 7.0).")
+               ((f :type freq :range (0 10))
+                "Parameter F: the default 440.0 of its type FREQ is outside its range (0.0 10.0); give it a :DEFAULT."))
+        do (is equal text (param-compile-message (list param) '((out 0 0)))))
+  (fail (nami:defparam-type held-bad-type :range (0 1) :default 5))
+  (is eq nil (nami:find-param-type 'held-bad-type)))
+
+(define-test default-held-in-engine
+  ;; The client warns when it loads the synthdef, once, at the engine's rate.
+  (at::with-scratch-synthdef-cache (cache)
+    (nami:defugen held-client (x (f :range (20 (:nyquist 98/100)) :default 5000)) (* x f))
+    (nami::define-synthdef 'engine-held '((a 1/10000)) '((out 0 (held-client a))))
+    (let ((wav (at::scratch-wav "engine-held")))
+      (unwind-protect
+           (loop for (rate value count) in '((8000 0.392d0 1) (48000 0.5d0 0))
+                 do (with-default-warnings (warnings)
+                        (nami:render-offline
+                         (lambda ()
+                           (nami:play 'engine-held :at (nami:samples 0))
+                           (nami:play 'engine-held :at (nami:samples 64)))
+                         wav :duration (nami:samples 128) :sample-rate rate :block-size 64 :format :f64)
+                      (is = count (length warnings))
+                      (true (every (lambda (w) (equal '(8000d0 5000d0 3920d0) (nthcdr 3 w))) warnings))
+                      (let ((out (first (at::read-wav wav))))
+                        (is = value (aref out 0))
+                        (is = (* 2 value) (aref out 64)))))
+        (remhash "HELD-CLIENT" nami::*ugens*)
+        (uiop:delete-file-if-exists wav)))))
 
 (define-test no-recompile
   ;; One hash and one library, whose bounds are right at each rate.

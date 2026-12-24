@@ -600,7 +600,7 @@ NOTES (or NIL)."
           (setf (gethash (third node) params) (cddr node))))
       (dolist (node ir)
         (destructuring-bind (id op &rest operands) node
-          (unless (member op '(:out :param-range))
+          (unless (member op '(:out :param-range :param-default))
             (setf (aref ranges id) (declared-range id (node-range id op operands))))))
       ranges)))
 

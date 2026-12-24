@@ -592,18 +592,24 @@ Examples (engine):
 (quit)"
   (send-command (current-server server) :load-synthdef entries))
 
-(defun load-built-synthdefs (server built names)
-  "Makes SERVER's engine bind each display name of NAMES to the hash of the
-matching (library hash) of BUILT, sending one LOAD_SYNTHDEF (and awaiting
+(defun load-built-synthdefs (server built synthdefs)
+  "Makes SERVER's engine bind the display name of each of SYNTHDEFS to the hash of
+the matching (library hash) of BUILT, sending one LOAD_SYNTHDEF (and awaiting
 the reply) with an entry for each name whose hash last sent on SERVER
 differs; a name given twice ends on its last entry, as in the engine. Then
-records the hashes sent. Synthdefs built in one batch share a path."
-  (let ((entries '()))
+records the hashes sent, and warns of the defaults that the engine's sample rate
+clamps in the synthdefs loaded (DEFAULT-CLAMPED). Synthdefs built in one batch
+share a path."
+  (let ((entries '())
+        (loaded '()))
     (loop for (library hash) in built
-          for name in names
-          do (setf entries (remove name entries :key #'third :test #'string=))
+          for synthdef in (mapcar #'find-synthdef synthdefs)
+          for name = (synthdef-library-name synthdef)
+          do (setf entries (remove name entries :key #'third :test #'string=)
+                   loaded (remove name loaded :key #'synthdef-library-name :test #'string=))
              (unless (equal hash (gethash name (server-def-hashes server)))
-               (push (list (uiop:native-namestring library) hash name) entries)))
+               (push (list (uiop:native-namestring library) hash name) entries)
+               (push synthdef loaded)))
     (when entries
       (setf entries (nreverse entries))
       ;; Forget the old bindings first: if the load fails, the engine's
@@ -617,7 +623,11 @@ records the hashes sent. Synthdefs built in one batch share a path."
           (t (error 'engine-error :kind :invalid-argument
                                   :message "LOAD failed by *LOAD-FAILURE-HOOK* (test only)"))))
       (await (load-synthdef-entries entries :server server) :timeout 60)
-      (dolist (e entries) (setf (gethash (third e) (server-def-hashes server)) (second e))))))
+      (dolist (e entries) (setf (gethash (third e) (server-def-hashes server)) (second e)))
+      (dolist (synthdef (reverse loaded))
+        (let ((checks (%synthdef-default-checks synthdef)))
+          (when checks
+            (warn-clamped-defaults (%synthdef-name synthdef) checks (server-sample-rate server))))))))
 
 (defun ensure-synthdef-loaded (server synthdef)
   "Makes sure the engine binds SYNTHDEF's display name (SYNTHDEF-LIBRARY-NAME)
@@ -646,7 +656,7 @@ first (see REFRESH-BUILD-ENVIRONMENT). Returns the hash."
           (let ((library (build-synthdef-1 synthdef block-size
                                            (resolve-compile-jobs (profile-setting :compile-jobs))
                                            :env env :hash hash)))
-            (load-built-synthdefs server (list (list library hash)) (list name))))))
+            (load-built-synthdefs server (list (list library hash)) (list synthdef))))))
     hash))
 
 (defun ensure-synthdefs-loaded (server synthdefs)
@@ -656,7 +666,7 @@ LOAD_SYNTHDEF with an entry for each that needs one. Records each hash sent,
 so a later PLAY of any of them sends no LOAD until its hash changes. The
 caller holds SERVER's load lock. Returns the libraries, in order."
   (let ((built (build-synthdefs synthdefs :block-size (server-block-size server))))
-    (load-built-synthdefs server built (mapcar #'synthdef-library-name synthdefs))
+    (load-built-synthdefs server built synthdefs)
     (mapcar #'first built)))
 
 ;;; Propagation (compiler/propagate.lisp)

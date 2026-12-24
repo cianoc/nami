@@ -36,6 +36,13 @@
             (max (first range) (min (second range) 0d0))
             0d0))))
 
+(defun ugen-input-param-range (ugen input name)
+  "The :PARAM-RANGES entry (BUILD-GRAPH) of the parameter NAME, which stands for
+the ranged INPUT of UGEN and has its default."
+  (append (list name) (input-range-form input)
+          (let ((check (input-default-check ugen input)))
+            (and check (list check)))))
+
 (defun ugen-test-synthdef-name (ugen &optional (width 1))
   (intern (if (= width 1)
               (format nil "UGEN-TEST/~A" (symbol-name (ugen-name ugen)))
@@ -171,7 +178,7 @@ and returns it (a SYNTHDEF object, whose name is UGEN-TEST-SYNTHDEF-NAME's)."
                                    collect (ugen-test-param-name input i width i channels))))
                   (dolist (name names)
                     (push (list name (ugen-input-default input)) params)
-                    (push (cons name (input-range-form input)) ranges))
+                    (push (ugen-input-param-range ugen input name) ranges))
                   (push (if (rest names) `(list ,@names) (first names)) args)))
                (t
                 (let ((reads (loop for i below count collect `(%input ,(+ channel i)))))

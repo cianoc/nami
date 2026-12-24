@@ -30,6 +30,8 @@
 ;;;;                                    the sample rate: LO and HI, init-rate nodes or
 ;;;;                                    constants (rate-ranges.lisp), kept in Shared. It has no
 ;;;;                                    value, and comes after the body's nodes
+;;;;   (id :param-default index lo hi)  the default of parameter INDEX is held between LO and
+;;;;                                    HI, in LOAD
 ;;;;   (id :out bus value ...)          BUS is a literal integer; the values are node ids,
 ;;;;                                    each writing as many consecutive channels as its width;
 ;;;;                                    every one is f64 (an integer value is converted first)
@@ -195,6 +197,8 @@ Examples:
 (defvar *statement* nil)                ; true for a form where SETF is allowed (defugen.lisp)
 (defvar *ugens-used* '())               ; names (strings) of the ugens inlined so far
 (defvar *ugens-called* '())             ; names (strings) of the ugens the body itself calls
+(defvar *held-defaults* '())            ; DEFAULT-CHECKs of the ugen inputs left out so far whose
+                                        ; default is held in the range (rate-ranges.lisp)
 (defvar *inlining* '())                 ; names of the ugens whose bodies are being compiled
 (defvar *single-floats*)                ; single-float literals seen, for the warning
 (defvar *internal-ops* nil)             ; true while compiling an internal synthdef (wrap.lisp)
@@ -332,7 +336,7 @@ operand id; NIL for :out and :param-range."
     (:pack (length operands))
     ((:fb-var :lfb-var) (first operands))
     (:arg (second operands))
-    ((:out :param-range) nil)
+    ((:out :param-range :param-default) nil)
     ;; Loops (loops.lisp).
     ((:loop :loop-collect :loop-do :loop-elt :loop-len :param-at :array-at) 1)
     (:loop-reduce (funcall width-of (third operands)))
@@ -1168,7 +1172,8 @@ synthdef NAME (INTERNAL: the internal ops are allowed)."
          (*statement* nil)
          (*inlining* '())
          (*ugens-used* '())
-         (*ugens-called* '()))
+         (*ugens-called* '())
+         (*held-defaults* '()))
      ,@body))
 
 (defun start-graph (params-forms params param-ranges)
@@ -1192,17 +1197,18 @@ BUILD-GRAPH."
 
 (defun build-graph (name params body &key param-ranges internal)
   "Compiles a defsynth's PARAMS and BODY forms. Returns (values ir params
-num-outputs ugens notes), where PARAMS is ((symbol default info) ...) (see
+num-outputs ugens notes held), where PARAMS is ((symbol default info) ...) (see
 PARSE-PARAM), NUM-OUTPUTS counts
 the channels of the OUT values, UGENS names (strings, sorted) the ugens
-inlined, directly or through other ugens, and NOTES is GRAPH-RANGE-NOTES of
-the graph. Signals
+inlined, directly or through other ugens, NOTES is GRAPH-RANGE-NOTES of
+the graph, and HELD the DEFAULT-CHECKs of its ugens' inputs. Signals
 SYNTH-COMPILE-ERROR, and one SINGLE-FLOAT-LITERAL style warning if the
 definition has single-float literals.
 
-Internal synthdefs only: PARAM-RANGES is an alist (symbol lo hi) giving
-parameters a range, its bounds as written, and INTERNAL allows the internal op
-(%INPUT k)."
+Internal synthdefs only: PARAM-RANGES is an alist (symbol lo hi [check]) giving
+parameters a range, its bounds as written, in which their default is held, as in a
+call that leaves the input out (DEFAULT-NODE), with CHECK its DEFAULT-CHECK if it
+has one. INTERNAL allows the internal op (%INPUT k)."
   (with-synth-compilation (name :internal internal)
     (let* ((params-forms params)
            (params (parse-params params))
@@ -1216,12 +1222,20 @@ parameters a range, its bounds as written, and INTERNAL allows the internal op
       (resolve-delay-maxima graph)
       (check-local-feedback graph)
       ;; Last, so that a range which follows the sample rate only adds nodes.
-      (loop for (symbol nil info) in params
+      (loop for (symbol default info) in params
             for index from 0
+            for given = (rest (assoc symbol param-ranges))
             for form = (nth-value 1 (param-range-given symbol info param-ranges))
-            when form do (add-range-nodes graph index form))
+            when form
+              do (add-range-nodes graph index form)
+            when given
+              do (destructuring-bind (lo hi &optional check) given
+                   (when (default-held-p default (list lo hi))
+                     (add-range-nodes graph index (list lo hi) :default-only t)
+                     (when check (note-held-default check)))))
       (when *single-floats*
         (warn 'single-float-literal :name name :values (reverse *single-floats*)))
       (values (coerce (graph-nodes graph) 'list) params num-outputs
               (sort (copy-list *ugens-used*) #'string<)
-              (graph-range-notes graph)))))
+              (graph-range-notes graph)
+              (reverse *held-defaults*)))))

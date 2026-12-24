@@ -1509,7 +1509,8 @@ RANGE-AT); CURVE is :lin, :exp or :db; UNITS and DESCRIPTION are strings; DEFAUL
 integer for :int, T or NIL for :bool, a member for :enum (without one: 0, or
 the nearer end of RANGE when 0 is outside it, for :f64 and :int; NIL for
 :bool; the first member for :enum). The same rule gives a defsynth parameter
-without a default, and without a type to take one from, its default.
+without a default, and without a type to take one from, its default. A number
+outside RANGE at every supported sample rate is an error (see DEFSYNTH).
 CONVERT designates a ugen of one input, as 'db->amp or #'db->amp: a
 parameter of this type is that ugen applied to the value sent, inlined at
 the parameter, so it runs when the parameter changes rather than every
@@ -1573,7 +1574,8 @@ parameter with no type is an f64). In the body an :int or :enum parameter
 is an i64, converted from the f64 sent (truncated toward zero, saturated,
 NaN 0; an enum value is its member's index), a :bool is 1 or 0, and a type's
 :convert ugen is applied to the value at the parameter, so the conversion
-runs when the parameter changes, not every sample. The engine gets each
+runs when the parameter changes, not every sample. A default outside its range at
+every supported sample rate is a compile error. The engine gets each
 parameter's kind, range and default; the rest is kept in Lisp
 (SYNTHDEF-PARAM-INFO). PLAY and SET-PARAM check values by kind
 (PARAM-TYPE-ERROR). A buffer or bus type is a compile error until plan 3c.
@@ -1770,9 +1772,11 @@ required. Returns NAME.
 An INPUT-SPEC is NAME, (NAME &key range default units (expand t) type width
 (align t)) or, for a literal input, (NAME :one-of values [:default value]):
 RANGE is (lo hi), each bound a number or an expression of numbers and
-(sample-rate), as in (0 (:nyquist 1)) (see RANGE-AT); DEFAULT is a number in
-RANGE, an error otherwise; when the range uses the sample rate, it must be in it
-at each of 8, 44.1, 48, 88.2, 96, 176.4 and 192 kHz. An
+(sample-rate), as in (0 (:nyquist 1)) (see RANGE-AT); DEFAULT is a number.
+A default outside RANGE at every supported sample rate (8, 44.1, 48, 88.2, 96,
+176.4 and 192 kHz) is an error; one outside it only at some rates is held in it,
+in a call that leaves the input out, when the synth is loaded at such a rate, with
+a warning (DEFAULT-CLAMPED). An
 input declared :EXPAND NIL takes no part
 in multichannel expansion: the body gets its whole value, and is compiled for
 its width at each call (a body that needs it wider than one channel is checked
@@ -1908,9 +1912,9 @@ Examples:
 => DOC-RAMP
 (getf (ugen-metadata 'doc-ramp) :state)
 => (PHASE)
-(handler-case (defugen doc-dull (x (freq :range (20 (:nyquist 1)) :default 5000)) (lpf x freq))
+(handler-case (defugen doc-dull (x (freq :range (20 (:nyquist 1)) :default 100000)) (lpf x freq))
   (error (c) (princ-to-string c)))
-=> "defugen DOC-DULL: input FREQ has default 5000, outside its range (20 (:NYQUIST 1)) at 8000 Hz, where it is 20.0 to 4000.0."
+=> "defugen DOC-DULL: input FREQ has default 100000, outside its range (20 (:NYQUIST 1)) at every supported sample rate."
 (defugen doc-lfsr ()
   :description "A 17-bit LFSR, taps 17 and 14, from 1 to 131071."
   (state (s 1 :type u32))
@@ -2003,6 +2007,90 @@ Examples:
 (batched-build-fallback-names
  (make-condition 'batched-build-fallback :names '(kick snare) :error nil))
 => (KICK SNARE)
+```
+
+### default-clamped-default
+
+`(condition)`
+
+Returns the default as declared, a double-float, from the DEFAULT-CLAMPED
+condition C.
+
+Examples:
+
+```lisp
+(default-clamped-default (make-condition 'default-clamped :default 5000d0))
+=> 5000.0d0
+```
+
+### default-clamped-parameter
+
+`(condition)`
+
+Returns the name of the parameter, or ugen's input, whose default is clamped, a
+symbol, from the DEFAULT-CLAMPED condition C.
+
+Examples:
+
+```lisp
+(default-clamped-parameter (make-condition 'default-clamped :parameter 'cutoff))
+=> CUTOFF
+```
+
+### default-clamped-sample-rate
+
+`(condition)`
+
+Returns the sample rate the synthdef was loaded for, a real, from the
+DEFAULT-CLAMPED condition C.
+
+Examples:
+
+```lisp
+(default-clamped-sample-rate (make-condition 'default-clamped :sample-rate 8000))
+=> 8000
+```
+
+### default-clamped-synthdef
+
+`(condition)`
+
+Returns the name of the synthdef loaded, a symbol, from the DEFAULT-CLAMPED
+condition C.
+
+Examples:
+
+```lisp
+(default-clamped-synthdef (make-condition 'default-clamped :synthdef 'voice))
+=> VOICE
+```
+
+### default-clamped-ugen
+
+`(condition)`
+
+Returns the name of the ugen whose input's default is clamped, a symbol, or
+NIL when it is a parameter's, from the DEFAULT-CLAMPED condition C.
+
+Examples:
+
+```lisp
+(default-clamped-ugen (make-condition 'default-clamped :ugen 'hum :parameter 'freq))
+=> HUM
+```
+
+### default-clamped-value
+
+`(condition)`
+
+Returns the value the synth uses in place of the default, a double-float, from
+the DEFAULT-CLAMPED condition C.
+
+Examples:
+
+```lisp
+(default-clamped-value (make-condition 'default-clamped :value 3920d0))
+=> 3920.0d0
 ```
 
 ### engine-error-kind
@@ -2800,6 +2888,25 @@ Examples:
 ```lisp
 (princ-to-string (make-condition 'command-ring-full :seconds 2))
 => "The Nami command ring stayed full for 2 s."
+```
+
+### default-clamped
+
+Signalled (with WARN) when a synthdef is loaded, by PLAY, by a
+redefinition or by the measurement harness, at a sample rate where the declared
+default of a parameter, or of a ugen's input that a call leaves out, is outside its
+range, which follows the rate: the synth uses the nearer end of the range. Once
+for each such default and load. A default outside its range at every supported
+rate is a compile error (see DEFSYNTH and DEFUGEN). DEFAULT-CLAMPED-SYNTHDEF,
+-UGEN (NIL for a parameter of the synthdef), -PARAMETER, -SAMPLE-RATE, -DEFAULT
+and -VALUE read the names, the rate, the default and the value used.
+
+Examples:
+
+```lisp
+(princ-to-string (make-condition 'default-clamped :synthdef 'voice :parameter 'cutoff
+                                                  :sample-rate 8000 :default 5000d0 :value 3920d0))
+=> "Synthdef VOICE: the default of parameter CUTOFF, 5000.0, is outside its range at 8000 Hz; 3920.0 is used."
 ```
 
 ### engine-error

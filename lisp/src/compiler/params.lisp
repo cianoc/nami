@@ -52,6 +52,7 @@
   (curve nil :read-only t)              ; NIL, :lin, :exp or :db
   (units nil :read-only t)              ; NIL or a string
   (default nil :read-only t)            ; a double (f64), an integer (int), T or NIL, or a member
+  (default-declared nil :read-only t)   ; false when it was given no :default
   (description nil :read-only t)        ; NIL or a string
   (convert nil :read-only t))           ; NIL or the symbol naming a ugen of one input
 
@@ -194,6 +195,18 @@ rate, and then RANGE, as FORM (CHECK-RATE-RANGE); else FORM is NIL. NIL for NIL.
             (funcall fail "The range ~S does not fit in double-floats." range)))
         (check-rate-range range fail))))
 
+(defun check-declared-default (default ranges type fail)
+  "Calls FAIL when DEFAULT, a double or integer declared for a parameter, or by TYPE, its
+PARAM-TYPE, is outside its range at every supported sample rate. RANGES are the
+range's bounds and its form, as NORMALIZE-PARAM-RANGE gives them."
+  (destructuring-bind (range &optional form) ranges
+    (when (eq :always (default-outside default (or form range) form))
+      (funcall fail "the default ~A~@[ of its type ~A~] is outside its range ~A~:[~; at every ~
+                     supported sample rate~]~:[~;; give it a :DEFAULT~]."
+               (if (integerp default) default (format nil "~F" default))
+               (and type (param-type-name type))
+               (if form (prin1-to-string form) (format nil "(~{~F~^ ~})" range)) form type))))
+
 (defun normalize-param-default (default default-p kind members range fail)
   "DEFAULT checked for KIND: a double for :f64, an integer for :int, T or NIL
 for :bool, a member for :enum. Without one (DEFAULT-P false): 0 for :f64
@@ -250,8 +263,8 @@ for NIL."
 whether a redefinition changes it."
   (list (param-type-base type) (param-type-range type) (param-type-range-form type)
         (param-type-curve type)
-        (param-type-units type) (param-type-default type) (param-type-description type)
-        (param-type-convert type)))
+        (param-type-units type) (param-type-default type) (param-type-default-declared type)
+        (param-type-description type) (param-type-convert type)))
 
 (defun register-param-type (name &key (base :f64) range curve units (default nil default-p)
                                       description convert)
@@ -279,11 +292,15 @@ all or nothing (PROPAGATE-PARAM-TYPE-CHANGE). Returns NAME."
              (ranges (multiple-value-list (normalize-param-range range kind #'fail)))
              (range (first ranges)))
         (check-param-metadata curve units description #'fail)
+        (when (and range default-p)
+          (check-declared-default (normalize-param-default default t kind members range #'fail)
+                                  ranges nil #'fail))
         (let ((type (%make-param-type
                      :name name :base (if members (cons :enum members) kind)
                      :range range :range-form (second ranges)
                      :curve curve :units units :description description
                      :default (normalize-param-default default default-p kind members range #'fail)
+                     :default-declared default-p
                      :convert (convert-ugen-name convert #'fail))))
           (bt2:with-recursive-lock-held (*definition-lock*)
             (let ((old (gethash (symbol-name name) *param-types*)))
@@ -311,7 +328,8 @@ RANGE-AT); CURVE is :lin, :exp or :db; UNITS and DESCRIPTION are strings; DEFAUL
 integer for :int, T or NIL for :bool, a member for :enum (without one: 0, or
 the nearer end of RANGE when 0 is outside it, for :f64 and :int; NIL for
 :bool; the first member for :enum). The same rule gives a defsynth parameter
-without a default, and without a type to take one from, its default.
+without a default, and without a type to take one from, its default. A number
+outside RANGE at every supported sample rate is an error (see DEFSYNTH).
 CONVERT designates a ugen of one input, as 'db->amp or #'db->amp: a
 parameter of this type is that ugen applied to the value sent, inlined at
 the parameter, so it runs when the parameter changes rather than every
@@ -480,11 +498,11 @@ them, :convert a ugen's symbol or NIL."
                (let* ((ranges (cond (range-p (multiple-value-list (normalize-param-range range kind #'fail)))
                                     (ptype (list (param-type-range ptype) (param-type-range-form ptype)))))
                       (range (first ranges))
-                      (default (if default-p
-                                   (normalize-param-default default t kind members range #'fail)
-                                   (if ptype
-                                       (param-type-default ptype)
-                                       (normalize-param-default nil nil kind members range #'fail))))
+                      (type-default (and ptype (not default-p) (param-type-default-declared ptype)))
+                      (declared (or default-p type-default))
+                      (default (if type-default
+                                   (param-type-default ptype)
+                                   (normalize-param-default default default-p kind members range #'fail)))
                       (curve (if curve-p curve (and ptype (param-type-curve ptype))))
                       (units (if units-p units (and ptype (param-type-units ptype))))
                       (description (if description-p description
@@ -492,13 +510,17 @@ them, :convert a ugen's symbol or NIL."
                       (convert (and ptype (param-type-convert ptype))))
                  (check-param-metadata curve units description #'fail)
                  (list name
-                       (ecase kind
-                         (:f64 default)
-                         (:int (handler-case (real-to-double default)
-                                 (arithmetic-error ()
-                                   (fail "the default ~S does not fit in a double-float." default))))
-                         (:bool (if default 1d0 0d0))
-                         (:enum (coerce (position default members) 'double-float)))
+                       (let ((value (ecase kind
+                                      (:f64 default)
+                                      (:int (handler-case (real-to-double default)
+                                              (arithmetic-error ()
+                                                (fail "the default ~S does not fit in a double-float."
+                                                      default))))
+                                      (:bool (if default 1d0 0d0))
+                                      (:enum (coerce (position default members) 'double-float)))))
+                         (when (and range declared)
+                           (check-declared-default default ranges (and type-default ptype) #'fail))
+                         value)
                        (list :kind kind :type (and ptype (param-type-name ptype)) :default default
                              :range (or range
                                         (case kind
@@ -510,11 +532,11 @@ them, :convert a ugen's symbol or NIL."
 
 (defun param-range-given (symbol info param-ranges)
   "The range of the parameter SYMBOL, as NORMALIZE-PARAM-RANGE gives it: that
-of the internal PARAM-RANGES, ((symbol lo hi) ...), LO and HI as written, or
+of the internal PARAM-RANGES, ((symbol lo hi [check]) ...), LO and HI as written, or
 its own, in INFO."
   (let ((entry (assoc symbol param-ranges)))
     (if entry
-        (normalize-param-range (rest entry) :f64 #'error)
+        (normalize-param-range (list (second entry) (third entry)) :f64 #'error)
         (values (getf info :range) (getf info :range-form)))))
 
 (defun param-node-operands (index name default info range)

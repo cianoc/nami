@@ -6,7 +6,9 @@
 
 **Tier:** Full (Opus implementers, a fresh agent per task, per-task reviews where marked, a whole-branch review at the end).
 
-**Status:** waiting for Cian's approval: Q1–Q8, S1–S8.
+**Status:** approved by Cian 2026-12-24: the 11 tasks, the recommendations of Q1–Q8 with one condition on Q5 (existing ugens must not get slower beside a delay, Task 9), and the spec wording S1–S8. Nothing is implemented yet; start at Task 1.
+
+**Where:** branch `plan-03b4-language-types`, in the worktree `.claude/worktrees/plan-03b3` (its name is from the previous plan). The prototypes for Tasks 8 and 9 are in the git-ignored `.superpowers/sdd/2026-12-24-plan-03b4-time-checks-solvers-simd/prototypes/`; its `README.md` says what each one is. They show the approach and are not code to copy in as it is.
 
 **Architecture:**
 - **Time values** are IR leaves computed from `Process_Ctx.sample_time`; `node-elapsed` also keeps the node's start in state.
@@ -16,18 +18,19 @@
 
 **Tech Stack:** Odin `dev-2026-12` (`tools/odin-version`); SBCL 2.6.11 (`tools/sbcl-version`) with ASDF, CFFI, Parachute; GNU make; GitHub Actions.
 
-**Spec:** `docs/spec.md` ("Time inside synths", "Stability checks", "Numeric types", the ABI); the 3b plan's Tasks 10, 12, 13, 14 and D10–D12 (`2026-12-12-plan-03b-language-types.md`); `docs/roadmap.md`'s 3b4 row. Where this plan and the spec disagree, the spec wins, except for S1–S8 once approved.
+**Spec:** `docs/spec.md` ("Time inside synths", "Stability checks", "Numeric types", the ABI); the 3b plan's Tasks 10, 12, 13, 14 and D10–D12 (`2026-12-12-plan-03b-language-types.md`); `docs/roadmap.md`'s 3b4 row. Where this plan and the spec disagree, the spec wins, except for S1–S8 (approved).
 
-## Open questions
+## Decisions (Q1–Q8, approved 2026-12-24)
 
-Each has a recommendation; "yes to all" is enough.
+Each recommendation is approved as written, Q5 with a condition.
 
 1. **Protocol version.** A failed check needs its own error kind, `load-check-failed`, and a new kind means a new protocol version. **Recommend:** v8 here; 3c's `:out-of-memory` moves to v9.
 2. **`node-elapsed` before the exact start.** A node started at sample 1000.25 plays from sample 1000, where the exact answer is −0.25 samples. **Recommend:** 0 there, then 0.75 at sample 1001, so that `(sqrt (node-elapsed))` never gives NaN.
 3. **A Newton step that is infinite or NaN.** The 3b plan doesn't say. **Recommend:** the step isn't taken and the lane stops where it is, so one overflow in `exp` can't put NaN into the output.
 4. **Twice the lanes for 32-bit integers.** The spec promises it. In a micro-benchmark, 8 lanes gained only about 12% over 4, because `f64` values around them still need two registers per 4 lanes. **Recommend:** native vector code at today's lane counts, and the promise removed (S6).
 5. **SIMD that loses at 2 to 4 channels.** Existing behaviour, found while measuring: division-heavy code can be slower in SIMD than scalar (table below: the integer bitcrusher takes 9.7 ns instead of 3.7 at 2 channels; the shaper 87 instead of 75 at 4). Task 8 narrows it for integers at 4 channels, not at 2; Task 9 brings it to ugens with delays that run scalar today. **Recommend:** no automatic choice in this plan; the guide says to compare with `simd-gain` and use `:simd nil`, and the roadmap gets a line for a per-region choice.
-6. **SIMD beside a runtime loop or local feedback.** Delays are prototyped and worth it. These two are not prototyped. **Recommend:** Task 10 measures first, and keeps each only if a `saw` beside it at 4 or 8 channels gets at least 1.2 times faster. Otherwise it goes back to the roadmap with its numbers.
+   **Cian's condition:** SIMD beside delays must not make any existing library or workshop ugen slower than today. They are measured before and after, on macOS and Linux, and the change is kept only where it isn't slower. The guide's advice is for users' own code. The prototype as it stands doesn't meet this: beside a delay at 4 channels, four `lpf` went from 11.7 to 12.8 ns. See Task 9.
+6. **SIMD beside a runtime loop or local feedback.** Delays are prototyped and worth it. These two are not prototyped. **Recommend:** Task 10 measures first, and keeps each only where it is at least 1.2 times faster. Otherwise it goes back to the roadmap with its numbers.
 7. **Setting a whole state array.** `(setf s v)` is an error today, but a state-space filter needs it. **Recommend:** allow it for a vector of the same length.
 8. **`solve` on a singular matrix.** The 3b plan says NaN. Without a trap or a test per solve, the result is infinite or NaN depending on the right-hand side: `[1 2; 2 4]` gives infinities for (1, 1) and NaN for (1, 2). **Recommend:** say "infinite or NaN" (S4).
 
@@ -79,7 +82,7 @@ macOS arm64, and Linux arm64 where given; 48 kHz, block 64; ns per frame for all
   **Spec note:** `solve-newton` inside a runtime loop's body is a compile error, like a loop there.
 - **S6 (Task 8):** in "Numeric types", "The widths exist for exact overflow behaviour rather than speed, although 32-bit integers also get twice the SIMD lanes of 64-bit ones" becomes "The widths exist for exact overflow behaviour, not speed". The Spec note on integer SIMD becomes: "integers use as many SIMD lanes as f64. 64-bit division and remainder, and shifts by a computed amount, run lane by lane."
 - **S7 (Task 3), the protocol's error kinds:** `load-check-failed` (11): "a synthdef's stability check failed; the node field holds the index of the failing LOAD entry". Protocol v8.
-- **S8 (Tasks 9, 10):** nothing in the spec changes unless Task 10 drops an item; then a Spec note says which regions run without SIMD across channels.
+- **S8 (Tasks 9, 10):** nothing in the spec changes unless one of these tasks leaves some regions scalar; then a Spec note says which regions run without SIMD across channels.
 
 ## Measured numbers
 
@@ -237,7 +240,7 @@ Per-task review: **yes** (derivative rules, freezing).
 **Interfaces:**
 - Consumes: Task 5's `vec`, `matrix-value` and `solve`.
 - Produces: `(solve-newton (lambda (x) f) x0 &key (max-iterations 8) (tolerance 1d-9) derivative)`. For a vector X the Jacobian is a matrix and the step is `(solve J f)`; `:derivative` then returns a matrix.
-- Produces: one step: compute f, f′ and step = f / f′. If any element of the step is NaN or infinite, the lane stops with x unchanged. Otherwise x ← x − step, and the lane stops if every |step| < tolerance. The emitted loop leaves early once the lane has stopped. Lanes run one after another, as carried loops do today.
+- Produces: one step: compute f, f′ and step = f / f′. If any element of the step is NaN or infinite, the lane stops with x unchanged; the operator's documentation says so. Otherwise x ← x − step, and the lane stops if every |step| < tolerance. The emitted loop leaves early once the lane has stopped. Lanes run one after another, as carried loops do today.
 - Derivative rules (dx = 1; a zero derivative adds no node, a factor of 1 no multiplication), written in this order because the bits depend on it: a·b → da·b + a·db; a/b → (da − (a/b)·db)/b; sqrt → da/(2·y); exp → y·da; log → da/a; sin → cos(a)·da; cos → −(sin(a)·da); tan → (1 + y·y)·da; abs → `(select (>= a 0) da (- da))`; min, max and select → `select` on the operation's own choice; floor and comparisons → 0. y is the operation's own result. Integer operations on x are a compile error naming the operation.
 
 - [ ] **Step 1: Write the failing tests:**
@@ -283,12 +286,17 @@ Per-task review: **yes** (the emitter).
 **Files:** Modify `emit.lisp` (`simd-region-p`, `simd-node-p`, `emit-simd-region`). Test: `lisp/tests/delay-tests.lisp`, `lisp/tests/compiler-tests.lisp`.
 
 **Interfaces:**
-- Produces: a region with delay lines is a SIMD region. Its `:delay` nodes are computed lane by lane, as `:input` is; values cross between vectors and lanes at their edges. Regions with a runtime loop or local feedback are still scalar.
+- Produces: a region with delay lines is a SIMD region, wherever Step 5's gate allows it. Its `:delay` nodes are computed lane by lane, as `:input` is; values cross between vectors and lanes at their edges. Regions with a runtime loop or local feedback are still scalar.
 
 - [ ] **Step 1: Write the failing test** `delay-region-simd`: the emitted code of `(delay-l (saw (list ...4 pitches)) 1/100 :max 1/50)` contains vector code for the `saw`.
 - [ ] **Step 2: Write** `delay-simd-exact` (passes today, must keep passing): at widths 2, 3, 4, 5 and 8, SIMD equals scalar bit for bit for `delay-n`, `delay-l`, a feedback comb (the delay's input depends on its output), a delay whose time varies per channel, and two delays in series. Run at block sizes 1 and 64.
 - [ ] **Step 3: Run.** Expected: Step 1's fails. **Step 4: Implement.**
-- [ ] **Step 5: Run** `make test` and the workshop's tests. Expected: PASS. Report scalar and SIMD costs, macOS and Linux, for the table above plus a comb, and name any built-in or workshop ugen that gets slower. **Commit** `perf(compiler): keep SIMD in regions with delay lines`.
+- [ ] **Step 5: The gate (Cian's condition on Q5).** Measure every built-in and workshop ugen before and after the change, on macOS and Linux arm64, at 2, 4 and 8 channels: in its own test wrapper, if its emitted code changed, and followed by `delay-l` in one synth. Alternate the two builds and keep the best of several runs, as `simd-gain` does. Measure the old build against itself the same way: that spread is the noise, and "slower" means slower by more than it. Rerun anything near the limit with more frames.
+  - Nothing slower: keep the change for all regions with delay lines.
+  - Something slower: keep the change only where nothing is, by a simple rule on the region, such as its channel count or the operations in it, and measure again under that rule. Regions outside it stay scalar, exactly as today. The rule goes into `simd-region-p`'s docstring and S8's Spec note.
+  - No simple rule passes: leave the change out, and give Cian the numbers.
+- [ ] **Step 6: Tests follow the rule.** `delay-region-simd` uses a region that the rule keeps in SIMD and, if some stay scalar, also checks that one of those has no vector code. `delay-simd-exact` stays as written.
+- [ ] **Step 7: Run** `make test` and the workshop's tests. Expected: PASS. The report has the whole before-and-after table for both platforms, with the noise. **Commit** `perf(compiler): keep SIMD in regions with delay lines`.
 
 ### Task 10: SIMD beside a runtime loop and local feedback
 
@@ -301,7 +309,7 @@ Per-task review: **yes**, if anything is kept.
 - Produces, for what is kept: loops, `solve-newton` included, run as they do today, and only the nodes outside them are vectors; in a region with local feedback, nodes are vectors within each chunk.
 
 - [ ] **Step 1: Prototype and measure, before any test:** scalar against SIMD at 4 and 8 channels, macOS and Linux, for a `saw` followed by (a) a runtime `sum` loop, (b) the diode clipper of Task 7, (c) a local-feedback comb.
-- [ ] **Step 2: Apply Q6's rule** to loops (a and b) and local feedback (c) separately: keep one if it is at least 1.2 times faster at 4 or 8 channels on both platforms. Record the numbers in the ledger. If neither is kept, do Step 5's documentation only.
+- [ ] **Step 2: Apply Q6's rule** to loops (a and b) and local feedback (c) separately: keep one only where it is at least 1.2 times faster on both platforms (for example, only at 8 channels), and otherwise leave the region as today. Task 9's gate applies here too: no built-in or workshop ugen gets slower. Record the numbers in the ledger. If neither is kept, do Step 5's documentation only.
 - [ ] **Step 3: Write the tests** for what is kept: `loop-region-simd`, `feedback-region-simd` (vector code is emitted) and `loop-simd-exact`, `feedback-simd-exact` (equal to scalar bit for bit at widths 2, 3, 4, 5 and 8, blocks 1 and 64; loops with counts 0, 1 and the maximum; a loop whose terms use a channel's value and whose result feeds that channel). **Run.** Expected: the first kind fails.
 - [ ] **Step 4: Implement.** Run `make test`. Expected: PASS. **Commit** `perf(compiler): keep SIMD beside <what was kept>`.
 - [ ] **Step 5:** Anything dropped gets a roadmap line with its numbers, and S8's Spec note. **Commit** `docs: SIMD regions left for later`.
@@ -310,7 +318,7 @@ Per-task review: **yes**, if anything is kept.
 
 - [ ] **Step 1:** Whole-branch review on the most capable model, then one round of fixes.
 - [ ] **Step 2:** `make test`, `make check-docs`, the patterns, sound and workshop suites on macOS; then `tools/linux-check.sh` from a fresh clone in the VM. Suites that don't share a cache run at the same time.
-- [ ] **Step 3:** Compare `tools/bench-build.sh` with main: a synthdef that uses none of the new features should build as fast as before. Report the numbers.
+- [ ] **Step 3:** Repeat Task 9's gate on the finished branch against main. Compare `tools/bench-build.sh` with main: a synthdef that uses none of the new features should build as fast as before. Report the numbers.
 - [ ] **Step 4:** Give Cian one real-time check, about a minute: the diode clipper on a stereo `saw` into a delay, sweeping the drive. Listen for clicks and dropouts; report the engine's late-callback and underrun counts.
 - [ ] **Step 5:** `docs/roadmap.md` and `roadmap.md`: 3b4 done. `lisp/ugens-workshop/IDEAS.md`: if this plan supplies a prerequisite listed there, add that helper with tests, as `AGENTS.md` asks; none is listed today.
 - [ ] **Step 6:** Open the PR: what was done, what moved, the spec notes, protocol v9 for 3c, anything the client track needs to know (new error kind and condition). Cian merges.

@@ -9,16 +9,16 @@
 ;;;; staged in a copy of the ugen registry, bound to *UGENS* on the caller's
 ;;;; thread, holding the new ugen, a fresh copy (with an empty template
 ;;;; cache) of each dependent ugen and a copy of every other one (with its
-;;;; templates; a synthdef may newly need another): every dependent ugen is compiled again
-;;;; there, every dependent synthdef compiled again from its stored source,
-;;;; and the synthdefs built with BUILD-SYNTHDEFS (the uncached ones in one
-;;;; batch) for the block size of each server where any of them is loaded,
-;;;; else the default block size. Only if all of that succeeds are the ugens
-;;;; and synthdefs replaced in their registries, and then each server where
-;;;; any of the synthdefs is loaded gets one LOAD_SYNTHDEF with an entry for
-;;;; each of those (ENSURE-SYNTHDEFS-LOADED). Otherwise nothing changes, and
-;;;; UGEN-PROPAGATION-ERROR lists every failure. The engine keeps libraries
-;;;; by hash, so running nodes keep their code and new nodes get the new one.
+;;;; templates; a synthdef may newly need another): every dependent ugen is
+;;;; compiled again there, every dependent synthdef compiled again from its
+;;;; stored source, and the synthdefs built with BUILD-SYNTHDEFS (the uncached
+;;;; ones in one batch) for the block size of each server where any of them is
+;;;; loaded, else the default block size. Only if all of that succeeds are the
+;;;; ugens and synthdefs replaced in their registries, and then each server
+;;;; where any of the synthdefs is loaded gets one LOAD_SYNTHDEF with an entry
+;;;; for each of those (ENSURE-SYNTHDEFS-LOADED). Otherwise nothing changes, and
+;;;; UGEN-PROPAGATION-ERROR lists every failure. The engine keeps libraries by
+;;;; hash, so running nodes keep their code and new nodes get the new one.
 ;;;;
 ;;;; The LOADs come after the switch, so they cannot be all or nothing with
 ;;;; it: every server is tried, and if any LOAD fails (rejected, timed out,

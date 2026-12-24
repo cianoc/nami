@@ -177,7 +177,7 @@ is not in it."
 ;;; FOR clauses
 
 (defstruct (loop-clause (:constructor make-loop-clause (var source constant count bound
-                                                        constant-value loop-value
+                                                        constant-value loop-value narrow
                                                         &optional span)))
   (var nil :read-only t)                ; the symbol
   (source nil :read-only t)             ; the clause as written, for errors
@@ -186,6 +186,7 @@ is not in it."
   (bound nil :read-only t)              ; what a runtime count cannot exceed (an array's max), or NIL
   (constant-value nil :read-only t)     ; (lambda (graph k)): the variable at iteration K
   (loop-value nil :read-only t)         ; (lambda (graph loop)): the variable in a runtime loop
+  (narrow nil :read-only t)             ; true when a call's width decides the count
   (span nil :read-only t))              ; FROM's (a b inclusive) nodes, whose ranges bound its count
 
 (defun loop-i64-constant (graph form n)
@@ -201,12 +202,17 @@ saturated), a u64 first clamped to the i64 maximum."
   (convert-node graph value :i64))
 
 (defun loop-integer-form (graph form x what)
-  "The i64 node of the count or bound X of a FOR clause, and X when it is an
-integer literal."
-  (let ((literal (literal-integer graph x)))
-    (if literal
-        (values (loop-i64-constant graph form literal) literal)
-        (values (loop-i64 graph form (compile-expression graph x) what) nil))))
+  "The i64 node of the count or bound X of a FOR clause, X when it is an
+integer literal, and whether a call's width decides it."
+  (let ((literal nil))
+    (multiple-value-bind (node chosen)
+        (call-noting-choice
+         (lambda ()
+           (if (setf literal (literal-integer graph x))
+               (loop-i64-constant graph form literal)
+               (loop-i64 graph form (compile-expression graph x) what))))
+      (note-choice chosen)
+      (values node literal (or chosen (width-decides-p graph x))))))
 
 (defun array-param-node (graph elements)
   "The id of the :param node of the array parameter whose elements, in
@@ -257,15 +263,17 @@ and array, with the bindings outside the loop."
     (let ((source (list* 'for var kind args)))
       (ecase kind
         (:below
-         (multiple-value-bind (n literal) (loop-integer-form graph form (first args) "The count")
+         (multiple-value-bind (n literal narrow)
+             (loop-integer-form graph form (first args) "The count")
            (make-loop-clause var source (and literal (max 0 literal)) (and (not literal) n) nil
                              (lambda (graph k) (loop-i64-constant graph form k))
-                             (lambda (graph l) (declare (ignore graph)) l))))
+                             (lambda (graph l) (declare (ignore graph)) l)
+                             narrow)))
         (:from
          (destructuring-bind (start end-kind end) args
-           (multiple-value-bind (a a-literal) (loop-integer-form graph form start "The start")
-             (multiple-value-bind (b b-literal)
-                 (if end-kind (loop-integer-form graph form end "The end") (values nil nil))
+           (multiple-value-bind (a a-literal a-narrow) (loop-integer-form graph form start "The start")
+             (multiple-value-bind (b b-literal b-narrow)
+                 (if end-kind (loop-integer-form graph form end "The end") (values nil nil nil))
                (let* ((extra (if (eq end-kind :to) 1 0))
                       (constant (and a-literal b-literal (max 0 (+ (- b-literal a-literal) extra))))
                       (count (and end-kind (not constant)
@@ -277,6 +285,7 @@ and array, with the bindings outside the loop."
                                          (add-node graph :+ (list a (loop-i64-constant graph form k)))))
                                    (lambda (graph l)
                                      (if (eql a-literal 0) l (add-node graph :+ (list a l))))
+                                   (and end-kind (or a-narrow b-narrow))
                                    (and count (list a b (eq end-kind :to)))))))))
         (:across
          (let* ((array (compile-array graph (first args) "ACROSS"))
@@ -284,7 +293,8 @@ and array, with the bindings outside the loop."
            (make-loop-clause var source length (and (not length) (array-value-length array))
                              (and (not length) (array-value-max array))
                              (lambda (graph k) (declare (ignore graph)) (nth k (array-value-elements array)))
-                             (lambda (graph l) (array-element-at graph array l)))))))))
+                             (lambda (graph l) (array-element-at graph array l))
+                             (array-value-narrow array))))))))
 
 ;;; Compiling
 
@@ -305,18 +315,28 @@ are statements (SETF is allowed in them)."
          (max (loop-spec-max spec)))
     (when (notany (lambda (c) (or (loop-clause-constant c) (loop-clause-count c))) clauses)
       (loop-syntax-error form "None of its FOR clauses ends (FROM needs BELOW or TO)."))
-    (if (notany #'loop-clause-count clauses)
-        (let ((n (reduce #'min (remove nil (mapcar #'loop-clause-constant clauses)))))
-          (compile-constant-loop graph form spec clauses (if max (min n max) n) statement))
-        (compile-runtime-loop graph form spec clauses
-                              (reduce (lambda (a b) (add-node graph :min (list a b)))
-                                      (loop for c in clauses
-                                            when (or (loop-clause-count c) (loop-clause-constant c))
-                                            collect (or (loop-clause-count c)
-                                                        (loop-i64-constant graph form
-                                                                           (loop-clause-constant c)))))
-                              (loop-maximum graph form spec clauses)
-                              statement))))
+    (let ((value
+            (if (notany #'loop-clause-count clauses)
+                (let ((n (reduce #'min (remove nil (mapcar #'loop-clause-constant clauses)))))
+                  (compile-constant-loop graph form spec clauses (if max (min n max) n) statement))
+                (compile-runtime-loop graph form spec clauses
+                                      (reduce (lambda (a b) (add-node graph :min (list a b)))
+                                              (loop for c in clauses
+                                                    when (or (loop-clause-count c) (loop-clause-constant c))
+                                                    collect (or (loop-clause-count c)
+                                                                (loop-i64-constant graph form
+                                                                                   (loop-clause-constant c)))))
+                                      (loop-maximum graph form spec clauses)
+                                      statement))))
+      ;; COLLECT's array is as long as its clauses say; a runtime count with
+      ;; no bound of its own leaves that to :MAX.
+      (when (and (array-value-p value)
+                 (some (lambda (c)
+                         (and (loop-clause-narrow c)
+                              (or (loop-clause-constant c) (loop-clause-bound c) (not max))))
+                       clauses))
+        (setf (array-value-narrow value) t))
+      value)))
 
 (defun describe-unbounded (source)
   "Why a count with the unbounded range SOURCE (RANGE-UNBOUNDED-SOURCE) has

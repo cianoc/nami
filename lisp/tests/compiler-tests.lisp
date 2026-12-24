@@ -2529,6 +2529,9 @@ through conversions to f64; NIL when it is not a constant."
                ((if (= #c(1 2) 1) 1 2) "The literal #C(1 2) cannot be used in a condition")
                ((if #(1 2) 1 2) "The literal #(1 2) cannot be used in a condition")
                ((if (eq 'a :a) 1 2) "(QUOTE A)" "use a keyword, as in :A")
+               ((if (eq 'nil nil) 1 2) "(QUOTE NIL)" "without the quote, as NIL")
+               ((if (eq 't t) 1 2) "(QUOTE T)" "without the quote, as T")
+               ((if (eq ':a :a) 1 2) "(QUOTE :A)" "without the quote, as :A")
                ((if (eq '(1) :a) 1 2) "The literal (QUOTE (1)) cannot be used in a condition")
                ;; Malformed forms.
                ((if t) "IF takes a condition and 1 or 2 forms")
@@ -2669,7 +2672,8 @@ through conversions to f64; NIL when it is not a constant."
 (define-test if-width-errors-of-others-stay
   ;; An error that no width-chosen value has a part in is one at definition,
   ;; though the same node is also chosen by width, or is in the same form.
-  (with-scratch-ugens (bad-ugen two gain-two)
+  (with-scratch-ugens (bad-ugen two gain-two four some-long)
+    (eval '(nami:defugen four ((a :type (array :max 4))) (aref a 0)))
     (eval '(nami:defugen two ((x :expand nil :width 2)) (chan x 1)))
     (eval '(nami:defugen gain-two (g (x :expand nil :width 2)) (* g (chan x 1))))
     (dolist (body '((+ (if (= (length x) 1) y 0) (chan y 3))
@@ -2691,8 +2695,85 @@ through conversions to f64; NIL when it is not a constant."
                                           do (setf s (+ (* y 7) (chan x 1)) r (+ r 1)))
                                     (+ s (chan (* y 7) 3))))
                       "")))
+    ;; A signal is no array at any width, though this one is a wider call's.
+    (dolist (body '((aref (chan x 1) 0) (loop for v across (chan x 1) sum v) (four (chan x 1))
+                    (channels (chan x 1)) (aref (if t (chan x 1)) 0)
+                    (aref (mod (ecase (length x) (2 7)) 3) 0) (aref (f64 (ecase (length x) (2 7))) 0)
+                    (aref (aref (ecase (length x) (2 #(7))) 0) 0)))
+      (let ((message (ugen-error `(nami:defugen bad-ugen ((x :expand nil)) ,body))))
+        (true (and message (search "array" message)) "~S: ~A" body message)))
+    ;; Always too long for the input, whatever the elements are.
+    (dolist (body '((four (loop for v across #(1 2 3 4 5) collect (* v (chan x 0))))
+                    (four (loop for v across #(1 2 3 4 5) collect (* v (if (= (length x) 1) 1 2))))
+                    (let ((a (loop for i below 5 collect (if (= (length x) 1) i 2)))) (four a))
+                    (four (loop for v across (loop for i below 5 collect (if (= (length x) 1) i 2)) collect v))
+                    (four (loop for i below (* (chan x 0) (if (= (length x) 1) 5 1)) :max 5 collect 1))))
+      (let ((message (ugen-error `(nami:defugen bad-ugen ((x :expand nil)) ,body))))
+        (true (and message (search "at most 4 elements" message)) "~S: ~A" body message)))
+    ;; Its length chosen by the width, it waits.
+    (dolist (body '((four (loop for v across (if (= (length x) 1) #(1 2 3 4 5) #(1)) collect v))
+                    (four (loop for i below (if (= (length x) 1) 5 2) collect i))
+                    (let ((a (if (= (length x) 1) #(1 2 3 4 5) #(1)))) (four a))
+                    ;; A count computed from the width, named or not.
+                    (four (loop for i below (- 6 (length x)) collect 1))
+                    (four (loop for i from (length x) to 5 collect i))
+                    (let ((n (- 6 (length x)))) (four (loop for i below n collect (* i (chan x 0)))))
+                    (four (loop for v across (loop for i below (- 6 (length x)) collect 1) collect v))
+                    ;; Not known to a condition, but chosen by one.
+                    (four (loop for i below (select (> (chan x 0) 0) (if (= (length x) 1) 5 1) 1) collect i))))
+      (false (ugen-error `(nami:defugen some-long ((x :expand nil)) ,body)) "~S" body)
+      (true (search "at most 4 elements" (or (form-error '(some-long 1)) "")) "~S" body)
+      (false (form-error '(some-long (list 1 2 3))) "~S" body))
     ;; The same with the value chosen by the width itself waits.
     (false (ugen-error '(nami:defugen bad-ugen ((x :expand nil) y) (two (if (= (length x) 1) y (list y y))))))))
+
+(define-test if-integers-chosen-by-width
+  ;; An integer that an ECASE without a clause for one channel chooses, where
+  ;; an integer is required: compiled at definition, and right at two widths.
+  (with-scratch-ugens (iw bad-ugen)
+    (with-scratch-synthdef-cache (cache)
+      (loop for (body at-2 at-4)
+              in '(((aref #(5 6 7) (ecase (length x) (2 1) (4 2))) 6 7)
+                   ((let ((k (ecase (length x) (2 1) (4 2)))) (aref #(5 6 7) k)) 6 7)
+                   ((f64 (logand (i32 (chan x 0)) (ecase (length x) (2 1) (4 2)))) 1 2)
+                   ((f64 (logand (ecase (length x) (2 1) (4 2)) (i32 (chan x 0)))) 1 2)
+                   ((f64 (mod (i32 (chan x 0)) (ecase (length x) (2 2) (4 4)))) 1 3)
+                   ((f64 (rem (i32 (chan x 0)) (ecase (length x) (2 2) (4 4)))) 1 3)
+                   ((f64 (/ (i32 (chan x 0)) (ecase (length x) (2 2) (4 4)))) 3 1)
+                   ((f64 (ash (i32 (chan x 0)) (ecase (length x) (2 1) (4 -1)))) 14 3)
+                   ((f64 (wrap-bits (i32 (chan x 0)) (ecase (length x) (2 2) (4 4)))) -1 7)
+                   ;; A value of an integer type, and with literals only.
+                   ((f64 (logand (ecase (length x) (2 (i32 (chan x 1))) (4 (i32 (chan x 3)))) 6)) 2 6)
+                   ((aref #(5 6 7) (mod (ecase (length x) (2 (i32 (chan x 1))) (4 (i32 (chan x 3)))) 2)) 6 5)
+                   ((f64 (lognot (ecase (length x) (2 (i32 (chan x 1))) (4 (i32 (chan x 3)))))) -4 -7)
+                   ((f64 (+ (i32 (chan x 0)) (ecase (length x) (2 1) (4 2)))) 8 9)
+                   ((f64 (wrap-bits (ecase (length x) (2 (i32 (chan x 1))) (4 (i32 (chan x 3)))) 3)) 3 -2)
+                   ;; What an operation makes of one has a type only the call gives too.
+                   ((f64 (+ (u8 (chan x 0)) (logand (ecase (length x) (2 (u8 (chan x 1))) (4 (u8 (chan x 3)))) 6)))
+                    9 13)
+                   ((f64 (+ (u8 (chan x 0)) (ash (ecase (length x) (2 (u8 (chan x 1))) (4 (u8 (chan x 3)))) (i32 1))))
+                    13 19)
+                   ((f64 (logand (i32 (chan x 0)) (+ (ecase (length x) (2 (i32 (chan x 1))) (4 (i32 (chan x 3)))) 1)))
+                    4 7)
+                   ;; Used in a feedback form, whose body is tried on a copy first.
+                   ((let ((k (ecase (length x) (2 1) (4 2)))) (fb (y) (+ (* 0 y) (aref #(5 6 7) k)))) 6 7)
+                   ((loop for i below (ecase (length x) (2 2) (4 4)) sum (i32 (+ 1 i))) 3 10))
+            do (is eq nil (ugen-error `(nami:defugen iw ((x :expand nil)) ,body)) "~S" body)
+               (when (nami::find-ugen 'iw)
+                 (loop for (want arg) in `((,at-2 (list 7 3)) (,at-4 (list 7 4 5 6)))
+                       do (define-internal 'iw-synth `(out 0 (f64 (iw ,arg))))
+                          (is = want (first (render-mono 'iw-synth 128)) "~S ~S" body arg))
+                 (true (search "matches none" (or (form-error '(iw 1)) "")) "~S" body)
+                 (remhash "IW" nami::*ugens*)))
+      ;; An integer state variable takes one too.
+      (is eq nil (ugen-error '(nami:defugen iw ((x :expand nil)) (state (s 0 :type i32))
+                               (setf s (ecase (length x) (2 5) (4 6))) (f64 s))))
+      (define-internal 'iw-synth '(out 0 (iw (list 7 3))))
+      (is = 5d0 (first (render-mono 'iw-synth 128)))
+      ;; The other operand's error is still one at definition.
+      (true (search "LOGAND takes" (or (ugen-error '(nami:defugen bad-ugen ((x :expand nil))
+                                                     (logand (sin (chan x 0)) (ecase (length x) (2 1)))))
+                                       ""))))))
 
 (define-test if-single-float-warning
   ;; A single float in a condition counts as the double the compiler would
@@ -3016,6 +3097,30 @@ through conversions to f64; NIL when it is not a constant."
             (is equal '((nt-mid (nt-in 1)) (nt-in 1))
                 (getf (find 'nt-s (nami:ugen-propagation-error-failures e) :key (lambda (f) (getf f :name)))
                       :forms))))))))
+
+(define-test reloaded-ugen-keeps-its-calls
+  ;; Evaluating an unchanged DEFUGEN again, as loading its file again does,
+  ;; compiles it at its definition's width only; the calls it makes at others
+  ;; are still known, so a change that breaks RL-TOP is still refused.
+  (dolist (mode '(:auto :explicit))
+    (dolist (again '((rl-mid) (rl-in rl-mid rl-top) (rl-top rl-mid rl-in) (rl-mid rl-mid)))
+      (with-propagation-scratch (:ugens (rl-in rl-mid rl-top))
+        (let ((nami:*profile-overrides* (list :propagate mode))
+              (file '((nami:defugen rl-in (x) (* 2 x))
+                      (nami:defugen rl-mid ((x :expand nil)) (if (= (length x) 2) (rl-in (chan x 1)) (chan x 0)))
+                      (nami:defugen rl-top (y) (rl-mid (list y y))))))
+          (flet ((change ()
+                   ;; The ugens that a second input of RL-IN breaks.
+                   (handler-case (progn (eval '(nami:defugen rl-in (x z) (* x z)))
+                                        (when (eq mode :explicit) (nami:propagate-ugen 'rl-in))
+                                        '())
+                     (nami:ugen-propagation-error (e)
+                       (mapcar (lambda (f) (getf f :name)) (nami:ugen-propagation-error-failures e))))))
+            (mapc #'eval file)
+            (dolist (name again) (eval (find name file :key #'second)))
+            (is equal '("RL-IN") (nami::ugen-uses (nami::find-ugen 'rl-mid)) "~S ~S" mode again)
+            (is equal '("RL-IN" "RL-MID") (nami::ugen-uses (nami::find-ugen 'rl-top)) "~S ~S" mode again)
+            (is equal '(rl-top) (change) "~S ~S" mode again)))))))
 
 (define-test condition-operators-are-reserved
   ;; So a condition never reads a call differently from the signal language.

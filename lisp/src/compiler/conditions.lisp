@@ -79,6 +79,14 @@ an error in any case, such as (/ 1 0), signals it."
     (multiple-value-bind (value known-p culprit) (compute-known graph form)
       (values value known-p culprit *depends-on-width*))))
 
+(defun width-decides-p (graph form)
+  "True when FORM is known, or an error, by a width that a call may change."
+  (and *narrow-args*
+       (let ((*single-floats* *single-floats*)) ; FORM is not emitted here
+         (handler-case (nth-value 3 (known-value graph form))
+           (synth-width-error () t)
+           (synth-compile-error () nil)))))
+
 (defun compute-known (graph form)
   "KNOWN-VALUE's first three values; sets *DEPENDS-ON-WIDTH*."
   (cond ((realp form) (values (exact-value form form) t))
@@ -110,10 +118,14 @@ an error in any case, such as (/ 1 0), signals it."
 
 (defun literal-error (form)
   "FORM is a literal that no condition can use: a string, an array, 'a."
-  (if (and (consp form) (rest form) (symbolp (second form)))
-      (choice-error form "~S is no value of a condition: use a keyword, as in :~A." form (second form))
-      (choice-error form "The literal ~S cannot be used in a condition, which takes numbers, ~
-                          keywords, T and NIL." form)))
+  (cond ((not (and (consp form) (rest form) (symbolp (second form))))
+         (choice-error form "The literal ~S cannot be used in a condition, which takes numbers, ~
+                             keywords, T and NIL." form))
+        ((typep (second form) '(or keyword boolean))
+         (choice-error form "~S is no value of a condition: write it without the quote, as ~S."
+                       form (second form)))
+        (t (choice-error form "~S is no value of a condition: use a keyword, as in :~A."
+                         form (second form)))))
 
 (defun exact-value (x form)
   "The rational of the literal X in FORM: that of the double emitted for a
@@ -322,13 +334,17 @@ is DROPPED, else a compile error."
       (handler-case (chosen-forms graph form)
         (synth-width-error (e)
           (if *width-check*
-              (return-from compile-conditional (width-placeholder graph))
+              (return-from compile-conditional (width-placeholder graph :kind :any))
               (error e))))
     (cond (chosen
            (note-choice narrow)
-           (compile-forms graph chosen statement array-allowed dropped))
+           (let ((value (compile-forms graph chosen statement array-allowed dropped)))
+             (when (and narrow (array-value-p value))
+               (setf value (copy-array-value value)
+                     (array-value-narrow value) t))
+             value))
           (dropped nil)
-          ((and narrow *width-check*) (width-placeholder graph))
+          ((and narrow *width-check*) (width-placeholder graph :kind :any))
           (t (let ((*depends-on-width* narrow))
                (width-choice-error form "~A" (no-value-message form)))))))
 

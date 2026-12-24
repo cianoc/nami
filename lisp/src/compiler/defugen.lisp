@@ -295,6 +295,7 @@ to an f64 variable is converted)."
     (if (eq (graph-element graph v) element)
         v
         (cond ((eq element :f64) (convert-node graph v :f64))
+              ((stand-in-kind graph v) (width-placeholder graph :element element))
               ((literal-integer graph value)
                (integer-literal-node graph form (literal-integer graph value) element))
               (t (compile-error form "The value given to state variable ~S is ~(~A~), not ~(~A~); ~
@@ -684,16 +685,18 @@ whether its value is, or used, one that a call's width chose (NOTE-CHOICE)."
 (defun array-argument (graph form ugen input array)
   "The flat value an array INPUT of UGEN receives for ARRAY: its elements as
 f64, padded with zeros to the input's :max. When ARRAY holds more, a compile
-error, or while checking a body a value that stands for the call's, the
-second value then true (see COMPILE-WIDTH-ERROR)."
+error, or while checking a body, when a call's width decides ARRAY's length, a
+value that stands for the call's, the second value then true (see
+COMPILE-WIDTH-ERROR)."
   (let ((max (input-array-max input)))
     (if (> (array-value-max array) max)
-        (values (compile-width-error graph (array-value-elements array) form
-                                     "Input ~A of ~A holds at most ~D elements (:max ~D); the array ~
-                                      given holds up to ~D."
-                                     (symbol-name (input-name input)) (symbol-name (ugen-name ugen))
-                                     max max (array-value-max array))
-                t)
+        (let ((*choice-narrow* (array-value-narrow array))) ; not what its elements are
+          (values (compile-width-error graph '() form
+                                       "Input ~A of ~A holds at most ~D elements (:max ~D); the array ~
+                                        given holds up to ~D."
+                                       (symbol-name (input-name input)) (symbol-name (ugen-name ugen))
+                                       max max (array-value-max array))
+                  t))
         (list-value graph (append (mapcar (lambda (e) (convert-node graph e :f64))
                                           (array-value-elements array))
                                   (loop repeat (- max (array-value-max array))
@@ -753,12 +756,10 @@ the :MAX of a delay ugen's call (COMPILE-DELAY-CALL)."
              ;; argument becomes its elements, padded to the input's :max, and
              ;; its length, passed after the inputs.
              (values (loop for v in arguments
-                           for narrow in narrows
                            for input in (ugen-inputs ugen)
                            collect (if (input-array-max input)
                                        (multiple-value-bind (value placeholder)
-                                           (let ((*choice-narrow* narrow)) ; this argument's
-                                             (array-argument graph form ugen input v))
+                                           (array-argument graph form ugen input v)
                                          (when placeholder
                                            (return-from compile-ugen-call value))
                                          (push (array-value-length v) lengths)
@@ -917,11 +918,15 @@ the function behind DEFUGEN. Returns NAME."
       (bt2:with-recursive-lock-held (*definition-lock*)
         ;; Compiled now, so a broken body is an error here and not at a call
         ;; (but see the file comment for inputs declared :expand nil).
-        (let ((single-floats (compile-ugen-checked ugen))
-              (old (gethash (symbol-name name) *ugens*)))
-          (if (and old
-                   (not (equal (ugen-fingerprint old) (ugen-fingerprint ugen)))
-                   (eq (profile-setting :propagate) :auto))
+        (let* ((single-floats (compile-ugen-checked ugen))
+               (old (gethash (symbol-name name) *ugens*))
+               (unchanged (and old (equal (ugen-fingerprint old) (ugen-fingerprint ugen)))))
+          ;; The same code calls the same ugens at the other widths, which
+          ;; nothing compiles again now. (With :PROPAGATE :EXPLICIT, those of a
+          ;; changed body are known when it is next compiled at such a width.)
+          (when unchanged
+            (note-calls ugen (ugen-calls old)))
+          (if (and old (not unchanged) (eq (profile-setting :propagate) :auto))
               ;; Installs UGEN only if every dependent compiles and builds;
               ;; else signals, and nothing below runs.
               (propagate-change ugen)

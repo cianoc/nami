@@ -160,8 +160,9 @@ and goes into the synth's initial state, not its `start`. `(setf var expr)`,
 at the top level of the body, or of a `let` or `let*` body or a chosen branch
 of an `if` there (not in an argument, such as `select`'s), sets a state
 variable: later forms of the same sample see the new value, and so does the
-next sample. The last form is the output. Other options are `:latency`, `:characteristic`, `:max-output`, `:min-block-size`
-and `:reference` (a closure the measure tests compare the ugen against).
+next sample. The last form is the output. Other options are `:latency`,
+`:characteristic`, `:max-output`, `:min-block-size` and `:reference` (a closure
+the measure tests compare the ugen against).
 
 A call passes inputs positionally, then by keyword, as `(lpf in :freq 500)`;
 missing inputs take their defaults, and an input without a default is

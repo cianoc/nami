@@ -208,8 +208,8 @@ synthdefs, or it waits for the LOAD it is holding up.")
 (defun ugen-uses (ugen)
   "The names (strings, sorted) of the ugens UGEN's body calls, directly or
 through other ugens, by what each one in the registry calls now (at the widths
-it has been compiled for). So a redefinition counts at once, whether or not the ugens that use the one
-redefined have been compiled again."
+it has been compiled for). So a redefinition counts at once, whether or not the
+ugens that use the one redefined have been compiled again."
   (let ((uses '()))
     (labels ((walk (names)
                (dolist (name names)

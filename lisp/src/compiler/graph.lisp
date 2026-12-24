@@ -201,7 +201,7 @@ Examples:
                 convert-node value-to-f64 literal-integer literal-integers integer-operator-p
                 compile-integer-form)  ; types.lisp
          (ftype function state-array-p state-array-value) ; defugen.lisp
-         (ftype function known-p known-as-signal-error conditional-form-p chosen-form
+         (ftype function width-decides-p known-p known-as-signal-error conditional-form-p chosen-form
                 compile-conditional compile-let-value) ; conditions.lisp
          (notinline state-array-p known-p)
          (ftype function compile-loop) ; loops.lisp
@@ -226,7 +226,7 @@ width may change with that input's."
                                     ((:sample-rate :param :param-elt :param-len :input :fb-var :lfb-var :rng-seed) nil)
                                     (:chan (walk (first operands)))
                                     (t (some #'walk (node-operand-ids op operands)))))))))
-                  (value (v) (if (consp v) (some #'value v) (walk v))))
+                  (value (v) (if (listp v) (some #'value v) (walk v))))
            (value value)))))
 
 ;;; A value that an IF or its like chose by a call's width (conditions.lisp)
@@ -247,16 +247,19 @@ call's width chose, which is not noted for the form being compiled."
          (value (funcall fn)))
     (values value *choice-narrow*)))
 
-(defun width-placeholder (graph)
+(defun width-placeholder (graph &key (element :f64) kind)
   "Marks the check of a ugen's body at definition as limited by the width of an
-:expand nil input; returns the one-channel 0 that stands for a value only a
-call can give. That 0 is a node of its own, in *NARROW-ARGS*: it is no literal
-(ZERO-DIVISOR-CHECK), and its width may change, as a call at another width may
-have several channels."
+:expand nil input; returns the one-channel 0 of type ELEMENT that stands for a
+value only a call can give. That 0 is a node of its own, in *NARROW-ARGS*: it is
+no literal (ZERO-DIVISOR-CHECK), and its width may change, as a call at another
+width may have several channels. KIND: its STAND-IN-KIND."
   (setf (car *width-check*) t)
   (note-choice t)
-  (let ((placeholder (add-node graph :const (list 0d0) :intern nil)))
+  (let ((placeholder (add-node graph :const (if (eq element :f64) (list 0d0) (list 0 element))
+                               :intern nil)))
     (push placeholder *narrow-args*)
+    (when kind
+      (note-stand-in graph placeholder kind))
     placeholder))
 
 (defun compile-width-error (graph value form control &rest args)
@@ -350,12 +353,24 @@ width and element type."
   (declared (make-hash-table))          ; id -> (lo hi arg-ids): the output of a call of a
                                         ; ugen with an :output-range, on those arguments
   (owners (make-hash-table))            ; :fb-var id -> the symbol of the ugen whose state it is
-  (random-calls 0))                     ; random calls numbered so far (COMPILE-RANDOM-BITS)
+  (random-calls 0)                      ; random calls numbered so far (COMPILE-RANDOM-BITS)
+  ;; While checking a ugen's body at its definition: ((id . kind) ...), the
+  ;; nodes that stand for a value whose type only a call gives (STAND-IN-KIND).
+  (stand-ins '()))
 
 (defun graph-range-notes (graph)
   "What range analysis needs to know about GRAPH beyond its IR: a plist
 (:forms :declared :owners) of its tables (see the GRAPH structure)."
   (list :forms (graph-forms graph) :declared (graph-declared graph) :owners (graph-owners graph)))
+
+(defun stand-in-kind (graph value)
+  "What VALUE, a value of GRAPH, may be in a call when it stands for one whose
+type only the call gives: :ANY, what a conditional chooses, a signal of any type
+or an array; or :SIGNAL, what an operation makes of such a signal. Else NIL."
+  (and (integerp value) (cdr (assoc value (graph-stand-ins graph)))))
+
+(defun note-stand-in (graph id kind)
+  (push (cons id kind) (graph-stand-ins graph)))
 
 (defun note-forms (graph start form)
   "Records FORM as the form of each node of GRAPH from id START on that has
@@ -507,7 +522,8 @@ elements of a nested value summed left to right, expanding."
               (graph-forms new) (copy-table (graph-forms graph) (make-hash-table))
               (graph-declared new) (copy-table (graph-declared graph) (make-hash-table))
               (graph-owners new) (copy-table (graph-owners graph) (make-hash-table))
-              (graph-random-calls new) (graph-random-calls graph))
+              (graph-random-calls new) (graph-random-calls graph)
+              (graph-stand-ins new) (graph-stand-ins graph))
         new))))
 
 (defun proper-list-p (x)
@@ -535,12 +551,14 @@ elements of a nested value summed left to right, expanding."
 ;;;                 signal, giving its width (COMPILE-LENGTH)
 ;;;   (channels a)  a flat value of MAX channels, the elements
 
-(defstruct (array-value (:constructor make-array-value (elements length max element literal-length)))
+(defstruct (array-value (:constructor make-array-value (elements length max element literal-length
+                                                        &optional narrow)))
   (elements '() :read-only t)           ; MAX width-1 node ids, of type ELEMENT
   (length nil :read-only t)             ; the node of the current length, i64
   (max 0 :read-only t)                  ; the most elements
   (element :f64 :read-only t)           ; :f64 or an integer type
-  (literal-length nil :read-only t))    ; the length when known at compile time (a literal)
+  (literal-length nil :read-only t)     ; the length when known at compile time (a literal)
+  (narrow nil))                         ; true when a call's width decides MAX (see NOTE-CHOICE)
 
 (defun literal-array (graph form)
   "The ARRAY-VALUE of the vector literal FORM: its elements as constants
@@ -565,12 +583,12 @@ literal: here f64), its length a constant i64."
     (compile-expression graph form)))
 
 (defun value-array (graph value)
-  "VALUE when it is an array; one of a single element when it is a
-WIDTH-PLACEHOLDER, which may stand for an array; else NIL."
+  "VALUE when it is an array; one of a single element when it stands for what a
+conditional chooses, which may be an array (STAND-IN-KIND); else NIL."
   (cond ((array-value-p value) value)
-        ((and *width-check* (integerp value) (member value *narrow-args*)
-              (eq (second (graph-node graph value)) :const))
-         (make-array-value (list value) (add-node graph :const (list 1 :i64)) 1 :f64 1))))
+        ((eq (stand-in-kind graph value) :any)
+         (make-array-value (list (width-placeholder graph :kind :signal))
+                           (add-node graph :const (list 1 :i64)) 1 :f64 1 t))))
 
 (defun compile-array (graph form operator)
   "The ARRAY-VALUE of FORM, the array argument of OPERATOR (a string)."
@@ -681,7 +699,7 @@ as an i64 (INDEX-TO-I64)."
   (let ((index (compile-expression graph (third form))))
     (unless (flat-width-1-p graph index)
       (compile-error form "The index of AREF must be one channel, not ~S." (third form)))
-    (unless (integer-element-p (graph-element graph index))
+    (unless (or (integer-element-p (graph-element graph index)) (stand-in-kind graph index))
       (compile-error form "The index of AREF must be an integer (a literal, or a value such as ~
                            (i32 x)), not the f64 ~S." (third form)))
     (index-to-i64 graph index)))

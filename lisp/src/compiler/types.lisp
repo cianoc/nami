@@ -178,9 +178,11 @@ when N does not fit."
 (defun convert-node (graph id element)
   "The flat value ID as ELEMENT: ID itself when it has that type, else a
 :convert node of its width."
-  (if (eq (graph-element graph id) element)
-      id
-      (add-node graph :convert (list element id))))
+  (cond ((not (eq (graph-element graph id) element))
+         (add-node graph :convert (list element id)))
+        ;; No longer a value of any type.
+        ((stand-in-kind graph id) (width-placeholder graph :element element))
+        (t id)))
 
 (defun value-to-f64 (graph value)
   "VALUE (flat or nested) with every flat value converted to f64."
@@ -253,7 +255,51 @@ COMPILE-WIDTH-ERROR) is no literal."
   "The node of OP on the flat values FLAT, typed by D2 (see the file
 comment). LITERALS gives, per operand, the integer literal it was written
 as, or NIL. The f64 operations give the node they gave before numeric
-types."
+types. An operand whose type only a call gives (STAND-IN-KIND) takes one that OP
+accepts, and OP's value then stands for one too, unless its type is certain."
+  (if (notany (lambda (v) (stand-in-kind graph v)) flat)
+      (typed-operands-call graph form op flat literals)
+      (multiple-value-bind (typed certain) (type-stand-ins graph op flat literals)
+        (let ((id (typed-operands-call graph form op typed literals)))
+          (unless certain
+            (note-stand-in graph id :signal))
+          id))))
+
+(defun type-stand-ins (graph op flat literals)
+  "TYPED-FLAT-CALL's operands FLAT with a type for each that stands for a value
+of any: the integer type of the others, if they have one, or i64 where OP takes
+only integers. The second value is true when the type of OP's value is certain."
+  (let* ((integers-only (member op '(:mod :rem :logand :logior :logxor :lognot :ash)))
+         ;; The operand that does not give OP's value its type: SELECT's
+         ;; condition, ASH's count.
+         (other (case op (:if 0) (:ash 1)))
+         (open nil)
+         (elements (loop for v in flat
+                         for l in literals
+                         for i from 0
+                         unless (or l (eql i other))
+                           if (stand-in-kind graph v)
+                             do (setf open t)
+                           else
+                             collect (graph-element graph v)))
+         (float (member :f64 elements))
+         (integer (cond ((find-if #'integer-element-p elements))
+                        ((and integers-only (not float))
+                         (if (some (lambda (l) (and l (> l (element-max :i64)))) literals) :u64 :i64)))))
+    (values (loop for v in flat
+                  for i from 0
+                  collect (if (and integer (stand-in-kind graph v) (not (and (eq op :if) (eql i 0)))
+                                   (not (eq (graph-element graph v) integer)))
+                              (width-placeholder graph :element integer)
+                              v))
+            (or float
+                (if integers-only
+                    (some #'integer-element-p elements)
+                    (or (not open)
+                        (member op '(:< :<= :> :>= := :/= :floor :sqrt :sin :cos :tan :exp :log))))))))
+
+(defun typed-operands-call (graph form op flat literals)
+  "TYPED-FLAT-CALL, every operand of a known type."
   (flet ((call (operands)
            (flat-call graph op operands (make-list (length operands) :initial-element t))))
     (case op
@@ -332,14 +378,20 @@ arguments, folded left), LOGNOT or WRAP-BITS."
         (t                              ; WRAP-BITS
          (arity 2)
          (let ((n (or (literal-integer graph (second args)) (second args))))
+           (when (and *width-check* (not (realp n))
+                      (stand-in-kind graph (compile-expression graph n)))
+             (setf n 1))                ; a call's width chooses it
            (unless (typep n '(integer 1 64))
              (compile-error form "The bit count of WRAP-BITS must be a literal integer from 1 to 64, ~
                                   not ~S." n))
            (expand-call graph (list (compile-expression graph (first args))) '(t)
                         (lambda (flat)
-                          (require-integer graph form :wrap-bits (first flat)
-                                           (literal-integer graph (first args)))
-                          (add-node graph :wrap-bits (list (first flat) n)))
+                          (if (stand-in-kind graph (first flat))
+                              (width-placeholder graph :kind :signal)
+                              (progn
+                                (require-integer graph form :wrap-bits (first flat)
+                                                 (literal-integer graph (first args)))
+                                (add-node graph :wrap-bits (list (first flat) n)))))
                         :form form)))))))
 
 ;;; Odin

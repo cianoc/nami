@@ -82,15 +82,16 @@ digits becomes _, and a leading digit gets a s_ prefix."
 
 ;;; The operators of the expression language: (symbol-name arity IR-op). Each
 ;;; becomes one node (id op . operand-ids), emitted by EXPRESSION-CODE
-;;; (emit.lisp). IF takes both branches as ordinary operands, so both are
-;;; evaluated on every sample (SuperCollider's semantics).
+;;; (emit.lisp). SELECT takes both values as ordinary operands, so both are
+;;; computed on every sample (as SuperCollider's Select). SELECT-NTH, of any
+;;; number of values, is COMPILE-SELECT-NTH (graph.lisp).
 
 (defparameter *expression-operators*
   '(("MIN" 2 :min) ("MAX" 2 :max) ("ABS" 1 :abs)
     ("FLOOR" 1 :floor) ("SQRT" 1 :sqrt) ("SIN" 1 :sin) ("COS" 1 :cos)
     ("TAN" 1 :tan) ("EXP" 1 :exp) ("LOG" 1 :log)
     ("<" 2 :<) ("<=" 2 :<=) (">" 2 :>) (">=" 2 :>=) ("=" 2 :=) ("/=" 2 :/=)
-    ("IF" 3 :if)
+    ("SELECT" 3 :if) ("IF" 3 :if)
     ("SAMPLE-RATE" 0 :sample-rate)))
 
 (defparameter *reserved-operator-names*
@@ -108,6 +109,9 @@ digits becomes _, and a leading digit gets a s_ prefix."
             "%DELAY-LINE" "DELAY"
             ;; local-feedback (delays.lisp) and its IR ops.
             "LOCAL-FEEDBACK" "LFB-VAR" "LFB"
+            ;; SELECT-NTH (graph.lisp), and names reserved for the forms that
+            ;; will choose as the body compiles (plan 3b3, Task 6).
+            "SELECT-NTH" "WHEN" "UNLESS" "COND" "CASE" "ECASE"
             ;; Random numbers (graph.lisp) and their IR op.
             "%RANDOM-BITS" "RNG-SEED")
           (mapcar #'first *expression-operators*))

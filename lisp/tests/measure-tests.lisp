@@ -1683,7 +1683,7 @@ ARITY inputs."
   (at::with-scratch-synthdef-cache (cache)
     (let ((outs (run-unary-synthdef 'expr-control '((a 0.3d0) (b -1.25d0))
                                     '((out 0 (list (sin a) (min a b) (< b a) (floor b)
-                                                   (log a) (if (> a b) a b) (sample-rate))))
+                                                   (log a) (select (> a b) a b) (sample-rate))))
                                     :args '(:a 0.3d0 :b -1.25d0))))
       (flet ((is-bits (want out)
                (is = (nami::double-bits want) (nami::double-bits (aref out 10)))))
@@ -1696,7 +1696,7 @@ ARITY inputs."
         (is-bits 48000d0 (seventh outs))))
     (let ((outs (run-unary-synthdef 'expr-consts '()
                                     '((out 0 (list (exp 1d0) (sqrt 2d0) (max -1d0 pi) (>= 2d0 2d0)
-                                                   (if 0d0 1d0 7d0) (if -0d0 1d0 7d0)
+                                                   (select 0d0 1d0 7d0) (select -0d0 1d0 7d0)
                                                    (+ pi 1d0)))))))
       (flet ((is-bits (want out)
                (is = (nami::double-bits want) (nami::double-bits (aref out 3)))))
@@ -1723,23 +1723,154 @@ ARITY inputs."
       (is = 6d0 (aref (third outs) 0))
       (is = 3d0 (aref (fourth outs) 0)))))
 
-(define-test if-selects-per-sample
+(defun signal-of (values frames)
+  "VALUES (reals) as doubles, repeated to FRAMES samples."
+  (let ((x (make-array frames :element-type 'double-float)))
+    (dotimes (i frames x)
+      (setf (aref x i) (coerce (nth (mod i (length values)) values) 'double-float)))))
+
+(defun define-sel-counter ()
+  "SEL-COUNTER, START + the samples it has run."
+  (eval '(nami:defugen sel-counter ((start))
+          (state (n 0d0))
+          (let ((y (+ start n))) (setf n (+ n 1d0)) y))))
+
+(defun check-selection (name inputs want &key args events)
+  "Runs the synthdef NAME on INPUTS (with RUN-SYNTHDEF's ARGS and EVENTS) with
+SIMD and without; both outputs must be WANT (a list of values per channel)
+bit for bit."
+  (dolist (simd '(t nil))
+    (let ((outs (am:run-synthdef name :frames (length (first want)) :inputs inputs
+                                      :args args :events events :simd simd)))
+      (is = (length want) (length outs))
+      (loop for out in outs
+            for channel in want
+            for c from 0
+            do (is equal (mapcar #'nami::double-bits channel) (map 'list #'nami::double-bits out)
+                   "~A, channel ~D, ~:[scalar~;SIMD~]: ~S, want ~S" name c simd out channel)))))
+
+(define-test select-per-sample
+  ;; (select c a b) is a where c is not 0, NaN included, else b, where c is 0
+  ;; or -0. Counters in both places count every sample, selected or not.
+  (at::with-scratch-ugens (sel-counter)
+    (at::with-scratch-synthdef-cache (cache)
+      (define-sel-counter)
+      (let* ((nan (sb-kernel:make-double-float -524288 0))
+             (frames 14)
+             (tests (list 1 -1 1/2 nan 0 -0d0 0))
+             (picks '(t t t t nil nil nil))
+             ;; The same tests on three channels, each starting further on.
+             (turned (loop for c below 3
+                           collect (append (nthcdr (* 2 c) tests) (subseq tests 0 (* 2 c)))))
+             (turned-picks (loop for c below 3
+                                 collect (append (nthcdr (* 2 c) picks) (subseq picks 0 (* 2 c))))))
+        (nami::define-synthdef 'select-1 '()
+          '((out 0 (list (select (%input 0) 5d0 -7d0)
+                         (select (%input 0) (sel-counter 100d0) (sel-counter 200d0)))))
+          :internal t)
+        (nami::define-synthdef 'select-3 '()
+          '((out 0 (select (list (%input 0) (%input 1) (%input 2))
+                           (sel-counter (list 100d0 200d0 300d0))
+                           (sel-counter (list 400d0 500d0 600d0)))))
+          :internal t)
+        (prebuild-simd-and-scalar '(select-1 select-3))
+        (check-selection 'select-1 (list (signal-of tests frames))
+                         (list (loop for i below frames collect (if (nth (mod i 7) picks) 5d0 -7d0))
+                               (loop for i below frames
+                                     collect (+ i (if (nth (mod i 7) picks) 100d0 200d0)))))
+        (check-selection 'select-3 (loop for c in turned collect (signal-of c frames))
+                         (loop for c below 3
+                               collect (loop for i below frames
+                                             collect (+ i (* 100d0 (+ c (if (nth (mod i 7) (nth c turned-picks))
+                                                                            1 4)))))))))))
+
+(define-test select-nth-index
+  ;; The index is truncated toward 0 and clamped to the values given; NaN is
+  ;; 0. Every value is computed: the counters count every sample.
+  (at::with-scratch-ugens (sel-counter)
+    (at::with-scratch-synthdef-cache (cache)
+      (define-sel-counter)
+      (let* ((nan (sb-kernel:make-double-float -524288 0))
+             (inf sb-ext:double-float-positive-infinity)
+             (indices (list -3 0 0.9d0 1 2 7 nan -0.9d0 1.9d0 inf (- inf) 1d300))
+             (picks '(0 0 0 1 2 2 0 0 1 2 0 2))
+             ;; And of 2 - the index: 5 2 1.1 1 0 -5 NaN 2.9 0.1 -inf inf -1e300.
+             (minus-picks '(2 2 1 1 0 0 0 2 0 0 2 0))
+             (frames (length indices))
+             (inputs (list (signal-of indices frames))))
+        (flet ((define (name form)
+                 (nami::define-synthdef name '() `((out 0 ,form)) :internal t)
+                 name)
+               (picked (&rest values)
+                 (loop for p in picks collect (nth p values))))
+          (prebuild-simd-and-scalar
+           (list (define 'nth-f64 '(select-nth (%input 0) 10d0 20d0 30d0))
+                 (define 'nth-int '(select-nth (i32 (%input 0)) 10d0 20d0 30d0))
+                 ;; A u64 is clamped as a u64: 2^64 - 1 does not become -1.
+                 (define 'nth-u64 '(select-nth (u64 (%input 0)) 10d0 20d0 30d0))
+                 ;; Integer values: the literals take their type.
+                 (define 'nth-values '(select-nth (%input 0) 1 2 (i32 (* 3.5d0 (%input 1)))))
+                 (define 'nth-counters '(select-nth (%input 0) (sel-counter 100d0) (sel-counter 200d0)
+                                         (sel-counter 300d0)))
+                 ;; An index per channel, and state on every channel.
+                 (define 'nth-wide '(select-nth (list (%input 0) 1d0 (- 2d0 (%input 0)))
+                                     (sel-counter (list 100d0 200d0 300d0))
+                                     (list 1d0 2d0 3d0)
+                                     (sel-counter 400d0)))
+                 ;; The widest value has 6 channels; channel c of the others is
+                 ;; their channel c mod 2 and c mod 3, wherever they are in the
+                 ;; chain.
+                 (define 'nth-wrapped '(select-nth (%input 0) (list 1d0 2d0 3d0 4d0 5d0 6d0)
+                                        (list 10d0 20d0) (list 30d0 40d0 50d0)))
+                 ;; A wide integer index, and integer values of 3 and 2
+                 ;; channels: with a literal, all i32 (channels 0 to 2); with an
+                 ;; f64, all f64 (3 to 5).
+                 (define 'nth-mixed '(let ((i (u64 (list (%input 0) 1d0 (- 2d0 (%input 0)))))
+                                           (a (i32 (list 10.7d0 20.7d0 30.7d0)))
+                                           (c (i32 (list -40.7d0 -50.7d0))))
+                                      (list (chan (select-nth i a 5 c) 0) (chan (select-nth i a 5 c) 1)
+                                            (chan (select-nth i a 5 c) 2) (chan (select-nth i a 5.5d0 c) 0)
+                                            (chan (select-nth i a 5.5d0 c) 1) (chan (select-nth i a 5.5d0 c) 2))))
+                 ;; A literal index, inside the values given and past them.
+                 (define 'nth-literal '(list (select-nth 1 10d0 20d0 30d0) (select-nth 9 10d0 20d0 30d0)
+                                        (select-nth -1 10d0 20d0 30d0)))
+                 ;; A parameter as the index.
+                 (progn (nami::define-synthdef 'nth-param '((p 1d0))
+                          '((out 0 (select-nth p 10d0 20d0 30d0))))
+                        'nth-param)
+                 ;; A nested value expands the call.
+                 (define 'nth-nested '(chan (select-nth (%input 0) (list (list 1d0 2d0) 3d0) 20d0 30d0) 0))))
+          (dolist (name '(nth-f64 nth-int nth-u64))
+            (check-selection name inputs (list (picked 10d0 20d0 30d0))))
+          (check-selection 'nth-values (list (first inputs) (signal-of '(3) frames))
+                           (list (picked 1d0 2d0 10d0)))
+          (check-selection 'nth-counters inputs
+                           (list (loop for i from 0 for v in (picked 100d0 200d0 300d0) collect (+ i v))))
+          (check-selection 'nth-wide inputs
+                           (list (loop for i from 0 for p in picks
+                                       collect (ecase p (0 (+ 100d0 i)) (1 1d0) (2 (+ 400d0 i))))
+                                 (loop repeat frames collect 2d0)
+                                 (loop for i from 0 for p in minus-picks
+                                       collect (ecase p (0 (+ 300d0 i)) (1 3d0) (2 (+ 400d0 i))))))
+          (check-selection 'nth-wrapped inputs
+                           (loop for c below 6
+                                 collect (picked (+ c 1d0) (* 10d0 (1+ (mod c 2))) (* 10d0 (+ 3 (mod c 3))))))
+          (check-selection 'nth-mixed inputs
+                           (loop for middle in '(5d0 5.5d0)
+                                 append (loop for ps in (list picks (make-list frames :initial-element 1)
+                                                              minus-picks)
+                                              for a in '(10d0 20d0 30d0)
+                                              for c in '(-40d0 -50d0 -40d0)
+                                              collect (loop for p in ps collect (nth p (list a middle c))))))
+          (check-selection 'nth-literal '() '((20d0 20d0) (30d0 30d0) (10d0 10d0)))
+          (check-selection 'nth-param '() '((20d0 20d0 10d0 10d0 30d0 30d0))
+                           :events (list '(2 :p 0.9d0) '(4 :p 7d0)))
+          (check-selection 'nth-param '() '((30d0 30d0 10d0)) :args '(:p 2.5d0)
+                           :events (list (list 2 :p nan)))
+          (check-selection 'nth-nested inputs (list (picked 1d0 20d0 30d0) (picked 2d0 20d0 30d0))))))))
+
+(define-test comparisons-with-nan
   (at::with-scratch-synthdef-cache (cache)
-    (let* ((nan (sb-kernel:make-double-float -524288 0))
-           (cond-in (make-array 64 :element-type 'double-float :initial-element 0d0))
-           (a (make-array 64 :element-type 'double-float :initial-element 1d0))
-           (b (make-array 64 :element-type 'double-float :initial-element 2d0)))
-      (setf (aref cond-in 1) 1d0 (aref cond-in 2) -3d0 (aref cond-in 3) nan
-            (aref cond-in 4) -0d0)
-      (let ((out (first (run-unary-synthdef 'if-per-sample '()
-                                            '((out 0 (if (%input 0) (%input 1) (%input 2))))
-                                            :inputs (list cond-in a b)))))
-        ;; 0 -> b; 1, -3 -> a; NaN != 0 -> a; -0 -> b.
-        (is = 2d0 (aref out 0))
-        (is = 1d0 (aref out 1))
-        (is = 1d0 (aref out 2))
-        (is = 1d0 (aref out 3))
-        (is = 2d0 (aref out 4))))
     ;; Ordered comparisons on NaN are false; /= is true.
     (let* ((nan (sb-kernel:make-double-float -524288 0))
            (n (make-array 64 :element-type 'double-float :initial-element nan))
@@ -1751,13 +1882,13 @@ ARITY inputs."
                                      :inputs (list n one))))
       (is equal '(0d0 0d0 0d0 0d0 0d0 1d0) (mapcar (lambda (o) (aref o 0)) outs)))))
 
-(defun check-untaken-branch (name gate-at &optional (saw 'saw))
-  "Renders (if gate (SAW 100) 0) with gate 0 until sample GATE-AT, then 1.
+(defun check-unselected-saw (name gate-at &optional (saw 'saw))
+  "Renders (select gate (SAW 100) 0) with gate 0 until sample GATE-AT, then 1.
 Checks it against a saw run from sample 0 (SAW's reference) and returns the
 output."
   (let* ((frames 9600)
          (out (first (run-unary-synthdef name '((gate 0d0))
-                                         `((out 0 (if gate (,saw 100d0) 0d0)))
+                                         `((out 0 (select gate (,saw 100d0) 0d0)))
                                          :frames frames
                                          :events (list (list gate-at :gate 1d0)))))
          (ref (funcall (getf (nami:ugen-metadata 'saw) :reference) 48000d0))
@@ -1772,15 +1903,15 @@ output."
           (car (last mismatches)))
     out))
 
-(define-test if-untaken-branch-advances
-  ;; Both branches run every sample (SuperCollider semantics): with the gate
+(define-test select-unselected-advances
+  ;; Both values are computed every sample (as SuperCollider's Select): with the gate
   ;; at 0 the saw's phase still advances, so from the gate sample on the
   ;; output is a saw that has run since sample 0, not one starting at phase 0.
   (at::with-scratch-synthdef-cache (cache)
-    (check-untaken-branch 'if-saw-4800 4800)
+    (check-unselected-saw 'select-saw-4800 4800)
     ;; At sample 4850 the saw has run 4850 * 100 / 48000 periods: its phase is
     ;; about 0.104, so its output is about -0.79, not the -1 of a fresh saw.
-    (let ((out (check-untaken-branch 'if-saw-4850 4850)))
+    (let ((out (check-unselected-saw 'select-saw-4850 4850)))
       (true (> (aref out 4850) -0.9d0) "the saw restarted at phase 0: ~S" (aref out 4850)))))
 
 (define-test min-max-are-ieee-minimum-maximum
@@ -2515,8 +2646,8 @@ three gains are one non-expanding input: g0 x + g1 x[n-1] + g2 x[n-2]."
                    (is equal '(0.25d0 1.25d0 2.25d0 3.25d0) (coerce (first out) 'list)))))
           (am:close-synthdef-library lib))))))
 
-(define-test if-untaken-branch-advances-defugen
-  ;; The same with a user DEFUGEN oscillator in the branch: from the gate
+(define-test select-unselected-advances-defugen
+  ;; The same with a user DEFUGEN oscillator: from the gate
   ;; sample on, a saw that has run since sample 0.
   (at::with-scratch-ugens (my-saw)
     (at::with-scratch-synthdef-cache (cache)
@@ -2526,8 +2657,8 @@ three gains are one non-expanding input: g0 x + g1 x[n-1] + g2 x[n-2]."
                 (setf phase (+ phase (/ freq (sample-rate))))
                 (setf phase (- phase (floor phase)))
                 y)))
-      (check-untaken-branch 'if-my-saw-4800 4800 'my-saw)
-      (let ((out (check-untaken-branch 'if-my-saw-4850 4850 'my-saw)))
+      (check-unselected-saw 'select-my-saw-4800 4800 'my-saw)
+      (let ((out (check-unselected-saw 'select-my-saw-4850 4850 'my-saw)))
         (true (> (aref out 4850) -0.9d0) "the saw restarted at phase 0: ~S" (aref out 4850))))))
 
 ;;; SIMD across channels (Task 12): a :per-sample region of width N >= 2 is

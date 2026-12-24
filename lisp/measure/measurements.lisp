@@ -1164,7 +1164,7 @@ several."
          name
          (list* '(%sweep-from 100d0) '(%sweep-ratio 1d0) (nreverse params))
          `((out 0 (let ((%sweep (local-feedback (f :delay 1)
-                                       (if (= f 0) %sweep-from (* f %sweep-ratio)))))
+                                       (select (= f 0) %sweep-from (* f %sweep-ratio)))))
                          (list (chan (,(nami::ugen-name ugen) ,@(nreverse args)) 0) %sweep))))
          :param-ranges ranges :internal t :test-wrapper t)
         (nami:build-synthdef (nami::find-synthdef name) :block-size *block-size* :simd simd)))))

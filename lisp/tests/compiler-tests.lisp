@@ -1177,7 +1177,7 @@ added to the test running it or that test's report."
   (nami:defsynth ops ((x 0.5d0) (y 2d0))
     (out 0 (list (min x y) (max x y) (abs x) (floor x) (sqrt x) (sin x) (cos x) (tan x)
                  (exp x) (log x) (< x y) (<= x y) (> x y) (>= x y) (= x y) (/= x y)
-                 (if x y 1d0) pi (sample-rate))))
+                 (select x y 1d0) pi (sample-rate))))
   (let ((ir (nami:synthdef-ir 'ops)))
     (dolist (op '(:min :max :abs :floor :sqrt :sin :cos :tan :exp :log :< :<= :> :>= := :/= :if
                   :sample-rate))
@@ -1188,7 +1188,7 @@ added to the test running it or that test's report."
     (is equal '(:const 1d0) (rest (nth (fifth (first (ir-ops ir :if))) ir)))
     (true (find (list :const pi) ir :key #'rest :test #'equal))
     ;; Nothing is folded: constants stay operands.
-    (nami:defsynth ops-consts () (out 0 (list (sin 1d0) (min 1d0 2d0) (< 1d0 2d0) (if 1d0 2d0 3d0))))
+    (nami:defsynth ops-consts () (out 0 (list (sin 1d0) (min 1d0 2d0) (< 1d0 2d0) (select 1d0 2d0 3d0))))
     (let ((ir (nami:synthdef-ir 'ops-consts)))
       (is = 1 (length (ir-ops ir :sin)))
       (is = 1 (length (ir-ops ir :min)))
@@ -1200,13 +1200,33 @@ added to the test running it or that test's report."
   (fail (nami:defsynth bad () (out 0 (sin))) 'nami:synth-compile-error)
   (fail (nami:defsynth bad () (out 0 (floor 1 2))) 'nami:synth-compile-error)
   (fail (nami:defsynth bad () (out 0 (< 1))) 'nami:synth-compile-error)
-  (fail (nami:defsynth bad () (out 0 (if 1 2))) 'nami:synth-compile-error)
+  (fail (nami:defsynth bad () (out 0 (select 1 2))) 'nami:synth-compile-error)
   (fail (nami:defsynth bad () (out 0 (sample-rate 1))) 'nami:synth-compile-error)
   ;; The new operators are reserved names.
-  (dolist (name '(let let* min max abs floor sqrt sin cos tan exp log < <= > >= = /= if pi
-                  sample-rate))
+  (dolist (name '(let let* min max abs floor sqrt sin cos tan exp log < <= > >= = /= pi
+                  sample-rate select select-nth if when unless cond case ecase))
     (fail (nami::register-ugen name '() '(1d0))
         'error)))
+
+(define-test select-nth-ir
+  (flet ((ir (form)
+           (nami:synthdef-ir (nami::define-synthdef 'nth-ir '((x 0d0) (y 0d0)) `((out 0 ,form)))))
+         (message (form)
+           (handler-case (progn (nami::define-synthdef 'nth-bad '((x 0d0) (y 0d0)) `((out 0 ,form))) nil)
+             (nami:synth-compile-error (c) (nami:synth-compile-error-message c)))))
+    ;; The nodes AREF makes for the same index and elements.
+    (is equal (ir '(aref #(10 20 30) (i64 x))) (ir '(select-nth x 10 20 30)))
+    ;; 2 to 64 values.
+    (is = 1 (length (ir-ops (ir '(select-nth x 1 2)) :if)))
+    (is = 63 (length (ir-ops (ir `(select-nth x ,@(loop for i below 64 collect i))) :if)))
+    (dolist (count '(0 1 65))
+      (is equal (format nil "SELECT-NTH takes an index and 2 to 64 values, got ~D value~:P." count)
+          (message `(select-nth x ,@(loop for i below count collect i)))))
+    ;; Types: the errors name the operator written.
+    (dolist (form '((select x (i32 x) (u8 y)) (select-nth x (i32 x) 1 (u8 y))))
+      (is equal (format nil "~A combines i32 and u8: two integer types combine only through an ~
+                             explicit conversion, as in (i32 x)." (first form))
+          (message form)))))
 
 ;;; Three-phase init (Task 8): LOAD builds the initial state image, PREPARE
 ;;; and RESET copy it, START updates only what its arguments change.

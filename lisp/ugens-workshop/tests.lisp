@@ -491,7 +491,7 @@ UGEN's output channels and its input's, both summed exactly."
   :description "Hard-knee compressor for the gain-curve test."
   (let* ((level (w:env-follow-ar-rms in 1/10 1/10))
          (l (amp->db (max level 1/1000000)))
-         (gain (if (> l threshold) (* (- l threshold) (- (/ 1 ratio) 1)) 0)))
+         (gain (select (> l threshold) (* (- l threshold) (- (/ 1 ratio) 1)) 0)))
     (* in (db->amp gain))))
 
 (define-test gain-reduction-curve

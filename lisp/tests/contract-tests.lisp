@@ -1332,7 +1332,7 @@ gives, in order: ((length [sample length]) ...)."
 (define-test bounded-empty-array
   (with-test-ugens ((mean (in (a :type (array :max 4))) (/ (* in (mix (channels a))) (length a)))
                     ;; Loud at two elements, a length between the usual ones.
-                    (loud-at-two (in (a :type (array :max 4))) (if (= (length a) 2) (* 1d9 in) in)))
+                    (loud-at-two (in (a :type (array :max 4))) (select (= (length a) 2) (* 1d9 in) in)))
     (prebuild-contracts '(mean) :width-1 '(loud-at-two))
     (let ((failed (run-generated-contract 'mean)))
       (check-only-fails failed 2 "peak |y| = " "; array input a: (nami-engine/measure::contract-array 0 0), length 0")
@@ -1536,7 +1536,7 @@ which SAMPLES, a function, returns true."
                                          (incf n)
                                          (setf z (* z (first x)))))))
                       (state (z 1d-290) (n 0))
-                      (let ((y (if (< n 500) (+ 1 (* 1d300 z)) 1)))
+                      (let ((y (select (< n 500) (+ 1 (* 1d300 z)) 1)))
                         (setf n (+ n 1))
                         (setf z (* z r))
                         y))
@@ -1601,7 +1601,7 @@ which SAMPLES, a function, returns true."
                                      (lambda (x) (destructuring-bind (i a r) x
                                                    (setf z (+ z (* (if (> i z) r a) (- i z))))))))
                       (state (z 0))
-                      (setf z (+ z (* (if (> in z) atk rel) (- in z))))
+                      (setf z (+ z (* (select (> in z) atk rel) (- in z))))
                       z)
                     (three-12 (in (a :range (0 1) :default 0) (b :range (0 1) :default 0) (c :range (0 1) :default 0))
                       :reference (lambda (sr) (declare (ignore sr)) (lambda (x) (destructuring-bind (i a b c) x (+ i (* 2 b) (* 3 a) (* 5 c)))))
@@ -1653,7 +1653,7 @@ which SAMPLES, a function, returns true."
                     ;; The last sample is the only other one.
                     (last-moves (in) :reference (lambda (sr) (declare (ignore sr)) (let ((i -1)) (lambda (x) (declare (ignore x)) (if (= (incf i) 8191) 2 1))))
                       (state (n 0))
-                      (let ((y (if (= n 8191) 2d0 1d0))) (setf n (+ n 1)) (+ y (* 0 in)))))
+                      (let ((y (select (= n 8191) 2d0 1d0))) (setf n (+ n 1)) (+ y (* 0 in)))))
     (multiple-value-bind (failed passed skips printed) (run-check-7 'quiet-pair)
       (declare (ignore skips))
       (is equal '() failed)
@@ -1670,14 +1670,14 @@ which SAMPLES, a function, returns true."
 (define-test output-range-escape
   (with-test-ugens (;; 1.0000001 for G above 1/2.
                     (over (in (g :range (0 1) :default 0)) :output-range (-1 1)
-                      (if (> g 0.5d0) 1.0000001d0 (* 0.5d0 in)))
+                      (select (> g 0.5d0) 1.0000001d0 (* 0.5d0 in)))
                     (under (in) :output-range (-1/2 2) in)
                     (nan-out (in) :output-range (-1 1) (/ (- in in) (- in in)))
                     (inf-out (in) :output-range (-1 1) (/ 1d0 (- in in)))
                     ;; One ulp out, on either side; and just on the bounds.
                     (ulp-over (in) :output-range (-1 1) (+ 1.0000000000000002d0 (* 0 in)))
                     (ulp-under (in) :output-range (-1 1) (- -1.0000000000000002d0 (* 0 in)))
-                    (at-bounds (in) :output-range (-1 1) (if (> in 0) 1d0 -1d0)))
+                    (at-bounds (in) :output-range (-1 1) (select (> in 0) 1d0 -1d0)))
     (prebuild-contracts '(over) :width-1 '(under nan-out inf-out ulp-over ulp-under at-bounds))
     (multiple-value-bind (failed passed) (run-generated-contract 'over)
       (check-only-fails failed 8 "white-noise (seed 1)" "params (:g " "moved at sample 48040 to (:g " "seed 1:"
@@ -1707,12 +1707,12 @@ which SAMPLES, a function, returns true."
                     (wide-middle (in) :output-range (-1 1) (list in (* 1.5d0 in) in in))
                     (at-the-end (in) :output-range (-1 1)
                       (state (n 0))
-                      (let ((y (if (= n 56231) 1.5d0 in)))
+                      (let ((y (select (= n 56231) 1.5d0 in)))
                         (setf n (+ n 1))
                         (list in y in)))
                     (on-a-move (in (g :range (0 1) :default 0)) :output-range (-1 1)
                       (state (last -1))
-                      (let ((y (if (< last 0) in (if (= last g) in 1.5d0))))
+                      (let ((y (select (< last 0) in (select (= last g) in 1.5d0))))
                         (setf last g)
                         y)))
     (prebuild-contracts '(at-the-end) :width-1 '(wide-last wide-middle on-a-move))

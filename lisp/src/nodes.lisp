@@ -148,7 +148,7 @@ parameter name given, -SYNTHDEF the synthdef's name, -VALUE the value and
 
 Examples (engine):
 (defsynth doc-voice ((note :type midinote) (wave :type (:enum :sine :saw)) (gate :type bool))
-  (out 0 (* gate (if (= wave 0) (sin-osc note) (saw note)))))
+  (out 0 (* gate (select (= wave 0) (sin-osc note) (saw note)))))
 (boot :driver :null)
 (handler-case (play 'doc-voice :args '(:wave :tri))
   (param-type-error (c) (princ-to-string c)))

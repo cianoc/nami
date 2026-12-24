@@ -146,11 +146,11 @@ shift counts -70 to 70, each rotated by ROTATE frames."
          (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (min a b)) :int)
    (list "max" (lambda (a b n ty) (declare (ignore n ty)) `(max ,a ,b))
          (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (max a b)) :int)
-   (list "if" (lambda (a b n ty) (declare (ignore n ty)) `(if (< ,a ,b) ,b ,a))
+   (list "select" (lambda (a b n ty) (declare (ignore n ty)) `(select (< ,a ,b) ,b ,a))
          (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (if (< a b) b a)) :int)
-   (list "if int test" (lambda (a b n ty) (declare (ignore n ty)) `(if ,a ,b 0))
+   (list "select int test" (lambda (a b n ty) (declare (ignore n ty)) `(select ,a ,b 0))
          (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (if (/= a 0) b 0)) :int)
-   (list "if f64 branches" (lambda (a b n ty) (declare (ignore b n ty)) `(if ,a 1.5d0 -2d0))
+   (list "select f64 values" (lambda (a b n ty) (declare (ignore b n ty)) `(select ,a 1.5d0 -2d0))
          (lambda (a b n type fa fb) (declare (ignore b n type fa fb)) (if (/= a 0) 1.5d0 -2d0)) :f64)
    (list "<" (lambda (a b n ty) (declare (ignore n ty)) `(< ,a ,b))
          (lambda (a b n type fa fb) (declare (ignore n type fa fb)) (if (< a b) 1d0 0d0)) :f64)
@@ -856,9 +856,9 @@ returns their names."
     '((out 0 (splay (list (saw freq) (sin-osc freq) (pulse freq))))))
   (nami::define-synthdef 'pin-vector '((k 0.25d0))
     '((out 0 (let ((x (%input 0)))
-               (if (< x 0d0)
-                   (min x (abs (sin x)))
-                   (max (sqrt x) (- (floor (* k x)) (/ x 3d0) (/ x))))))
+               (select (< x 0d0)
+                       (min x (abs (sin x)))
+                       (max (sqrt x) (- (floor (* k x)) (/ x 3d0) (/ x))))))
       (out 1 (z1 (exp (cos (log (tan (%input 1))))))))
     :internal t)
   (nami::define-synthdef 'pin-wide '((cutoff 1000d0))
@@ -899,7 +899,7 @@ without SIMD."
     ("PIN-FB-STEREO" "dde25adad787b903d8b43dad6d8856b013957f6201cbccb4c0b2b63a5e42c6e2"
      "f7450c10f861962d5425a564032a8a0a1f5c8c531270cd28ff70500c0ed8faf1"
      "158f687b4ca52d64f94cca5fbad2b6a3380eee22a50cccf0b6a32c7e35be374a")
-    ("PIN-SPLAY" "3c3534853f1d0a60f5f5e7bb5bb59c1efd00a120ff7f3ed87fec91c6dcec2762"
+    ("PIN-SPLAY" "5d097cfb257dd2d79627a860dd309d1384e579e1564119bc39d7c616f23983c4"
      "40eb2be66f2803ec0a4e2b8e02b714bc6c0f2246a5c1fa9152815c08b1c2c77e"
      "8fe38fe0e4b592ad99e0c137c86b257b73d911baa59da1b831dc25f9d983aaa5")
     ("PIN-VECTOR" "248949557624113beba8c52a45c6685326e91e88db8449ad70d19c78c0450e9d"
@@ -920,10 +920,10 @@ without SIMD."
     ("UGEN-TEST/SIN-OSC/3" "31f8c1405f9fe6d40073fce482a8b594096442fee94276da5d8ee8ad9fabad5c"
      "229470bf5ab350bb2c207e46420e5a1a6b8f2d1c60501801adbb37186ed012c7"
      "0f04b1941ba45498903581287ab1405e8baa569af0ebb9a236e00f8e8111bb45")
-    ("UGEN-TEST/PULSE" "ecac4467c34f0345fb3bc1ccb3b4d1f1479f097b444a4ed17119e5add7f4f544"
+    ("UGEN-TEST/PULSE" "03bd09c0959c1968515576e0aff0eb007c86a174182a601c417d6da6572a0779"
      "6653f2ded35c0fe9de8c1e09e778ded036599ba71b080de8f69267412d0047de"
      "6653f2ded35c0fe9de8c1e09e778ded036599ba71b080de8f69267412d0047de")
-    ("UGEN-TEST/PULSE/3" "c4827d6ffd4b84a45c59623c800cccb1749b13c6d9699a4a26372182c30430de"
+    ("UGEN-TEST/PULSE/3" "9c78d43adfeb62c396eb294cc0e52596edf5ecec6f2889c4c8c226f4b8eb8e7b"
      "808149a21d6d6162b6abed3cc8597f02f2ff5277bbf72fc15b6b3175b9e6bd70"
      "8e23d9572eb3862f1f127e7324652a6e3deffcf3c54151f3700f8e7c488ef40e")
     ("UGEN-TEST/LPF" "6496a33bbdd9cde202ead568beb20f239d00ed00918f674f406b7798f9e4d7f1"
@@ -959,7 +959,10 @@ checks the old digests). The IR digests are the ones recorded first, except
 those of the 8 synthdefs using saw, sin-osc or pulse, recorded again in plan
 3b Task 8 (compiler 0.24.0) with the user's approval: those ugens'
 fingerprints gained their :output-range; the emitted source was compared
-byte for byte with the one before and is identical.")
+byte for byte with the one before and is identical. Those of PIN-SPLAY,
+UGEN-TEST/PULSE and UGEN-TEST/PULSE/3 were recorded again in plan 3b3 Task 5,
+with the user's approval, only because PULSE's body now uses SELECT instead of
+IF; no generated code changed: all 38 source digests are unchanged.")
 
 (define-test f64-unchanged
   (at::with-scratch-synthdef-cache (cache)

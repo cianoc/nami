@@ -1294,7 +1294,7 @@ Examples:
 
 ```lisp
 (defsynth doc-pad ((freq :type freq) (level :type db :default -12) (wave :type (:enum :sine :saw)))
-  (out 0 (* level (if (= wave 0) (sin-osc freq) (saw freq)))))
+  (out 0 (* level (select (= wave 0) (sin-osc freq) (saw freq)))))
 (mapcar (lambda (p) (getf p :kind)) (synthdef-param-info 'doc-pad))
 => (:F64 :F64 :ENUM)
 (first (synthdef-param-info 'doc-pad))
@@ -1537,17 +1537,19 @@ error, as is a line above 2^22 samples (32 MB) at 192 kHz; at run time TIME
 is clamped to [0, max] (NaN gives 0); (+ a b ...), (- a b ...), (- a) (a sign flip), (* a b ...), (/ a b) and (/ a)
 (the reciprocal); (min a b), (max a b), (abs x), (floor x), (sqrt x), (sin x), (cos x),
 (tan x), (exp x), (log x); the comparisons (< a b), (<= a b), (> a b), (>= a b), (= a b)
-and (/= a b), giving 1 or 0; (if c a b), a where c is not 0 (NaN included) and b
-otherwise, chosen per sample with both branches evaluated every sample (as in
-SuperCollider, so stateful ugens in either branch keep advancing); pi and
-(sample-rate); and (let ((name value) ...) body ...) and let*, which name
-signals (no nodes are created for the names; a name shadows a parameter).
+and (/= a b), giving 1 or 0; (select c a b), a where c is not 0 (NaN included) and
+b otherwise, chosen per sample; (select-nth i a b ...), one of 2 to 64 values
+by index, I truncated to an integer and clamped to the values given (NaN is
+0): both compute every value on every sample, as SuperCollider's Select, so
+stateful ugens in any of them keep advancing; pi and (sample-rate); and
+(let ((name value) ...) body ...) and let*, which name signals (no nodes are
+created for the names; a name shadows a parameter).
 
 Numeric types: signals are f64 unless converted with (i8 x), (i16 x),
 (i32 x), (i64 x), (u8 x), (u16 x), (u32 x), (u64 x) or back with (f64 x).
 Integers wrap on overflow and take +, -, *, / (truncating), (mod a b) (the
-sign of b), (rem a b) (the sign of a), min, max, abs, the comparisons and
-if, (logand a b ...), (logior a b ...), (logxor a b ...), (lognot a),
+sign of b), (rem a b) (the sign of a), min, max, abs, the comparisons,
+select and select-nth, (logand a b ...), (logior a b ...), (logxor a b ...), (lognot a),
 (ash a n) (left for positive n, right for negative n; n an integer) and
 (wrap-bits a n) (the low N bits, N a literal from 1 to 64, sign-extended
 for a signed type). Division, mod and rem by a literal 0 are compile
@@ -1620,6 +1622,11 @@ Examples:
 (defsynth doc-stereo ((freq 220)) (out 0 (list (saw freq) (saw (* freq 3/2)))))
 (synthdef-num-outputs 'doc-stereo)
 => 2
+(defsynth doc-waves ((freq 220) (wave :type (:enum :sine :saw :pulse)))
+  (out 0 (select-nth wave (sin-osc freq) (saw freq) (pulse freq))))
+=> DOC-WAVES
+(defsynth doc-gate ((freq 220) (open :type :bool)) (out 0 (select open (saw freq) 0)))
+=> DOC-GATE
 (defsynth doc-crush ((x 1/3)) (out 0 (/ (f64 (i16 (* x 32767))) 32767)))
 => DOC-CRUSH
 (handler-case (defsynth doc-mixed ((x 1) (y 2)) (out 0 (+ (i32 x) (u8 y))))
@@ -1707,7 +1714,7 @@ starting at INIT (a constant or init-rate expression: constants and
 (sample-rate) only; (var init :type u32) gives the variable a numeric type,
 f64 or an integer type, else it has INIT's), and (setf var expr) at the
 body's top level (or in the body of a LET or LET* there, but not in an
-argument, an IF branch or a binding's value), after which later forms of
+argument, such as SELECT's, or a binding's value), after which later forms of
 the same sample see the new value, and so does the next sample (EXPR must
 have the variable's type: an integer literal takes it, and an integer given
 to an f64 variable is converted). A state array, (var #(init ...)) (with
@@ -2743,7 +2750,7 @@ Examples (engine):
 
 ```lisp
 (defsynth doc-voice ((note :type midinote) (wave :type (:enum :sine :saw)) (gate :type bool))
-  (out 0 (* gate (if (= wave 0) (sin-osc note) (saw note)))))
+  (out 0 (* gate (select (= wave 0) (sin-osc note) (saw note)))))
 (boot :driver :null)
 (handler-case (play 'doc-voice :args '(:wave :tri))
   (param-type-error (c) (princ-to-string c)))

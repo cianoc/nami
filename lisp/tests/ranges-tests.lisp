@@ -47,7 +47,7 @@
   (is equal '(-1d0 1d0 nil) (value-range '(sin a)))
   (is equal '(-1d0 1d0 nil) (value-range '(cos (* a 1000))))
   (is equal '(0d0 1d0 nil) (value-range '(< a time)))
-  (is equal '(-10d0 10d0 nil) (value-range '(if (< b 1/2) a (- a))))
+  (is equal '(-10d0 10d0 nil) (value-range '(select (< b 1/2) a (- a))))
   (is equal '(0d0 4d0 nil) (value-range '(min a d)))
   (is equal '(-1d0 3d0 nil) (value-range '(floor (- d 1/2))))
   (is equal '(0d0 10d0 nil) (value-range '(abs (- a))))
@@ -132,7 +132,7 @@
 
 (defparameter *range-sound-ops*
   '((+ 2) (- 2) (* 2) (/ 2) (min 2) (max 2) (abs 1) (- 1) (sqrt 1) (log 1) (sin 1)
-    (cos 1) (floor 1) (exp 1) (tan 1) (if 3) (< 2) (>= 2) (:integer 1) (:integer 1)
+    (cos 1) (floor 1) (exp 1) (tan 1) (select 3) (< 2) (>= 2) (:integer 1) (:integer 1)
     (:integer 1)))
 
 (defparameter *range-sound-integer-ops*
@@ -209,7 +209,7 @@ with an integer does not trap."
                    (tan (if (finite p) (tan p) nan))
                    (exp (cond ((nan-p p) p) ((= p (- inf)) 0d0) ((= p inf) p) (t (exp p))))
                    (floor (if (finite p) (ffloor p) p))
-                   (if (if (/= p 0) q r))
+                   (select (if (/= p 0) q r))
                    (< (if (< p q) 1d0 0d0))
                    (>= (if (>= p q) 1d0 0d0)))))
              (integer-op (op p q type)

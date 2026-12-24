@@ -144,7 +144,8 @@ in the order of *ELEMENT-TYPES*."
 ;;; Compiling (graph.lisp calls these from COMPILE-FORM)
 
 (defun op-name (op)
-  (string-downcase (symbol-name op)))
+  "The name in the synth language of the IR op OP, for errors."
+  (if (eq op :if) "select" (string-downcase (symbol-name op))))
 
 (defun literal-integer (graph form)
   "The integer FORM stands for as a literal, else NIL: FORM itself when it is

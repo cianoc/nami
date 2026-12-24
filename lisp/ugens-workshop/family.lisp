@@ -1,7 +1,7 @@
 ;;;; DEFINE-UGEN-FAMILY: one DEFUGEN per mode, sharing an input list and
 ;;;; options. Each mode is a ugen of its own, so a synth pays only for the
 ;;;; mode it calls; a single ugen with a mode input would compute every mode
-;;;; on every sample, since IF evaluates both branches.
+;;;; on every sample, since SELECT computes both its values.
 
 (in-package #:nami-ugens-workshop)
 

@@ -954,7 +954,7 @@ starting at INIT (a constant or init-rate expression: constants and
 (sample-rate) only; (var init :type u32) gives the variable a numeric type,
 f64 or an integer type, else it has INIT's), and (setf var expr) at the
 body's top level (or in the body of a LET or LET* there, but not in an
-argument, an IF branch or a binding's value), after which later forms of
+argument, such as SELECT's, or a binding's value), after which later forms of
 the same sample see the new value, and so does the next sample (EXPR must
 have the variable's type: an integer literal takes it, and an integer given
 to an f64 variable is converted). A state array, (var #(init ...)) (with

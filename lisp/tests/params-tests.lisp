@@ -473,7 +473,7 @@ or NIL."
 (defun define-long-array ()
   (nami::register-ugen 'long-cycle '()
                        '((state (n 0 :type i64))
-                         (let ((y n)) (setf n (if (= n 1023) 0 (+ n 1))) y)))
+                         (let ((y n)) (setf n (select (= n 1023) 0 (+ n 1))) y)))
   (nami::define-synthdef 'long-arr '((vals :type (array :max 1024)))
     '((out 0 (aref vals (long-cycle))))))
 

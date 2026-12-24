@@ -29,9 +29,9 @@ with SR bound to the sample rate as a double."
                        ((> phase (- 1d0 dt)) (+ (+ (+ (* b b) b) b) 1d0))
                        (t 0d0))))
   (let ((a (/ phase dt)) (b (/ (- phase 1) dt)))
-    (if (< phase dt)
-        (- (+ a a) (* a a) 1)
-        (if (> phase (- 1 dt)) (+ (* b b) b b 1) 0))))
+    (select (< phase dt)
+            (- (+ a a) (* a a) 1)
+            (select (> phase (- 1 dt)) (+ (* b b) b b 1) 0))))
 
 (setf (documentation 'polyblep 'function)
       "Ugen: the PolyBLEP residual for a ramp PHASE in [0, 1) advancing DT
@@ -58,9 +58,9 @@ Examples:
                        ((> phase (- 1d0 dt)) (* (* (* (float 1/3 1d0) b) b) b))
                        (t 0d0))))
   (let ((a (- (/ phase dt) 1)) (b (+ (/ (- phase 1) dt) 1)))
-    (if (< phase dt)
-        (* -1/3 a a a)
-        (if (> phase (- 1 dt)) (* 1/3 b b b) 0))))
+    (select (< phase dt)
+            (* -1/3 a a a)
+            (select (> phase (- 1 dt)) (* 1/3 b b b) 0))))
 
 (setf (documentation 'polyblamp 'function)
       "Ugen: the PolyBLAMP residual, for a corner (a jump in slope) where a
@@ -304,7 +304,7 @@ Examples:
                        (setf phase (- q (ffloor q)) prev reset)
                        p)))))
   (state (phase 0) (prev 0))
-  (let* ((p (if (* (> reset 0) (<= prev 0)) 0 phase))
+  (let* ((p (select (* (> reset 0) (<= prev 0)) 0 phase))
          (q (+ p (/ freq (sample-rate)))))
     (setf phase (- q (floor q)))
     (setf prev reset)
@@ -422,7 +422,7 @@ Examples:
                         (release :range (1/100000 100) :default 1/10 :units "s"))
   :description "One-pole smoother of D with separate rise and fall time constants."
   (state (env 0))
-  (let* ((c (if (> d env) (tau->coeff attack) (tau->coeff release)))
+  (let* ((c (select (> d env) (tau->coeff attack) (tau->coeff release)))
          (e (+ (* (- 1 c) d) (* c env))))
     (setf env e)
     e))
@@ -476,7 +476,7 @@ Examples:
 (defugen tanh-exp (u)
   :description "tanh U, from one exp."
   (let ((e (exp (* -2 (abs u)))))
-    (* (if (< u 0) -1 1) (/ (- 1 e) (+ 1 e)))))
+    (* (select (< u 0) -1 1) (/ (- 1 e) (+ 1 e)))))
 
 (defugen log-cosh (x)
   :description "log cosh X, without overflow."
@@ -506,9 +506,9 @@ Examples:
   (state (x1 0) (f1 0))
   (let* ((f (log-cosh in))
          (dx (- in x1))
-         (y (if (< (abs dx) 1/100000)
-                (tanh-exp (* 1/2 (+ in x1)))
-                (/ (- f f1) dx))))
+         (y (select (< (abs dx) 1/100000)
+                    (tanh-exp (* 1/2 (+ in x1)))
+                    (/ (- f f1) dx))))
     (setf x1 in)
     (setf f1 f)
     y))

@@ -48,8 +48,8 @@
 ;;;; instead of masking traps.) Constants, declared ranges and the
 ;;;; fixed [-1, 1] and [0, 1] stay as given. sqrt and log are bounded only on
 ;;;; a non-negative (positive, for log) interval, tan only inside [-1.5, 1.5].
-;;;; sin and cos give [-1, 1]; floor is monotone; IF is the union of its
-;;;; branches; z1 is its input's range with 0. A ugen call with a declared
+;;;; sin and cos give [-1, 1]; floor is monotone; SELECT is the union of its
+;;;; two values; z1 is its input's range with 0. A ugen call with a declared
 ;;;; :output-range takes it; otherwise its inlined body's range follows from
 ;;;; these rules, and a state variable is unbounded. Integer operations are
 ;;;; computed exactly and take their type's limits when they can wrap; a

@@ -76,7 +76,7 @@
   :description "Naive (aliasing) pulse wave: 1 for the first WIDTH of each period, else -1."
   :output-range (-1 1)
   (state (phase 0d0))
-  (let ((y (if (< phase width) 1d0 -1d0)))
+  (let ((y (select (< phase width) 1d0 -1d0)))
     (setf phase (+ phase (/ freq (sample-rate))))
     (setf phase (- phase (floor phase)))
     y))
@@ -205,7 +205,7 @@ of in, k, v1 and v2) and whose reference's output is REFERENCE-OUTPUT, a
 ;;; db->amp is 0 when db <= -90, else exp(db * c); amp->db is -90 when amp
 ;;; <= exp(-90 * c), the value db->amp's formula gives at -90 dB (before its
 ;;; floor to 0), else (20 / log(10)) * log(amp).
-;;; Both branches of an IF are computed (the unused one may be -inf or NaN);
+;;; Both values of a SELECT are computed (the unused one may be -inf or NaN);
 ;;; the references compute only the one chosen. Stateless: on a parameter
 ;;; (the db type's :convert) they run in UPDATE, when the parameter changes.
 
@@ -219,9 +219,9 @@ of in, k, v1 and v2) and whose reference's output is REFERENCE-OUTPUT, a
                        0d0
                        (exp (* db (/ (log 10d0) 20d0)))))))
   :description "Decibels to amplitude, 10^(db/20); exactly 0 at -90 dB and below."
-  (if (<= db -90d0)
-      0d0
-      (exp (* db (/ (log 10d0) 20d0)))))
+  (select (<= db -90d0)
+          0d0
+          (exp (* db (/ (log 10d0) 20d0)))))
 
 (defugen amp->db ((amp :range (0d0 16d0) :default 1d0))
   :reference (lambda (sr)
@@ -235,9 +235,9 @@ of in, k, v1 and v2) and whose reference's output is REFERENCE-OUTPUT, a
   :description "Amplitude to decibels, 20 log10(amp); -90 at and below exp(-90 log(10)/20), the
 value db->amp's formula gives at -90 dB before its floor to 0 (0 and negative amplitudes
 included)."
-  (if (<= amp (exp (* -90d0 (/ (log 10d0) 20d0))))
-      -90d0
-      (* (/ 20d0 (log 10d0)) (log amp))))
+  (select (<= amp (exp (* -90d0 (/ (log 10d0) 20d0))))
+          -90d0
+          (* (/ 20d0 (log 10d0)) (log amp))))
 
 ;;; Delay lines (delays.lisp): (delay-n in time &key max), delay-l and
 ;;; delay-c. TIME is in seconds, clamped at run time to [0, max] (NaN 0); the

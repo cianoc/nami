@@ -20,8 +20,8 @@
 ;;;;   (id :floor a)  (id :sqrt a) ...  libm functions of one operand: :floor :sqrt :sin :cos
 ;;;;                                    :tan :exp :log (emitted as calls of m_floor, ...)
 ;;;;   (id :< a b) ...                  comparisons :< :<= :> :>= := :/=, giving 1d0 or 0d0
-;;;;   (id :if c a b)                   a where c /= 0 (NaN included) else b, per sample; both
-;;;;                                    branches are evaluated (see *EXPRESSION-OPERATORS*)
+;;;;   (id :if c a b)                   (select c a b): a where c /= 0 (NaN included) else b, per
+;;;;                                    sample; both are computed (see *EXPRESSION-OPERATORS*)
 ;;;;   (id :sample-rate)                the sample rate
 ;;;;   (id :pack a b ...)               a width-N value whose channels are the width-1 nodes
 ;;;;                                    a, b, ... (N of them, N >= 2)
@@ -496,8 +496,8 @@ elements of a nested value summed left to right, expanding."
 ;;;                 clamped to [0, length - 1]; 0 when A is empty. A literal
 ;;;                 index into a literal array is picked at compile time;
 ;;;                 otherwise the index (as i64) is clamped and selects with
-;;;                 a chain of (if (= k j) ...), so nothing is read out of
-;;;                 bounds.
+;;;                 a chain of :if nodes, as SELECT-NTH does (SELECT-BY-INDEX),
+;;;                 so nothing is read out of bounds.
 ;;;   (length a)    the current length, an i64; LENGTH also takes a flat
 ;;;                 signal, giving its width (COMPILE-LENGTH)
 ;;;   (channels a)  a flat value of MAX channels, the elements
@@ -555,23 +555,58 @@ literal: here f64), its length a constant i64."
        (nth (max 0 (min literal (1- (array-value-literal-length array)))) elements))
       ((null (rest elements)) (unless literal (compile-aref-index graph form)) (first elements))
       (t
-       (let* ((index (if literal
-                         (integer-literal-node graph form
-                                               (max (element-min :i64) (min literal (element-max :i64)))
-                                               :i64)
-                         (compile-aref-index graph form)))
-              (zero (add-node graph :const (list 0 :i64)))
-              (one (add-node graph :const (list 1 :i64)))
-              (hi (add-node graph :- (list (array-value-length array) one)))
-              (k (add-node graph :max (list zero (add-node graph :min (list index hi))))))
-         (let ((value (car (last elements))))
-           (loop for j from (- (length elements) 2) downto 0
-                 for e = (nth j elements)
-                 do (setf value (typed-flat-call graph form :if
-                                                 (list (add-node graph := (list k (add-node graph :const (list j :i64))))
-                                                       e value)
-                                                 '(nil nil nil))))
-           value))))))
+       (select-by-index graph form
+                        (if literal
+                            (integer-literal-node graph form
+                                                  (max (element-min :i64) (min literal (element-max :i64)))
+                                                  :i64)
+                            (compile-aref-index graph form))
+                        (array-value-length array) elements)))))
+
+(defun select-by-index (graph form index length values)
+  "The one of VALUES (flat values of one element type) that INDEX, an i64
+node, picks after clamping to [0, LENGTH - 1]: a chain of :if nodes, so every
+value is computed. The rule of AREF and SELECT-NTH. LENGTH, an i64 node, is at
+most the number of VALUES; at 0 the first is picked."
+  (let* ((zero (add-node graph :const (list 0 :i64)))
+         (one (add-node graph :const (list 1 :i64)))
+         (hi (add-node graph :- (list length one)))
+         (k (add-node graph :max (list zero (add-node graph :min (list index hi)))))
+         (value (car (last values))))
+    (loop for j from (- (length values) 2) downto 0
+          do (setf value (typed-flat-call graph form :if
+                                          (list (add-node graph := (list k (add-node graph :const (list j :i64))))
+                                                (nth j values) value)
+                                          '(nil nil nil))))
+    value))
+
+(defun index-to-i64 (graph index)
+  "The flat value INDEX as an i64: an f64 truncated toward zero, saturated,
+NaN 0. A u64 is first clamped, in u64, to the i64 maximum, so a large one
+stays large (and selects the last element) instead of wrapping to a negative
+i64."
+  (convert-node graph
+                (if (eq (graph-element graph index) :u64)
+                    (add-node graph :min (list index (add-node graph :const (list (element-max :i64) :u64))))
+                    index)
+                :i64))
+
+(defun compile-select-nth (graph form)
+  "(select-nth i a b ...): the value I picks (SELECT-BY-INDEX), I of any type
+and all the arguments expanding, as one call on the widest."
+  (let ((count (max 0 (1- (length (rest form))))))
+    (unless (<= 2 count 64)
+      (compile-error form "SELECT-NTH takes an index and 2 to 64 values, got ~D value~:P." count))
+    (expand-call graph (mapcar (lambda (a) (compile-expression graph a)) (rest form))
+                 (make-list (1+ count) :initial-element t)
+                 (lambda (flat)
+                   (let* ((width (reduce #'max flat :key (lambda (v) (graph-width graph v))))
+                          (values (unify-operands graph form :select-nth (rest flat)
+                                                  (literal-integers graph (cddr form))))
+                          (length (add-node graph :const (list count :i64))))
+                     (select-by-index graph form (index-to-i64 graph (first flat)) length
+                                      (mapcar (lambda (v) (repack graph v width)) values))))
+                 :form form)))
 
 (defun compile-length (graph form)
   "(length x): the current length of the array X, or the number of channels
@@ -593,19 +628,14 @@ there too. A nested value is an error: it has elements, not channels."
 
 (defun compile-aref-index (graph form)
   "The index of (aref a i), not a literal: one channel of an integer type,
-as an i64. A u64 index is first clamped, in u64, to the i64 maximum, so a
-large one stays large (and selects the last element) instead of wrapping
-to a negative i64."
+as an i64 (INDEX-TO-I64)."
   (let ((index (compile-expression graph (third form))))
     (unless (flat-width-1-p graph index)
       (compile-error form "The index of AREF must be one channel, not ~S." (third form)))
-    (let ((element (graph-element graph index)))
-      (unless (integer-element-p element)
-        (compile-error form "The index of AREF must be an integer (a literal, or a value such as ~
-                             (i32 x)), not the f64 ~S." (third form)))
-      (when (eq element :u64)
-        (setf index (add-node graph :min (list index (add-node graph :const (list (element-max :i64) :u64)))))))
-    (convert-node graph index :i64)))
+    (unless (integer-element-p (graph-element graph index))
+      (compile-error form "The index of AREF must be an integer (a literal, or a value such as ~
+                           (i32 x)), not the f64 ~S." (third form)))
+    (index-to-i64 graph index)))
 
 (defun compile-expression (graph form)
   "Adds FORM's nodes to GRAPH; returns its value: a node id, or a nested
@@ -677,6 +707,8 @@ of a LET body there)."
           (compile-let graph form (string= name "LET*") statement array-allowed))
          ((string= name "AREF")
           (compile-aref graph form))
+         ((string= name "SELECT-NTH")
+          (compile-select-nth graph form))
          ((string= name "LENGTH")
           (compile-length graph form))
          ((string= name "CHANNELS")

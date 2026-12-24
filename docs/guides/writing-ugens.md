@@ -164,17 +164,18 @@ The test builds the ugen's wrapper (a synthdef with a parameter per ranged
 input and an audio input per unranged one) several ways and runs eight
 checks, each at 48 kHz and block size 64 unless it says otherwise:
 
-1. Latency: an impulse on each audio input in turn first changes the
-   output as many samples later as the ugen declares with `:latency`
-   (default 0), at the default parameters, or with every ranged input at its
-   minimum, or with every one at its maximum. A change is a difference from
+1. Latency: an impulse on each audio input in turn never changes the output
+   sooner than the number of samples the ugen declares with `:latency`
+   (default 0), at the default parameters, with every ranged input at its
+   minimum or with every one at its maximum, and first changes it exactly
+   that much later at one of the three. A change is a difference from
    the same run without the impulse, so what the ugen puts out by itself
    doesn't count. The other inputs are silent in one pair of runs, held at 1
    in another, where either factor of a product shows, and white noise in a
-   third, for a gain that a steady input doesn't open. An input whose change
-   with the others silent comes at the declared latency passes; if it acts
-   earlier through the others, a note says so. Otherwise the earliest change
-   of the three counts. A note names an input that changes nothing. An output
+   third, for a gain that a steady input doesn't open. When the change with
+   the others silent comes at the declared latency, that one counts; if the
+   input acts earlier through the others, a note says so. Otherwise the
+   earliest change of the three counts. A note names an input that changes nothing. An output
    that no input changes fails if it is silent, and gets a note if it has a
    signal of its own, such as noise. An input declared `:align nil` (below)
    is not checked, and a note says that too. Skipped for a ugen with no
@@ -253,9 +254,11 @@ It is also the wrong answer for an input that carries the sound as well as
 controlling it, such as either channel of a stereo look-ahead limiter: delay
 compensation would leave the sound itself out of line. Delay the sound by the
 look-ahead and declare that as `:latency`. Check 1 then passes, with a note
-that each channel acts earlier through the other, by the gain they share. If
-the input's own sound can get through early, as an undelayed dry signal in a
-dry/wet mix can, that note points to a mistake.
+that each channel acts earlier through the other, by the gain they share.
+The note is only for an early path that another audio input opens. An input
+whose own sound gets through early at any of the three settings fails, as the
+undelayed dry signal of a dry/wet mix does, even if the mix is fully wet by
+default: delay the dry signal too.
 
 So `my-lowpass` passes with its NaN notes: NaN in gives NaN out, which the
 engine handles by muting the node. It skips check 8, since it declares no

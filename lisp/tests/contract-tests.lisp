@@ -849,8 +849,16 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                     (duck-0 (in key (time :range (0 1/100) :default 1/200)) (+ in (delay-l key time :max 1/100)))
                     ;; Immediate at the maximum only.
                     (nearness (in (near :range (0 1/100) :default 0)) (delay-n in (- 1/100 near) :max 1/100))
-                    ;; Its onset is 1 only at the default, as THIRAN-1's.
+                    ;; Its onset is 1 only at the default, and 0 at both ends: a delay
+                    ;; its parameter sets, as THIRAN-1's, and no latency.
                     (thiran (in (delay :range (1/2 3/2) :default 1)) :latency 1
+                      (state (x1 0) (y1 0))
+                      (let* ((a (/ (- 1 delay) (+ 1 delay)))
+                             (y (- (+ (* a in) x1) (* a y1))))
+                        (setf x1 in)
+                        (setf y1 y)
+                        y))
+                    (thiran-0 (in (delay :range (1/2 3/2) :default 1))
                       (state (x1 0) (y1 0))
                       (let* ((a (/ (- 1 delay) (+ 1 delay)))
                              (y (- (+ (* a in) x1) (* a y1))))
@@ -862,19 +870,71 @@ DEFINITION, in which ORIGINAL is bound to the function replaced."
                     (closed-late (in (g :range (0 1) :default 0)) (* g (z1 in)))
                     ;; Immediate between the ends only, which is not tried.
                     (between (in (time :range (0 1) :default 0)) (delay-n in (abs (- time 1/2)) :max 1)))
-    (prebuild-contracts '() :width-1 '(echo-0 duck-0 nearness thiran closed closed-late between))
+    (prebuild-contracts '() :width-1 '(echo-0 duck-0 nearness thiran thiran-0 closed closed-late between))
     (loop for (ugen input onsets)
             in '((echo-0 "in" "sample 480 (default params), sample 0 (ranged params at minimum), declared latency 0")
                  (duck-0 "key" "sample 240 (default params), sample 0 (ranged params at minimum), declared latency 0")
                  (nearness "in" "sample 480 (default params), sample 480 (ranged params at minimum), sample 0 (ranged params at maximum), declared latency 0")
-                 (thiran "in" "sample 1 (default params), declared latency 1")
+                 (thiran-0 "in" "sample 1 (default params), sample 0 (ranged params at minimum), declared latency 0")
                  (closed "in" "no sample (default params), no sample (ranged params at minimum), sample 0 (ranged params at maximum), declared latency 0"))
           do (multiple-value-bind (failed passed) (run-check-1 ugen)
                (is equal '() failed "~A" ugen)
                (is = 1 (length (with-text passed (format nil "input ~A: " input) (concatenate 'string "output onset at " onsets)))
                    "~A: ~S" ugen passed)))
+    (let ((failed (run-check-1 'thiran)))
+      (is equal '("in") (failing-inputs failed))
+      (is = 1 (length (with-text failed "input in: " "output onset at sample 1 (default params), sample 0 (ranged params at minimum), sample 0 (ranged params at maximum), declared latency 1"))
+          "~S" failed))
     (is equal '("in") (failing-inputs (run-check-1 'closed-late)))
     (is equal '("in") (failing-inputs (run-check-1 'between)))))
+
+(define-test latency-early-mix
+  ;; Early at any of the three settings fails, though others give the latency:
+  ;; the dry signal of a mix has to be delayed too.
+  (with-test-ugens ((mix-fx (in (mix :range (0 1) :default 1/2)) :latency 48
+                      (+ (* (- 1 mix) (delay-n in 1/1000 :max 1/1000)) (* mix in)))
+                    (mix-swapped (in (wet :range (0 1) :default 1/2)) :latency 48
+                      (+ (* (- 1 wet) in) (* wet (delay-n in 1/1000 :max 1/1000))))
+                    ;; Early at the minimum only, the maximum only, the default only.
+                    (mix-wet (in (wet :range (0 1) :default 1)) :latency 48
+                      (+ (* (- 1 wet) in) (* wet (delay-n in 1/1000 :max 1/1000))))
+                    (mix-fx-0 (in (mix :range (0 1) :default 0)) :latency 48
+                      (+ (* (- 1 mix) (delay-n in 1/1000 :max 1/1000)) (* mix in)))
+                    (mix-middle (in (mix :range (0 1) :default 1/2)) :latency 48
+                      (+ (delay-n in 1/1000 :max 1/1000) (* mix (- 1 mix) in)))
+                    ;; Both delayed: right.
+                    (mix-right (in (mix :range (0 1) :default 1/2)) :latency 48
+                      (+ (* (- 1 mix) (delay-n in 1/1000 :max 1/1000))
+                         (* mix (delay-n (* in in) 1/1000 :max 1/1000))))
+                    (mix-late (in (mix :range (0 1) :default 1/2)) :latency 47
+                      (* (+ 1 mix) (delay-n in 1/1000 :max 1/1000))))
+    (prebuild-contracts '() :width-1 '(mix-fx mix-swapped mix-wet mix-fx-0 mix-middle mix-right mix-late))
+    (loop for (ugen default minimum maximum early)
+            in '((mix-fx 0 48 0 "default params, ranged params at maximum")
+                 (mix-swapped 0 0 48 "default params, ranged params at minimum")
+                 (mix-wet 48 0 48 "ranged params at minimum")
+                 (mix-fx-0 48 48 0 "ranged params at maximum")
+                 (mix-middle 0 48 48 "default params"))
+          for onsets = (format nil "output onset at sample ~D (default params), sample ~D (ranged params at minimum), ~
+                                    sample ~D (ranged params at maximum), declared latency 48"
+                               default minimum maximum)
+          do (let ((failed (run-check-1 ugen)))
+               ;; The input, and the output.
+               (is = 2 (length failed) "~A: ~S" ugen failed)
+               (is equal '("in") (failing-inputs failed) "~A" ugen)
+               (is = 1 (length (with-text failed "input in: " onsets (format nil "; too early with ~A: " early)
+                                 "not delayed to match"))
+                   "~A: ~S" ugen failed)
+               (is = 1 (length (with-text failed "of each audio input in turn" (concatenate 'string "earliest " onsets)))
+                   "~A: ~S" ugen failed)))
+    (multiple-value-bind (failed passed) (run-check-1 'mix-right)
+      (is equal '() failed)
+      (is = 1 (length (with-text passed "input in: " "output onset at sample 48 (default params), declared latency 48"))))
+    ;; The advice for an input that is late is another.
+    (let ((late (with-text (run-check-1 'mix-late) "input in: ")))
+      (is = 1 (length late))
+      (is = 1 (length (with-text late "if it is meant to be delayed" ":align nil")))
+      (false (with-text late "too early")))))
 
 (define-test contract-multichannel-bounded
   (with-test-ugens ((loud-out ((x :expand nil :width 4))

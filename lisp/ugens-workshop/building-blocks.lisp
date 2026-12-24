@@ -389,7 +389,6 @@ Examples:
 
 (defugen thiran-1 (in (delay :range (1/2 3/2) :default 1))
   :description "First-order Thiran allpass: a fractional delay of DELAY samples."
-  :latency 1
   :reference (lambda (sample-rate)
                (declare (ignore sample-rate))
                (let ((x1 0d0) (y1 0d0))
@@ -409,8 +408,8 @@ Examples:
 where it is most accurate), as ALLPASS-1 with coefficient (1 − d) / (1 +
 d), the first-order Thiran allpass. Its group delay is DELAY at DC and
 stays close to it up to a few kHz; its gain is 1 everywhere. For tuning
-waveguides and the fractional part of delay lines. Declares a latency of
-1, its delay at the default DELAY.
+waveguides and the fractional part of delay lines. The delay is deliberate
+and set by DELAY, like DELAY-N's, so it declares no latency.
 
 Examples:
 (measure:ugen-output '(thiran-1 :delay 1) 3 :inputs (list (measure:impulse 3)))

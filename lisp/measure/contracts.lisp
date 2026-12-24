@@ -390,7 +390,7 @@ longest time the library's delays take. A path that needs an input delayed by
 more than that does not show.")
 
 (defun latency-settings (ugen input-widths)
-  "The parameter settings check 1 tries, in order, as (name . args)."
+  "The parameter settings check 1 runs, in order, as (name . args)."
   (let ((params (wrapper-params ugen input-widths)))
     (flet ((at (bound)
              (loop for param in params
@@ -541,13 +541,14 @@ audio inputs silent if that is LATENCY, else the earliest of all."
   "Check 1: an impulse goes into each audio channel of UGEN in turn, once the
 other inputs have settled (LATENCY-ONSETS). The earliest onset that each
 channel causes, and the earliest in each output channel, counted from the
-impulse, must be the declared latency with the default parameters or, failing
-that, with every ranged one at its minimum or every one at its maximum: a
-delay or a filter that its parameters can make immediate is no latency. The
-onset with the other audio inputs silent, the input's own response, decides
-when it is the latency; an earlier one with something in the others is then a
-note, as when both inputs of a limiter share its gain. Otherwise the earliest
-of all decides. An input declared :ALIGN NIL is not checked, which is noted;
+impulse, must never be before the declared latency, with the default
+parameters, with every ranged one at its minimum or with every one at its
+maximum, and must be the latency in one of the three: a delay or a filter
+that its parameters can make immediate is no latency. The onset with the
+other audio inputs silent, the input's own response, decides when it is the
+latency; an earlier one with something in the others is then a note, as when
+both inputs of a limiter share its gain. Otherwise the earliest of all
+decides. An input declared :ALIGN NIL is not checked, which is noted;
 its impulse only shows which output channels it reaches. An output channel
 that no input reaches fails if it is silent, and is a note if it has a signal
 without the impulse (noise, say). Non-finite output with the default
@@ -566,42 +567,52 @@ a delay, say)."
                         for c from 0
                         when (nami::input-aligned-p input) collect c))
          (unaligned (loop for c below n unless (member c aligned) collect c))
-         ;; Per setting tried, LATENCY-ONSETS of ALIGNED, and of UNALIGNED.
-         (tried '())
+         ;; Per setting, LATENCY-ONSETS of ALIGNED, and of UNALIGNED.
+         (runs '())
          (reached '()))
     (labels ((onset-at (onset) (and onset (latency-onset-at onset)))
              (input-onsets (i)
-               (loop for rows in tried collect (judged-onset (nth i rows) latency)))
+               (loop for rows in runs collect (judged-onset (nth i rows) latency)))
              (output-column (o rows) (loop for row in rows collect (nth o row)))
-             (output-onsets (o runs)
+             (output-onsets (o &optional (runs runs))
                (loop for rows in runs
                      for column = (output-column o rows)
                      collect (or (find :non-finite column :key #'latency-onset-at)
                                  (judged-onset column latency))))
-             (early-text (onsets setting)
-               ;; For a note, when the earliest of ONSETS comes too soon in a
-               ;; setting that passed: where, or NIL.
-               (let ((earliest (earliest-onset onsets)))
-                 (when (< (onset-at earliest) latency)
-                   (format nil "at ~A, before the declared latency ~D (reported, not a failure)"
-                           (onsets-text (list earliest) (list (nth setting names))) latency))))
+             (early-text (judged onsets)
+               ;; For a note, when JUDGED, per setting, are not early but the
+               ;; earliest of ONSETS, per setting, is: the first such, or NIL.
+               (loop for onset in judged
+                     for earliest in (mapcar #'earliest-onset onsets)
+                     for name in names
+                     when (and (eql (onset-at onset) latency) (< (onset-at earliest) latency))
+                       return (format nil "at ~A, before the declared latency ~D (reported, not a failure)"
+                                      (onsets-text (list earliest) (list name)) latency)))
              (non-finite-by-default-p (onsets) (eq (onset-at (first onsets)) :non-finite))
              (silent-p (onsets) (notany #'onset-at onsets))
              (sounds-p (o)
-               (loop for rows in (append tried reached)
+               (loop for rows in (append runs reached)
                        thereis (loop for row in rows thereis (latency-onset-sounds (nth o row)))))
-             (passed (onsets) (position latency onsets :key #'onset-at))
-             (settled-p (onsets) (or (passed onsets) (non-finite-by-default-p onsets))))
+             (early-names (onsets)
+               (loop for onset in onsets
+                     for name in names
+                     when (and (integerp (onset-at onset)) (< (onset-at onset) latency)) collect name))
+             (passed (onsets)
+               ;; The first setting that gives the latency, or NIL, also when
+               ;; any setting is early.
+               (and (null (early-names onsets)) (position latency onsets :key #'onset-at)))
+             (judged-text (onsets)
+               ;; Up to the setting that passed, or all of them.
+               (let ((passed (passed onsets)))
+                 (onsets-text (if passed (subseq onsets 0 (1+ passed)) onsets) names))))
       (when (null inputs)
         (record-skip 1 ugen "no audio input")
         (return-from check-latency))
       (with-wrapper (lib ugen :input-widths input-widths)
         (when aligned
-          (loop for (nil . args) in settings
-                do (setf tried (append tried (list (latency-onsets lib seeds aligned args impulse-at))))
-                until (and (loop for i below (length aligned) always (settled-p (input-onsets i)))
-                           (loop for o below k always (settled-p (output-onsets o tried))))))
-        (when (and unaligned (loop for o below k thereis (silent-p (output-onsets o tried))))
+          (setf runs (loop for (nil . args) in settings
+                           collect (latency-onsets lib seeds aligned args impulse-at))))
+        (when (and unaligned (loop for o below k thereis (silent-p (output-onsets o))))
           (setf reached (loop for (nil . args) in settings
                               collect (latency-onsets lib seeds unaligned args impulse-at)))))
       (dolist (input (remove-duplicates inputs :from-end t))
@@ -609,7 +620,7 @@ a delay, say)."
           (note 1 ugen "input ~(~A~) is declared :align nil: its latency is not checked"
                 (nami::input-name input))))
       ;; Non-finite output with the default parameters.
-      (loop for row in (first tried)
+      (loop for row in (first runs)
             for c in aligned
             do (loop for onset in row
                      for o from 0
@@ -624,10 +635,10 @@ a delay, say)."
                                     (non-finite-name value) (< index impulse-at)))))
       (let ((dead 0))                   ; output channels that no input reaches
         (dotimes (o k)
-          (let* ((onsets (output-onsets o tried))
+          (let* ((onsets (output-onsets o))
                  (others (and (silent-p onsets) (output-onsets o reached)))
                  (passed (passed onsets))
-                 (early (and passed (early-text (output-column o (nth passed tried)) passed))))
+                 (early (and passed (early-text onsets (loop for rows in runs collect (output-column o rows))))))
             (cond ((non-finite-by-default-p onsets))
                   ((some #'integerp (mapcar #'onset-at others))
                    (note 1 ugen "~Aonly inputs declared :align nil reach the output: its latency is not checked"
@@ -643,12 +654,13 @@ a delay, say)."
                    (record passed 1 ugen
                            "~Aimpulse at sample ~D of each audio input in turn, onsets counted from it: ~
                             earliest output onset at ~A, declared latency ~D"
-                           (channel-text o k) impulse-at (onsets-text (or others onsets) names) latency)))))
+                           (channel-text o k) impulse-at (judged-text (or others onsets)) latency)))))
         (loop for c in aligned
               for i from 0
               for input = (latency-input-text ugen c input-widths)
               for onsets = (input-onsets i)
               for passed = (passed onsets)
+              for early = (early-names onsets)
               do (cond ((non-finite-by-default-p onsets))
                        ((silent-p onsets)
                         ;; When no output responds at all, that has failed.
@@ -659,14 +671,19 @@ a delay, say)."
                        (t
                         (record passed 1 ugen
                                 "~A: impulse at sample ~D, onsets counted from it: output onset at ~A, ~
-                                 declared latency ~D~:[; if it is meant to be delayed, or read ahead of ~
-                                 the others, declare the input :align nil~;~]"
-                                input impulse-at (onsets-text onsets names) latency passed)))
+                                 declared latency ~D~A"
+                                input impulse-at (judged-text onsets) latency
+                                (cond (passed "")
+                                      (early (format nil "; too early with ~{~A~^, ~}: this input is not delayed ~
+                                                          to match the latency (only if it is read ahead of the ~
+                                                          others on purpose, declare it :align nil)"
+                                                     early))
+                                      (t "; if it is meant to be delayed, declare the input :align nil")))))
                  (when passed
-                   (let ((early (early-text (nth i (nth passed tried)) passed)))
+                   (let ((early (early-text onsets (loop for rows in runs collect (nth i rows)))))
                      (when early
                        (note 1 ugen "~A acts earlier through the other inputs, ~A" input early)))
-                   (loop for onset in (nth i (nth passed tried))
+                   (loop for onset in (nth i (nth passed runs))
                          for late = (latency-onset-at onset)
                          for o from 0
                          when (and (integerp late) (> late latency))
@@ -1379,12 +1396,14 @@ that only a changing input opens shows only there. They start a second, and
 the declared latency, before the impulse. A path that needs one of them
 delayed by more, or that is open in none of the three, does not show: its
 input gets a note, if nothing else of it shows. The earliest onset each input
-causes, and the earliest in each output channel, must be the declared latency
-with the default parameters, or with every ranged one at its minimum, or with
-every one at its maximum; a later one on a single path is a note. An input's
-own response, with the others silent, decides first: when that comes at the
-declared latency the input passes, and so does an output channel, and an
-earlier onset with something in the other inputs is a note. So a limiter
+causes, and the earliest in each output channel, must never be before the
+declared latency, with the default parameters, with every ranged one at its
+minimum or with every one at its maximum, and must be the latency in one of
+the three; a later one on a single path is a note. So a dry/wet mix whose dry
+signal is not delayed fails, even if it is fully wet by default. An input's
+own response, with the others silent, decides first in each: when that comes
+at the declared latency it counts, for the output channel too, and an earlier
+onset with something in the other inputs is a note. So a limiter
 passes whose inputs, each delayed by its look-ahead, share a gain that each
 of them lowers at once. An input that reaches no output is a note; an output
 channel that no input reaches fails if it is silent, and is a note if it has

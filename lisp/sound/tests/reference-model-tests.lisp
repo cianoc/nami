@@ -43,10 +43,13 @@
 ;;;;     is the first on another, the second the second, and so on;
 ;;;;   - a loop is there if one run of frames of one copy covers all of it;
 ;;;;   - of several copies of a loop, one keeps its identity, so a warning is about the
-;;;;     others: the one that starts first. Where they start at one frame, the original
-;;;;     keeps it over a mixed-in copy, whatever channels they are on. The lower channel
-;;;;     decides only between copies of equal standing, those made separate copies
-;;;;     equally often. Where merged channels differ, the higher one's is a copy too.
+;;;;     others. The copy that starts first keeps it, even a mixed-in one when the
+;;;;     original starts later. Only where they start at the same frame does the
+;;;;     original keep it over a mixed-in copy, whatever channels they are on;
+;;;;   - the lower channel decides only between copies of equal standing that start at
+;;;;     the same frame. Equal standing is having been split off as a separate copy the
+;;;;     same number of times. Where channels differ at a merge, the higher channel's is
+;;;;     split off too, so a mixed-in copy on a lower channel can win over it.
 
 (defvar *ann-count* 0)
 
@@ -1704,6 +1707,50 @@ them, half of the sounds are stereo instead of a quarter."
              (multiple-value-bind (model code) (recipe-spans frames annotation recipe)
                (is equal spans model "~(~A~), the model" name)
                (is equal spans code "~(~A~), the code" name)))))
+
+;; S, 4 stereo frames, has a loop on all of them. After RECIPE, everything is replaced by
+;; a sound with the loop that has the original identity, so that one isn't lost, and the
+;; warnings are about the copies that didn't keep it.
+(define-test loop-identity-tests
+  :parent nami-sound/tests
+  (let* ((s (make-sound-from-arrays (loop repeat 2 collect (make-array 4 :initial-element 0.0d0))
+                                    :sample-rate 1000 :format :f64
+                                    :metadata '(:loops ((:mode :forward :start 0 :end 4 :count 0)))))
+         (original (make-version 's s (ref-add (ref-new 4 2) :loop :loop 0 4)))
+         ;; Silence with S mixed in, so its loop is only a mixed-in copy.
+         (mixed-in '(:overlay (:trim (:insert-silence s 0 4) 0 4) s 0)))
+    (flet ((check (name recipe loops dropped &optional (replacement 's))
+             (let ((version (version-from-recipe recipe original)))
+               (is equal loops (ref-view (version-model version) :loop) "~A, the model's loops" name)
+               (is equal loops (sound-view (version-sound version) :loop) "~A, the code's loops" name)
+               (multiple-value-bind (replaced lost warnings)
+                   (apply-piece-edit :replace-region
+                                     (list version (version-from-recipe replacement original))
+                                     (list 0 (ref-frames (version-model version))))
+                 (declare (ignore replaced))
+                 (is equal (list dropped) lost "~A, dropped by the model" name)
+                 (is equal (list (apply #'loop-warning dropped)) warnings
+                     "~A, dropped by the code" name)))))
+      (check "The copy that starts first, before the original"
+             '(:overlay (:insert-silence s 0 2) s 0)
+             '((0 4) (2 6)) '(2 6))
+      (check "At one frame, the original on the higher channel"
+             `(:merge (:insert-silence (:scale (:split ,mixed-in 0) 2) 2 2) (:split s 1))
+             '((0 2) (0 4)) '(0 2))
+      (check "Two mixed-in copies, the lower channel's"
+             `(:merge (:split ,mixed-in 0) (:insert-silence (:scale (:split ,mixed-in 1) 2) 2 2))
+             '((0 2) (0 4)) '(0 2))
+      ;; Channel 0 has only the first half of the loop. Channel 2 has all of it, but
+      ;; differs from channel 0, so the merge splits it off. That puts it on a par with
+      ;; the mixed-in copy on channel 1, scaled to 3 frames, and the lower channel wins.
+      (check "A mixed-in copy and a higher channel split off by a merge"
+             '(:edit-region s nil nil nil
+               ((:split (0) (0))
+                (:insert-silence (1) (0 4)) (:trim (2) (0 4)) (:overlay (3 1) (0)) ; 4: mixed in
+                (:scale (4) (3)) (:insert-silence (5) (3 1))                       ; 6: channel 1
+                (:trim (1) (0 2)) (:insert-silence (7) (2 2))                      ; 8: channel 0
+                (:merge (8 6 1) ())))
+             '((0 3) (0 4)) '(0 4) '(:merge s (:split s 0))))))
 
 ;;; Known mismatches
 ;;;

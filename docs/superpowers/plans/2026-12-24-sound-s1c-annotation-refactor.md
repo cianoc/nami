@@ -12,7 +12,7 @@
 
 **Tech Stack:** SBCL 2.6.11 (`tools/sbcl-version`), ASDF, Parachute.
 
-**Spec:** `docs/superpowers/specs/2026-12-05-sound-design.md` (Regions, Loops). One sentence is added to its Loops paragraph in Task 5 (Q6, approved); nothing else changes, and its table of plans isn't edited to list S1c (that would need your approval as a spec change). The rules in detail are the header comment of `lisp/sound/tests/reference-model-tests.lisp:9-60`.
+**Spec:** `docs/superpowers/specs/2026-12-05-sound-design.md` (Regions, Loops). One sentence is added to its regions paragraph in Task 4 (Q7, approved) and one to its Loops paragraph in Task 5 (Q6, approved); nothing else changes, and its table of plans isn't edited to list S1c (that would need your approval as a spec change). The rules in detail are the header comment of `lisp/sound/tests/reference-model-tests.lisp:9-60`.
 
 **Branch:** `sound-refactor`, off `8c6b4ce` (S1b, #29); one pull request; Cian merges.
 
@@ -87,7 +87,7 @@ Line numbers in `reference-model-tests.lisp` below are from before `bb579c7`; fr
 - **D6. Kept, as the rules need them:** the side list per cut, origin intervals, and the split between a version's lanes and its settled form.
 - **D7. Kept as they are:** segment maps, exactness, metadata, points (`%follow-point(s)`), rounding, and the warning texts. `eval.lisp`, `splice.lisp`, `edit.lisp` and `channels.lisp` aren't touched.
 
-- **D8. Cut speed is a goal, not a test, and so is what a cut allocates.** On 16,000 copies that is 31.8 MB now and was 11.7 MB in S1a; every stage reports it beside the time. One cut should take no more than S1a's 1.1 ms on 1,600 copies and 11.3 ms on 16,000. Lanes should bring most of it by themselves: they need no `equal` keys and no masks mid-edit, and channels that share a lane skip the matching (D2). On top of that, an edit whose placed parts include no sliver skips naming, sides and hand-off. Beyond this, no special path for cuts: a second way to settle would bring back what this plan removes. If the goal is missed, the report gives the time reached, a profile, and what closing the gap would cost, for Cian to decide.
+- **D8. Cut speed is a goal, not a test, and so is what a cut allocates.** On 16,000 copies that is 31.8 MB now and was 11.7 MB in S1a; every stage reports it beside the time. One cut should take no more than S1a's 1.1 ms on 1,600 copies and 11.3 ms on 16,000. Lanes should bring most of it by themselves: they need no `equal` keys and no masks mid-edit, and channels that share a lane skip the matching (D2). On top of that, an edit whose placed parts include no sliver skips naming, sides and hand-off. Beyond this, no special path for cuts: a second way to settle would bring back what this plan removes. It is part of the success criterion. If it is missed, the report gives the time reached, a profile, and what closing the gap would cost, for Cian to decide.
 
 ## Global Constraints
 
@@ -128,7 +128,17 @@ The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand
 - Fixing Q7 can move regions that start at one frame, which only the log sees; Task 4, step 3 says what was tried.
 - Three loop chains from an earlier search aren't explained yet; Task 5 names them.
 
+## Success criterion
+
+Set by Cian on 2026-12-24, in place of a number of lines saved. All three hold at the end of Task 6:
+
+1. **The old key and mask machinery is fully deleted:** everything in Task 6, step 2. One function, `%same-on-channels`, decides what is the same on two channels, and channel masks are made only once a version settles.
+2. **The speed and memory targets are met:** one cut takes no more than 1.1 ms on 1,600 copies, and 11.3 ms and 11.7 MB on 16,000 (D8).
+3. **All known mismatches with the model are resolved:** the list under "How equivalence is checked", the causes the stress run turned up, and the loop slivers in Task 5, step 1, as Cian decides once their cause is known.
+
 ## Expected size
+
+An estimate, not a target.
 
 `segments.lisp` is 1,357 lines. About 950 of them follow spans and settle slivers, and are replaced by about 620.
 
@@ -139,8 +149,6 @@ The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand
 | 4 | 1,740 | regions moved |
 | 5 | 1,820 | loops moved |
 | 6 | **1,030 (−330)** | old path deleted |
-
-The final figure was an estimate, and if it came out above −200, the design wouldn't have paid off in size.
 
 **Corrected after Task 3 (2026-12-24):** the file has 1,960 lines, and the final figure is out of reach. Task 6 can delete about 650 lines, counted definition by definition, not 950. With what Tasks 4 and 5 add, the file ends at about 1,350 to 1,450 lines, so no shorter than at the start. The review found the lanes about right for their job, with 20 to 30 lines to save. Tests grow by more than the 350 lines expected: `stress.lisp` alone is about 1,000.
 
@@ -252,7 +260,7 @@ Per-task review: **yes**. Channel masks and mixes; two known mismatches are fixe
   - `regions-at-one-frame-keep-their-order-tests`: three regions added in the order `:b`, `:a`, `:c`, all starting at 2, stay in that order after a cut, a reverse, a mix and a region function.
   - `merged-slivers-keep-their-place-tests`: `mixes-in-functions` seed 5 trial 78 of the stress run gives `:all`, then `:right`, both at [0, 1). Fixing Q7 by sorting slivers by channel swaps them, and the model can't see it.
   - The regions' case of `snapshot-in-an-edit-keeps-slivers-tests` (Task 3, step 7b).
-  - `three-channel-mix-tests`: three mono channels, 1 and 2 scaled alike and 0 differently, merged and then mixed with rows `(0 1 1)` and `(1 1 1)`. Also the case in step 3, with runs at 0 and 4. Compared with the model through `ref-merge` and `ref-separate-channels`.
+  - `three-channel-mix-tests`: three mono channels, 1 and 2 scaled alike and 0 differently, merged and then mixed with rows `(0 1 1)` and `(1 1 1)`. Also the ordering case from Task 3's review: runs at 0 and 4 on channel 0, only the one at 4 on channel 1, only the one at 0 on channel 2, then 1 and 2 added. The parts stay in playing order, and the rows agree with the model. Show it failing when step 3's `:spread` is left out. Compared with the model through `ref-merge` and `ref-separate-channels`.
 - [ ] **Step 3:** Move regions over. Where a segment adds channels together, the source layout goes through `%separate-copies` first, with `:spread` over just the channels that are added. Without it, two lanes of one copy can reach one output channel, and their parts end up out of order: with runs at 0 and 4 on channel 0, only the one at 4 on channel 1 and only the one at 0 on channel 2, adding 1 and 2 gives parts at 4, then 0.
   `%separate-copies` maps a part only to a copy, so a merged part is the lowest channel's, unchanged. That gives the right side, but not the earlier place in the listing: map it to a copy and a replacement part. Task 5 needs the same to unite origins. Settled runs that are the same on several channels become one region; `%run-channels` still keeps a channel list as it was written.
   Alike slivers that a mix makes into one keep the lower channel's side (Q7), and `sound-regions` keeps its order. In the old code one place in a list decides both the order and what the next step joins a sliver to, so a region carries its place in the listing apart from its place in a lane, slivers included. A merged sliver takes the earlier of the two places in the listing.
@@ -303,7 +311,7 @@ Per-task review: no; the whole-branch review follows at once.
 - [ ] **Step 3:** `grep -nE "equiv-key|folded|same-runs|first-dir|defer-p|defer-handoff|pending-" lisp/sound/src/*.lisp` finds nothing. Bring the comment at the top of `segments.lisp` up to date.
 - [ ] **Step 4: Laziness and progress.** `eval.lisp` has no diff, and E3 shows the same segment maps. Run `s1b-futures-progress-and-cancellation-tests` (`s1b-integration-tests.lisp:7`) and the evaluator tests (`eval-tests.lisp:89, 147, 396`). Then repeat the reviewer's check in the scratchpad: 5,000 random chains with whole-buffer steps, a random span pulled with and without a progress function on old and new code. The number of whole-buffer runs and the audio must be the same in all four.
 - [ ] **Step 5: Large runs.** E2 with at least 500,000 chains on fresh seeds, in runs of about a minute each. E3 on seeds 1–14. Report known mismatches the old code had, those left (0), and anything else (0).
-- [ ] **Step 6: Timings** before and after, alone on the machine, for every row of the baseline, with S1a's cut beside them. Say plainly whether D8's goal is met.
+- [ ] **Step 6: Timings** before and after, alone on the machine, for every row of the baseline, with S1a's cut beside them. Say plainly, for each of the three points of the success criterion, whether it is met.
 - [ ] **Step 7:** Tell Cian it's time for the maintainer session, and wait for its commit. It has three things to do: move the `*known-mismatches*` entries, and add Q6's and Q7's rules to the rules at the top of the model file, in the words the spec has (Q7's is quoted in Task 4, step 3). The default suite then has no skips.
 - [ ] **Step 8:** All of these pass: `lisp/sound/test.sh`, `engine` and `docs` modes (the reference unchanged), `lisp/patterns/test.sh`, `make test`. Commit: `sound: remove the piece and run code that lanes replace`.
 - [ ] **Step 9: Linux:** a fresh clone in `nami-linux`, with the PATH and `SBCL` of its own toolchain; sound (default, engine) and patterns. Then set S1c to done in both roadmaps, open the pull request, and wait for CI.

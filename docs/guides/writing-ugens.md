@@ -175,7 +175,9 @@ checks, each at 48 kHz and block size 64 unless it says otherwise:
    third, for a gain that a steady input doesn't open. The change with the
    others silent is the input's own. If that is early at any setting, the
    input fails. If it comes at the declared latency at one, the input passes,
-   and a note says so if it acts earlier through the others at any setting.
+   and a note says so if it acts earlier through the others at any setting:
+   expected for a shared gain, but it can also mean that the input's own sound
+   leaks through early when another input opens the path.
    Otherwise the earliest change of the three counts. A note names an input
    that changes nothing. An output that no input changes fails if it is
    silent, and gets a note if it has a signal of its own, such as noise. An

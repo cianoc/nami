@@ -443,6 +443,87 @@ number) and contains every string of PARTS."
     (dolist (bad '(((iw :y 3)) ((onepole)) ((iw :x 2) (iw :x 3)) (iw)))
       (fail (macroexpand-1 `(define-contract-tests :ugens (iw) :input-widths ,bad)) error "~S" bad))))
 
+;;; A range that follows the sample rate is that of the rate of the run.
+
+(define-test contract-draws-at-rate
+  (with-test-ugens ((rated (x (f :range (20 (min 20000 (:nyquist 98/100))) :default 440 :units "Hz")
+                              (g :range ((/ 1000 (sample-rate)) (/ (sample-rate) 1000)) :default 10))
+                      (* x f g)))
+    (flet ((ranges (rate)
+             (list (multiple-value-list (nami:range-at '(20 (min 20000 (:nyquist 98/100))) rate))
+                   (multiple-value-list (nami:range-at '((/ 1000 (sample-rate)) (/ (sample-rate) 1000)) rate))))
+           ;; The values of F, then of G, that check 2 draws, that the events of
+           ;; checks 3 and 7 move to, and that check 1 sets.
+           (values-of (params) (list (getf params :f) (getf params :g))))
+      (dolist (*sample-rate* '(22050 44100 48000))
+        (destructuring-bind ((f-lo f-hi) (g-lo g-hi)) (ranges *sample-rate*)
+          (let ((draws (mapcar #'values-of (nami-engine/measure::draw-params 'rated '() 400 1)))
+                (settings (loop for (nil . args) in (rest (nami-engine/measure::latency-settings 'rated '()))
+                                collect (values-of args))))
+            (dolist (values (list* (mapcar #'second (nami-engine/measure::event-params 'rated '()))
+                                   (mapcar #'second (nami-engine/measure::distinct-event-params 'rated '()))
+                                   draws))
+              (destructuring-bind (f g) values
+                (true (<= f-lo f f-hi) "f ~A at ~D Hz" f *sample-rate*)
+                (true (<= g-lo g g-hi) "g ~A at ~D Hz" g *sample-rate*)))
+            ;; They reach across it, and check 1 its ends.
+            (true (> (reduce #'max draws :key #'first) (* 0.95d0 f-hi)) "~D Hz" *sample-rate*)
+            (true (> (reduce #'max draws :key #'second) (* 0.95d0 g-hi)) "~D Hz" *sample-rate*)
+            (is equal (list (list f-lo g-lo) (list f-hi g-hi)) settings)))))))
+
+;;; A declared default is tested as declared, wherever it is: a call that omits
+;;; the input plays it. One that the tests choose, for an input without a
+;;; default, is in the range at the rate of the run. The wrapper and the
+;;; reference's inputs have the same value.
+
+(define-test contract-default-values
+  (with-test-ugens ((off-range (x (f :range ((:nyquist 1/100) (:nyquist 1/2)))
+                                  (g :range (1 (:nyquist 1/2)) :default 20000 :expand nil))
+                      :reference (lambda (sr)
+                                   (declare (ignore sr))
+                                   (lambda (in) (destructuring-bind (x f g) in (+ (* x f) g))))
+                      (+ (* x f) g)))
+    ;; F has no default: the wrapper's own is 40, the lowest F gets. G's is
+    ;; above its range but at 96 kHz.
+    (loop with g = 20000d0
+          for (*sample-rate* f) in '((22050 110.25d0) (48000 240d0) (96000 480d0))
+          for noise = (nami-engine/measure::noise-inputs 'off-range '() 1100 1)
+          for out = (first (nami-engine/measure::reference-run 'off-range 1 64 '() :frames 1100))
+          for readers = (nami-engine/measure::reference-input-readers 'off-range '() noise 1000)
+          do (is equal (list f g) (mapcar (lambda (reader) (funcall reader 999)) (rest readers)))
+             (is = (+ (* (aref (first noise) 999) f) g) (aref out 999) "~D Hz" *sample-rate*)
+             ;; Each lane's F, and the one G of all lanes.
+             (nami-engine/measure::with-wrapper (lib 'off-range :width 2)
+               (is equal (list (+ f g) (+ f g))
+                   (mapcar (lambda (out) (aref out 0))
+                           (nami-engine/measure::run-outputs lib 1 :inputs (list (nami-engine/measure::dc 1 1)
+                                                                                 (nami-engine/measure::dc 1 1))))))
+             ;; A value given takes the place of the chosen one.
+             (nami-engine/measure::with-wrapper (lib 'off-range)
+               (is = (+ 7d0 g)
+                   (aref (first (nami-engine/measure::run-outputs lib 1 :inputs (list (nami-engine/measure::dc 1 1))
+                                                                        :args '(:f 7d0)))
+                         0))))
+    (multiple-value-bind (failed passed) (run-check-7 'off-range)
+      (is equal '() failed)
+      (true (with-text passed "contract 7" "default params with (:f 240.0), moved at")))
+    (true (with-text (nth-value 1 (run-check-1 'off-range))
+            "onset at sample 0 (default params with (:f 240.0))"))))
+
+(define-test contract-default-faults
+  ;; A fault only at a declared default outside its range.
+  (with-test-ugens ((dry-default (in (mix :range (0 1/2) :default 1)) :latency 48
+                      (select (> mix 3/4) in (delay-n in 1/1000 :max 1/1000)))
+                    (loud-default (in (g :range (0 1) :default 2))
+                      :reference (lambda (sr)
+                                   (declare (ignore sr))
+                                   (lambda (in) (* (first in) (second in))))
+                      (* in (select (> g 1) 3 g))))
+    (check-only-fails (run-check-1 'dry-default) 1
+                      "output onset at sample 0 (default params), sample 48 (ranged params at minimum), sample 48 (ranged params at maximum), declared latency 48")
+    (check-only-fails (run-check-7 'loud-default) 7
+                      "default params, moved at" "compiled and reference first differ at sample 0")))
+
 (define-test wrapper-channels
   ;; Three lanes of a ugen with an expanding input, a shared two-channel one, a
   ;; shared three-channel parameter and two output channels: outputs lane by

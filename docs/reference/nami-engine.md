@@ -298,13 +298,18 @@ Examples:
 Returns the parameter type named NAME (a symbol, matched by name) as a
 plist (:name :base :range :curve :units :default :description :convert),
 or NIL when there is none (see DEFPARAM-TYPE). The range is in
-double-floats; :convert is the symbol naming the conversion ugen.
+double-floats, at its widest over the supported sample rates when it uses the
+rate, and then :range-form, last, is the range as written (see RANGE-AT; for
+any other range the key is left out, so GETF gives NIL); :convert is the symbol
+naming the conversion ugen.
 
 Examples:
 
 ```lisp
 (getf (find-param-type 'freq) :range)
 => (20.0d0 20000.0d0)
+(getf (find-param-type 'freq) :range-form)
+=> (20 (MIN 20000 (:NYQUIST 0.98d0)))
 (getf (find-param-type 'midinote) :base)
 => :INT
 (getf (find-param-type 'db) :convert)
@@ -635,14 +640,41 @@ Examples (engine):
 => (NIL NIL NIL)
 ```
 
+### range-at
+
+`(range sample-rate)`
+
+Returns the bounds that RANGE, a parameter's or ugen input's range as
+written, has at SAMPLE-RATE, as two values: the low and the high one, both
+double-floats, the same to the last bit as the ones the synth computes when it
+loads. RANGE is (lo hi), each a number, or an expression of numbers and
+(SAMPLE-RATE) with +, -, *, /, MIN and MAX; (:NYQUIST F) is short for (* F 1/2
+(SAMPLE-RATE)). Where the low bound is above the high one, the high one is the
+low one. Below +MIN-SAMPLE-RATE+ or above +MAX-SAMPLE-RATE+, the bounds are the
+ones at that rate. Signals an error when RANGE is no range, or a bound divides
+by 0, overflows or underflows at that rate. SYNTHDEF-PARAM-INFO gives a
+parameter's range as written, as :RANGE-FORM.
+
+Examples:
+
+```lisp
+(multiple-value-list (range-at '(20 (min 20000 (:nyquist 98/100))) 48000))
+=> (20.0d0 20000.0d0)
+(multiple-value-list (range-at '(20 (min 20000 (:nyquist 98/100))) 22050))
+=> (20.0d0 10804.5d0)
+(multiple-value-list (range-at '(0 (/ 480 (sample-rate))) 96000))
+=> (0.0d0 0.005d0)
+```
+
 ### range-hi
 
 `(r)`
 
 Returns the upper bound of the RANGE R, a double-float. When
 RANGE-UNBOUNDED-SOURCE of R is NIL, every value of the node is at most
-this; otherwise it is only what the analysis derived (possibly positive
-infinity) and guarantees nothing: the node may take larger values, an
+this (in a body that uses (SAMPLE-RATE), at a rate from +MIN-SAMPLE-RATE+ to
++MAX-SAMPLE-RATE+); otherwise it is only what the analysis derived (possibly
+positive infinity) and guarantees nothing: the node may take larger values, an
 infinity or NaN.
 
 Examples:
@@ -659,8 +691,9 @@ Examples:
 
 Returns the lower bound of the RANGE R, a double-float. When
 RANGE-UNBOUNDED-SOURCE of R is NIL, every value of the node is at least
-this; otherwise it is only what the analysis derived (possibly negative
-infinity) and guarantees nothing: the node may take smaller values, an
+this (in a body that uses (SAMPLE-RATE), at a rate from +MIN-SAMPLE-RATE+ to
++MAX-SAMPLE-RATE+); otherwise it is only what the analysis derived (possibly
+negative infinity) and guarantees nothing: the node may take smaller values, an
 infinity or NaN.
 
 Examples:
@@ -676,9 +709,10 @@ Examples:
 `(r)`
 
 Returns NIL when the RANGE R is bounded (its bounds are finite, every
-value of the node lies within them and none is NaN), else a plist naming
-why it is not: (:param name) for a parameter with no range, (:input k),
-(:sample-rate), (:state ugen) for a ugen's state, (:feedback form),
+value of the node lies within them and none is NaN; in a body that uses
+(SAMPLE-RATE), at a rate from +MIN-SAMPLE-RATE+ to +MAX-SAMPLE-RATE+), else a
+plist naming why it is not: (:param name) for a parameter with no range,
+(:input k), (:state ugen) for a ugen's state, (:feedback form),
 (:division form) for a division by a range holding 0, (:function f form)
 for sqrt, log or tan outside their bounded domain, or (:overflow form).
 FORM is the source form that made the node.
@@ -1279,16 +1313,19 @@ Examples:
 
 Returns synthdef NAME's parameters in index order, each a plist (:name
 :index :kind :type :default :range :curve :units :description), with
-:members too for an :enum, and :max and :element for an :array. NAME is the
-library's parameter name (a lowercase string); KIND is :f64, :int, :bool,
-:enum or :array; TYPE is the parameter type's symbol (see DEFPARAM-TYPE), or
-NIL; DEFAULT is a double-float for :f64, an integer for :int, T or NIL for
-:bool, the member for :enum and a vector for :array (doubles, or integers
-for an integer element type); RANGE is (lo hi) in double-floats or NIL ((0
-1) for :bool, (0 n-1) for an :enum of n members, which are sent as their
-indices; NIL for :array). MAX is an array's most elements and ELEMENT its
-element type (:f64, or an integer type such as :i32). CURVE, UNITS and
-DESCRIPTION are the metadata that stays in Lisp.
+:range-form too for a range that uses the sample rate, :members for an :enum,
+and :max and :element for an :array. NAME is the library's parameter name (a
+lowercase string); KIND is :f64, :int, :bool, :enum or :array; TYPE is the
+parameter type's symbol (see DEFPARAM-TYPE), or NIL; DEFAULT is a double-float
+for :f64, an integer for :int, T or NIL for :bool, the member for :enum and a
+vector for :array (doubles, or integers for an integer element type); RANGE is
+(lo hi) in double-floats or NIL ((0 1) for :bool, (0 n-1) for an :enum of n
+members, which are sent as their indices; NIL for :array). A range that uses
+the sample rate is there at its widest over the supported rates, and RANGE-FORM
+is that range as written; for its bounds at a rate see RANGE-AT. For any other
+range the key is left out, so GETF gives NIL. MAX is an array's most elements
+and ELEMENT its element type (:f64, or an integer type such as :i32). CURVE,
+UNITS and DESCRIPTION are the metadata that stays in Lisp.
 
 Examples:
 
@@ -1298,7 +1335,7 @@ Examples:
 (mapcar (lambda (p) (getf p :kind)) (synthdef-param-info 'doc-pad))
 => (:F64 :F64 :ENUM)
 (first (synthdef-param-info 'doc-pad))
-=> (:NAME "freq" :INDEX 0 :KIND :F64 :TYPE NAMI::FREQ :DEFAULT 440.0d0 :RANGE (20.0d0 20000.0d0) :CURVE :EXP :UNITS "Hz" :DESCRIPTION NIL)
+=> (:NAME "freq" :INDEX 0 :KIND :F64 :TYPE NAMI::FREQ :DEFAULT 440.0d0 :RANGE (20.0d0 20000.0d0) :CURVE :EXP :UNITS "Hz" :DESCRIPTION NIL :RANGE-FORM (20 (MIN 20000 (:NYQUIST 0.98d0))))
 (getf (third (synthdef-param-info 'doc-pad)) :members)
 => (:SINE :SAW)
 (defsynth doc-chord ((freqs :type (array :max 16) :default #(400 800 1200)))
@@ -1386,9 +1423,11 @@ Examples:
 `(name)`
 
 A plist describing ugen NAME (a symbol, matched by name), or NIL: :NAME
-:INPUTS (each (name :range :default :units :expand), then :TYPE or :WIDTH
-when declared, and :ALIGN NIL when declared so; a literal input has :ONE-OF,
-its values, and :DEFAULT only when it has one, as NIL may be a value) :STATE
+:INPUTS (each (name :range :default :units :expand), :RANGE in double-floats,
+at its widest over the supported sample rates when it uses the rate, and then
+the range as written follows as :RANGE-FORM; then :TYPE or :WIDTH when
+declared, and :ALIGN NIL when declared so; a literal input has :ONE-OF, its
+values, and :DEFAULT only when it has one, as NIL may be a value) :STATE
 (the state variables' names) :TEMPLATE (the IR template with every input one
 channel wide, or as wide as the :WIDTH it declares, see TEMPLATE-FORM; NIL for
 a ugen whose :EXPAND NIL input declares no :WIDTH and must be wider; a literal
@@ -1404,6 +1443,8 @@ Examples:
 => (:CUTOFF NAMI::FREQ)
 (getf (ugen-metadata 'saw) :output-range)
 => (-1.0d0 1.0d0)
+(first (getf (ugen-metadata 'saw) :inputs))
+=> (NAMI::FREQ :RANGE (0.0d0 96000.0d0) :DEFAULT 440.0d0 :UNITS "Hz" :EXPAND T :RANGE-FORM (0 (:NYQUIST 1)))
 (defugen doc-sign ((of :one-of (:plus :minus) :default :plus) x)
   (if (eq of :plus) x (- x)))
 (first (getf (ugen-metadata 'doc-sign) :inputs))
@@ -1462,8 +1503,9 @@ Examples:
 Defines the parameter type NAME, for defsynth parameters written (param
 :type NAME ...). Its arguments are not evaluated. BASE is :f64 (the
 default), :int, :bool or (:enum key ...), keywords; RANGE is (lo hi), lo <=
-hi (integers for :int; none for :bool and :enum); CURVE is :lin, :exp or
-:db; UNITS and DESCRIPTION are strings; DEFAULT is a number for :f64, an
+hi (integers for :int; none for :bool and :enum), each bound a number or an
+expression of numbers and (sample-rate) that follows the sample rate (see
+RANGE-AT); CURVE is :lin, :exp or :db; UNITS and DESCRIPTION are strings; DEFAULT is a number for :f64, an
 integer for :int, T or NIL for :bool, a member for :enum (without one: 0, or
 the nearer end of RANGE when 0 is outside it, for :f64 and :int; NIL for
 :bool; the first member for :enum). The same rule gives a defsynth parameter
@@ -1491,7 +1533,8 @@ always means the number it prints as. The names buffer and bus are reserved
 for plan 3c. Signals an error for an invalid argument.
 Returns NAME.
 
-The built-in types: freq (20 to 20000, :exp, "Hz", default 440), db (-90
+The built-in types: freq (20 to 20000, or to 0.98 of Nyquist where that is
+lower, :exp, "Hz", default 440), db (-90
 to 12, :db, "dB", default 0, converted by db->amp to an amplitude), amp (0
 to 1, :lin, default 1), pan (-1 to 1, :lin, default 0), midinote (:int, 0
 to 127, default 60), ms (0 to 10000, "ms", default 10), seconds (0 to 3600,
@@ -1512,6 +1555,8 @@ Examples:
 => DOC-CUTOFF
 (getf (first (synthdef-param-info 'doc-filter)) :range)
 => (20.0d0 10000.0d0)
+(defparam-type doc-below-nyquist :range (20 (:nyquist 9/10)) :curve :exp :units "Hz" :default 1000)
+=> DOC-BELOW-NYQUIST
 ```
 
 ### defsynth
@@ -1724,7 +1769,9 @@ required. Returns NAME.
 
 An INPUT-SPEC is NAME, (NAME &key range default units (expand t) type width
 (align t)) or, for a literal input, (NAME :one-of values [:default value]):
-RANGE is (lo hi), DEFAULT a number. An input declared :EXPAND NIL takes no part
+RANGE is (lo hi), each bound a number or an expression of numbers and
+(sample-rate), as in (0 (:nyquist 1)) (see RANGE-AT); DEFAULT is a number. An
+input declared :EXPAND NIL takes no part
 in multichannel expansion: the body gets its whole value, and is compiled for
 its width at each call (a body that needs it wider than one channel is checked
 there, not at definition). In the body, (length x) of
@@ -2677,6 +2724,30 @@ Examples:
 (string= (synthdef-hash 'doc-gain 64)
          (let ((*vectorize-across-time* nil)) (synthdef-hash 'doc-gain 64)))
 => NIL
+```
+
+### +max-sample-rate+
+
+The highest supported sample rate, in Hz (see +MIN-SAMPLE-RATE+). The
+compiler checks a delay line against the most samples one holds at this rate.
+
+Examples:
+
+```lisp
++max-sample-rate+
+=> 192000
+```
+
+### +min-sample-rate+
+
+The lowest supported sample rate, in Hz: a bound of a range that uses the
+sample rate is taken at its widest from here to +MAX-SAMPLE-RATE+.
+
+Examples:
+
+```lisp
++min-sample-rate+
+=> 8000
 ```
 
 ### +protocol-version+

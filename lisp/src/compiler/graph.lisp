@@ -26,6 +26,10 @@
 ;;;;   (id :pack a b ...)               a width-N value whose channels are the width-1 nodes
 ;;;;                                    a, b, ... (N of them, N >= 2)
 ;;;;   (id :chan a k)                   channel K (a literal) of the node A, of width > 1
+;;;;   (id :param-range index lo hi)    names the bounds of parameter INDEX, whose range uses
+;;;;                                    the sample rate: LO and HI, init-rate nodes or
+;;;;                                    constants (rate-ranges.lisp), kept in Shared. It has no
+;;;;                                    value, and comes after the body's nodes
 ;;;;   (id :out bus value ...)          BUS is a literal integer; the values are node ids,
 ;;;;                                    each writing as many consecutive channels as its width;
 ;;;;                                    every one is f64 (an integer value is converted first)
@@ -322,13 +326,13 @@ recorded for the style warning."
 
 (defun node-width (op operands width-of)
   "The width of the node (id OP . OPERANDS), WIDTH-OF giving the width of an
-operand id; NIL for :out."
+operand id; NIL for :out and :param-range."
   (case op
     ((:const :param :param-elt :param-len :input :sample-rate :rng-seed :chan) 1)
     (:pack (length operands))
     ((:fb-var :lfb-var) (first operands))
     (:arg (second operands))
-    (:out nil)
+    ((:out :param-range) nil)
     ;; Loops (loops.lisp).
     ((:loop :loop-collect :loop-do :loop-elt :loop-len :param-at :array-at) 1)
     (:loop-reduce (funcall width-of (third operands)))
@@ -337,8 +341,8 @@ operand id; NIL for :out."
     (t (reduce #'max (node-operand-ids op operands) :key width-of :initial-value 1))))
 
 (defun ir-value-types (ir)
-  "A vector of the VALUE-TYPE of each node of IR, by id (NIL for :out): its
-width and element type."
+  "A vector of the VALUE-TYPE of each node of IR, by id (NIL for :out and
+:param-range): its width and element type."
   (let ((widths (make-array (length ir)))
         (elements (make-array (length ir))))
     (dolist (node ir)
@@ -1175,8 +1179,7 @@ BUILD-GRAPH."
   (let ((graph (make-graph)))
     (loop for (symbol default info) in params
           for index from 0
-          for range = (mapcar (lambda (x) (coerce x 'double-float))
-                              (rest (assoc symbol param-ranges)))
+          for range = (param-range-given symbol info param-ranges)
           do (add-node graph :param (param-node-operands index (string-downcase (symbol-name symbol))
                                                          default info range)))
     (loop for (symbol nil info) in params
@@ -1198,7 +1201,8 @@ SYNTH-COMPILE-ERROR, and one SINGLE-FLOAT-LITERAL style warning if the
 definition has single-float literals.
 
 Internal synthdefs only: PARAM-RANGES is an alist (symbol lo hi) giving
-parameters a range, and INTERNAL allows the internal op (%INPUT k)."
+parameters a range, its bounds as written, and INTERNAL allows the internal op
+(%INPUT k)."
   (with-synth-compilation (name :internal internal)
     (let* ((params-forms params)
            (params (parse-params params))
@@ -1211,6 +1215,11 @@ parameters a range, and INTERNAL allows the internal op (%INPUT k)."
       ;; Delay lines take their maxima from the whole synthdef's ranges.
       (resolve-delay-maxima graph)
       (check-local-feedback graph)
+      ;; Last, so that a range which follows the sample rate only adds nodes.
+      (loop for (symbol nil info) in params
+            for index from 0
+            for form = (nth-value 1 (param-range-given symbol info param-ranges))
+            when form do (add-range-nodes graph index form))
       (when *single-floats*
         (warn 'single-float-literal :name name :values (reverse *single-floats*)))
       (values (coerce (graph-nodes graph) 'list) params num-outputs

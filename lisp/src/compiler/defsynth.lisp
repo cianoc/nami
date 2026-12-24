@@ -281,16 +281,19 @@ Examples:
 (defun synthdef-param-info (name)
   "Returns synthdef NAME's parameters in index order, each a plist (:name
 :index :kind :type :default :range :curve :units :description), with
-:members too for an :enum, and :max and :element for an :array. NAME is the
-library's parameter name (a lowercase string); KIND is :f64, :int, :bool,
-:enum or :array; TYPE is the parameter type's symbol (see DEFPARAM-TYPE), or
-NIL; DEFAULT is a double-float for :f64, an integer for :int, T or NIL for
-:bool, the member for :enum and a vector for :array (doubles, or integers
-for an integer element type); RANGE is (lo hi) in double-floats or NIL ((0
-1) for :bool, (0 n-1) for an :enum of n members, which are sent as their
-indices; NIL for :array). MAX is an array's most elements and ELEMENT its
-element type (:f64, or an integer type such as :i32). CURVE, UNITS and
-DESCRIPTION are the metadata that stays in Lisp.
+:range-form too for a range that uses the sample rate, :members for an :enum,
+and :max and :element for an :array. NAME is the library's parameter name (a
+lowercase string); KIND is :f64, :int, :bool, :enum or :array; TYPE is the
+parameter type's symbol (see DEFPARAM-TYPE), or NIL; DEFAULT is a double-float
+for :f64, an integer for :int, T or NIL for :bool, the member for :enum and a
+vector for :array (doubles, or integers for an integer element type); RANGE is
+(lo hi) in double-floats or NIL ((0 1) for :bool, (0 n-1) for an :enum of n
+members, which are sent as their indices; NIL for :array). A range that uses
+the sample rate is there at its widest over the supported rates, and RANGE-FORM
+is that range as written; for its bounds at a rate see RANGE-AT. For any other
+range the key is left out, so GETF gives NIL. MAX is an array's most elements
+and ELEMENT its element type (:f64, or an integer type such as :i32). CURVE,
+UNITS and DESCRIPTION are the metadata that stays in Lisp.
 
 Examples:
 (defsynth doc-pad ((freq :type freq) (level :type db :default -12) (wave :type (:enum :sine :saw)))
@@ -298,7 +301,7 @@ Examples:
 (mapcar (lambda (p) (getf p :kind)) (synthdef-param-info 'doc-pad))
 => (:F64 :F64 :ENUM)
 (first (synthdef-param-info 'doc-pad))
-=> (:NAME \"freq\" :INDEX 0 :KIND :F64 :TYPE NAMI::FREQ :DEFAULT 440.0d0 :RANGE (20.0d0 20000.0d0) :CURVE :EXP :UNITS \"Hz\" :DESCRIPTION NIL)
+=> (:NAME \"freq\" :INDEX 0 :KIND :F64 :TYPE NAMI::FREQ :DEFAULT 440.0d0 :RANGE (20.0d0 20000.0d0) :CURVE :EXP :UNITS \"Hz\" :DESCRIPTION NIL :RANGE-FORM (20 (MIN 20000 (:NYQUIST 0.98d0))))
 (getf (third (synthdef-param-info 'doc-pad)) :members)
 => (:SINE :SAW)
 (defsynth doc-chord ((freqs :type (array :max 16) :default #(400 800 1200)))
@@ -313,6 +316,7 @@ Examples:
                               :range (getf info :range)
                               :curve (getf info :curve) :units (getf info :units)
                               :description (getf info :description))
+                        (and (getf info :range-form) (list :range-form (getf info :range-form)))
                         (case (getf info :kind)
                           (:enum (list :members (getf info :members)))
                           (:array (list :max (getf info :max) :element (getf info :element)))))))

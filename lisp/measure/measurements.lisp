@@ -1185,7 +1185,7 @@ too. Output 0 is the ugen's first, output 1 the frequencies."
                                   collect (if (nami::input-range input)
                                               (let ((name (nami::ugen-test-param-name input 0 1 i channels)))
                                                 (push (list name (nami::ugen-input-default input)) params)
-                                                (push (cons name (nami::input-range input)) ranges)
+                                                (push (cons name (nami::input-range-form input)) ranges)
                                                 name)
                                               (prog1 `(%input ,channel) (incf channel))))))
                       (push (if (rest values) `(list ,@values) (first values)) args)))))
@@ -1225,9 +1225,10 @@ the ramp in SWEEP-SYNTHDEF, and that ramp."
                                 who param name (nami::input-width input)))
             ((loop for key in args by #'cddr thereis (string= key param))
              (measurement-error "~(~A~): ~S gives ~S a value, but the sweep drives it." who ugen-spec param))
-            ((destructuring-bind (lo hi) (nami::input-range input) (or (< from lo) (> (/ to ratio) hi)))
-             (measurement-error "~(~A~): the sweep leaves the range of ~S of ~A, ~{~F to ~F~}."
-                                who param name (nami::input-range input))))
+            ((multiple-value-bind (lo hi) (nami:range-at (nami::input-range-form input) sr)
+               (when (or (< from lo) (> (/ to ratio) hi))
+                 (measurement-error "~(~A~): the sweep leaves the range of ~S of ~A, ~F to ~F."
+                                    who param name lo hi)))))
       (let ((lib (multiple-value-bind (path hash) (sweep-synthdef ugen input simd literals)
                    (open-synthdef-library path :sample-rate sr :block-size *block-size* :hash hash))))
         (unwind-protect

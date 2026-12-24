@@ -171,7 +171,7 @@ and returns it (a SYNTHDEF object, whose name is UGEN-TEST-SYNTHDEF-NAME's)."
                                    collect (ugen-test-param-name input i width i channels))))
                   (dolist (name names)
                     (push (list name (ugen-input-default input)) params)
-                    (push (cons name (input-range input)) ranges))
+                    (push (cons name (input-range-form input)) ranges))
                   (push (if (rest names) `(list ,@names) (first names)) args)))
                (t
                 (let ((reads (loop for i below count collect `(%input ,(+ channel i)))))

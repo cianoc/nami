@@ -14,7 +14,7 @@
 ;;;; functions SBCL's TAN, SIN, ... call for a double, so references can match
 ;;;; bit for bit.
 
-(defparameter *compiler-version* "0.27.0"
+(defparameter *compiler-version* "0.28.0"
   "The version of the defsynth compiler, a string; part of every synthdef
 hash, so a new compiler rebuilds every synthdef.
 
@@ -101,7 +101,7 @@ digits becomes _, and a leading digit gets a s_ prefix."
             "MOD" "REM" "LOGAND" "LOGIOR" "LOGXOR" "LOGNOT" "ASH" "WRAP-BITS" "CONVERT"
             "F64" "I8" "I16" "I32" "I64" "U8" "U16" "U32" "U64"
             ;; Arrays (graph.lisp) and their IR ops.
-            "AREF" "LENGTH" "CHANNELS" "PARAM-ELT" "PARAM-LEN"
+            "AREF" "LENGTH" "CHANNELS" "PARAM-ELT" "PARAM-LEN" "PARAM-RANGE"
             ;; Loops (loops.lisp) and their IR ops.
             "LOOP" "LOOP-REDUCE" "LOOP-COLLECT" "LOOP-DO" "LOOP-ELT" "LOOP-LEN" "LOOP-CARRY"
             "LOOP-NEXT" "LOOP-FINAL" "PARAM-AT" "ARRAY-AT"
@@ -148,7 +148,7 @@ Examples:
 => NIL"
   (name nil :type symbol :read-only t)
   (inputs '() :read-only t)                  ; ((name :range r :default d :units u :expand e
-                                             ;;   [:type array-type] [:width n]) ...)
+                                             ;;   [:range-form r] [:type array-type] [:width n]) ...)
   (state '() :read-only t)                   ; the names of the body's state variables
   (body '() :read-only t)                    ; the body forms, as written
   (reference nil :read-only t)               ; NIL or (lambda (sample-rate) -> (lambda (inputs) -> y))
@@ -235,7 +235,13 @@ ugens that use the one redefined have been compiled again."
       (setf (ugen-description u) new-value))))
 
 (defun input-name (input) (first input))
-(defun input-range (input) (getf (rest input) :range))
+(defun input-range (input)
+  "INPUT's range, (lo hi) in doubles, at its widest over the supported sample
+rates when it uses the rate, or NIL."
+  (getf (rest input) :range))
+(defun input-range-form (input)
+  "INPUT's range as written when it uses the sample rate, else INPUT-RANGE."
+  (or (getf (rest input) :range-form) (input-range input)))
 (defun input-default (input) (getf (rest input) :default))
 (defun input-expands-p (input) (getf (rest input) :expand))
 (defun input-width (input)
@@ -311,9 +317,11 @@ when it has none."
 
 (defun ugen-metadata (name)
   "A plist describing ugen NAME (a symbol, matched by name), or NIL: :NAME
-:INPUTS (each (name :range :default :units :expand), then :TYPE or :WIDTH
-when declared, and :ALIGN NIL when declared so; a literal input has :ONE-OF,
-its values, and :DEFAULT only when it has one, as NIL may be a value) :STATE
+:INPUTS (each (name :range :default :units :expand), :RANGE in double-floats,
+at its widest over the supported sample rates when it uses the rate, and then
+the range as written follows as :RANGE-FORM; then :TYPE or :WIDTH when
+declared, and :ALIGN NIL when declared so; a literal input has :ONE-OF, its
+values, and :DEFAULT only when it has one, as NIL may be a value) :STATE
 (the state variables' names) :TEMPLATE (the IR template with every input one
 channel wide, or as wide as the :WIDTH it declares, see TEMPLATE-FORM; NIL for
 a ugen whose :EXPAND NIL input declares no :WIDTH and must be wider; a literal
@@ -327,6 +335,8 @@ Examples:
 => (:CUTOFF NAMI::FREQ)
 (getf (ugen-metadata 'saw) :output-range)
 => (-1.0d0 1.0d0)
+(first (getf (ugen-metadata 'saw) :inputs))
+=> (NAMI::FREQ :RANGE (0.0d0 96000.0d0) :DEFAULT 440.0d0 :UNITS \"Hz\" :EXPAND T :RANGE-FORM (0 (:NYQUIST 1)))
 (defugen doc-sign ((of :one-of (:plus :minus) :default :plus) x)
   (if (eq of :plus) x (- x)))
 (first (getf (ugen-metadata 'doc-sign) :inputs))

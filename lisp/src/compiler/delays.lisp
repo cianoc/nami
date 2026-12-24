@@ -18,7 +18,7 @@
 ;;;; (range analysis, ranges.lisp; 0 when it is negative). A TIME whose range
 ;;;; is unbounded, without :MAX, is a compile error naming the range's source.
 ;;;; A line holds at most +MAX-DELAY-LINE-SAMPLES+ (2^22, 32 MB): the
-;;;; compiler checks the length at +DELAY-CHECK-SAMPLE-RATE+ (192 kHz) times
+;;;; compiler checks the length at +MAX-SAMPLE-RATE+ (192 kHz) times
 ;;;; k, exactly, and refuses a maximum that would exceed it; at a higher rate
 ;;;; the line is capped. The lines are allocated with the state, after it:
 ;;;; state_size(sample-rate) adds them (emit.lisp).
@@ -53,10 +53,6 @@
 
 (defconstant +max-delay-line-samples+ (expt 2 22)
   "The most samples a delay line holds: 2^22 (32 MB of f64).")
-
-(defconstant +delay-check-sample-rate+ 192000
-  "The sample rate at which the compiler checks a delay line against
-+MAX-DELAY-LINE-SAMPLES+.")
 
 (defconstant +delay-oversampling+ 1
   "The oversampling factor k in a delay line's length: 1 until plan 4.")
@@ -177,7 +173,7 @@ line."
 (defun resolve-delay-maxima (graph)
   "Gives each :delay node of GRAPH (a synthdef's) its maximum in seconds:
 its own, else the upper bound of its time's range; checks every line
-against +MAX-DELAY-LINE-SAMPLES+ at +DELAY-CHECK-SAMPLE-RATE+, and that
+against +MAX-DELAY-LINE-SAMPLES+ at +MAX-SAMPLE-RATE+, and that
 none is in a runtime loop's body. Compile errors name the delay's form."
   ;; ranges.lisp, compiled after this file, proclaims these two inline: a
   ;; call compiled here before that would make it warn.
@@ -208,7 +204,7 @@ none is in a runtime loop's body. Compile errors name the delay's form."
                                      form (describe-unbounded source)))
                     (setf max (max 0d0 (range-hi r)))))
                 (let* ((k +delay-oversampling+)
-                       (rate (* +delay-check-sample-rate+ k))
+                       (rate (* +max-sample-rate+ k))
                        (extra (delay-extra kind))
                        (samples (+ (ceiling (* (rational max) rate)) 1 extra)))
                   (when (> samples +max-delay-line-samples+)
@@ -216,7 +212,7 @@ none is in a runtime loop's body. Compile errors name the delay's form."
                                          of ~F seconds~:[~; by its time's range~]), above ~D (2^22, ~
                                          32 MB), the most a delay line holds. Give it a :MAX of at most ~
                                          ~F seconds."
-                                   form samples (floor +delay-check-sample-rate+ 1000) max from-range
+                                   form samples (floor +max-sample-rate+ 1000) max from-range
                                    +max-delay-line-samples+
                                    (rational-down (/ (- +max-delay-line-samples+ 1 extra) rate)))))
                 (setf (aref nodes id) (list id :delay kind in time max))))))))))

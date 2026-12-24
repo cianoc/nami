@@ -646,7 +646,7 @@ A ugen's external contract is its domain signature; inside, it may use any domai
 
 **`select`** chooses per sample: `(select c a b)` is a where c is not 0 (NaN included), otherwise b. Both are computed on every sample, as with SuperCollider's `Select` and Faust's `select2` (which takes its two values in the opposite order), so stateful ugens in either keep advancing whichever is selected, and `select` vectorises like any other operator. `(select-nth i a b ...)` chooses among two or more values by index: i is truncated to an integer and clamped to the values given (NaN is 0), and every value is computed.
 
-**`if`** chooses when the call compiles, like Lisp's: its condition must be known then, and only the chosen branch is compiled, so the other costs nothing. `when`, `unless`, `cond`, `case` and `ecase` work the same way. A condition is known when it is built from literals (numbers, keywords, `t`, `nil`), literal inputs, variables bound to these, and the lengths of fixed-size arrays and channel lists, using `=`, `/=`, `<`, `<=`, `>`, `>=`, `eq`, `eql`, `not`, `and`, `or`, `+`, `-`, `*`, `/`, `min`, `max`, `abs`, `mod`, `rem` and `floor`, computed exactly. `nil` is false; `t` and keywords are true; a number as the condition is a compile error that asks for a comparison, as in `(/= n 0)`. A condition known only at run time (a parameter, a signal, `(sample-rate)`) is a compile error that points to `select`. A form that chooses no branch has no value, and using it as one is a compile error; an `ecase` with no match is a compile error listing its keys.
+**`if`** chooses when the call compiles, like Lisp's: its condition must be known then, and only the chosen branch is compiled, so the other costs nothing. `when`, `unless`, `cond`, `case` and `ecase` work the same way. A condition is known when it is built from literals (numbers, keywords, `t`, `nil`), literal inputs, variables bound to these, and the lengths of fixed-size arrays and channel lists, using `=`, `/=`, `<`, `<=`, `>`, `>=`, `eq`, `eql`, `not`, `and`, `or`, `+`, `-`, `*`, `/`, `min`, `max`, `abs`, `mod`, `rem` and `floor`, computed exactly. `nil` is false; `t` and keywords are true; a number as the condition, or as one that `and`, `or` or `not` has to test, is a compile error that asks for a comparison, as in `(/= n 0)`. A condition known only at run time (a parameter, a signal, `(sample-rate)`) is a compile error that points to `select`. A form that chooses no branch has no value, and using it as one is a compile error; an `ecase` with no match is a compile error listing its keys.
 
 Code that runs once per event rather than once per sample (`on-pull` and `on-reset`, and a voice pool's `:choke`) also takes run-time conditions in these forms, and runs only the branch chosen. In both places `if` never runs both branches, and `select` always does.
 
@@ -814,7 +814,7 @@ Grid boundaries are found by comparing integer subdivision indices, so floating-
 
 ```lisp
 (defparam-type db :range (-90 12) :curve :db :units "dB" :default 0 :convert #'db->amp)
-(defparam-type freq :range (20 20000) :curve :exp :units "Hz" :default 440)
+(defparam-type freq :range (20 (min 20000 (:nyquist 0.98))) :curve :exp :units "Hz" :default 440)
 (defsynth pad ((freq :type freq) (level :type db :default -12) (pan :type pan)) ...)
 ```
 
@@ -824,7 +824,7 @@ A parameter is `(name default)`, an f64 without a range, or `(name &key type def
 
 | Type | Base | Range | Curve | Units | Default |
 |---|---|---|---|---|---|
-| freq | f64 | 20 to 20000 | exp | Hz | 440 |
+| freq | f64 | 20 to 20000, or to 0.98 of Nyquist where that is lower | exp | Hz | 440 |
 | db | f64 | −90 to 12 | db | dB | 0, converted by `db->amp` |
 | amp | f64 | 0 to 1 | lin | | 1 |
 | pan | f64 | −1 to 1 | lin | | 0 |
@@ -835,6 +835,8 @@ A parameter is `(name default)`, an f64 without a range, or `(name &key type def
 | bool | bool | | | | nil |
 
 `(db->amp x)` is 10^(x/20), and exactly 0 at −90 dB and below. `(amp->db a)` is 20 log10(a), and exactly −90 for an amplitude at or below exp(−90 · ln 10 / 20), the value `db->amp`'s formula gives at −90 dB before its floor to 0 (0 and negative amplitudes included).
+
+**Ranges that follow the sample rate.** A range bound is a number, or an expression of numbers and `(sample-rate)` with `+`, `-`, `*`, `/`, `min` and `max`; `(:nyquist f)` is short for `(* f 1/2 (sample-rate))`. So `:range (20 (min 20000 (:nyquist 0.98)))` stays below Nyquist at any rate. Such a bound is computed in the load phase, so a new rate needs no recompile. Range analysis takes each bound at its widest over the supported sample rates, 8 to 192 kHz; at a rate outside them the bound stays within that. A low bound above the high one at 8, 44.1, 48, 88.2, 96, 176.4 or 192 kHz is a compile error naming the rate. An `:int`'s bounds are integers. `defugen` inputs take the same bounds, and contract tests draw values within them at each rate they test.
 
 **Array parameters.** `(freqs :type (array :max 16) :default #(400 800 1200))`. An array parameter has a fixed maximum length and a current length: the length of the vector last sent (0 to max). A longer vector is an error naming the parameter and the maximum. The element type is f64, or an integer type with `(array :max 16 :element i32)`. On the wire, one parameter carries a count and that many values, set atomically at one sample offset. `(length freqs)` is the current length.
 
@@ -853,11 +855,11 @@ The values of a `set-param` wait in the array pool from when the engine receives
 - `(channels a)` is a flat value of the maximum's channels, the elements; those at or past the current length are 0.
 - A ugen input `(xs :type (array :max 8))` receives the array whole: in the body, `xs` is an array of 8 f64 elements and its current length. A call passes an array of at most 8 elements (a longer one is a compile error), padded with zeros.
 
-**Literal inputs.** A `defugen` input can be declared literal, with the values it allows: `(mode :one-of (:plain :x4) :default :plain)`. The values are keywords, `t`, `nil` and numbers. A call must give one of them as a literal, a variable bound to one, or the calling ugen's own literal input; anything else, such as a synth parameter, is a compile error naming the input and its values. The body is compiled separately for each combination of values, and in it the input is that literal, so `if` and `case` can choose on it. Every combination is compiled when the ugen is defined, so a mistake in any branch is found then; more than 64 combinations is an error. The contract tests run for each value of each literal input.
+**Literal inputs.** A `defugen` input can be declared literal, with the values it allows: `(mode :one-of (:plain :x4) :default :plain)`. The values are keywords, `t`, `nil` and numbers. A call must give one of them as a literal, a variable bound to one, or the calling ugen's own literal input; anything else, such as a synth parameter, is a compile error naming the input and its values. The body is compiled separately for each combination of values, and in it the input is that literal, so `if` and `case` can choose on it. Where the language asks for a literal number, such as `chan`'s index or a loop's `:max`, a literal input or a variable bound to a literal counts as one. Every combination is compiled when the ugen is defined, so a mistake in any branch is found then; more than 64 combinations is an error. The contract tests run for each value of each literal input.
 
 **Spec note:** `buffer` and `bus` parameter types wait for plan 3c, which creates buffers and buses; until then using one is a compile error naming plan 3c.
 
-**Spec note:** the engine receives each parameter's kind, range, default and maximum length (its `Param_Desc`). Curve, units and description stay in Lisp (`synthdef-param-info`) until plan 9a's schema-generated bindings and OSC need them.
+**Spec note:** the engine receives each parameter's kind, range, default and maximum length (its `Param_Desc`). Curve, units and description stay in Lisp (`synthdef-param-info`) until plan 9a's schema-generated bindings and OSC need them. The range it holds is the widest over the supported sample rates.
 
 **Parameter ownership.** A parameter is fed from exactly one source at a time. Inside a synth, parameters are read-only inputs (modulating one is just arithmetic on it), so this concerns only the outside sources: a set value (the default), a mapping to a bus (like SuperCollider's n\_map), a MIDI CC mapping, a link group or an OSC address. If a parameter is mapped, an external `set` is a clear error naming the mapping (unmap it first, or use :mod). `:mod` gives the shared case: the outside world (`set`, MIDI, GUI) sets a base value and the mapping is added on top, e.g. (map node :cutoff :bus lfo-bus :mode :mod) lets you keep turning a cutoff knob while an LFO bus wobbles it. The same rule applies to plugin parameters (see Plugin hosting).
 

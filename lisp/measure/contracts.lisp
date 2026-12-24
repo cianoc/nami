@@ -146,16 +146,47 @@ all are the same, else \"(seeds 1 2 3 by input channel)\"."
       (format nil "(seeds ~{~D~^ ~} by input channel)" seeds)
       (format nil "(seed ~D)" (first seeds))))
 
+(defun input-range-now (input &optional (sample-rate *sample-rate*))
+  "INPUT's range at SAMPLE-RATE, (lo hi), or NIL."
+  (let ((range (nami::input-range-form input)))
+    (and range (multiple-value-list (nami:range-at range sample-rate)))))
+
+(defun input-test-default (input &optional (sample-rate *sample-rate*))
+  "The value of the ranged INPUT in a run at SAMPLE-RATE that gives it none: its
+declared default, as it is, even outside the range, for a call that omits INPUT
+plays that; without one, 0 held in the range at SAMPLE-RATE."
+  (or (nami::input-default input)
+      (destructuring-bind (lo hi) (input-range-now input sample-rate)
+        (max lo (min hi 0d0)))))
+
+(defun chosen-defaults (ugen input-widths &key (width 1) (sample-rate *sample-rate*))
+  "The parameters of UGEN's wrapper of WIDTH lanes that have another value at
+SAMPLE-RATE (INPUT-TEST-DEFAULT) than the wrapper's own default, a plist from
+name to value: only ones without a declared default."
+  (loop for param in (wrapper-params ugen input-widths)
+        for input = (wrapper-param-input param)
+        for value = (input-test-default input sample-rate)
+        unless (= value (nami::ugen-input-default input))
+          append (loop for lane below (if (nami::input-expands-p input) width 1)
+                       append (list (param-keyword input lane width (wrapper-param-channel param)
+                                                   (wrapper-param-channels param))
+                                    value))))
+
+(defun default-params-text (ugen input-widths)
+  "What a message calls UGEN's parameters at their defaults, at *SAMPLE-RATE*."
+  (let ((chosen (chosen-defaults ugen input-widths)))
+    (format nil "default params~@[ with ~A~]" (and chosen (format-params chosen)))))
+
 (defun log-uniform-p (input)
   "Frequency-like inputs (units Hz, range above 0) are drawn log-uniformly."
-  (let ((range (nami::input-range input)))
+  (let ((range (input-range-now input)))
     (and range (equal (getf (rest input) :units) "Hz")
          (plusp (first range)) (< (first range) (second range)))))
 
 (defun draw-params (ugen input-widths count seed)
   "COUNT parameter plists for UGEN's wrapper, each value drawn from its
-input's range by the xoshiro256** of WHITE-NOISE seeded with SEED:
-log-uniform for frequency-like inputs (LOG-UNIFORM-P), else uniform."
+input's range at *SAMPLE-RATE* by the xoshiro256** of WHITE-NOISE seeded with
+SEED: log-uniform for frequency-like inputs (LOG-UNIFORM-P), else uniform."
   (let* ((params (wrapper-params ugen input-widths))
          (u (white-noise (* count (max 1 (length params))) :seed seed))
          (k 0))
@@ -163,7 +194,7 @@ log-uniform for frequency-like inputs (LOG-UNIFORM-P), else uniform."
           collect (loop for param in params
                         for input = (wrapper-param-input param)
                         for x = (/ (+ (aref u k) 1d0) 2d0) ; [0, 1)
-                        for range = (nami::input-range input)
+                        for range = (input-range-now input)
                         do (incf k)
                         append (list (wrapper-param-key param)
                                      (cond ((log-uniform-p input)
@@ -177,7 +208,7 @@ quarter of the way through the input's range (three quarters if that is its
 default); channel c of an input n channels wide, c/2n of the range further."
   (loop for param in (wrapper-params ugen input-widths)
         for input = (wrapper-param-input param)
-        for range = (nami::input-range input)
+        for range = (input-range-now input)
         collect (let* ((lo (first range)) (hi (second range))
                        (part (+ 0.25d0 (* 0.5d0 (/ (wrapper-param-channel param)
                                                    (wrapper-param-channels param)))))
@@ -197,7 +228,7 @@ too narrow to hold enough values keeps the one it had.)"
          (attempts (* 4 (+ 4 (length params))))
          (taken '()))
     (flet ((free-point (input)
-             (destructuring-bind (lo hi) (nami::input-range input)
+             (destructuring-bind (lo hi) (input-range-now input)
                (loop for k from 1 to attempts
                      ;; K's bits mirrored about the binary point.
                      for part = (loop for bits = k then (ash bits -1)
@@ -215,14 +246,22 @@ too narrow to hold enough values keeps the one it had.)"
             do (push v taken)
             collect (list key v)))))
 
+(defvar *chosen-defaults* '()
+  "CHOSEN-DEFAULTS of the wrapper WITH-WRAPPER opened, which RUN-OUTPUTS gives
+it as arguments.")
+
 (defmacro with-wrapper ((lib ugen &key (block-size '*block-size*) (sample-rate '*sample-rate*)
                                       (width 1) (simd t) input-widths)
                         &body body)
   "Runs BODY with LIB bound to the library of UGEN's test wrapper, its literal
-inputs' values those of *LITERALS*. Signals an error when the wrapper of one
+inputs' values those of *LITERALS*; RUN-OUTPUTS runs it with CHOSEN-DEFAULTS at
+SAMPLE-RATE. Signals an error when the wrapper of one
 lane does not have as many outputs as the ugen has output channels, so that no
 check covers fewer."
-  `(let ((,lib (open-ugen-wrapper ,ugen ,block-size ,sample-rate :width ,width :simd ,simd
+  `(let ((*chosen-defaults* (chosen-defaults ,ugen ,input-widths :width ,width
+                                                                 :sample-rate ,sample-rate))
+         ;; Last, so that no error comes between opening it and the UNWIND-PROTECT.
+         (,lib (open-ugen-wrapper ,ugen ,block-size ,sample-rate :width ,width :simd ,simd
                                                                  :input-widths ,input-widths
                                                                  :literals *literals*)))
      (unwind-protect (progn
@@ -295,11 +334,15 @@ as many as LENGTHS says, or all when it is NIL."
           and collect (list name (contract-array (if lengths (nth position lengths) max) position))))
 
 (defun run-outputs (lib frames &key args events inputs (ftz t))
-  "The output channels of a run of the wrapper LIB, its array inputs as
-*ARRAY-LENGTHS* says. FTZ is RUN-SYNTHDEF's."
+  "The output channels of a run of the wrapper LIB, that of the WITH-WRAPPER
+around it, its array inputs as *ARRAY-LENGTHS* says; a ranged parameter not in
+ARGS is at its default, or as *CHOSEN-DEFAULTS* says. FTZ is RUN-SYNTHDEF's."
   (destructuring-bind (&optional lengths sample next-lengths) *array-lengths*
     (run-synthdef lib :frames frames
-                      :args (append (reduce #'append (array-arguments lib lengths)) args)
+                      :args (append (reduce #'append (array-arguments lib lengths)) args
+                                    (loop for (key value) on *chosen-defaults* by #'cddr
+                                          unless (loop for given in args by #'cddr thereis (eq given key))
+                                            append (list key value)))
                       :events (append (when sample
                                         (loop for argument in (array-arguments lib next-lengths)
                                               collect (cons sample argument)))
@@ -427,8 +470,8 @@ more than that does not show.")
     (flet ((at (bound)
              (loop for param in params
                    append (list (wrapper-param-key param)
-                                (funcall bound (nami::input-range (wrapper-param-input param)))))))
-      (cons (list "default params")
+                                (funcall bound (input-range-now (wrapper-param-input param)))))))
+      (cons (list (default-params-text ugen input-widths))
             (when params
               (list (cons "ranged params at minimum" (at #'first))
                     (cons "ranged params at maximum" (at #'second))))))))
@@ -686,10 +729,11 @@ a delay, say)."
                      for o from 0
                      when (eq (latency-onset-at onset) :non-finite)
                        do (destructuring-bind (index value) (latency-onset-bad onset)
-                            (record nil 1 ugen "~A~A: impulse at sample ~D, default params~@[, ~A~]: ~
+                            (record nil 1 ugen "~A~A: impulse at sample ~D, ~A~@[, ~A~]: ~
                                                 non-finite output at sample ~D (~A) ~
                                                 ~:[after the impulse~;of the run, before the impulse~]"
                                     (channel-text o k) (latency-input-text ugen c input-widths) impulse-at
+                                    (first names)
                                     (latency-others-text onset)
                                     (if (< index impulse-at) index (- index impulse-at))
                                     (non-finite-name value) (< index impulse-at)))))
@@ -1169,7 +1213,7 @@ current elements, as *ARRAY-LENGTHS* says, or a literal input's value, that of
                      (constantly elements)))))
            (channel-readers (input channels)
              (if (nami::input-range input)
-                 (loop with default = (nami::ugen-input-default input)
+                 (loop with default = (input-test-default input)
                        for param in params
                        when (eq (wrapper-param-input param) input)
                          collect (let ((to (second (assoc (wrapper-param-key param) moved))))
@@ -1332,8 +1376,9 @@ is noted (NOTE-LITTLE-COMPARED)."
                       for reference in outputs
                       for c from 0
                       do (multiple-value-bind (ok text) (reference-verdict compiled reference count problem)
-                           (record ok 7 ugen "~A~A, default params, moved at sample ~D to ~A: ~A~:[~; (the compiled code matches the reference when run without flushing subnormal numbers to zero, which the engine does and Lisp does not)~]"
-                                   (channel-text c k) (audio-text ugen input-widths seed) event-at
+                           (record ok 7 ugen "~A~A, ~A, moved at sample ~D to ~A: ~A~:[~; (the compiled code matches the reference when run without flushing subnormal numbers to zero, which the engine does and Lisp does not)~]"
+                                   (channel-text c k) (audio-text ugen input-widths seed)
+                                   (default-params-text ugen input-widths) event-at
                                    (format-params (reduce #'append moves))
                                    text
                                    (unless (or ok problem)

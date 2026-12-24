@@ -23,6 +23,7 @@
                (:file "compiler/graph")
                (:file "compiler/types")
                (:file "compiler/conditions")
+               (:file "compiler/rate-ranges")
                (:file "compiler/defugen")
                (:file "compiler/delays")
                (:file "compiler/ugen-library")

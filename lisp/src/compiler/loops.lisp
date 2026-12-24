@@ -347,7 +347,6 @@ no maximum, as a phrase."
     (:param (format nil "parameter ~A has no range" (second source)))
     (:arg (format nil "it depends on input ~D of the ugen, whose range is not known" (1+ (second source))))
     (:input (format nil "it depends on audio input ~D" (second source)))
-    (:sample-rate "it depends on the sample rate")
     (:seed "it depends on the node's random seed")
     (:state (format nil "it depends on the state of ugen ~(~A~)" (second source)))
     (:feedback (format nil "it depends on feedback, in ~S" (second source)))

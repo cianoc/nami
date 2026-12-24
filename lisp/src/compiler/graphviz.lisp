@@ -17,9 +17,10 @@ escaped, newlines as DOT's \\n."
 
 (defun dot-node-label (lir node)
   "The label of NODE in LIR: its id and op (with the literal operands of an
-:const, :param, :param-elt, :param-len, :input or :rng-seed, the element of a :convert and the bit count of a
+:const, :param, :param-elt, :param-len, :input or :rng-seed, the parameter of a
+:param-range, the element of a :convert and the bit count of a
 :wrap-bits), then its width and rate class on a second line
-(an :out node has neither)."
+(an :out or :param-range node has neither)."
   (destructuring-bind (id op &rest operands) node
     (let ((*print-readably* nil) (*print-pretty* nil) (*read-default-float-format* 'double-float)
           (width (and (aref (loop-ir-types lir) id) (loop-ir-width lir id)))
@@ -27,7 +28,7 @@ escaped, newlines as DOT's \\n."
       (format nil "~D ~S~{ ~S~}~@[~%w~D~]~@[ ~(~A~)~]"
               id op
               (cond ((member op '(:const :param :param-elt :param-len :input :rng-seed)) operands)
-                    ((eq op :convert) (list (first operands)))
+                    ((member op '(:convert :param-range)) (list (first operands)))
                     ((eq op :wrap-bits) (list (second operands)))
                     ((eq op :lfb-var) (list (second operands))))
               width rate))))

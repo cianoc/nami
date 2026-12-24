@@ -966,8 +966,10 @@ when given."
 
 (defun normalize-ugen-input (ugen-name spec)
   "SPEC, NAME or (name &key range default units (expand t) type width (align
-t)), checked, with every key present but :type, :width and :align, which are
-kept only when given (:type for an array input, (array :max n), which does not
+t)), checked, with every key present but :range-form, :type, :width and :align,
+which are kept only when given (:range-form, the :range as written, for one
+that uses the sample rate, whose :range is then its widest, see
+CHECK-RATE-RANGE; :type for an array input, (array :max n), which does not
 expand; :width, a positive integer, for an input declared :expand nil; :align
 only when NIL), so that none changes the fingerprint of a ugen without it. An
 input with :one-of is NORMALIZE-LITERAL-INPUT's."
@@ -1004,8 +1006,8 @@ input with :one-of is NORMALIZE-LITERAL-INPUT's."
       (unless (valid-variable-p name)
         (error "defugen ~S: input name ~S is not a symbol." ugen-name name))
       (when range
-        (unless (and (consp range) (proper-list-p range) (= (length range) 2) (every #'realp range)
-                     (<= (first range) (second range)))
+        (unless (and (consp range) (proper-list-p range) (= (length range) 2)
+                     (or (notevery #'realp range) (<= (first range) (second range))))
           (error "defugen ~S: input ~S has range ~S; expected (lo hi), lo <= hi."
                  ugen-name name range)))
       (unless (or (null default) (realp default))
@@ -1019,13 +1021,19 @@ input with :one-of is NORMALIZE-LITERAL-INPUT's."
         (unless (typep width '(integer 1))
           (error "defugen ~S: input ~S has :width ~S; expected a positive integer."
                  ugen-name name width)))
-      (list* name
-             :range (and range (mapcar #'real-to-double range))
-             :default (and default (real-to-double default))
-             :units units
-             :expand expand
-             (append (and width-p (list :width width))
-                     (and (not align) (list :align nil)))))))
+      (multiple-value-bind (range range-form)
+          (if (every #'realp range)
+              (mapcar #'real-to-double range)
+              (check-rate-range range (lambda (control &rest args)
+                                        (error "defugen ~S: input ~S: ~?" ugen-name name control args))))
+        (list* name
+               :range range
+               :default (and default (real-to-double default))
+               :units units
+               :expand expand
+               (append (and range-form (list :range-form range-form))
+                       (and width-p (list :width width))
+                       (and (not align) (list :align nil))))))))
 
 (defun check-literal-combinations (ugen-name inputs)
   "An error when INPUTS, UGEN-NAME's literal inputs, have too many combinations."
@@ -1156,7 +1164,9 @@ required. Returns NAME.
 
 An INPUT-SPEC is NAME, (NAME &key range default units (expand t) type width
 (align t)) or, for a literal input, (NAME :one-of values [:default value]):
-RANGE is (lo hi), DEFAULT a number. An input declared :EXPAND NIL takes no part
+RANGE is (lo hi), each bound a number or an expression of numbers and
+(sample-rate), as in (0 (:nyquist 1)) (see RANGE-AT); DEFAULT is a number. An
+input declared :EXPAND NIL takes no part
 in multichannel expansion: the body gets its whole value, and is compiled for
 its width at each call (a body that needs it wider than one channel is checked
 there, not at definition). In the body, (length x) of

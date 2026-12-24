@@ -51,7 +51,7 @@
 ;;; starts at 1 and advances by freq / sr, has reached 1 (so at sample 0).
 ;;; A number is drawn every sample; the others are not used.
 
-(defugen lf-noise0 ((freq :range (0d0 24000d0) :default 500d0 :units "Hz"))
+(defugen lf-noise0 ((freq :range (0 (:nyquist 1)) :default 500d0 :units "Hz"))
   :description "Steps: FREQ times a second, a new random level in [-1, 1), held until the next."
   :output-range (-1 1)
   (state (phase 1d0) (level 0d0))
@@ -61,7 +61,7 @@
     (setf phase (+ (- phase (floor phase)) (/ freq (sample-rate))))
     y))
 
-(defugen lf-noise1 ((freq :range (0d0 24000d0) :default 500d0 :units "Hz"))
+(defugen lf-noise1 ((freq :range (0 (:nyquist 1)) :default 500d0 :units "Hz"))
   :description "Ramps: straight lines between random levels in [-1, 1), FREQ of them a second, starting from 0."
   :output-range (-1 1)
   (state (phase 1d0) (from 0d0) (to 0d0))

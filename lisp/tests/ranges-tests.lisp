@@ -93,7 +93,7 @@
   ;; Feedback, the sample rate, z1, array parameters.
   (is eq :feedback (first (third (value-range '(fb (y) (+ y a))))))
   (is equal '(0d0 10d0 nil) (value-range '(z1 a)))
-  (is equal '(:sample-rate) (third (value-range '(sample-rate))))
+  (is equal '(8000d0 192000d0 nil) (value-range '(sample-rate)))
   (nami::define-synthdef 'range-arr '((xs :type (array :max 4) :default #(1 2))) '((out 0 1)))
   (is equal '(:param "xs") (third (multiple-value-list
                                    (nami:synthdef-value-range 'range-arr '(aref xs 1)))))
@@ -325,3 +325,34 @@ with an integer does not trap."
                                                       (or (position #\Newline out :start at) (length out))))
                    "compiling ranges.lisp warned: ~A" (subseq out at)))))
       (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
+
+;;; Bounds that follow the sample rate (rate-ranges.lisp): each at its widest
+;;; over 8 to 192 kHz.
+
+(define-test range-worst-case
+  (flet ((bounds (range)
+           (nami::define-synthdef 'range-rate `((x 0) (time :range ,range)) '((out 0 (delay-l x time))))
+           (append (getf (second (nami:synthdef-param-info 'range-rate)) :range)
+                   ;; The delay line's maximum, in seconds.
+                   (list (sixth (find :delay (nami:synthdef-ir 'range-rate) :key #'second))))))
+    ;; High at 8 kHz, and at 192 kHz.
+    (is equal (list 0d0 (/ 480d0 8000) (/ 480d0 8000)) (bounds '(0 (/ 480 (sample-rate)))))
+    (is equal (list 0d0 1.92d0 1.92d0) (bounds '(0 (/ (sample-rate) 100000))))
+    ;; The low bound too: one that rises is lowest at 8 kHz, one that falls at 192.
+    (is equal (list 0.08d0 3d0 3d0) (bounds '((/ (sample-rate) 100000) 3)))
+    (is equal (list (/ 480d0 192000) 3d0 3d0) (bounds '((/ 480 (sample-rate)) 3)))
+    ;; Highest between the two ends of the rates: no smaller than there.
+    (destructuring-bind (lo hi max) (bounds '(0 (* 1/10000 (min (/ (sample-rate) 10) (- 20000 (/ (sample-rate) 10))))))
+      (is = 0d0 lo)
+      (true (>= hi 1d0))
+      (is = hi max)))
+  ;; The sample rate itself in a body: bounded, and it sizes what depends on it.
+  (define-range-synth)
+  (is equal '(8000d0 192000d0 nil) (value-range '(sample-rate)))
+  (is equal (list 0d0 (* 10 (/ 1d0 8000)) nil) (value-range '(* a (/ 1 (sample-rate)))))
+  (is equal '(80d0 1920d0 nil) (value-range '(f64 (i32 (/ (sample-rate) 100)))))
+  (nami::define-synthdef 'range-rate-loop '((x 1))
+    '((out 0 (loop for i below (i32 (/ (sample-rate) 1000)) sum (* x i)))))
+  (is = 192 (fourth (find :loop (nami:synthdef-ir 'range-rate-loop) :key #'second)))
+  ;; A type's range, and a ugen test wrapper's.
+  (is equal '(20d0 20000d0 nil) (value-range 'f)))

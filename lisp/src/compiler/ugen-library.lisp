@@ -11,7 +11,7 @@
 ;;; Oscillators. The phase p starts at 0 and, after each sample's output, is
 ;;; updated as p += freq / sr, then p -= floor(p).
 
-(defugen saw ((freq :range (0d0 24000d0) :default 440d0 :units "Hz"))
+(defugen saw ((freq :range (0 (:nyquist 1)) :default 440d0 :units "Hz"))
   ;; Phase starts at 0. Each sample: y = 2*phase - 1, then phase += freq / sr,
   ;; then phase -= floor(phase).
   :reference (lambda (sr)
@@ -34,7 +34,7 @@
     (setf phase (- phase (floor phase)))
     y))
 
-(defugen sin-osc ((freq :range (0d0 24000d0) :default 440d0 :units "Hz"))
+(defugen sin-osc ((freq :range (0 (:nyquist 1)) :default 440d0 :units "Hz"))
   ;; Each sample: y = sin((2*pi) * phase), then the phase update.
   :reference (lambda (sr)
                (let ((sr (coerce sr 'double-float))
@@ -56,7 +56,7 @@
     (setf phase (- phase (floor phase)))
     y))
 
-(defugen pulse ((freq :range (0d0 24000d0) :default 440d0 :units "Hz")
+(defugen pulse ((freq :range (0 (:nyquist 1)) :default 440d0 :units "Hz")
                 (width :range (0d0 1d0) :default 0.5d0))
   ;; Each sample: y = 1 if phase < width else -1, then the phase update.
   :reference (lambda (sr)
@@ -129,7 +129,7 @@ OUTPUT is (lambda (x k v1 v2) -> y)."
 of in, k, v1 and v2) and whose reference's output is REFERENCE-OUTPUT, a
 (lambda (x k v1 v2) -> y) form. OPTIONS are more DEFUGEN options."
   `(defugen ,name ((in)
-                   (freq :range (10d0 24000d0) :default 1000d0 :units "Hz")
+                   (freq :range (10 (:nyquist 1)) :default 1000d0 :units "Hz")
                    (q :range (0.1d0 40d0) :default 0.707d0))
      :reference (lambda (sr) (make-svf-reference sr ,reference-output))
      ,@options
@@ -173,7 +173,7 @@ of in, k, v1 and v2) and whose reference's output is REFERENCE-OUTPUT, a
 ;;; One-pole lowpass.
 
 (defugen onepole ((in)
-                  (freq :range (1d0 24000d0) :default 1000d0 :units "Hz"))
+                  (freq :range (1 (:nyquist 1)) :default 1000d0 :units "Hz"))
   ;; Coefficient: b = exp(((-2*pi) * min(freq, 0.49*sr)) / sr). Each sample:
   ;; y = (1 - b)*x + b*z, then z = y.
   :reference (lambda (sr)

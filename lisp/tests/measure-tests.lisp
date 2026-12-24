@@ -1147,7 +1147,19 @@ from sample 8192 on, ~,4F and ~,4F dB~%"
       (dolist (from '(0 -1 :a)) (check (format nil ":from ~S is not a positive frequency" from) '(saw) :from from))
       (dolist (to '(100 50 nil)) (check (format nil ":to ~S is not a frequency above :from" to) '(saw) :to to))
       (check "is not below Nyquist, 24000.0 Hz" '(saw) :to 24000)
-      (check "leaves the range of :FREQ of SAW, 0.0 to 24000.0" '(saw) :to 30000 :sample-rate 96000)
+      ;; The range at the sweep's rate: SAW's goes up to Nyquist.
+      (unwind-protect
+           (progn
+             (eval '(nami:defugen sweep-half ((freq :range (0 (:nyquist 1/2)))) (saw freq)))
+             (eval '(nami:defugen sweep-fixed ((freq :range (0 24000))) (saw freq)))
+             (check "leaves the range of :FREQ of SWEEP-HALF, 0.0 to 24000.0" '(sweep-half)
+                    :to 30000 :sample-rate 96000)
+             (check "leaves the range of :FREQ of SWEEP-FIXED, 0.0 to 24000.0" '(sweep-fixed)
+                    :to 30000 :sample-rate 96000))
+        (remhash "SWEEP-HALF" nami::*ugens*)
+        (remhash "SWEEP-FIXED" nami::*ugens*))
+      (true (finite-p (am:sweep-alias-energy '(saw) :from 2000 :to 30000 :sample-rate 96000
+                                                    :seconds 8192/96000 :settle 0)))
       (check ":seconds 0 is not a positive number" '(saw) :seconds 0)
       (check ":order -1 is not an integer" '(saw) :order -1)
       (check ":hop 8193 is not an integer from 1 to :frame, 8192" '(saw) :hop 8193)

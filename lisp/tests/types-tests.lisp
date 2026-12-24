@@ -873,6 +873,12 @@ returns their names."
     (append '(at::test-tone pin-fb-stereo pin-splay pin-vector pin-wide)
             (mapcar #'nami::%synthdef-name wrappers))))
 
+(defun f64-ir-digest (ir fingerprints)
+  (nami::sha-256-hex
+   (with-standard-io-syntax
+     (let ((*print-readably* nil))
+       (prin1-to-string (list :ir ir :ugens fingerprints))))))
+
 (defun f64-pin (name)
   "(name ir-digest source-digest-simd source-digest-scalar): SHA-256 of the
 printed IR and ugen fingerprints of synthdef NAME, as the hash input prints
@@ -883,73 +889,69 @@ without SIMD."
                  (nami:*simd* simd))
              (nami::sha-256-hex (at::emitted-source name)))))
     (list (symbol-name name)
-          (nami::sha-256-hex
-           (with-standard-io-syntax
-             (let ((*print-readably* nil))
-               (prin1-to-string
-                (list :ir (nami:synthdef-ir name)
-                      :ugens (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name)))))))
+          (f64-ir-digest (nami:synthdef-ir name)
+                         (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name)))
           (source t)
           (source nil))))
 
 (defparameter *f64-pins*
-  '(("TEST-TONE" "86968d95440172a4590c058eeb9088d0db31a29b3ec35b0d85db7874ca812100"
+  '(("TEST-TONE" "527bca9452fda89c0e3d45e0c05cabb3329105939484db2dba807adcbda6fe47"
      "dc80aa0519d1091fe860a58e49ec153b9c382485c23b60d9a1d4513b5d38c580"
      "dc80aa0519d1091fe860a58e49ec153b9c382485c23b60d9a1d4513b5d38c580")
     ("PIN-FB-STEREO" "dde25adad787b903d8b43dad6d8856b013957f6201cbccb4c0b2b63a5e42c6e2"
      "f7450c10f861962d5425a564032a8a0a1f5c8c531270cd28ff70500c0ed8faf1"
      "158f687b4ca52d64f94cca5fbad2b6a3380eee22a50cccf0b6a32c7e35be374a")
-    ("PIN-SPLAY" "5d097cfb257dd2d79627a860dd309d1384e579e1564119bc39d7c616f23983c4"
+    ("PIN-SPLAY" "a4cbb0caebe9a5148f4d1df019ca69ee00d6f0ef23ee38b8cfdd317c8e384b3b"
      "40eb2be66f2803ec0a4e2b8e02b714bc6c0f2246a5c1fa9152815c08b1c2c77e"
      "8fe38fe0e4b592ad99e0c137c86b257b73d911baa59da1b831dc25f9d983aaa5")
     ("PIN-VECTOR" "248949557624113beba8c52a45c6685326e91e88db8449ad70d19c78c0450e9d"
      "f99f20d497ef2f6e2c5da147ddd47eb354e943fa4fd74eb938a6e33b28bd39a7"
      "9a9d7717fc115f95bac88145c86ff823d868f8b0fe42072e3a5eef15e12aae7b")
-    ("PIN-WIDE" "3b10ece9c9a7bd2912469fea1aea3fba0e659c5b0ad037d3ccaf50d9ad32cd40"
+    ("PIN-WIDE" "795bea37d4abbb163a7b9044a6f51c26ec2bf9fa781fff2e6c8342f4178f36d5"
      "dc83eb884f40b1717282d1ee5fa55c0cb9effee4f0ba556c0ca14e60aaa7a17a"
      "828d7ff131e14998bd374c7f82d2971e6382feb4aeef842526461d7a34d84484")
-    ("UGEN-TEST/SAW" "9d1b392959320400031b5e2984c4b7c99791e1085fdb1c75827fc2877eae9eae"
-     "6befd5c2660eda5826d4f6e0a4361c9dfd6ac219ddda5f2f7e9bc053037d1966"
-     "6befd5c2660eda5826d4f6e0a4361c9dfd6ac219ddda5f2f7e9bc053037d1966")
-    ("UGEN-TEST/SAW/3" "1cc6ad93c73a0c5c50a821e6439b2742cf7dbdc8faa54295af337281f7df179c"
-     "854c89563ed1bb054178e1788901553a702700576dc55e42d07f074cf95cde8e"
-     "9a0e6cb2cf0c565a66d9d24f7ab0450d32112f435fb275f534475a1e54114d7f")
-    ("UGEN-TEST/SIN-OSC" "30a589ee24e952e78153a4aa0857196fb315c6e500b08f8811dfdb029f96d4f8"
-     "9fe66cd20eede1a2490373d4ccb25740bccb6e43b6df2b6c436521d2496ade33"
-     "9fe66cd20eede1a2490373d4ccb25740bccb6e43b6df2b6c436521d2496ade33")
-    ("UGEN-TEST/SIN-OSC/3" "31f8c1405f9fe6d40073fce482a8b594096442fee94276da5d8ee8ad9fabad5c"
-     "229470bf5ab350bb2c207e46420e5a1a6b8f2d1c60501801adbb37186ed012c7"
-     "0f04b1941ba45498903581287ab1405e8baa569af0ebb9a236e00f8e8111bb45")
-    ("UGEN-TEST/PULSE" "03bd09c0959c1968515576e0aff0eb007c86a174182a601c417d6da6572a0779"
-     "6653f2ded35c0fe9de8c1e09e778ded036599ba71b080de8f69267412d0047de"
-     "6653f2ded35c0fe9de8c1e09e778ded036599ba71b080de8f69267412d0047de")
-    ("UGEN-TEST/PULSE/3" "9c78d43adfeb62c396eb294cc0e52596edf5ecec6f2889c4c8c226f4b8eb8e7b"
-     "808149a21d6d6162b6abed3cc8597f02f2ff5277bbf72fc15b6b3175b9e6bd70"
-     "8e23d9572eb3862f1f127e7324652a6e3deffcf3c54151f3700f8e7c488ef40e")
-    ("UGEN-TEST/LPF" "6496a33bbdd9cde202ead568beb20f239d00ed00918f674f406b7798f9e4d7f1"
-     "4962ce3bbd0d5c9579234862ac349ca71a14367079b556f15db0b45a6bf21428"
-     "4962ce3bbd0d5c9579234862ac349ca71a14367079b556f15db0b45a6bf21428")
-    ("UGEN-TEST/LPF/3" "356736a8140351821e824dc48625f56c8e754d312bdab140ae88bf8fc905d274"
-     "8d7f19fb06f18e0919f6c7e9c2f8b4c71779da907ea569db1654189ea8e972a1"
-     "648c6a4cfdda7f02c86743d7b9e9b1cbbb3470d2d4408fa2ef66cab175df7a6d")
-    ("UGEN-TEST/HPF" "48273c4a76fb4e3ad94dc4106c6313cc63cacbde5e12d82b7e6b9d69538be8df"
-     "e5617db5852c911415dcaf063795904361f6d45b69e90c0f178b684f6ef16f27"
-     "e5617db5852c911415dcaf063795904361f6d45b69e90c0f178b684f6ef16f27")
-    ("UGEN-TEST/HPF/3" "a7d8ad1b1e1a044a097095b944077534f6bb1ffc9a014ac1bda1ee8229a80c92"
-     "7e68c835602573dd21a725e6ccb8dd0dc355b86a90a70b9b418b87773e9fc175"
-     "673ceae4e52dda4e386021ae6aa06c72650825076ec9246bc881836ceed95d80")
-    ("UGEN-TEST/BPF" "e1d0f49f16daf20e6fd8960ff91206ec23d4dce575ef350238708ddb88cee4ef"
-     "0684fae464540dd27169e64721dabe1cfdf7c752acaa91cbe3d0a388fcd23e90"
-     "0684fae464540dd27169e64721dabe1cfdf7c752acaa91cbe3d0a388fcd23e90")
-    ("UGEN-TEST/BPF/3" "7e79ed07f81066d9ab9ed4fe0d1e36d806765f41dee63e3f2c79ff22fb9920c1"
-     "e9728dfd72a10c9cd28ca7e3de8d26978d1d8b2d437d93abe0dc69632a874e5f"
-     "dc2b3acdbf88d09f295c887a3471c4ccd2996b64c4e3b9e0f91dfc212c62d85b")
-    ("UGEN-TEST/ONEPOLE" "15addc8fc009a0f6520f51364ab3d6fb26c53cbd1eb4d9e5d103d31ba6cd4225"
-     "7ab3f6f9dbbbea0c44a99362384bc79f41e4cfa52074ad6b14b8ca40d59094e6"
-     "7ab3f6f9dbbbea0c44a99362384bc79f41e4cfa52074ad6b14b8ca40d59094e6")
-    ("UGEN-TEST/ONEPOLE/3" "422e13bb0f91618b0a0996451d6d3c49cad143a7eedefa548a0fd13f7664e6e3"
-     "789b6735b947a21b1d5920266e02ae080980bed1c4f890e1ffef4e84c3677049"
-     "72a670eed936bcc3a56cdb374c2f9d250fca378adb79d44d447b5f27b348af7c"))
+    ("UGEN-TEST/SAW" "199cd49ffdc9db41115737f9c396863cd33c8bbce5e37b999d08ade284838328"
+     "adb069ef2757836be419bc5f2446a40e5731bdb984c1638817e6f097cff85309"
+     "adb069ef2757836be419bc5f2446a40e5731bdb984c1638817e6f097cff85309")
+    ("UGEN-TEST/SAW/3" "4c79e729a6116530bda77ca0d0bc51622199f99c2dec99c2eed13d644891981d"
+     "ae2bfa76ee895ad8f6aa2cb1e3721680a5d65ea3b9e45237004b25b28f99f588"
+     "e7a66b9557269b2f001d3c0b3eb608bf26aaaded94357a79591a148ab4a0c2bf")
+    ("UGEN-TEST/SIN-OSC" "dfea271b69ed540f14a24c9e4776825a7631d1f51f368bcf1c49ff58e95e3541"
+     "e7f387d2fe0e58c8d9c21c651a493b386fd9571b6cf1e77c6fa173c0f2c5b5f3"
+     "e7f387d2fe0e58c8d9c21c651a493b386fd9571b6cf1e77c6fa173c0f2c5b5f3")
+    ("UGEN-TEST/SIN-OSC/3" "e0b725c7a647dc9e639a74b4fa8accdc34715d9d714956d53254d3d176cac196"
+     "14b9859aa07c77ea03c482b057bbcef1a24d849488c89ff8cd42fe2c738a5706"
+     "3bdc282486881c1ee158adad1964bdae0dfb98791bb565c3cb92395d4153258f")
+    ("UGEN-TEST/PULSE" "572b608ffd00eab7704af08b29dce0fa40c5ecf3601680a690415fa7acd6ba6d"
+     "bda9f06f8c519109a841b2dac019b03f8ab68027fb1f56f49cd2a076c288f81e"
+     "bda9f06f8c519109a841b2dac019b03f8ab68027fb1f56f49cd2a076c288f81e")
+    ("UGEN-TEST/PULSE/3" "ccda96ea435f47dab75c94666c1a429162f1f03e4ce1f1e253db78e4497ffefe"
+     "4c663f9f334464f3611ab732b227760b3e26db03113c4ae145cd33431d3bb525"
+     "783cf235d67e8ac3d2787c59239abec4447a80701c03a367505d20117c114b2a")
+    ("UGEN-TEST/LPF" "38e8d6b07a586440897dcd38ffd5051bb1a9c72e39046d45dbfb6e62364ca276"
+     "94143f024b51486e42e6f7105d9e038c19744ac4fc5679c6a07503e57fb777c2"
+     "94143f024b51486e42e6f7105d9e038c19744ac4fc5679c6a07503e57fb777c2")
+    ("UGEN-TEST/LPF/3" "f24bbefd9eac49b64b46a26a638127a7e20b7b347d1268239732d46a60c09b80"
+     "f00c8a0e0f9230329277708339d10973bfff5ee2555e18fcc0b6da215b697f8f"
+     "5a50712168f35db8de7e4fa158c8421e82e05983d4fea45a564c18356a2f3e40")
+    ("UGEN-TEST/HPF" "4b0766217a8553395894178d8e7255f6b9750a5cb4324d60613ec94ef9d1e4ad"
+     "6a82e61417aef6eeb83e1fe1ea858b20907ba2941e65b83979f827892212e0e8"
+     "6a82e61417aef6eeb83e1fe1ea858b20907ba2941e65b83979f827892212e0e8")
+    ("UGEN-TEST/HPF/3" "eecc7c0ef5021826770ccb6d19ad925fcb260f3ba4046ef48637b2f40bbbd12d"
+     "c9fc7e41fde47086739b10cecbeea8c76be63302496a5480acd8883cbb994a0b"
+     "b77f0257932871552feeac8f74999032dfec7ceb39ed92014e5949b322fb4689")
+    ("UGEN-TEST/BPF" "d77b68a860ccf7d4a880e4c90c2375554ef5593aa7e4e32390be3a481d1048ba"
+     "56afe0efd1a44b4f58bb6b8da6ec6b9ab29559dc1ff4bd06d42247999a3f1d4d"
+     "56afe0efd1a44b4f58bb6b8da6ec6b9ab29559dc1ff4bd06d42247999a3f1d4d")
+    ("UGEN-TEST/BPF/3" "fbdd6aaf6666f68c9e575e2c58772ca78a0f648e97974c83920b893d07289012"
+     "8c142a8a6167a9cb63d4d93225aabab6914b6fddbeeb4451dd735e3c854d0ebd"
+     "44a41b30bf2809424549ea57de4a561ce7fe6d9b56e1149aefdd72a33deba3cd")
+    ("UGEN-TEST/ONEPOLE" "d186fc45758e765237c74e3574dc60d023ee30894d348c5be16562c279380c6c"
+     "402b760d0844c2bc42e49c2eee5ae397703756d299b12d53134780fb73b516c3"
+     "402b760d0844c2bc42e49c2eee5ae397703756d299b12d53134780fb73b516c3")
+    ("UGEN-TEST/ONEPOLE/3" "1afbfb0d56bb1638cc287a30ecb0864a4ba051a74d948b3d3533c87f10945771"
+     "45a9c4183deb7d93aae126b9029087671a5fc7ef41778aa326055916a53275e0"
+     "e1962b5a7eb4151ed75800a274795bbb28b0ba0e09656121e626dd25f6d44338"))
   "F64-PIN of each synthdef of DEFINE-F64-PIN-SYNTHDEFS, recorded with
 compiler 0.17.0 (before numeric types). The source digests were recorded
 again for protocol v6 (plan 3b, Task 5), whose EVENT_PARAM payload moved a
@@ -962,7 +964,13 @@ fingerprints gained their :output-range; the emitted source was compared
 byte for byte with the one before and is identical. Those of PIN-SPLAY,
 UGEN-TEST/PULSE and UGEN-TEST/PULSE/3 were recorded again in plan 3b3 Task 5,
 with the user's approval, only because PULSE's body now uses SELECT instead of
-IF; no generated code changed: all 38 source digests are unchanged.")
+IF; no generated code changed: all 38 source digests are unchanged. 45 were
+recorded again in plan 3b3 Task 8 (compiler 0.28.0), with the user's approval:
+17 IR digests and the 28 source digests of the test wrappers. The upper bound of
+the FREQ inputs now follows the sample rate, so the text of their range, the
+bounds LOAD computes and the maximum published in Param_Desc changed;
+F64-PINS-TRANSITION and F64-PINS-RATE-RANGES-TRANSITION map them back and check
+the old digests.")
 
 (define-test f64-unchanged
   (at::with-scratch-synthdef-cache (cache)
@@ -1028,7 +1036,8 @@ parameter event mapped back to their form before EVENT_PARAM gained a count."
 
 (define-test f64-pins-transition
   ;; The re-recorded source digests differ from the first ones only in how
-  ;; PROCESS reads a parameter event: mapping those lines back gives the old
+  ;; PROCESS reads a parameter event, and in the bounds that follow the sample
+  ;; rate (SOURCE-BEFORE-RATE-RANGES): mapping those lines back gives the old
   ;; digests, for every pin synthdef, with and without SIMD.
   (at::with-scratch-synthdef-cache (cache)
     (let ((names (define-f64-pin-synthdefs)))
@@ -1039,9 +1048,137 @@ parameter event mapped back to their form before EVENT_PARAM gained a count."
                (flet ((old (simd)
                         (let ((nami:*compiler-version* "0.17.0")
                               (nami:*simd* simd))
-                          (nami::sha-256-hex (source-before-arrays (at::emitted-source name))))))
+                          (nami::sha-256-hex
+                           (source-before-arrays
+                            (source-before-rate-ranges name (at::emitted-source name)))))))
                  (is string= want-simd (old t) "~A (SIMD)" want-name)
                  (is string= want-scalar (old nil) "~A (scalar)" want-name))))))
+
+;;; Plan 3b3 Task 8: the FREQ inputs' ranges, up to 24000, became
+;;; (:nyquist 1). A synthdef's IR digest covers the text of its ugens' inputs;
+;;; and a test wrapper's parameters took bounds that LOAD computes, in its IR and
+;;; its emitted source.
+
+(defun bound-nodes-start (ir)
+  "The id of the first node that IR has only for its parameters' bounds, which
+follow the body's last :out."
+  (1+ (first (find :out ir :key #'second :from-end t))))
+
+(defun ir-before-rate-ranges (ir)
+  "IR without its parameters' bounds, each such parameter up to 24000 again."
+  (let ((bounded (loop for (nil op index) in ir when (eq op :param-range) collect index)))
+    (loop for node in (subseq ir 0 (bound-nodes-start ir))
+          collect (if (and (eq (second node) :param) (member (third node) bounded))
+                      (substitute 24000d0 96000d0 node)
+                      node))))
+
+(defun fingerprints-before-rate-ranges (fingerprints)
+  "FINGERPRINTS (%SYNTHDEF-UGEN-FINGERPRINTS) with the old text of the inputs'
+ranges: 24000 for 96000, and no :range-form."
+  (labels ((input (spec)
+             (destructuring-bind (name . keys) spec
+               (cons name (loop for (key value) on keys by #'cddr
+                                unless (eq key :range-form)
+                                  append (list key (if (eq key :range) (substitute 24000d0 96000d0 value) value))))))
+           (walk (x)
+             (cond ((atom x) x)
+                   ((eq (car x) :inputs) (list* :inputs (mapcar #'input (second x)) (cddr x)))
+                   (t (cons (walk (car x)) (walk (cdr x)))))))
+    (walk fingerprints)))
+
+(defun source-before-rate-ranges (name source)
+  "SOURCE, synthdef NAME's emitted code, without the lines its parameters'
+bounds added, each only where it belongs: the constants, beside the others; the
+fields of Shared; and in LOAD, what computes and stores a node of theirs, and
+what loads one of the body's constants when nothing else in LOAD reads it. Each
+parameter's max is 24000 for 96000. Nothing else is changed."
+  (let* ((ir (nami:synthdef-ir name))
+         (start (bound-nodes-start ir))
+         (own (loop for id from start below (length ir) collect id))
+         (lines (uiop:split-string source :separator '(#\Newline))))
+    (labels ((begins-p (line control ids)
+               (some (lambda (id) (uiop:string-prefix-p (format nil control id) line)) ids))
+             (without (controls ids lines)
+               (remove-if (lambda (line) (some (lambda (control) (begins-p line control ids)) controls)) lines))
+             (in-block (header function lines)
+               ;; LINES, those of the block that starts with HEADER through FUNCTION.
+               (let* ((from (position-if (lambda (line) (uiop:string-prefix-p header line)) lines))
+                      (to (position "}" lines :test #'string= :start from)))
+                 (append (subseq lines 0 from) (funcall function (subseq lines from to)) (nthcdr to lines))))
+             (read-p (id lines)
+               ;; More than its own line names nID.
+               (< 1 (count-if (lambda (line)
+                                (member (format nil "n~D" id)
+                                        (uiop:split-string
+                                         (substitute-if #\Space (complement #'alphanumericp) line))
+                                        :test #'string=))
+                              lines)))
+             (load-before (lines)
+               (let ((lines (without '("	n~D := " "	sh.n~D = ") own lines)))
+                 (without '("	n~D := opaque(")
+                          (loop for (id op) in ir
+                                when (and (eq op :const) (< id start) (not (read-p id lines))) collect id)
+                          lines)))
+             (params-before (lines)
+               (loop for line in lines
+                     collect (uiop:frob-substrings
+                              line (list (format nil "max = ~A" (nami::odin-f64 96000d0)))
+                              (format nil "max = ~A" (nami::odin-f64 24000d0))))))
+      (if (null own)
+          source
+          (format nil "~{~A~^~%~}"
+                  (in-block "load :: proc" #'load-before
+                            (in-block "Shared :: struct"
+                                      (lambda (lines) (without '("	n~D: f64,") own lines))
+                                      (in-block "params := " #'params-before
+                                                (without '("c~D ::") own lines)))))))))
+
+(define-test bounds-only-in-load
+  ;; A line of a bound outside LOAD stays, so that F64-PINS-TRANSITION fails.
+  (at::with-scratch-synthdef-cache (cache)
+    (let* ((name (nami::%synthdef-name (nami::define-ugen-test-synthdef 'saw)))
+           (source (at::emitted-source name))
+           (line (find-if (lambda (line) (search " := ieee_min(" line))
+                          (uiop:split-string source :separator '(#\Newline))))
+           (update "update :: proc \"contextless\" (s: ^State, sh: ^Shared, changed: int) {")
+           (moved (uiop:frob-substrings source (list update) (format nil "~A~%~A" update line))))
+      (true line)
+      (false (string= source moved))
+      (false (string= (source-before-rate-ranges name source) (source-before-rate-ranges name moved))))))
+
+(defparameter *f64-ir-pins-before-rate-ranges*
+  '(("TEST-TONE" "86968d95440172a4590c058eeb9088d0db31a29b3ec35b0d85db7874ca812100")
+    ("PIN-SPLAY" "5d097cfb257dd2d79627a860dd309d1384e579e1564119bc39d7c616f23983c4")
+    ("PIN-WIDE" "3b10ece9c9a7bd2912469fea1aea3fba0e659c5b0ad037d3ccaf50d9ad32cd40")
+    ("UGEN-TEST/SAW" "9d1b392959320400031b5e2984c4b7c99791e1085fdb1c75827fc2877eae9eae")
+    ("UGEN-TEST/SAW/3" "1cc6ad93c73a0c5c50a821e6439b2742cf7dbdc8faa54295af337281f7df179c")
+    ("UGEN-TEST/SIN-OSC" "30a589ee24e952e78153a4aa0857196fb315c6e500b08f8811dfdb029f96d4f8")
+    ("UGEN-TEST/SIN-OSC/3" "31f8c1405f9fe6d40073fce482a8b594096442fee94276da5d8ee8ad9fabad5c")
+    ("UGEN-TEST/PULSE" "03bd09c0959c1968515576e0aff0eb007c86a174182a601c417d6da6572a0779")
+    ("UGEN-TEST/PULSE/3" "9c78d43adfeb62c396eb294cc0e52596edf5ecec6f2889c4c8c226f4b8eb8e7b")
+    ("UGEN-TEST/LPF" "6496a33bbdd9cde202ead568beb20f239d00ed00918f674f406b7798f9e4d7f1")
+    ("UGEN-TEST/LPF/3" "356736a8140351821e824dc48625f56c8e754d312bdab140ae88bf8fc905d274")
+    ("UGEN-TEST/HPF" "48273c4a76fb4e3ad94dc4106c6313cc63cacbde5e12d82b7e6b9d69538be8df")
+    ("UGEN-TEST/HPF/3" "a7d8ad1b1e1a044a097095b944077534f6bb1ffc9a014ac1bda1ee8229a80c92")
+    ("UGEN-TEST/BPF" "e1d0f49f16daf20e6fd8960ff91206ec23d4dce575ef350238708ddb88cee4ef")
+    ("UGEN-TEST/BPF/3" "7e79ed07f81066d9ab9ed4fe0d1e36d806765f41dee63e3f2c79ff22fb9920c1")
+    ("UGEN-TEST/ONEPOLE" "15addc8fc009a0f6520f51364ab3d6fb26c53cbd1eb4d9e5d103d31ba6cd4225")
+    ("UGEN-TEST/ONEPOLE/3" "422e13bb0f91618b0a0996451d6d3c49cad143a7eedefa548a0fd13f7664e6e3"))
+  "The IR digests of *F64-PINS* that plan 3b3 Task 8 changed, as they were
+before it; it left the other two alone.")
+
+(define-test f64-pins-rate-ranges-transition
+  ;; With the old text of the ranges and without the bounds, each IR digest is
+  ;; the old one. (F64-PINS-TRANSITION maps the emitted source back.)
+  (at::with-scratch-synthdef-cache (cache)
+    (dolist (name (define-f64-pin-synthdefs))
+      (let ((synthdef (nami::find-synthdef name))
+            (want (second (or (assoc (symbol-name name) *f64-ir-pins-before-rate-ranges* :test #'string=)
+                              (assoc (symbol-name name) *f64-pins* :test #'string=)))))
+        (is string= want
+            (f64-ir-digest (ir-before-rate-ranges (nami:synthdef-ir name))
+                           (fingerprints-before-rate-ranges (nami::%synthdef-ugen-fingerprints synthdef)))
+            "~A" name)))))
 
 ;;; Arrays (docs/spec.md, "Arrays"; plan 3b D3): a vector literal is one
 ;;; constant array and never expands; AREF clamps its index; LENGTH is i64;

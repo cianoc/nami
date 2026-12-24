@@ -107,7 +107,7 @@ operands: all of them, but the element of :convert and the bit count of
 
 (defun node-element (op operands element-of)
   "The element type of the node (OP . OPERANDS), ELEMENT-OF giving that of
-an operand id; NIL for :out. A state variable (:fb-var w init) has its
+an operand id; NIL for :out and :param-range. A state variable (:fb-var w init) has its
 INIT's type; an fb form's variable, without init, is :f64."
   (flet ((of (id) (funcall element-of id)))
     (case op
@@ -117,7 +117,7 @@ INIT's type; an fb form's variable, without init, is :f64."
       (:rng-seed :u64)
       ;; An array input's length placeholder is (:arg i 1 :i64).
       (:arg (or (third operands) :f64))
-      (:out nil)
+      ((:out :param-range) nil)
       (:convert (first operands))
       ((:< :<= :> :>= := :/= :floor :sqrt :sin :cos :tan :exp :log) :f64)
       (:if (of (second operands)))

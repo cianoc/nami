@@ -29,7 +29,8 @@ or NIL."
 (define-test param-syntax
   (define-param-p1)
   (is equal '((:name "freq" :index 0 :kind :f64 :type nami::freq :default 440d0
-               :range (20d0 20000d0) :curve :exp :units "Hz" :description nil)
+               :range (20d0 20000d0) :curve :exp :units "Hz" :description nil
+               :range-form (20 (min 20000 (:nyquist 0.98d0))))
               (:name "level" :index 1 :kind :f64 :type nami::db :default -12d0
                :range (-90d0 12d0) :curve :db :units "dB" :description nil)
               (:name "n" :index 2 :kind :int :type nami::midinote :default 60
@@ -93,7 +94,8 @@ or NIL."
 (define-test param-built-in-types
   (flet ((type-of-name (name) (nami:find-param-type name)))
     (is equal '(:name nami::freq :base :f64 :range (20d0 20000d0) :curve :exp :units "Hz"
-                :default 440d0 :description nil :convert nil)
+                :default 440d0 :description nil :convert nil
+                :range-form (20 (min 20000 (:nyquist 0.98d0))))
         (type-of-name 'freq))
     (is equal '(:name nami::db :base :f64 :range (-90d0 12d0) :curve :db :units "dB"
                 :default 0d0 :description nil :convert nami::db->amp)
@@ -259,6 +261,220 @@ or NIL."
                        ("gate" 0d0 0d0 1d0 :bool 0) ("freq" 440d0 20d0 20000d0 :f64 0))
                (am:synthdef-info-params (aref (am:library-defs lib) 0)))
         (am:close-synthdef-library lib)))))
+
+;;; Ranges that follow the sample rate (lisp/src/compiler/rate-ranges.lisp)
+
+(defun call-with-descriptor (name function)
+  "FUNCTION's value on a pointer to synthdef NAME's Synth_Desc, in its built
+library (found by the descriptor's name, the hash)."
+  (multiple-value-bind (path hash) (nami:build-synthdef name :block-size 64)
+    (let ((handle (cffi:foreign-funcall "dlopen" :string (namestring path) :int 2 :pointer)))
+      (assert (not (cffi:null-pointer-p handle)) () "dlopen ~A failed" path)
+      (unwind-protect
+           (let ((descriptors (cffi:foreign-funcall "dlsym" :pointer handle :string "synth_descriptors"
+                                                            :pointer)))
+             (cffi:with-foreign-object (count :int64)
+               (let ((table (cffi:foreign-funcall-pointer descriptors () :pointer count :pointer)))
+                 (loop for i below (cffi:mem-ref count :int64)
+                       for desc = (cffi:mem-aref table :pointer i)
+                       ;; The offsets the callers use (engine/abi/abi.odin) are
+                       ;; for this ABI version.
+                       do (assert (= 5 nami::+synth-abi-version+ (cffi:mem-ref desc :uint32 4)) ()
+                                  "Synth_Desc ABI version ~D: update the callers' offsets."
+                                  (cffi:mem-ref desc :uint32 4))
+                       when (string= hash (cffi:foreign-string-to-lisp (cffi:mem-ref desc :pointer 8)))
+                         return (funcall function desc)
+                       finally (error "No descriptor ~A in ~A." hash path)))))
+        (cffi:foreign-funcall "dlclose" :pointer handle :int)))))
+
+(defun emitted-bounds (name sample-rate)
+  "The bounds that LOAD computes for the parameters of synthdef NAME whose
+ranges use the sample rate, at SAMPLE-RATE: ((index lo hi) ...), read from the
+shared struct, or the IR for a constant. NAME has no delay line."
+  (let* ((ir (nami:synthdef-ir name))
+         (fields (nami::loop-ir-shared-fields (nami::lower-to-loop-ir ir)))
+         (sr (coerce sample-rate 'double-float)))
+    (call-with-descriptor
+     name
+     (lambda (desc)
+       ;; Synth_Desc: struct_size u32, state_size at 56, then state_align,
+       ;; num_params, params, num_in, num_out, num_in_ports, num_out_ports,
+       ;; in_ports, out_ports, latency, shared_size at 144, load at 152.
+       (assert (>= (cffi:mem-ref desc :uint32 0) 160))
+       (flet ((size (offset)
+                (cffi:foreign-funcall-pointer (cffi:mem-ref desc :pointer offset) () :double sr :int64)))
+         (let ((state-size (size 56)) (shared-size (size 144)))
+           ;; The image (a State), sample_rate, then 8 bytes a field; 64-aligned.
+           (assert (= shared-size (* 64 (ceiling (+ state-size 8 (* 8 (length fields))) 64))))
+           (cffi:with-foreign-objects ((memory :uint8 (+ shared-size 64)) (env :uint8 24))
+             (let ((shared (cffi:make-pointer (logandc2 (+ (cffi:pointer-address memory) 63) 63))))
+               (dotimes (i shared-size) (setf (cffi:mem-aref shared :uint8 i) 0))
+               ;; Load_Env: struct_size u32, sample_rate f64, block_size int.
+               (setf (cffi:mem-ref env :uint32 0) 24
+                     (cffi:mem-ref env :double 8) sr
+                     (cffi:mem-ref env :int64 16) 64)
+               (cffi:foreign-funcall-pointer (cffi:mem-ref desc :pointer 152) ()
+                                             :pointer shared :pointer env :void)
+               (flet ((value (id)
+                        (destructuring-bind (op &rest operands) (rest (nth id ir))
+                          (if (eq op :const)
+                              (first operands)
+                              (cffi:mem-ref shared :double
+                                            (+ state-size 8
+                                               (* 8 (position (format nil "n~D" id) fields
+                                                              :test #'string=))))))))
+                 (loop for (nil op index lo hi) in ir
+                       when (eq op :param-range) collect (list index (value lo) (value hi))))))))))))
+
+(defparameter *bound-rates* '(8000 11025 22050 44100 48000 88200 96000 176400 192000 384000 4000)
+  "The sample rates at which RANGE-AT is compared with the emitted code.")
+
+(defparameter *rate-ranges*
+  '((20 (min 20000 (:nyquist 0.98d0)))
+    ((:nyquist 1/1000) (:nyquist 1))
+    ((- (/ 480 (sample-rate))) (/ 480 (sample-rate)))
+    ((max 1/3 (/ (sample-rate) 3 7) 1/7) (+ 1/10 (* 0.1d0 (sample-rate) 3) (- (sample-rate) 1/3 1)))
+    ((- (/ 1 (sample-rate)) (* 0.7d0 (- (sample-rate)))) 1d6)
+    ;; Empty at 10 kHz only, which no definition checks: high is then low.
+    (100 (max (- (sample-rate) 9950) (- 10050 (sample-rate))))
+    ;; At 45750 Hz low is 750, above the highest that high is as written.
+    ((max 0 (min (- (sample-rate) 45000) (- 46500 (sample-rate)))) (min 100 (sample-rate)))))
+
+(define-test range-at-known
+  (let ((range '(20 (min 20000 (:nyquist 0.98d0)))))
+    (loop for (rate hi) in '((8000 3920d0) (22050 10804.5d0) (44100 20000d0) (192000 20000d0))
+          do (is equal (list 20d0 hi) (multiple-value-list (nami:range-at range rate)) "~D Hz" rate)))
+  ;; A number is itself; a single float is what it prints as.
+  (is equal '(-1d0 0.1d0) (multiple-value-list (nami:range-at '(-1 0.1f0) 48000)))
+  ;; (:nyquist f) is (* (* f 1/2) sr), and + - * / fold left.
+  (is equal (list 0d0 (* (* 0.98d0 0.5d0) 11025d0))
+      (multiple-value-list (nami:range-at '(0 (:nyquist 0.98d0)) 11025)))
+  (is equal (list (- (- 0.3d0 0.1d0) 0.2d0) (/ (/ 48000d0 0.3d0) 7d0))
+      (multiple-value-list (nami:range-at '((- 0.3d0 0.1d0 0.2d0) (/ (sample-rate) 0.3d0 7)) 48000)))
+  ;; High is low where low is above it.
+  (is equal '(100d0 100d0) (multiple-value-list (nami:range-at (sixth *rate-ranges*) 10000)))
+  ;; Outside 8 to 192 kHz a bound is that of the nearest rate, so within the widest.
+  (is equal '(4d0 96000d0) (multiple-value-list (nami:range-at '(4 (:nyquist 1)) 384000)))
+  (is equal '(4d0 4000d0) (multiple-value-list (nami:range-at '(4 (:nyquist 1)) 4000)))
+  ;; The emitted bounds are these, bit for bit, and within the widest ones.
+  (at::with-scratch-synthdef-cache (cache)
+    (nami::define-synthdef 'range-bounds
+        (loop for range in *rate-ranges*
+              for i from 0
+              collect (list (intern (format nil "P~D" i)) :range range :default 1))
+      '((out 0 (* p0 p1 p2 p3 p4 p5 p6))))
+    (let ((info (nami:synthdef-param-info 'range-bounds)))
+      (dolist (rate (list* 10000 45750 *bound-rates*))
+        (loop for (index lo hi) in (emitted-bounds 'range-bounds rate)
+              for range in *rate-ranges*
+              for i from 0
+              for (widest-lo widest-hi) = (getf (nth i info) :range)
+              do (is = i index)
+                 (is equal (mapcar #'f64-bits (multiple-value-list (nami:range-at range rate)))
+                     (list (f64-bits lo) (f64-bits hi)) "~S at ~D Hz" range rate)
+                 (true (<= widest-lo lo hi widest-hi) "~S at ~D Hz: ~A ~A" range rate lo hi)))
+      (is = (length *rate-ranges*) (length (emitted-bounds 'range-bounds 48000))))))
+
+(define-test range-form-info
+  (let ((form '(20 (min 20000 (:nyquist 0.98d0)))))
+    (nami::define-synthdef 'range-forms `((a :range ,form) (b :type freq) (c :type freq :range (50 5000))
+                                          (d :range (0 (* 2 (+ 1 1/4)))) (n :type midinote))
+      '((out 0 (+ a b c d n))))
+    (let ((info (nami:synthdef-param-info 'range-forms)))
+      (is equal (list form form nil nil nil) (mapcar (lambda (p) (getf p :range-form)) info))
+      (is equal '((20d0 20000d0) (20d0 20000d0) (50d0 5000d0) (0d0 2.5d0) (0d0 127d0))
+          (mapcar (lambda (p) (getf p :range)) info)))
+    ;; A ugen's inputs: the same pair.
+    (is equal '((0d0 96000d0) (0 (:nyquist 1)))
+        (let ((input (rest (at::ugen-input 'saw "freq"))))
+          (list (getf input :range) (getf input :range-form))))
+    (is equal '((0d0 1d0) nil)
+        (let ((input (rest (at::ugen-input 'pulse "width"))))
+          (list (getf input :range) (getf input :range-form)))))
+  ;; Single floats in a bound warn, with the others, and are what they print as.
+  (let ((values '()))
+    (handler-bind ((nami:single-float-literal
+                     (lambda (w)
+                       (setf values (nami::single-float-literal-values w))
+                       (muffle-warning w))))
+      (nami::define-synthdef 'range-forms '((a :range (0.1f0 (* 0.7f0 (sample-rate))))) '((out 0 a))))
+    (is equal '(0.1f0 0.7f0) (sort values #'<))
+    (is equal (list 0.1d0 (* 0.7d0 192000)) (getf (first (nami:synthdef-param-info 'range-forms)) :range))))
+
+(define-test range-form-errors
+  (at::with-scratch-ugens (range-bad)
+    (loop for (range . parts)
+            in '(((20 (foo 3)) "(FOO 3)" "MIN and MAX")
+                 ((20 cutoff) "CUTOFF" "no parameter")
+                 ((20 (* cutoff 2)) "CUTOFF" "no parameter")
+                 ((20 (:nyquist)) "(:NYQUIST)")
+                 ((20 (:nyquist 1 2)) "(:NYQUIST 1 2)")
+                 ((20 (sample-rate 2)) "(SAMPLE-RATE 2)")
+                 ((20 (+)) "(+)")
+                 ((20 (min . 3)) "(MIN . 3)")
+                 ((0 (/ 1 (- (sample-rate) 44000))) "(/ 1 (- (SAMPLE-RATE) 44000))" "divide by 0" "8000" "192000")
+                 ((0 (* (sample-rate) 1d300 1d300)) "overflow")
+                 ;; High is too small for the synth at 44.1 kHz only.
+                 ((-1 (* (- (sample-rate) 44100.00000001d0) 1d-303)) "44100.00000001d0" "underflow" "8000")
+                 ;; Empty at one rate only.
+                 ((3930 (min 20000 (:nyquist 0.98d0))) "8000 Hz" "3930.0" "3920.0")
+                 ((0 (- 100000 (sample-rate))) "176400 Hz")
+                 ((9 (* 2 4)) "lo <= hi"))
+          for message = (param-compile-message `((x 0) (f :range ,range)) '((out 0 f)))
+          for ugen-message = (handler-case (progn (nami::register-ugen 'range-bad `((f :range ,range)) '(f)) nil)
+                               (error (e) (princ-to-string e)))
+          do (true (and message (search "Parameter F" message)) "~S: ~A" range message)
+             (true (and ugen-message (search "defugen RANGE-BAD: input F" ugen-message))
+                   "~S: ~A" range ugen-message)
+             (dolist (part parts)
+               (true (search part (or message "")) "~S: ~A" range message)
+               (true (search part (or ugen-message "")) "~S: ~A" range ugen-message))))
+  ;; Each of the rates checked: a range empty near it alone.
+  (dolist (rate '(8000 44100 48000 88200 96000 176400 192000))
+    (let ((message (param-compile-message
+                    `((f :range (1 (max (- (sample-rate) ,rate) (- ,rate (sample-rate)))))) '((out 0 f)))))
+      (true (search (format nil "is empty at ~D Hz" rate) (or message "")) "~D Hz: ~A" rate message)))
+  ;; An :int's bounds are integers.
+  (dolist (range '((0 (:nyquist 1)) (0 (* 2 3))))
+    (true (search "integers" (or (param-compile-message `((n :type :int :range ,range)) '((out 0 n))) ""))))
+  (fail (nami:defparam-type range-bad :base :int :range (0 (:nyquist 1))))
+  (fail (nami:defparam-type range-bad :range (20 (foo 1))))
+  (fail (nami:range-at '(20 (foo 1)) 48000))
+  ;; Too small at 10 kHz only, where the synth takes it for 0.
+  (let ((message (param-compile-message '((f :range (0 (* (max 0 (- (sample-rate) 9999.99d0)) 1d-306))))
+                                        '((out 0 f)))))
+    (is eq nil message))
+  (true (search "underflows at 10000.0 Hz"
+                (handler-case (princ-to-string
+                               (nami:range-at '(0 (* (max 0 (- (sample-rate) 9999.99d0)) 1d-306)) 10000))
+                  (error (e) (princ-to-string e)))))
+  (is eq nil (nami:find-param-type 'range-bad)))
+
+(define-test no-recompile
+  ;; One hash and one library, whose bounds are right at each rate.
+  (at::with-scratch-synthdef-cache (cache)
+    (nami::define-synthdef 'range-once '((f :type freq)) '((out 0 (sin-osc f))))
+    (let ((hash (nami:synthdef-hash 'range-once 64))
+          (path (nami:build-synthdef 'range-once :block-size 64))
+          (builds (getf (nami:build-statistics) :builds)))
+      (loop for (rate hi) in '((22050 10804.5d0) (96000 20000d0))
+            do (is equal (list (list 0 20d0 hi)) (emitted-bounds 'range-once rate))
+               (am:run-synthdef 'range-once :frames 64 :sample-rate rate))
+      (is string= hash (nami:synthdef-hash 'range-once 64))
+      (is equal path (nami:build-synthdef 'range-once :block-size 64))
+      (is = builds (getf (nami:build-statistics) :builds)))))
+
+(define-test range-form-propagation
+  ;; A type whose bounds change only as they are written is a changed type.
+  (nami:defparam-type range-prop :range (20 (:nyquist 1)))
+  (unwind-protect
+       (progn
+         (nami::define-synthdef 'range-prop-synth '((f :type range-prop)) '((out 0 f)))
+         (nami:defparam-type range-prop :range (20 (max 96000 (:nyquist 1/2))))
+         (is equal '(20 (max 96000 (:nyquist 1/2)))
+             (getf (first (nami:synthdef-param-info 'range-prop-synth)) :range-form)))
+    (remhash "RANGE-PROP" nami::*param-types*)
+    (remhash 'range-prop-synth nami::*synthdefs*)))
 
 ;;; The client's checks
 

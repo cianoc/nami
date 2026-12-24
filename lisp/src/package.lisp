@@ -62,6 +62,10 @@
    #:defparam-type
    #:find-param-type
    #:synthdef-num-outputs
+   ;; Ranges that follow the sample rate (compiler/rate-ranges.lisp)
+   #:range-at
+   #:+min-sample-rate+
+   #:+max-sample-rate+
    ;; Range analysis (compiler/ranges.lisp)
    #:ir-ranges
    #:range-lo

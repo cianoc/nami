@@ -100,11 +100,17 @@
 ;;;; (op . operands). Operand order is kept as written (no reassociation), so
 ;;;; the arithmetic is exactly what the body says.
 
+(defvar *graph-literals* '()
+  "The values of the literal inputs that the ugen being compiled is compiled
+for, (:mode :x4 ...), for errors.")
+
 (define-condition synth-compile-error (error)
   ((name :initarg :name :initform nil :reader synth-compile-error-name)
    (kind :initarg :kind :initform "synthdef" :reader synth-compile-error-kind)
    (form :initarg :form :initform nil :reader synth-compile-error-form)
-   (message :initarg :message :reader synth-compile-error-message))
+   (message :initarg :message :reader synth-compile-error-message)
+   ;; The values of the ugen's literal inputs, a plist, for the report.
+   (literals :initform *graph-literals* :reader synth-compile-error-literals))
   (:documentation "Signalled when a DEFSYNTH or DEFUGEN body cannot be compiled.
 SYNTH-COMPILE-ERROR-NAME is the synthdef or ugen, SYNTH-COMPILE-ERROR-FORM
 the offending form (or NIL) and SYNTH-COMPILE-ERROR-MESSAGE says what is
@@ -115,9 +121,10 @@ Examples:
   (synth-compile-error (c) (synth-compile-error-message c)))
 => \"Unknown operator NOPE.\"")
   (:report (lambda (c s)
-             (format s "Cannot compile ~A ~S: ~A~@[~%  in: ~S~]"
+             (format s "Cannot compile ~A ~S~@[ with~{ ~S~}~]: ~A~@[~%  in: ~S~]"
                      (synth-compile-error-kind c)
                      (synth-compile-error-name c)
+                     (synth-compile-error-literals c)
                      (synth-compile-error-message c)
                      (synth-compile-error-form c)))))
 
@@ -191,8 +198,8 @@ Examples:
 (defvar *choice-narrow* nil)            ; true once the form being compiled used a value such a width chose (NOTE-CHOICE)
 (defvar *choice-bindings* '())          ; GRAPH-PARAMS entries of LET variables bound to such values
 (defvar *width-check* nil)              ; a cons whose car is set on a width error, while checking
-(defvar *let-literals* '())             ; (binding . integer): GRAPH-PARAMS entries of LET-bound integer literals
-(defvar *let-known* '())                ; (binding . known): GRAPH-PARAMS entries of LET-bound known forms (conditions.lisp)
+(defvar *let-literals* '())             ; (binding . integer): GRAPH-PARAMS entries of LET-bound integer literals and literal inputs
+(defvar *let-known* '())                ; (binding . known): GRAPH-PARAMS entries of LET-bound known forms (conditions.lisp) and literal inputs
 (defvar *value-dropped* nil)            ; true while compiling a form whose value nothing uses (COMPILE-FORMS)
 (defvar *array-allowed* nil)            ; true while compiling a form whose value may be an array (COMPILE-VALUE)
 (defvar *setf-log* nil)                 ; NIL, or a cons whose car collects the state bindings SETF sets

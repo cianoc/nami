@@ -61,14 +61,39 @@ Examples:
 ;;; one read in place of another shows, and two that are subtracted do not
 ;;; cancel.
 
+(defvar *literals* '()
+  "The values of the literal inputs (:one-of) of the ugen under test in the runs
+in its scope, a plist from input name to value.")
+
+(defun literal-variants (ugen)
+  "The values of *LITERALS* for UGEN's contract tests: every literal input at
+its default (its first value when it has none), then each other value of each
+one, the others at their defaults. (NIL), one run, when it has none."
+  (let* ((object (nami::find-ugen ugen))
+         (inputs (nami::ugen-literal-inputs object))
+         (base (nami::ugen-base-literals object)))
+    (cons (nami::literals-plist object base)
+          (loop for input in inputs
+                for i from 0
+                append (loop for value in (nami::input-one-of input)
+                             unless (eql value (nth i base))
+                               collect (let ((literals (copy-list base)))
+                                         (setf (nth i literals) value)
+                                         (nami::literals-plist object literals)))))))
+
 (defun input-channels (ugen input-widths)
   "The channels of each input of UGEN's width-1 wrapper, in declaration order;
-NIL for an array input."
+NIL for an array input or a literal one."
   (nami::ugen-input-channels (nami::find-ugen ugen) input-widths))
 
 (defun output-channels (ugen input-widths)
-  "The number of output channels of UGEN's width-1 wrapper."
-  (nami::ugen-output-channels (nami::find-ugen ugen) input-widths))
+  "The number of output channels of UGEN's width-1 wrapper, under *LITERALS*."
+  (nami::ugen-output-channels (nami::find-ugen ugen) input-widths *literals*))
+
+(defun random-p (ugen)
+  "True when UGEN draws random numbers under *LITERALS*."
+  (let ((object (nami::find-ugen ugen)))
+    (nami::ugen-random-p object (nami::ugen-literal-values object *literals*))))
 
 (defun multichannel-p (ugen input-widths)
   (or (> (output-channels ugen input-widths) 1)
@@ -93,7 +118,8 @@ NAMI:UGEN-TEST-SYNTHDEF), in declaration order, channel by channel."
 
 (defun audio-channel-inputs (ugen input-widths)
   "The input each audio channel of UGEN's width-1 wrapper belongs to, in order.
-(An array input is a parameter of the wrapper, not an audio input.)"
+(An array input is a parameter of the wrapper, not an audio input, and a literal
+one is neither.)"
   (loop for input in (nami::ugen-inputs (nami::find-ugen ugen))
         for channels in (input-channels ugen input-widths)
         unless (or (nami::input-range input) (null channels))
@@ -192,11 +218,13 @@ too narrow to hold enough values keeps the one it had.)"
 (defmacro with-wrapper ((lib ugen &key (block-size '*block-size*) (sample-rate '*sample-rate*)
                                       (width 1) (simd t) input-widths)
                         &body body)
-  "Runs BODY with LIB bound to the library of UGEN's test wrapper. Signals an
-error when the wrapper of one lane does not have as many outputs as the ugen
-has output channels, so that no check covers fewer."
+  "Runs BODY with LIB bound to the library of UGEN's test wrapper, its literal
+inputs' values those of *LITERALS*. Signals an error when the wrapper of one
+lane does not have as many outputs as the ugen has output channels, so that no
+check covers fewer."
   `(let ((,lib (open-ugen-wrapper ,ugen ,block-size ,sample-rate :width ,width :simd ,simd
-                                                                 :input-widths ,input-widths)))
+                                                                 :input-widths ,input-widths
+                                                                 :literals *literals*)))
      (unwind-protect (progn
                        (when (= ,width 1)
                          (check-wrapper-outputs ,lib ,ugen ,input-widths))
@@ -300,7 +328,10 @@ as many as LENGTHS says, or all when it is NIL."
   (format nil "(~{~(~S~) ~F~^ ~})" plist))
 
 (defun check-label (check ugen)
-  (format nil "contract ~D (~A) ~(~A~)" check (cdr (assoc check +contract-checks+)) ugen))
+  "\"contract 1 (latency) lpf\", with the values of the literal inputs, as in
+\"contract 1 (latency) shaper (:mode :x4)\", when UGEN has any."
+  (format nil "contract ~D (~A) ~(~A~)~@[ (~{~(~S~)~^ ~})~]" check
+          (cdr (assoc check +contract-checks+)) ugen *literals*))
 
 (defun arrays-text (ugen)
   "\"; array input a: (nami-engine/measure::contract-array 4 0), length 4\"
@@ -350,6 +381,7 @@ channels must not pass at one unnoticed."
   (dolist (input (nami::ugen-inputs (nami::find-ugen ugen)))
     (unless (or (nami::input-expands-p input)
                 (nami::input-array-max input)
+                (nami::input-one-of input)
                 (nami::input-width input)
                 (loop for (key) on input-widths by #'cddr
                         thereis (string= (symbol-name key) (symbol-name (nami::input-name input)))))
@@ -847,7 +879,8 @@ RUN-SYNTHDEF's."
   "Why the block-size check skips UGEN, or NIL: a ugen whose output depends
 on the block size by design, through (local-feedback (y :block) ...)
 (spec, \"Contract tests for every ugen\")."
-  (and (nami::synthdef-block-size-dependent-p (nami:ugen-test-synthdef ugen :input-widths input-widths))
+  (and (nami::synthdef-block-size-dependent-p (nami:ugen-test-synthdef ugen :input-widths input-widths
+                                                                                     :literals *literals*))
        "it uses (LOCAL-FEEDBACK (y :BLOCK) ...), whose delay is the block size by design"))
 
 (defun check-block-size (ugen seed &optional input-widths)
@@ -1035,7 +1068,7 @@ SIMD against scalar. So does a multichannel ugen that draws random numbers, as
 no lane is compared with its width-1 build."
   (let* ((expands (some #'nami::input-expands-p (nami::ugen-inputs (nami::find-ugen ugen))))
          (multichannel (multichannel-p ugen input-widths)) ; compiles UGEN for them
-         (random (nami::ugen-random-p (nami::find-ugen ugen)))
+         (random (random-p ugen))
          (k (output-channels ugen input-widths))
          ;; Whether the messages give the values the parameters move to. "The
          ;; next lane's" is enough only when every parameter expands.
@@ -1120,8 +1153,9 @@ the message gives the values the parameters move to."
   "A function per input of UGEN, in declaration order, from a sample's index
 to the input's value there, as a :REFERENCE takes it, in the run of the
 wrapper REFERENCE-RUN makes with the audio channels NOISE: a number, a list of
-one per channel for an input several channels wide, or a vector of an array
-input's current elements, as *ARRAY-LENGTHS* says."
+one per channel for an input several channels wide, a vector of an array input's
+current elements, as *ARRAY-LENGTHS* says, or a literal input's value, that of
+*LITERALS*."
   (let ((params (wrapper-params ugen input-widths))
         (moved (distinct-event-params ugen input-widths))
         (array-position -1))
@@ -1145,12 +1179,14 @@ input's current elements, as *ARRAY-LENGTHS* says."
                                  (lambda (i) (aref signal i)))))))
       (loop for input in (nami::ugen-inputs (nami::find-ugen ugen))
             for channels in (input-channels ugen input-widths)
-            collect (if (null channels)
-                        (array-reader input (incf array-position))
-                        (let ((readers (channel-readers input channels)))
-                          (if (= channels 1)
-                              (first readers)
-                              (lambda (i) (mapcar (lambda (reader) (funcall reader i)) readers)))))))))
+            collect (cond ((nami::input-one-of input)
+                           (constantly (getf *literals* (intern (symbol-name (nami::input-name input)) :keyword))))
+                          ((null channels) (array-reader input (incf array-position)))
+                          (t
+                           (let ((readers (channel-readers input channels)))
+                             (if (= channels 1)
+                                 (first readers)
+                                 (lambda (i) (mapcar (lambda (reader) (funcall reader i)) readers))))))))))
 
 (defun reference-outputs (value channels)
   "VALUE, what a :REFERENCE closure returned, as a list of CHANNELS doubles.
@@ -1355,23 +1391,24 @@ goes on."
                                           (prin1-to-string lo) (prin1-to-string hi)))))))))))
 
 (defun run-contract-checks (ugen seed &optional input-widths)
-  "Runs the contract checks of UGEN (a symbol, matched by name) in order,
-recording results in the current Parachute test. INPUT-WIDTHS is a plist from
-the name of an :expand nil input to its width."
+  "Runs the contract checks of UGEN (a symbol, matched by name) in order, all of
+them for each of LITERAL-VARIANTS, recording results in the current Parachute
+test. INPUT-WIDTHS is a plist from the name of an :expand nil input to its width."
   (unless (nami::find-ugen ugen)
     (error "No ugen named ~S is defined." ugen))
   (let ((*sample-rate* 48000)
         (*block-size* 64))
     (note-fallback-widths ugen input-widths)
-    (check-latency ugen input-widths)
-    (check-bounded ugen seed input-widths)
-    (check-special-params ugen seed input-widths)
-    (check-block-size ugen seed input-widths)
-    (check-sample-rate ugen input-widths)
-    (check-simd ugen seed input-widths)
-    (check-determinism ugen seed input-widths)
-    (check-reference ugen seed input-widths)
-    (check-output-range ugen seed input-widths)))
+    (dolist (*literals* (literal-variants ugen))
+      (check-latency ugen input-widths)
+      (check-bounded ugen seed input-widths)
+      (check-special-params ugen seed input-widths)
+      (check-block-size ugen seed input-widths)
+      (check-sample-rate ugen input-widths)
+      (check-simd ugen seed input-widths)
+      (check-determinism ugen seed input-widths)
+      (check-reference ugen seed input-widths)
+      (check-output-range ugen seed input-widths))))
 
 (defun registered-ugen-names ()
   (sort (loop for u being the hash-values of nami::*ugens* collect (nami::ugen-name u))
@@ -1418,6 +1455,13 @@ An input declared :expand nil gets the channels its :width declares.
 INPUT-WIDTHS, not evaluated, gives a width to those that declare none: a list
 of (ugen-name :input width ...). An input with neither runs at one channel,
 and the test prints a note that says so.
+
+A ugen with literal inputs (:ONE-OF, see DEFUGEN) runs every check for each value
+of each of them, the others at their defaults; one that has no default is at its
+first value there. So a combination of two values that are not defaults is not
+run. The messages name the values, as in \"contract 2 (bounded) shaper (:mode
+:x4)\", and the :reference is given the value, as :ONE-OF has it, in the input's
+place.
 
 Every audio channel has noise of its own, seeded SEED, SEED + 1 and so on (in
 (5) the lanes too, by other seeds, which the message gives).
@@ -1472,6 +1516,15 @@ Examples:
 => 1
 (nami:defugen doc-spread ((x :expand nil)) (- x (mix x)))
 (define-contract-tests :ugens (doc-spread) :input-widths ((doc-spread :x 5)))
+=> 1
+(nami:defugen doc-shape (x (mode :one-of (:plain :cubed) :default :plain))
+  :reference (lambda (sample-rate)
+               (declare (ignore sample-rate))
+               (lambda (inputs)
+                 (destructuring-bind (x mode) inputs
+                   (if (eq mode :plain) x (* x x x)))))
+  (if (eq mode :plain) x (* x x x)))
+(define-contract-tests :ugens (doc-shape))
 => 1"
   (check-type seed integer)
   (let ((names (if (eq ugens :all) (registered-ugen-names) ugens)))

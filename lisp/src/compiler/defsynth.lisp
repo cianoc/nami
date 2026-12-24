@@ -114,16 +114,17 @@ form ...), (cond (c form ...) ...), (case key (keys form ...) ...) and ecase
 choose like Lisp's, but when the definition is compiled: C must be known
 then, and only the chosen forms are compiled, so the others cost nothing and
 their errors are not reported. A condition is built from numbers, keywords, T
-and NIL, variables LET or LET* binds to such values, and (length x) of a
-fixed-size array or a flat signal, with =, /=, <, <=, >, >=, eq, eql, not, and, or, +,
--, *, /, min, max, abs, mod, rem and floor, computed exactly, a float as the
-double it stands for. NIL is false, T and keywords are true, and a number as
-the condition, or as an argument that not, and or or tests (any but the last
-of and and or), is a compile error: compare it, as in (/= n 0). A condition
-that depends on a parameter, a signal or (sample-rate) is a compile error
-too; SELECT chooses by those. When no form is chosen, or a cond clause that
-has only a condition, there is no value, a compile error where one is used,
-and so is an ecase without a match.
+and NIL, variables LET or LET* binds to such values, a ugen's literal inputs
+(:ONE-OF, see DEFUGEN), and (length x) of a fixed-size array or a flat signal,
+with =, /=, <, <=, >, >=, eq, eql, not, and, or, +, -, *, /, min, max, abs,
+mod, rem and floor, computed exactly, a float as the double it stands for. NIL
+is false, T and keywords are true, and a number as the condition, or as an
+argument that not, and or or tests (any but the last of and and or), is a
+compile error: compare it, as in (/= n 0). A condition that depends on a
+parameter, a signal or (sample-rate) is a compile error too; SELECT chooses by
+those. When no form is chosen, or a cond clause that has only a condition,
+there is no value, a compile error where one is used, and so is an ecase
+without a match.
 
 Numeric types: signals are f64 unless converted with (i8 x), (i16 x),
 (i32 x), (i64 x), (u8 x), (u16 x), (u32 x), (u64 x) or back with (f64 x).

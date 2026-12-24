@@ -91,26 +91,27 @@ extension a + jb, by two forward transforms."
 ;;; Running ugens through their test wrappers
 
 (defvar *wrapper-paths* (make-hash-table :test 'equal)
-  "(ugen name, block size, width, simd, input channels, cache directory) ->
-(ugen object library-path hash).")
+  "(ugen name, block size, width, simd, input channels, literal inputs' values,
+cache directory) -> (ugen object library-path hash).")
 
-(defun ugen-wrapper-path (ugen block-size &key (width 1) (simd t) input-widths)
+(defun ugen-wrapper-path (ugen block-size &key (width 1) (simd t) input-widths literals)
   "The library of UGEN's test wrapper of WIDTH lanes (see
-NAMI:UGEN-TEST-SYNTHDEF, also for INPUT-WIDTHS) for BLOCK-SIZE, built with
-:SIMD SIMD, once per ugen definition, block size, width, SIMD, width of each
-input and synthdef cache directory. The
+NAMI:UGEN-TEST-SYNTHDEF, also for INPUT-WIDTHS and LITERALS) for BLOCK-SIZE,
+built with :SIMD SIMD, once per ugen definition, block size, width, SIMD, width
+of each input, value of each literal input and synthdef cache directory. The
 sample rate is not part of the build; it is given when the library is
 opened. The second value is the wrapper's hash, OPEN-SYNTHDEF-LIBRARY's :HASH."
   (let* ((object (nami::find-ugen ugen))
          (key (list (symbol-name ugen) block-size width (and simd t)
                     (nami::ugen-input-channels object input-widths)
+                    (nami::ugen-literal-values object literals)
                     (namestring (nami::synthdef-cache-directory))))
          (entry (gethash key *wrapper-paths*)))
     (if (and entry (eq (first entry) object) (probe-file (second entry)))
         (values-list (rest entry))
         (multiple-value-bind (name path hash)
             (nami:ugen-test-synthdef ugen :block-size block-size :width width :simd simd
-                                        :input-widths input-widths)
+                                        :input-widths input-widths :literals literals)
           (declare (ignore name))
           (setf (gethash key *wrapper-paths*) (list object path hash))
           (values path hash)))))
@@ -130,14 +131,17 @@ decimal form, so 0.707 (read as a single float) means 0.707d0, not
 
 (defun ugen-spec (spec &optional (who 'ugen-spec))
   "Parses the ugen spec SPEC, (ugen-name :param value ...), e.g. (lpf :freq
-1000 :q 0.707): returns (values ugen-name plist simd), the values as
+1000 :q 0.707): returns (values ugen-name plist simd literals), the values as
 doubles (a single float as the double of the same decimal). The ugen is
-matched by name. :SIMD T or NIL (default T) is not a parameter: it chooses
-how the ugen's test wrapper is built (BUILD-SYNTHDEF's :SIMD), so the
-measurements of the spec run SIMD or scalar code. The key is reserved: an
-input named SIMD cannot be given through a spec. Signals MEASUREMENT-ERROR
-if SPEC is malformed or names no ugen. Inside DEFTEST-UGEN, (lpf :freq 1000
-:q 0.707) written as a form evaluates to such a spec.
+matched by name. A literal input (DEFUGEN's :ONE-OF) is given like any other,
+(my-shaper :mode :x4); it is no parameter, so it is not in PLIST but in
+LITERALS, a plist too, with the value as :ONE-OF has it. :SIMD T or NIL
+(default T) is not a parameter: it chooses how the ugen's test wrapper is built
+(BUILD-SYNTHDEF's :SIMD), so the measurements of the spec run SIMD or scalar
+code. The key is reserved: an input named SIMD cannot be given through a spec.
+Signals MEASUREMENT-ERROR if SPEC is malformed, names no ugen or gives a
+literal input a value it does not take. Inside DEFTEST-UGEN, (lpf :freq 1000 :q
+0.707) written as a form evaluates to such a spec.
 
 Examples:
 (ugen-spec '(lpf :freq 1000 :q 0.707))
@@ -145,39 +149,63 @@ Examples:
 (nth-value 1 (ugen-spec '(lpf :freq 1000 :q 0.707)))
 => (:FREQ 1000.0d0 :Q 0.707d0)
 (nth-value 2 (ugen-spec '(lpf :freq 1000 :simd nil)))
-=> NIL"
+=> NIL
+(nami:defugen doc-shaper (x (mode :one-of (:soft :hard) :default :soft))
+  (if (eq mode :soft) (/ x (+ 1 (abs x))) (max -1 (min 1 x))))
+(nth-value 3 (ugen-spec '(doc-shaper :mode :hard)))
+=> (:MODE :HARD)
+(ugen-output '(doc-shaper :mode :hard) 2 :inputs (list (dc 2 3)))
+=> #(1.0d0 1.0d0)"
   (unless (and (consp spec) (symbolp (first spec)) (first spec)
                (listp (rest spec)) (evenp (length (rest spec))))
     (measurement-error "~(~A~): ~S is not a ugen spec (ugen-name :param value ...)." who spec))
   (unless (nami:ugen-metadata (first spec))
     (measurement-error "~(~A~): no ugen named ~S." who (first spec)))
-  (let ((simd t))
+  (let ((simd t)
+        (object (nami::find-ugen (first spec)))
+        (literals '()))
     (values (first spec)
             (loop for (key value) on (rest spec) by #'cddr
                   if (eq key :simd)
                     do (unless (member value '(t nil))
                          (measurement-error "~(~A~): ~S: :simd ~S is not T or NIL." who spec value))
                        (setf simd value)
+                  else if (let ((input (named-input object key))) (and input (nami::input-one-of input)))
+                    do (setf literals (append literals (list key (literal-value spec object key value literals who))))
                   else
                     do (unless (and (symbolp key) key (realp value))
                          (measurement-error "~(~A~): ~S: ~S ~S is not a parameter name and a number."
                                             who spec key value))
                     and append (list key (spec-double value)))
-            simd)))
+            simd
+            literals)))
+
+(defun literal-value (spec ugen key value given who)
+  "VALUE as the literal input that KEY names of the UGEN object has it in its
+:one-of. A MEASUREMENT-ERROR when it is not there or KEY is in the plist GIVEN."
+  (let ((input (named-input ugen key)))
+    (when (loop for (k) on given by #'cddr thereis (string= k key))
+      (measurement-error "~(~A~): ~S gives ~S twice." who spec key))
+    (multiple-value-bind (known found) (nami::one-of-value input value)
+      (unless found
+        (measurement-error "~(~A~): ~S: ~S takes one of ~A, not ~S."
+                           who spec key (nami::literal-values-text input) value))
+      known)))
 
 (defun parse-ugen-spec (spec who)
-  "(ugen-name . param-plist) -> (values ugen-name plist simd), by UGEN-SPEC."
+  "(ugen-name . param-plist) -> (values ugen-name plist simd literals), by
+UGEN-SPEC."
   (ugen-spec spec who))
 
 (defun call-with-ugen-run (spec sample-rate frames input-fn who fn &key (seed 0))
   "Runs SPEC's test wrapper at SAMPLE-RATE for FRAMES frames, input channel
 I reading (FUNCALL INPUT-FN I), and calls FN with (values output elapsed-ns)
 of RUN-SYNTHDEF's channel 0. SEED is the node's random seed."
-  (multiple-value-bind (ugen args simd) (parse-ugen-spec spec who)
+  (multiple-value-bind (ugen args simd literals) (parse-ugen-spec spec who)
     (unless (typep frames '(integer 1))
       (measurement-error "~(~A~): ~S frames: at least 1 is needed." who frames))
     (let* ((sr (positive-rate sample-rate who))
-           (lib (open-ugen-wrapper ugen *block-size* sr :simd simd)))
+           (lib (open-ugen-wrapper ugen *block-size* sr :simd simd :literals literals)))
       (unwind-protect
            (let ((num-in (synthdef-info-num-in (library-default-info lib))))
              (multiple-value-bind (outs elapsed)
@@ -1125,24 +1153,26 @@ several frames cover counts once: the mean of its squared residuals."
        (find (symbol-name key) (nami::ugen-inputs ugen)
              :key (lambda (i) (symbol-name (nami::input-name i))) :test #'string=)))
 
-(defun check-not-array-input (input name who)
-  "Signals when INPUT, an input of the ugen NAME or NIL, takes an array: neither
-:PARAM nor :INPUT can sweep one."
-  (when (and input (nami::input-array-max input))
-    (measurement-error "~(~A~): :~A of ~A is an array input: it cannot be swept."
-                       who (nami::input-name input) name)))
+(defun check-can-be-swept (input name who)
+  "Signals when INPUT, an input of the ugen NAME or NIL, takes an array or is
+literal: neither :PARAM nor :INPUT can sweep one."
+  (when (and input (or (nami::input-array-max input) (nami::input-one-of input)))
+    (measurement-error "~(~A~): :~A of ~A is ~:[an array~;a literal~] input: it cannot be swept."
+                       who (nami::input-name input) name (nami::input-one-of input))))
 
-(defun sweep-synthdef (ugen param simd)
-  "Defines and builds a synthdef that calls the UGEN object with its input
-PARAM (a list, as UGEN-INPUTS holds it) swept: parameters %SWEEP-FROM and
-%SWEEP-RATIO, and the others of UGEN's test wrapper, whose other inputs it has
-too. Output 0 is the ugen's first, output 1 the frequencies. Returns the
-library's path and the synthdef's hash, which picks it out of a library of
-several."
-  (let ((params '()) (ranges '()) (args '()) (channel 0))
+(defun sweep-synthdef (ugen param simd &optional literals)
+  "Defines and builds a synthdef that calls the UGEN object, its literal inputs'
+values those of the plist LITERALS, with its input PARAM (a list, as UGEN-INPUTS
+holds it) swept: parameters %SWEEP-FROM and %SWEEP-RATIO, and the others of
+UGEN's test wrapper, whose other inputs it has too. Output 0 is the ugen's
+first, output 1 the frequencies. Returns the library's path and the synthdef's
+hash, which picks it out of a library of several."
+  (let ((params '()) (ranges '()) (args '()) (channel 0)
+        (literal-values (nami::ugen-literal-values ugen literals)))
     (loop for input in (nami::ugen-inputs ugen)
           for channels in (nami::ugen-input-channels ugen)
           do (cond ((eq input param) (push '%sweep args))
+                   ((nami::input-one-of input) (push (pop literal-values) args))
                    ((nami::input-array-max input)
                     (push (list (nami::input-name input)
                                 :type (list 'array :max (nami::input-array-max input)))
@@ -1165,18 +1195,18 @@ several."
          (list* '(%sweep-from 100d0) '(%sweep-ratio 1d0) (nreverse params))
          `((out 0 (let ((%sweep (local-feedback (f :delay 1)
                                        (select (= f 0) %sweep-from (* f %sweep-ratio)))))
-                         (list (chan (,(nami::ugen-name ugen) ,@(nreverse args)) 0) %sweep))))
+                         (list (chan ,(nami::ugen-call-form ugen (nreverse args)) 0) %sweep))))
          :param-ranges ranges :internal t :test-wrapper t)
         (nami:build-synthdef (nami::find-synthdef name) :block-size *block-size* :simd simd)))))
 
 (defun swept-output (ugen-spec param from ratio frames sr who)
   "Channel 0 of UGEN-SPEC for FRAMES frames with its parameter PARAM swept by
 the ramp in SWEEP-SYNTHDEF, and that ramp."
-  (multiple-value-bind (name args simd) (parse-ugen-spec ugen-spec who)
+  (multiple-value-bind (name args simd literals) (parse-ugen-spec ugen-spec who)
     (let* ((ugen (nami::find-ugen name))
            (input (named-input ugen param))
            (to (* from (expt ratio frames))))
-      (check-not-array-input input name who)
+      (check-can-be-swept input name who)
       (cond ((null input)
              (measurement-error "~(~A~): ~A has no parameter ~S; its inputs are ~{~(~A~)~^ ~}."
                                 who name param (mapcar #'nami::input-name (nami::ugen-inputs ugen))))
@@ -1191,7 +1221,7 @@ the ramp in SWEEP-SYNTHDEF, and that ramp."
             ((destructuring-bind (lo hi) (nami::input-range input) (or (< from lo) (> (/ to ratio) hi)))
              (measurement-error "~(~A~): the sweep leaves the range of ~S of ~A, ~{~F to ~F~}."
                                 who param name (nami::input-range input))))
-      (let ((lib (multiple-value-bind (path hash) (sweep-synthdef ugen input simd)
+      (let ((lib (multiple-value-bind (path hash) (sweep-synthdef ugen input simd literals)
                    (open-synthdef-library path :sample-rate sr :block-size *block-size* :hash hash))))
         (unwind-protect
              (values-list (run-synthdef lib :frames frames
@@ -1208,7 +1238,7 @@ and silence on the others."
          (n (length phases))
          (sine (make-signal n)))
     (declare (type dvec phases))
-    (check-not-array-input swept name who)
+    (check-can-be-swept swept name who)
     (cond ((null swept)
            (measurement-error "~(~A~): ~A has no input ~S; its inputs are ~{~(~A~)~^ ~}."
                               who name input (mapcar #'nami::input-name (nami::ugen-inputs ugen))))
@@ -1218,7 +1248,7 @@ and silence on the others."
     (dotimes (i n) (setf (aref sine i) (* level (sin (* 2 pi (aref phases i))))))
     (let ((channels (loop for i in (nami::ugen-inputs ugen)
                           for width in (nami::ugen-input-channels ugen)
-                          unless (or (nami::input-range i) (nami::input-array-max i))
+                          unless (or (nami::input-range i) (nami::input-array-max i) (nami::input-one-of i))
                             append (loop repeat width collect (eq i swept)))))
       (ugen-output ugen-spec n :sample-rate sr
                                :inputs (loop for swept-p in channels
@@ -1531,12 +1561,13 @@ a synthdef by name) built for BLOCK-SIZE with :SIMD, and calls FN with the
 library and the start arguments; closes it after."
   (multiple-value-bind (path hash args)
       (cond ((consp spec)
-             (multiple-value-bind (ugen params spec-simd) (parse-ugen-spec spec who)
+             (multiple-value-bind (ugen params spec-simd literals) (parse-ugen-spec spec who)
                (let ((given (spec-simd-given spec)))
                  (when (and simd-p (not (eq given :absent)) (not (eq given simd)))
                    (measurement-error "~(~A~): ~S has :simd ~S, and :simd ~S was given." who spec given simd))
                  (multiple-value-call #'values
-                   (ugen-wrapper-path ugen block-size :width width :simd (if simd-p simd spec-simd))
+                   (ugen-wrapper-path ugen block-size :width width :simd (if simd-p simd spec-simd)
+                                                      :literals literals)
                    (wide-args ugen params width)))))
             ((and spec (symbolp spec))
              (unless (= width 1)

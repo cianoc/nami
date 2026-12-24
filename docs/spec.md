@@ -853,6 +853,8 @@ The values of a `set-param` wait in the array pool from when the engine receives
 - `(channels a)` is a flat value of the maximum's channels, the elements; those at or past the current length are 0.
 - A ugen input `(xs :type (array :max 8))` receives the array whole: in the body, `xs` is an array of 8 f64 elements and its current length. A call passes an array of at most 8 elements (a longer one is a compile error), padded with zeros.
 
+**Literal inputs.** A `defugen` input can be declared literal, with the values it allows: `(mode :one-of (:plain :x4) :default :plain)`. The values are keywords, `t`, `nil` and numbers. A call must give one of them as a literal, a variable bound to one, or the calling ugen's own literal input; anything else, such as a synth parameter, is a compile error naming the input and its values. The body is compiled separately for each combination of values, and in it the input is that literal, so `if` and `case` can choose on it. Every combination is compiled when the ugen is defined, so a mistake in any branch is found then; more than 64 combinations is an error. The contract tests run for each value of each literal input.
+
 **Spec note:** `buffer` and `bus` parameter types wait for plan 3c, which creates buffers and buses; until then using one is a compile error naming plan 3c.
 
 **Spec note:** the engine receives each parameter's kind, range, default and maximum length (its `Param_Desc`). Curve, units and description stay in Lisp (`synthdef-param-info`) until plan 9a's schema-generated bindings and OSC need them.

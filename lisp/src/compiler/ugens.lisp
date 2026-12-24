@@ -159,15 +159,16 @@ Examples:
   (description nil)                          ; (documentation name 'ugen); not in the fingerprint
   (version 1 :read-only t)
   (output-range nil :read-only t)            ; NIL or (lo hi) in doubles, the declared output range
-  ;; Compiled IR templates (defugen.lisp) by the widths of the inputs that
-  ;; do not expand; emptied whenever any ugen is defined, as a template
-  ;; holds the ugens its body calls inlined. Not read-only only so that
-  ;; FRESH-UGEN (propagate.lisp) can give a COPY-UGEN its own table.
+  ;; Compiled IR templates (defugen.lisp) by (widths . literals), the widths
+  ;; of the inputs that do not expand and the values of the literal ones;
+  ;; emptied whenever any ugen is defined, as a template holds the ugens its
+  ;; body calls inlined. Not read-only only so that FRESH-UGEN
+  ;; (propagate.lisp) can give a COPY-UGEN its own table.
   (templates (make-hash-table :test 'equal))
   ;; The names (strings, sorted) of the ugens its body calls itself, in any
-  ;; template compiled so far (NOTE-TEMPLATE-CALLS): at the widths of its
-  ;; definition and at those of its calls, where a condition may choose another
-  ;; branch. See UGEN-USES.
+  ;; template compiled so far (NOTE-TEMPLATE-CALLS): for every value of its
+  ;; literal inputs at the widths of its definition, and at those of its calls,
+  ;; where a condition may choose another branch. See UGEN-USES.
   (calls '()))
 
 ;; A ugen's body compiled (defugen.lisp).
@@ -249,23 +250,84 @@ ugens that use the one redefined have been compiled again."
   "Whether INPUT is delay-compensated: true unless it is declared :align nil."
   (getf (rest input) :align t))
 
+;;; Literal inputs, (mode :one-of (:plain :x4) :default :plain): the body is
+;;; compiled for each combination of their values (defugen.lisp), given as a list
+;;; of one value per literal input, in the order they are declared.
+
+(defparameter *most-literal-combinations* 64
+  "The most combinations of values that the literal inputs of a ugen can have.")
+
+(defun input-one-of (input)
+  "The values that INPUT, declared :one-of, allows; NIL for any other input."
+  (getf (rest input) :one-of))
+
+(defun literal-key (x)
+  "What the value X of a literal input is compared by, with EQL: a number as in
+conditions, exactly, a float as the double the compiler would emit. What no
+literal input can have is equal to nothing: a fresh list."
+  (typecase x
+    ((or keyword boolean) x)
+    (rational x)
+    (float (let ((double (real-to-double x)))
+             (if (or (sb-ext:float-infinity-p double) (sb-ext:float-nan-p double))
+                 (list x)
+                 (rational double))))
+    (t (list x))))
+
+(defun one-of-value (input x)
+  "(values value found): the value of the literal INPUT that X is, as its
+:one-of has it."
+  (let ((found (member (literal-key x) (input-one-of input) :key #'literal-key)))
+    (values (first found) (and found t))))
+
+(defun input-literal-default (input)
+  "The default of the literal INPUT, or its first value when it has none, for
+where nothing gives one: UGEN-METADATA and tests."
+  (getf (rest input) :default (first (input-one-of input))))
+
+(defun ugen-literal-inputs (ugen)
+  (remove-if-not #'input-one-of (ugen-inputs ugen)))
+
+(defun ugen-base-literals (ugen)
+  "The values of UGEN's literal inputs where nothing gives them."
+  (mapcar #'input-literal-default (ugen-literal-inputs ugen)))
+
+(defun ugen-literal-combinations (ugen)
+  "Every combination of values of UGEN's literal inputs; (NIL), the empty one,
+when it has none."
+  (reduce (lambda (input rest)
+            (loop for value in (input-one-of input)
+                  append (mapcar (lambda (r) (cons value r)) rest)))
+          (ugen-literal-inputs ugen) :from-end t :initial-value (list '())))
+
+(defun literals-plist (ugen literals)
+  "LITERALS, values of UGEN's literal inputs, as (:mode :x4 ...)."
+  (loop for input in (ugen-literal-inputs ugen)
+        for value in literals
+        collect (intern (symbol-name (input-name input)) :keyword) collect value))
+
 (defun ugen-metadata (name)
   "A plist describing ugen NAME (a symbol, matched by name), or NIL: :NAME
 :INPUTS (each (name :range :default :units :expand), then :TYPE or :WIDTH
-when declared, and :ALIGN NIL when declared so) :STATE (the state
-variables' names) :TEMPLATE (the IR template with every input one channel
-wide, or as wide as the :WIDTH it declares, see TEMPLATE-FORM; NIL for a ugen
-whose :EXPAND NIL input declares no :WIDTH and must be wider)
-:REFERENCE :LATENCY :MIN-BLOCK-SIZE :CHARACTERISTIC :MAX-OUTPUT
-:DESCRIPTION :VERSION :LIBM (the libm functions the template calls, in
-order of first use) :OUTPUT-RANGE (NIL, or the declared (lo hi) in
-double-floats; see DEFUGEN).
+when declared, and :ALIGN NIL when declared so; a literal input has :ONE-OF,
+its values, and :DEFAULT only when it has one, as NIL may be a value) :STATE
+(the state variables' names) :TEMPLATE (the IR template with every input one
+channel wide, or as wide as the :WIDTH it declares, see TEMPLATE-FORM; NIL for
+a ugen whose :EXPAND NIL input declares no :WIDTH and must be wider; a literal
+input is its default there, or its first value when it has none) :REFERENCE
+:LATENCY :MIN-BLOCK-SIZE :CHARACTERISTIC :MAX-OUTPUT :DESCRIPTION :VERSION
+:LIBM (the libm functions the template calls, in order of first use)
+:OUTPUT-RANGE (NIL, or the declared (lo hi) in double-floats; see DEFUGEN).
 
 Examples:
 (getf (ugen-metadata 'lpf) :characteristic)
 => (:CUTOFF NAMI::FREQ)
 (getf (ugen-metadata 'saw) :output-range)
 => (-1.0d0 1.0d0)
+(defugen doc-sign ((of :one-of (:plus :minus) :default :plus) x)
+  (if (eq of :plus) x (- x)))
+(first (getf (ugen-metadata 'doc-sign) :inputs))
+=> (OF :RANGE NIL :DEFAULT :PLUS :UNITS NIL :EXPAND NIL :ONE-OF (:PLUS :MINUS))
 (ugen-metadata 'no-such-ugen)
 => NIL"
   (let ((u (find-ugen name)))

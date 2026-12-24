@@ -256,8 +256,8 @@ a symbol named by one of NAMES (strings)."
 templates: what is compiled for the copy doesn't reach UGEN."
   (let ((copy (copy-ugen ugen))
         (templates (make-hash-table :test 'equal)))
-    (loop for widths being the hash-keys of (ugen-templates ugen) using (hash-value template)
-          do (setf (gethash widths templates) template))
+    (loop for key being the hash-keys of (ugen-templates ugen) using (hash-value template)
+          do (setf (gethash key templates) template))
     (setf (ugen-templates copy) templates)
     copy))
 

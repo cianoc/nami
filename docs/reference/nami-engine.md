@@ -1387,14 +1387,15 @@ Examples:
 
 A plist describing ugen NAME (a symbol, matched by name), or NIL: :NAME
 :INPUTS (each (name :range :default :units :expand), then :TYPE or :WIDTH
-when declared, and :ALIGN NIL when declared so) :STATE (the state
-variables' names) :TEMPLATE (the IR template with every input one channel
-wide, or as wide as the :WIDTH it declares, see TEMPLATE-FORM; NIL for a ugen
-whose :EXPAND NIL input declares no :WIDTH and must be wider)
-:REFERENCE :LATENCY :MIN-BLOCK-SIZE :CHARACTERISTIC :MAX-OUTPUT
-:DESCRIPTION :VERSION :LIBM (the libm functions the template calls, in
-order of first use) :OUTPUT-RANGE (NIL, or the declared (lo hi) in
-double-floats; see DEFUGEN).
+when declared, and :ALIGN NIL when declared so; a literal input has :ONE-OF,
+its values, and :DEFAULT only when it has one, as NIL may be a value) :STATE
+(the state variables' names) :TEMPLATE (the IR template with every input one
+channel wide, or as wide as the :WIDTH it declares, see TEMPLATE-FORM; NIL for
+a ugen whose :EXPAND NIL input declares no :WIDTH and must be wider; a literal
+input is its default there, or its first value when it has none) :REFERENCE
+:LATENCY :MIN-BLOCK-SIZE :CHARACTERISTIC :MAX-OUTPUT :DESCRIPTION :VERSION
+:LIBM (the libm functions the template calls, in order of first use)
+:OUTPUT-RANGE (NIL, or the declared (lo hi) in double-floats; see DEFUGEN).
 
 Examples:
 
@@ -1403,13 +1404,17 @@ Examples:
 => (:CUTOFF NAMI::FREQ)
 (getf (ugen-metadata 'saw) :output-range)
 => (-1.0d0 1.0d0)
+(defugen doc-sign ((of :one-of (:plus :minus) :default :plus) x)
+  (if (eq of :plus) x (- x)))
+(first (getf (ugen-metadata 'doc-sign) :inputs))
+=> (OF :RANGE NIL :DEFAULT :PLUS :UNITS NIL :EXPAND NIL :ONE-OF (:PLUS :MINUS))
 (ugen-metadata 'no-such-ugen)
 => NIL
 ```
 
 ### ugen-test-synthdef
 
-`(ugen-name &key (block-size 64) (width 1) (simd *simd*) input-widths)`
+`(ugen-name &key (block-size 64) (width 1) (simd *simd*) input-widths literals)`
 
 Defines and builds (for BLOCK-SIZE, with BUILD-SYNTHDEF's SIMD) the test
 wrapper of ugen UGEN-NAME (a symbol, matched by name), of WIDTH lanes (see
@@ -1427,6 +1432,11 @@ N channels wide, N above 1, is the parameters NAME/0 to NAME/N-1. It is an
 error for INPUT-WIDTHS to name any other input, or to give a width that
 differs from the declared one.
 
+A literal input (DEFUGEN's :ONE-OF) has the value LITERALS gives it, a plist
+from input name to value, as in (:mode :x4), else its default, else the first of
+its values; it is no parameter of the wrapper. Any other name or value in
+LITERALS is an error.
+
 Examples:
 
 ```lisp
@@ -1438,6 +1448,9 @@ Examples:
 (defugen doc-spread ((x :expand nil)) (- x (mix x)))
 (synthdef-num-outputs (ugen-test-synthdef 'doc-spread :input-widths '(:x 5)))
 => 5
+(defugen doc-voices ((n :one-of (1 2)) x) (if (= n 1) x (list x (- x))))
+(synthdef-num-outputs (ugen-test-synthdef 'doc-voices :literals '(:n 2)))
+=> 2
 ```
 
 ## Macros
@@ -1552,16 +1565,17 @@ form ...), (cond (c form ...) ...), (case key (keys form ...) ...) and ecase
 choose like Lisp's, but when the definition is compiled: C must be known
 then, and only the chosen forms are compiled, so the others cost nothing and
 their errors are not reported. A condition is built from numbers, keywords, T
-and NIL, variables LET or LET* binds to such values, and (length x) of a
-fixed-size array or a flat signal, with =, /=, <, <=, >, >=, eq, eql, not, and, or, +,
--, *, /, min, max, abs, mod, rem and floor, computed exactly, a float as the
-double it stands for. NIL is false, T and keywords are true, and a number as
-the condition, or as an argument that not, and or or tests (any but the last
-of and and or), is a compile error: compare it, as in (/= n 0). A condition
-that depends on a parameter, a signal or (sample-rate) is a compile error
-too; SELECT chooses by those. When no form is chosen, or a cond clause that
-has only a condition, there is no value, a compile error where one is used,
-and so is an ecase without a match.
+and NIL, variables LET or LET* binds to such values, a ugen's literal inputs
+(:ONE-OF, see DEFUGEN), and (length x) of a fixed-size array or a flat signal,
+with =, /=, <, <=, >, >=, eq, eql, not, and, or, +, -, *, /, min, max, abs,
+mod, rem and floor, computed exactly, a float as the double it stands for. NIL
+is false, T and keywords are true, and a number as the condition, or as an
+argument that not, and or or tests (any but the last of and and or), is a
+compile error: compare it, as in (/= n 0). A condition that depends on a
+parameter, a signal or (sample-rate) is a compile error too; SELECT chooses by
+those. When no form is chosen, or a cond clause that has only a condition,
+there is no value, a compile error where one is used, and so is an ecase
+without a match.
 
 Numeric types: signals are f64 unless converted with (i8 x), (i16 x),
 (i32 x), (i64 x), (u8 x), (u16 x), (u32 x), (u64 x) or back with (f64 x).
@@ -1704,11 +1718,12 @@ required. Returns NAME.
     [:max-output x] [:min-block-size n] [:reference fn] [:output-range (lo hi)]
     form ...)
 
-An INPUT-SPEC is NAME or (NAME &key range default units (expand t) type width
-(align t)): RANGE is (lo hi), DEFAULT a number. An input declared :EXPAND NIL
-takes no part in multichannel expansion: the body gets its whole value, and is
-compiled for its width at each call (a body that needs it wider than one
-channel is checked there, not at definition). In the body, (length x) of
+An INPUT-SPEC is NAME, (NAME &key range default units (expand t) type width
+(align t)) or, for a literal input, (NAME :one-of values [:default value]):
+RANGE is (lo hi), DEFAULT a number. An input declared :EXPAND NIL takes no part
+in multichannel expansion: the body gets its whole value, and is compiled for
+its width at each call (a body that needs it wider than one channel is checked
+there, not at definition). In the body, (length x) of
 such an input X is its number of channels, an i64 constant (F64 converts
 it, as integer division truncates); of an input that expands it is 1, as
 each channel is an instance of its own. So IF, CASE and their like (see
@@ -1729,6 +1744,22 @@ is an array of N f64 elements and its current length, padded with zeros
 past the array given; it has no range, default or expansion, and any
 other value there is a compile error, as is an array given to an input
 not declared so.
+
+An input declared :ONE-OF (value ...) is literal: each VALUE is a keyword, T,
+NIL or a finite number, all different, and DEFAULT, if given, is one of them;
+it takes no other key. A call must give one of the values: as a literal, as a
+variable that LET or LET* binds to one, or as a literal input of the ugen the
+call is in. Anything else, such as a parameter, is a compile error naming the
+input and its values. Numbers match when they are equal, a float as the double
+it stands for. A keyword is given by name, (shaper x :mode :x4), as by position
+it would read as the name of an input. The body is compiled separately for each
+combination of values of the literal inputs, and in it each is a variable bound
+to its value, as VALUES has it: IF, CASE and their like can choose by it, and a
+number can be a constant LOOP's count or a factor. A literal input is no signal
+and no parameter, and takes no part in expansion. Every combination is compiled
+at the definition, at most 64, so an error in any is found then, and names the
+values; and a redefinition that takes away a value in use is refused like any
+other that breaks a dependent (below).
 
 An input declared :ALIGN NIL is not delay-compensated, as :ALIGN NIL means on
 a bus: the ugen delays it on purpose (an echo that gives only the delayed
@@ -1784,16 +1815,17 @@ UGEN): a redefinition without it clears it.
 Metadata, for the test framework (nami-engine/measure): DESCRIPTION; VERSION,
 part of the hash of every synthdef using the ugen; LATENCY in samples;
 CHARACTERISTIC, NIL or (:fundamental input), (:cutoff input) or (:center
-input); MAX-OUTPUT, the bound on |output| (default 1e6); MIN-BLOCK-SIZE,
-the smallest block size it allows (default 1); REFERENCE, NIL or (lambda
-(sample-rate) -> (lambda (inputs) -> y)): a fresh closure per run taking
-the list of every input's value at one sample, in declaration order, and
+input), not a literal one; MAX-OUTPUT, the bound on |output| (default 1e6);
+MIN-BLOCK-SIZE, the smallest block size it allows (default 1); REFERENCE, NIL
+or (lambda (sample-rate) -> (lambda (inputs) -> y)): a fresh closure per run
+taking the list of every input's value at one sample, in declaration order, and
 computing the same equations in the same order as the body. An :EXPAND NIL
-input of W channels, W above 1, is a list of W values there, and an array
-input a vector of its current elements, 0 to :max of them. The
-closure returns a number, or a list of K numbers for K output channels. The
-contract tests compare it with the compiled output bit for bit, but for the
-sign of a zero: the output is read from a bus, which turns -0.0 into 0.0.
+input of W channels, W above 1, is a list of W values there, an array input a
+vector of its current elements, 0 to :max of them, and a literal input its
+value, as :ONE-OF has it. The closure returns a number, or a list of K numbers
+for K output channels. The contract tests compare it with the compiled output
+bit for bit, but for the sign of a zero: the output is read from a bus, which
+turns -0.0 into 0.0.
 
 OUTPUT-RANGE, (lo hi), declares that every output sample lies in [lo, hi]
 when every input is finite. Range analysis (SYNTHDEF-VALUE-RANGE,
@@ -1850,6 +1882,17 @@ Examples:
 (handler-case (defsynth doc-ms () (out 0 (doc-mid-side (list 1 2 3))))
   (synth-compile-error (c) (synth-compile-error-message c)))
 => "Input X of DOC-MID-SIDE is declared :width 2: every call must give it exactly 2 channels, and this one gives it 3."
+(defugen doc-power (x (n :one-of (2 3)) (sign :one-of (:keep :drop) :default :keep))
+  :description "X to the N, with X's sign or without."
+  (let ((y (if (= n 2) (* x (abs x)) (* x x x))))
+    (if (eq sign :keep) y (abs y))))
+=> DOC-POWER
+(defsynth doc-powers () (out 0 (list (doc-power -2 2) (doc-power -2 3 :sign :drop))))
+(synthdef-num-outputs 'doc-powers)
+=> 2
+(handler-case (defsynth doc-power-4 () (out 0 (doc-power -2 4)))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "Input N of DOC-POWER takes one of 2, 3, not 4."
 (defugen doc-delay4 (x)
   :description "X four samples late: a state array as a ring buffer."
   (state (buf #(0 0 0 0)) (pos 0 :type i64))

@@ -14,6 +14,10 @@
 ;;;; channels, N above 1, it reads N consecutive audio channels, or is the N
 ;;;; parameters NAME/0 to NAME/N-1, each with the input's default and range.
 ;;;;
+;;;; A literal input (:one-of) is no parameter and reads no channel: the wrapper
+;;;; is of one value of each, those :LITERALS gives, else the default, else the
+;;;; first value (UGEN-LITERAL-VALUES).
+;;;;
 ;;;; A wrapper of width W >= 2 (for the SIMD-vs-scalar contract) calls U on
 ;;;; W channels, each lane with its own parameters and inputs: the parameter
 ;;;; of input NAME for lane l is NAME/l (lanes in order, inputs in
@@ -53,11 +57,11 @@ is one channel wide, else NAME/CHANNEL for CHANNEL of its CHANNELS."
 (defun ugen-input-channels (ugen &optional input-widths)
   "The channels each input of the UGEN object has in one lane of its test
 wrapper, in declaration order: 1 for an input that expands, NIL for an array
-input (it takes an array, not channels), and for one declared :expand nil its
-:width, else its width in the plist INPUT-WIDTHS (input name, matched by name,
-to width), else 1. Signals an error
-when INPUT-WIDTHS is malformed, names something other than an :expand nil
-input of UGEN, or differs from a declared :width."
+input (it takes an array, not channels) and a literal one, and for one
+declared :expand nil its :width, else its width in the plist INPUT-WIDTHS
+(input name, matched by name, to width), else 1. Signals an error when
+INPUT-WIDTHS is malformed, names something other than an :expand nil input of
+UGEN, or differs from a declared :width."
   (let ((name (symbol-name (ugen-name ugen)))
         (seen '()))
     (unless (and (proper-list-p input-widths) (evenp (length input-widths)))
@@ -71,7 +75,7 @@ input of UGEN, or differs from a declared :width."
                            name key (mapcar #'input-name (ugen-inputs ugen))))
                    ((member input seen)
                     (error ":input-widths gives input ~A of ~A twice." (symbol-name key) name))
-                   ((or (input-expands-p input) (input-array-max input))
+                   ((or (input-expands-p input) (input-array-max input) (input-one-of input))
                     (error ":input-widths: input ~A of ~A is not declared :expand nil, so it takes no width."
                            (symbol-name key) name))
                    ((not (typep width '(integer 1)))
@@ -82,28 +86,73 @@ input of UGEN, or differs from a declared :width."
                            (symbol-name key) name width (input-width input))))
              (push input seen))
     (loop for input in (ugen-inputs ugen)
-          collect (unless (input-array-max input)
+          collect (unless (or (input-array-max input) (input-one-of input))
                     (or (input-width input)
                         (loop for (key width) on input-widths by #'cddr
                               when (string= (symbol-name key) (symbol-name (input-name input)))
                                 return width)
                         1)))))
 
-(defun ugen-output-channels (ugen &optional input-widths)
+(defun ugen-literal-values (ugen plist)
+  "The value of each literal input of the UGEN object, in declaration order, as
+its :one-of has it: the one PLIST gives (input name, matched by name, to value),
+else its default, else its first value. Signals an error when PLIST is
+malformed, or names another input, or one twice, or gives a value that the
+input does not take."
+  (let ((name (symbol-name (ugen-name ugen)))
+        (given '()))
+    (unless (and (proper-list-p plist) (evenp (length plist)))
+      (error "The :literals ~S of ~A must be a plist from input name to value." plist name))
+    (loop for (key x) on plist by #'cddr
+          for input = (and (symbolp key) (find (symbol-name key) (ugen-inputs ugen)
+                                               :key (lambda (i) (symbol-name (input-name i)))
+                                               :test #'string=))
+          do (cond ((null input)
+                    (error ":literals: ~A has no input ~S; its inputs are ~{~(~A~)~^ ~}."
+                           name key (mapcar #'input-name (ugen-inputs ugen))))
+                   ((not (input-one-of input))
+                    (error ":literals: input ~A of ~A is not literal (:one-of)." (symbol-name key) name))
+                   ((assoc input given)
+                    (error ":literals gives input ~A of ~A twice." (symbol-name key) name)))
+             (multiple-value-bind (value found) (one-of-value input x)
+               (unless found
+                 (error "Input ~A of ~A takes one of ~A, not ~S."
+                        (symbol-name key) name (literal-values-text input) x))
+               (push (cons input value) given)))
+    (loop for input in (ugen-literal-inputs ugen)
+          for entry = (assoc input given)
+          collect (if entry (cdr entry) (input-literal-default input)))))
+
+(defun ugen-call-form (ugen args)
+  "A call of the UGEN object on ARGS, a form per input: by position up to the
+first literal input, from there by name, as a keyword cannot be given by
+position."
+  (let ((n (or (position-if #'input-one-of (ugen-inputs ugen)) (length args))))
+    (append (list (ugen-name ugen))
+            (subseq args 0 n)
+            (loop for input in (nthcdr n (ugen-inputs ugen))
+                  for arg in (nthcdr n args)
+                  collect (intern (symbol-name (input-name input)) :keyword) collect arg))))
+
+(defun ugen-output-channels (ugen &optional input-widths literals)
   "The number of output channels of the UGEN object in one lane of its test
-wrapper, its inputs as wide as UGEN-INPUT-CHANNELS gives for INPUT-WIDTHS."
-  (let ((template (ugen-template ugen (loop for input in (ugen-inputs ugen)
-                                            for channels in (ugen-input-channels ugen input-widths)
-                                            collect (or channels (input-array-max input))))))
+wrapper, its inputs as wide as UGEN-INPUT-CHANNELS gives for INPUT-WIDTHS and
+its literal inputs' values those of the plist LITERALS (UGEN-LITERAL-VALUES)."
+  (let ((template (ugen-template ugen
+                                 (loop for input in (ugen-inputs ugen)
+                                       for channels in (ugen-input-channels ugen input-widths)
+                                       collect (or channels (input-array-max input)))
+                                 (ugen-literal-values ugen literals))))
     (aref (template-widths template) (template-output template))))
 
-(defun define-ugen-test-synthdef (ugen-name &key (width 1) input-widths)
+(defun define-ugen-test-synthdef (ugen-name &key (width 1) input-widths literals)
   "Defines the test wrapper UGEN-TEST-SYNTHDEF builds, without building it,
 and returns it (a SYNTHDEF object, whose name is UGEN-TEST-SYNTHDEF-NAME's)."
   (check-type width (integer 1))
   (let* ((ugen (or (find-ugen ugen-name)
                    (error "No ugen named ~S is defined." ugen-name)))
          (input-channels (ugen-input-channels ugen input-widths))
+         (literal-values (ugen-literal-values ugen literals))
          (params '())
          (ranges '())
          (args '())
@@ -112,6 +161,7 @@ and returns it (a SYNTHDEF object, whose name is UGEN-TEST-SYNTHDEF-NAME's)."
           for channels in input-channels
           for count = (if (input-expands-p input) width channels) ; as many values in all
           do (cond
+               ((input-one-of input) (push (pop literal-values) args))
                ((input-array-max input)
                 ;; An array input: an array parameter of its :max, named like it.
                 (push (list (input-name input) :type (list 'array :max (input-array-max input))) params)
@@ -129,10 +179,10 @@ and returns it (a SYNTHDEF object, whose name is UGEN-TEST-SYNTHDEF-NAME's)."
                   (push (if (rest reads) `(list ,@reads) (first reads)) args)
                   (incf channel count)))))
     (let* ((name (ugen-test-synthdef-name ugen width))
-           (call `(,(ugen-name ugen) ,@(nreverse args)))
+           (call (ugen-call-form ugen (nreverse args)))
            ;; With no input that expands there is one lane at any WIDTH.
            (outputs (if (and (> width 1) (some #'input-expands-p (ugen-inputs ugen)))
-                        (ugen-output-channels ugen input-widths)
+                        (ugen-output-channels ugen input-widths literals)
                         1))
            ;; A call on W lanes with K > 1 output channels is a nested value,
            ;; which OUT does not take: its channels are listed, lane by lane.
@@ -149,7 +199,7 @@ and returns it (a SYNTHDEF object, whose name is UGEN-TEST-SYNTHDEF-NAME's)."
         (find-synthdef name)))))
 
 (defun ugen-test-synthdef (ugen-name &key (block-size 64) (width 1) (simd *simd*)
-                                     input-widths)
+                                     input-widths literals)
   "Defines and builds (for BLOCK-SIZE, with BUILD-SYNTHDEF's SIMD) the test
 wrapper of ugen UGEN-NAME (a symbol, matched by name), of WIDTH lanes (see
 the file comment). Returns (values synthdef-name library-path hash). The build
@@ -166,6 +216,11 @@ N channels wide, N above 1, is the parameters NAME/0 to NAME/N-1. It is an
 error for INPUT-WIDTHS to name any other input, or to give a width that
 differs from the declared one.
 
+A literal input (DEFUGEN's :ONE-OF) has the value LITERALS gives it, a plist
+from input name to value, as in (:mode :x4), else its default, else the first of
+its values; it is no parameter of the wrapper. Any other name or value in
+LITERALS is an error.
+
 Examples:
 (multiple-value-bind (name library) (ugen-test-synthdef 'lpf)
   (list name (pathnamep library)))
@@ -174,9 +229,13 @@ Examples:
 => ((\"freq\" 1000.0d0) (\"q\" 0.707d0))
 (defugen doc-spread ((x :expand nil)) (- x (mix x)))
 (synthdef-num-outputs (ugen-test-synthdef 'doc-spread :input-widths '(:x 5)))
-=> 5"
+=> 5
+(defugen doc-voices ((n :one-of (1 2)) x) (if (= n 1) x (list x (- x))))
+(synthdef-num-outputs (ugen-test-synthdef 'doc-voices :literals '(:n 2)))
+=> 2"
   ;; Built from the object defined here: a redefinition of the ugen on
   ;; another thread may drop or replace the registered one.
-  (let ((synthdef (define-ugen-test-synthdef ugen-name :width width :input-widths input-widths)))
+  (let ((synthdef (define-ugen-test-synthdef ugen-name :width width :input-widths input-widths
+                                                       :literals literals)))
     (multiple-value-bind (path hash) (build-synthdef synthdef :block-size block-size :simd simd)
       (values (%synthdef-name synthdef) path hash))))

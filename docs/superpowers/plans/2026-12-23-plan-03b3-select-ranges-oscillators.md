@@ -99,7 +99,7 @@ Between those rows (500 pitches), zero latency exceeds 1.5 for a `saw` never; fo
   >
   > Code that runs once per event rather than once per sample (`on-pull` and `on-reset`, and a voice pool's `:choke`) also takes run-time conditions in these forms, and runs only the branch chosen. In both places `if` never runs both branches, and `select` always does.
 
-  **Spec note:** literal inputs arrive with S3 (Task 7); until then a condition can't use one. The second paragraph describes later plans: `on-pull`, `on-reset` and `:choke` don't exist yet, so nothing takes a run-time condition.
+  **Spec note:** the second paragraph describes later plans: `on-pull`, `on-reset` and `:choke` don't exist yet, so nothing takes a run-time condition.
 - **S3 (Task 7), after the sentence on `:width`:**
   > **Literal inputs.** A `defugen` input can be declared literal, with the values it allows: `(mode :one-of (:plain :x4) :default :plain)`. The values are keywords, `t`, `nil` and numbers. A call must give one of them as a literal, a variable bound to one, or the calling ugen's own literal input; anything else, such as a synth parameter, is a compile error naming the input and its values. The body is compiled separately for each combination of values, and in it the input is that literal, so `if` and `case` can choose on it. Every combination is compiled when the ugen is defined, so a mistake in any branch is found then; more than 64 combinations is an error. The contract tests run for each value of each literal input.
 - **S4 (Task 8), after the parameter paragraph:**

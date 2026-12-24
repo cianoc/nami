@@ -13,6 +13,8 @@
 ;;;;     variables, so nothing changes one. Any other binding (a parameter, an
 ;;;;     input, state, LOOP's and feedback's variables) is not known, and one
 ;;;;     inside another hides it, as names do.
+;;;;   literal inputs of a ugen (:one-of): its body is compiled for each of
+;;;;     their values, as if a LET bound the input to it (defugen.lisp)
 ;;;;   (length x) of an array of fixed length, or of a flat signal
 ;;;;   the operators of *CONDITION-OPERATORS*, AND and OR
 ;;;;   the forms of this file, when what they choose is known
@@ -46,7 +48,8 @@ fewest-arguments most-arguments function numbers-only).")
 change (NARROW-VALUE-P).")
 
 (defstruct (known (:constructor make-known (form result error narrow)))
-  "What a LET variable bound to a known form is in a condition (*LET-KNOWN*)."
+  "What a LET variable bound to a known form, or a literal input, is in a
+condition (*LET-KNOWN*)."
   (form nil :read-only t)               ; the form it is bound to
   (result nil :read-only t)             ; a rational, a keyword, T or NIL
   (error nil :read-only t)              ; or the compile error that computing it is

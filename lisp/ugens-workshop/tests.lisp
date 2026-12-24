@@ -20,18 +20,49 @@
           while line
           thereis (string= (string-trim " " line) "Examples:"))))
 
+(defun ugen-examples (sym)
+  "The examples of SYM's documentation as a ugen, as
+NAMI-DOC-TOOLS:DOC-EXAMPLES gives those of its other docstrings, less any it
+has as a function too."
+  (let ((doc (documentation sym 'nami:ugen)))
+    (when (and doc (not (equal doc (documentation sym 'function))))
+      (nami-doc-tools:parse-example-text doc (nami-doc-tools:ensure-user-package :nami-ugens-workshop)))))
+
 (define-test every-export-documented
+  ;; As a function or, a member of a DEFINE-UGEN-FAMILY, as a ugen.
   (do-external-symbols (sym :nami-ugens-workshop)
-    (let ((doc (documentation sym 'function)))
+    (let ((doc (or (documentation sym 'function) (documentation sym 'nami:ugen))))
       (true (and doc (has-examples-p doc))
             "~S has no docstring with an Examples: section." sym))))
 
 (define-test docstring-examples
   (let ((failures (nami-doc-tools:run-doc-examples :nami-ugens-workshop)))
+    (do-external-symbols (sym :nami-ugens-workshop)
+      (setf failures (append failures (nami-doc-tools::run-examples-list
+                                       sym (ugen-examples sym)
+                                       (nami-doc-tools:ensure-user-package :nami-ugens-workshop) nil))))
     (dolist (f failures)
       (destructuring-bind (sym form expected actual) f
         (format t "~&~S: ~A~%  expected ~A~%  got ~A~%" sym form expected actual)))
     (is = 0 (length failures))))
+
+(define-test ugen-family-documentation
+  ;; A mode's :DOCUMENTATION is its documentation as a ugen, in place of any
+  ;; :DESCRIPTION, and its examples run; no function is documented.
+  (loop for (sym start) in '((w:env-follow-ar-peak "Ugen: the level of IN") (w:env-follow-ar-rms "Ugen: the RMS level"))
+        for doc = (documentation sym 'nami:ugen)
+        do (is eql 0 (search start doc) "~S: ~S" sym doc)
+           (is equal doc (getf (nami:ugen-metadata sym) :description))
+           (is eq nil (documentation sym 'function))
+           (is = 1 (length (ugen-examples sym))))
+  (eval '(w:define-ugen-family test-family-doc (x) (:description "Shared.")
+          (a x)
+          (b :description "Its own." (* 2 x))
+          (c :description "Its own." :documentation "Its documentation." (* 3 x))
+          (d :documentation "Its documentation." (* 4 x))))
+  (is equal '("Shared." "Its own." "Its documentation." "Its documentation.")
+      (mapcar (lambda (s) (documentation s 'nami:ugen))
+              '(test-family-doc-a test-family-doc-b test-family-doc-c test-family-doc-d))))
 
 ;;; Contract tests, from each ugen's metadata. They compare a ugen with its
 ;;; :REFERENCE at 48 kHz, 64-sample blocks, on noise and at two values of each

@@ -64,7 +64,8 @@ As a ugen:
 ```
 
 Every ugen input is an f64 (or an array, for an input declared `:type
-(array :max n)`). The two inputs play different roles in testing:
+(array :max n)`, or a literal, for one declared `:one-of`: see below). The two
+inputs play different roles in testing:
 
 - `in` has no range. It is an audio input: the measurement harness feeds it
   a signal (an impulse, noise, a sine).
@@ -221,7 +222,8 @@ Every audio input has noise of its own, and every check covers every
 output channel. An input declared `:expand nil` gets the channels its
 `:width` declares, or those you give it with
 `:input-widths ((my-ugen :x 8))`. With neither it runs at one channel, and
-the test prints a note that says so.
+the test prints a note that says so. A ugen with literal inputs (below) runs
+all the checks for each of their values.
 
 An array input is full, with all its `:max` elements, in most checks. Checks
 2 and 8 vary its length over their 32 runs, from `:max` down to 0, and check
@@ -586,6 +588,74 @@ channels compiles the second clause: test a ugen at every width it treats
 differently. A ugen that would call itself only in such a branch is likewise
 refused when that width is first compiled, which may be at a later call or at
 another ugen's definition.
+
+## A mode: a literal input
+
+A ugen with several modes can take the mode as an input that is literal: it is
+declared with the values it allows, `:one-of`, and the body is compiled once
+for each of them. In the body the input is that value, so `case` can choose by
+it:
+
+```lisp
+(defugen my-shaper (in
+                    (drive :range (1 100) :default 1)
+                    (mode :one-of (:soft :hard :fold) :default :soft))
+  :description "A waveshaper with three curves."
+  :output-range (-1 1)
+  (let ((x (* drive in)))
+    (ecase mode
+      (:soft (/ x (+ 1 (abs x))))
+      (:hard (max -1 (min 1 x)))
+      (:fold (sin x)))))
+=> MY-SHAPER
+(defsynth shaped-voice ((freq :type freq) (drive :range (1 100) :default 4))
+  (out 0 (* 1/4 (my-shaper (saw freq) drive :mode :fold))))
+=> SHAPED-VOICE
+```
+
+`shaped-voice` holds only the code of `:fold`. A call gives one of the values as
+it stands, a `let` variable bound to one, or a literal input of the ugen it is
+in, which is how an outer ugen passes a mode on. A synth parameter can't be
+one, since its value comes only as the synth runs:
+
+```lisp
+(handler-case (defsynth morphing-voice ((mode 0)) (out 0 (my-shaper (saw 110) 4 :mode mode)))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "Input MODE of MY-SHAPER is literal, one of :SOFT, :HARD, :FOLD: give it one of them, a variable that LET binds to one, or a literal input of the ugen being defined, not MODE, which is known only as the synth runs."
+```
+
+Give a keyword value by name, `:mode :fold`: on its own it would read as the
+name of an input. The values can also be `t`, `nil` and numbers. A number is a
+literal in the body as well, so `(n :one-of (1 2 4))` can set the constant
+count of a `loop`. Without a `:default` every call must give the input.
+
+So there are two ways to choose:
+
+- `if` and `case`, by a literal input or a width: the choice is fixed when the
+  synth is compiled, and what isn't chosen costs nothing. Use them for the
+  variants of an algorithm.
+- `select` and `select-nth`, by a signal or a parameter: the choice can change
+  at any sample, and every value is computed all the time. Use them for what a
+  player switches while the sound goes on.
+
+All the values are compiled at `defugen` (with several literal inputs every
+combination, at most 64), so a mistake in any mode is an error there, unlike one
+in a branch that only another width chooses. The contract tests run every check
+for each value of each literal input, with the others at their defaults, and
+their messages name the value. A measurement takes a mode like any other input:
+
+```lisp
+(measure:define-contract-tests :ugens (my-shaper))
+=> 1
+(parachute:status (parachute:test 'contract/my-shaper :report 'parachute:quiet))
+=> :PASSED
+(measure:ugen-output '(my-shaper :drive 4 :mode :hard) 2 :inputs (list (measure:dc 2 1/2)))
+=> #(1.0d0 1.0d0)
+```
+
+A `:reference` gets the value in the input's place in its list, so it can choose
+with `ecase` too. Modes that differ in their inputs, or in `:reference`,
+`:latency` or `:characteristic`, are better as separate ugens.
 
 ## A comb filter on a delay line
 

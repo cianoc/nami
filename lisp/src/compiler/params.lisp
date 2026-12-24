@@ -214,7 +214,8 @@ the first member for :enum."
 
 (defun convert-ugen-name (convert fail)
   "The symbol naming the ugen CONVERT designates ('db->amp or #'db->amp, or
-the bare symbol), checked: a defined ugen of one input. NIL for NIL."
+the bare symbol), checked: a defined ugen of one input, not a literal one. NIL
+for NIL."
   (let ((symbol (if (and (consp convert) (member (first convert) '(quote function))
                          (proper-list-p convert) (= (length convert) 2))
                     (second convert)
@@ -226,6 +227,10 @@ the bare symbol), checked: a defined ugen of one input. NIL for NIL."
         (unless (= 1 (length (ugen-inputs ugen)))
           (funcall fail ":convert ~S names ~A, which takes ~D inputs; a conversion takes one."
                    convert (ugen-name ugen) (length (ugen-inputs ugen))))
+        (when (ugen-literal-inputs ugen)
+          (funcall fail ":convert ~S names ~A, whose input is literal (:one-of): it cannot take a ~
+                         parameter's value."
+                   convert (ugen-name ugen)))
         (ugen-name ugen)))))
 
 (declaim (ftype function propagate-param-type-change)) ; propagate.lisp
@@ -521,6 +526,10 @@ file comment)."
                                  takes one. Define the parameter type again with a ugen of one ~
                                  input."
                            (getf info :type) convert (and ugen (length (ugen-inputs ugen)))))
+          (when (ugen-literal-inputs ugen)
+            (compile-error form "Parameter type ~S converts its value through ugen ~S, whose input is ~
+                                 now literal (:one-of): it cannot take a parameter's value."
+                           (getf info :type) convert))
           (let ((value (convert-node graph value :f64))
                 (name (symbol-name (ugen-name ugen))))
             (let ((key (list :call name value)))

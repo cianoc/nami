@@ -1233,14 +1233,17 @@ Examples:
 `(spec &optional (who (quote ugen-spec)))`
 
 Parses the ugen spec SPEC, (ugen-name :param value ...), e.g. (lpf :freq
-1000 :q 0.707): returns (values ugen-name plist simd), the values as
+1000 :q 0.707): returns (values ugen-name plist simd literals), the values as
 doubles (a single float as the double of the same decimal). The ugen is
-matched by name. :SIMD T or NIL (default T) is not a parameter: it chooses
-how the ugen's test wrapper is built (BUILD-SYNTHDEF's :SIMD), so the
-measurements of the spec run SIMD or scalar code. The key is reserved: an
-input named SIMD cannot be given through a spec. Signals MEASUREMENT-ERROR
-if SPEC is malformed or names no ugen. Inside DEFTEST-UGEN, (lpf :freq 1000
-:q 0.707) written as a form evaluates to such a spec.
+matched by name. A literal input (DEFUGEN's :ONE-OF) is given like any other,
+(my-shaper :mode :x4); it is no parameter, so it is not in PLIST but in
+LITERALS, a plist too, with the value as :ONE-OF has it. :SIMD T or NIL
+(default T) is not a parameter: it chooses how the ugen's test wrapper is built
+(BUILD-SYNTHDEF's :SIMD), so the measurements of the spec run SIMD or scalar
+code. The key is reserved: an input named SIMD cannot be given through a spec.
+Signals MEASUREMENT-ERROR if SPEC is malformed, names no ugen or gives a
+literal input a value it does not take. Inside DEFTEST-UGEN, (lpf :freq 1000 :q
+0.707) written as a form evaluates to such a spec.
 
 Examples:
 
@@ -1251,6 +1254,12 @@ Examples:
 => (:FREQ 1000.0d0 :Q 0.707d0)
 (nth-value 2 (ugen-spec '(lpf :freq 1000 :simd nil)))
 => NIL
+(nami:defugen doc-shaper (x (mode :one-of (:soft :hard) :default :soft))
+  (if (eq mode :soft) (/ x (+ 1 (abs x))) (max -1 (min 1 x))))
+(nth-value 3 (ugen-spec '(doc-shaper :mode :hard)))
+=> (:MODE :HARD)
+(ugen-output '(doc-shaper :mode :hard) 2 :inputs (list (dc 2 3)))
+=> #(1.0d0 1.0d0)
 ```
 
 ### white-noise
@@ -1398,6 +1407,13 @@ INPUT-WIDTHS, not evaluated, gives a width to those that declare none: a list
 of (ugen-name :input width ...). An input with neither runs at one channel,
 and the test prints a note that says so.
 
+A ugen with literal inputs (:ONE-OF, see DEFUGEN) runs every check for each value
+of each of them, the others at their defaults; one that has no default is at its
+first value there. So a combination of two values that are not defaults is not
+run. The messages name the values, as in "contract 2 (bounded) shaper (:mode
+:x4)", and the :reference is given the value, as :ONE-OF has it, in the input's
+place.
+
 Every audio channel has noise of its own, seeded SEED, SEED + 1 and so on (in
 (5) the lanes too, by other seeds, which the message gives).
 
@@ -1453,6 +1469,15 @@ Examples:
 => 1
 (nami:defugen doc-spread ((x :expand nil)) (- x (mix x)))
 (define-contract-tests :ugens (doc-spread) :input-widths ((doc-spread :x 5)))
+=> 1
+(nami:defugen doc-shape (x (mode :one-of (:plain :cubed) :default :plain))
+  :reference (lambda (sample-rate)
+               (declare (ignore sample-rate))
+               (lambda (inputs)
+                 (destructuring-bind (x mode) inputs
+                   (if (eq mode :plain) x (* x x x)))))
+  (if (eq mode :plain) x (* x x x)))
+(define-contract-tests :ugens (doc-shape))
 => 1
 ```
 

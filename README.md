@@ -157,8 +157,8 @@ Ugens are written in Lisp with `defugen`; the built-ins (`saw`, `sin-osc`,
 An input is `name` or `(name &key range default units (expand t))`. `(state
 (var init) ...)` comes first; each INIT is a constant or init-rate expression
 and goes into the synth's initial state, not its `start`. `(setf var expr)`,
-at the top level of the body or of a `let` or `let*` body there (not in an
-argument, such as `select`'s), sets a state variable: later forms of the same
+at the top level of the body, or of a `let` or `let*` body or a chosen branch of
+an `if` there (not in an argument, such as `select`'s), sets a state variable: later forms of the same
 sample see the new value, and so does the next sample. The last form is the
 output. Other
 options are `:latency`, `:characteristic`, `:max-output`, `:min-block-size`

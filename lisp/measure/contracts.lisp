@@ -1034,8 +1034,8 @@ has one lane at any width, whose channels are SIMD code: it runs at width 1,
 SIMD against scalar. So does a multichannel ugen that draws random numbers, as
 no lane is compared with its width-1 build."
   (let* ((expands (some #'nami::input-expands-p (nami::ugen-inputs (nami::find-ugen ugen))))
+         (multichannel (multichannel-p ugen input-widths)) ; compiles UGEN for them
          (random (nami::ugen-random-p (nami::find-ugen ugen)))
-         (multichannel (multichannel-p ugen input-widths))
          (k (output-channels ugen input-widths))
          ;; Whether the messages give the values the parameters move to. "The
          ;; next lane's" is enough only when every parameter expands.

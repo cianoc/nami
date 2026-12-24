@@ -547,6 +547,44 @@ one channel wide, which is what it is meant to be:
 => :PASSED
 ```
 
+## Choosing by width: a compile-time `if`
+
+`select` chooses per sample and computes both of its values. `if` chooses
+once, while the ugen compiles, and only the branch it chooses becomes code.
+So its condition must be known then: numbers, keywords, `t`, `nil`, `let`
+variables bound to them, and lengths, compared and combined with the usual
+operators. The width of an `:expand nil` input is the call's, and the body is
+compiled for each width, so a ugen can choose by it:
+
+```lisp
+(defugen my-downmix ((x :expand nil))
+  :description "X down to one channel, each layout in its own way."
+  (case (length x)
+    (1 x)
+    (2 (* 1/2 (+ (chan x 0) (chan x 1))))
+    (t (/ (mix x) (sqrt (length x))))))
+=> MY-DOWNMIX
+(defsynth downmixes ((freq 110))
+  (out 0 (list (my-downmix (saw freq))
+               (my-downmix (saw (list freq (* 2 freq)))))))
+=> DOWNMIXES
+```
+
+`when`, `unless`, `cond` and `ecase` work the same way. As statements they can
+hold a `setf`, which happens only if it is chosen. A condition that depends on
+an input or a parameter is a compile error that points to `select`:
+
+```lisp
+(handler-case (defugen my-gate (in open) (if (> open 0) in 0))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "The condition (> OPEN 0) of IF must be known when the body compiles, but it depends on OPEN, which is known only as the synth runs. SELECT chooses per sample, computing every value: (SELECT c a b)."
+```
+
+A branch that isn't chosen isn't compiled, so a mistake in it isn't reported.
+Here `defugen` compiles `my-downmix` one channel wide, and only a call with two
+channels compiles the second clause: test a ugen at every width it treats
+differently.
+
 ## A comb filter on a delay line
 
 A feedback comb filter adds its own output back in, delayed: y = x + g

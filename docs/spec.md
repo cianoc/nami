@@ -646,6 +646,10 @@ A ugen's external contract is its domain signature; inside, it may use any domai
 
 **`select`** chooses per sample: `(select c a b)` is a where c is not 0 (NaN included), otherwise b. Both are computed on every sample, as with SuperCollider's `Select` and Faust's `select2` (which takes its two values in the opposite order), so stateful ugens in either keep advancing whichever is selected, and `select` vectorises like any other operator. `(select-nth i a b ...)` chooses among two or more values by index: i is truncated to an integer and clamped to the values given (NaN is 0), and every value is computed.
 
+**`if`** chooses when the call compiles, like Lisp's: its condition must be known then, and only the chosen branch is compiled, so the other costs nothing. `when`, `unless`, `cond`, `case` and `ecase` work the same way. A condition is known when it is built from literals (numbers, keywords, `t`, `nil`), literal inputs, variables bound to these, and the lengths of fixed-size arrays and channel lists, using `=`, `/=`, `<`, `<=`, `>`, `>=`, `eq`, `eql`, `not`, `and`, `or`, `+`, `-`, `*`, `/`, `min`, `max`, `abs`, `mod`, `rem` and `floor`, computed exactly. `nil` is false; `t` and keywords are true; a number as the condition is a compile error that asks for a comparison, as in `(/= n 0)`. A condition known only at run time (a parameter, a signal, `(sample-rate)`) is a compile error that points to `select`. A form that chooses no branch has no value, and using it as one is a compile error; an `ecase` with no match is a compile error listing its keys.
+
+Code that runs once per event rather than once per sample (`on-pull` and `on-reset`, and a voice pool's `:choke`) also takes run-time conditions in these forms, and runs only the branch chosen. In both places `if` never runs both branches, and `select` always does.
+
 `min` and `max` follow IEEE 754-2019 minimum and maximum: the result is NaN if either input is NaN, and -0 is below +0, whatever the argument order, so clipping with them never hides a NaN.
 
 **Feedback**

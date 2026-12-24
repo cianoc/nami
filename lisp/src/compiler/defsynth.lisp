@@ -103,9 +103,25 @@ and (/= a b), giving 1 or 0; (select c a b), a where c is not 0 (NaN included) a
 b otherwise, chosen per sample; (select-nth i a b ...), one of 2 to 64 values
 by index, I truncated to an integer and clamped to the values given (NaN is
 0): both compute every value on every sample, as SuperCollider's Select, so
-stateful ugens in any of them keep advancing; pi and (sample-rate); and
+stateful ugens in any of them keep advancing; (if c a b), when, unless, cond,
+case and ecase, which choose as the body compiles (below); pi and
+(sample-rate); and
 (let ((name value) ...) body ...) and let*, which name signals (no nodes are
 created for the names; a name shadows a parameter).
+
+Choosing as the body compiles: (if c a [b]), (when c form ...), (unless c
+form ...), (cond (c form ...) ...), (case key (keys form ...) ...) and ecase
+choose like Lisp's, but when the definition is compiled: C must be known
+then, and only the chosen forms are compiled, so the others cost nothing and
+their errors are not reported. A condition is built from numbers, keywords, T
+and NIL, variables LET or LET* binds to such values, and (length x) of a
+fixed-size array or a flat signal, with =, /=, <, <=, >, >=, eq, eql, not, and, or, +,
+-, *, /, min, max, abs, mod, rem and floor, computed exactly, a float as the
+double it stands for. NIL is false, T and keywords are true, and a number as
+the condition is a compile error: compare it, as in (/= n 0). A condition
+that depends on a parameter, a signal or (sample-rate) is a compile error
+too; SELECT chooses by those. When no form is chosen there is no value, a
+compile error where one is used, and so is an ecase without a match.
 
 Numeric types: signals are f64 unless converted with (i8 x), (i16 x),
 (i32 x), (i64 x), (u8 x), (u16 x), (u32 x), (u64 x) or back with (f64 x).
@@ -187,6 +203,13 @@ Examples:
 => DOC-WAVES
 (defsynth doc-gate ((freq 220) (open :type :bool)) (out 0 (select open (saw freq) 0)))
 => DOC-GATE
+(defsynth doc-thick ((freq 220))
+  (out 0 (let ((voices 2))
+           (if (> voices 1) (mix (saw (list freq (* 101/100 freq)))) (saw freq)))))
+=> DOC-THICK
+(handler-case (defsynth doc-no-if ((x 1)) (out 0 (if (> x 0) 1 2)))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> \"The condition (> X 0) of IF must be known when the body compiles, but it depends on X, which is known only as the synth runs. SELECT chooses per sample, computing every value: (SELECT c a b).\"
 (defsynth doc-crush ((x 1/3)) (out 0 (/ (f64 (i16 (* x 32767))) 32767)))
 => DOC-CRUSH
 (handler-case (defsynth doc-mixed ((x 1) (y 2)) (out 0 (+ (i32 x) (u8 y))))

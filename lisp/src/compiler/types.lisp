@@ -149,10 +149,14 @@ in the order of *ELEMENT-TYPES*."
 
 (defun literal-integer (graph form)
   "The integer FORM stands for as a literal, else NIL: FORM itself when it is
-an integer literal, or the literal a variable FORM was bound to by LET or
-LET* (see *LET-LITERALS*), so that naming a constant never changes the
-arithmetic."
+an integer literal, the literal a variable FORM was bound to by LET or LET*
+(see *LET-LITERALS*), or the one a conditional FORM chooses (CHOSEN-FORM), so
+that naming or choosing a constant never changes the arithmetic."
   (cond ((integerp form) form)
+        ((conditional-form-p form)
+         (let* ((*single-floats* *single-floats*) ; warned when FORM is compiled
+                (chosen (chosen-form graph form)))
+           (and (not (eq chosen form)) (literal-integer graph chosen))))
         ((and form (symbolp form))
          (let ((binding (assoc form (graph-params graph))))
            (and binding (cdr (assoc binding *let-literals* :test #'eq)))))))

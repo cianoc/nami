@@ -1541,9 +1541,25 @@ and (/= a b), giving 1 or 0; (select c a b), a where c is not 0 (NaN included) a
 b otherwise, chosen per sample; (select-nth i a b ...), one of 2 to 64 values
 by index, I truncated to an integer and clamped to the values given (NaN is
 0): both compute every value on every sample, as SuperCollider's Select, so
-stateful ugens in any of them keep advancing; pi and (sample-rate); and
+stateful ugens in any of them keep advancing; (if c a b), when, unless, cond,
+case and ecase, which choose as the body compiles (below); pi and
+(sample-rate); and
 (let ((name value) ...) body ...) and let*, which name signals (no nodes are
 created for the names; a name shadows a parameter).
+
+Choosing as the body compiles: (if c a [b]), (when c form ...), (unless c
+form ...), (cond (c form ...) ...), (case key (keys form ...) ...) and ecase
+choose like Lisp's, but when the definition is compiled: C must be known
+then, and only the chosen forms are compiled, so the others cost nothing and
+their errors are not reported. A condition is built from numbers, keywords, T
+and NIL, variables LET or LET* binds to such values, and (length x) of a
+fixed-size array or a flat signal, with =, /=, <, <=, >, >=, eq, eql, not, and, or, +,
+-, *, /, min, max, abs, mod, rem and floor, computed exactly, a float as the
+double it stands for. NIL is false, T and keywords are true, and a number as
+the condition is a compile error: compare it, as in (/= n 0). A condition
+that depends on a parameter, a signal or (sample-rate) is a compile error
+too; SELECT chooses by those. When no form is chosen there is no value, a
+compile error where one is used, and so is an ecase without a match.
 
 Numeric types: signals are f64 unless converted with (i8 x), (i16 x),
 (i32 x), (i64 x), (u8 x), (u16 x), (u32 x), (u64 x) or back with (f64 x).
@@ -1627,6 +1643,13 @@ Examples:
 => DOC-WAVES
 (defsynth doc-gate ((freq 220) (open :type :bool)) (out 0 (select open (saw freq) 0)))
 => DOC-GATE
+(defsynth doc-thick ((freq 220))
+  (out 0 (let ((voices 2))
+           (if (> voices 1) (mix (saw (list freq (* 101/100 freq)))) (saw freq)))))
+=> DOC-THICK
+(handler-case (defsynth doc-no-if ((x 1)) (out 0 (if (> x 0) 1 2)))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "The condition (> X 0) of IF must be known when the body compiles, but it depends on X, which is known only as the synth runs. SELECT chooses per sample, computing every value: (SELECT c a b)."
 (defsynth doc-crush ((x 1/3)) (out 0 (/ (f64 (i16 (* x 32767))) 32767)))
 => DOC-CRUSH
 (handler-case (defsynth doc-mixed ((x 1) (y 2)) (out 0 (+ (i32 x) (u8 y))))
@@ -1686,9 +1709,11 @@ compiled for its width at each call (a body that needs it wider than one
 channel is checked there, not at definition). In the body, (length x) of
 such an input X is its number of channels, an i64 constant (F64 converts
 it, as integer division truncates); of an input that expands it is 1, as
-each channel is an instance of its own. A LOOP over (length x) needs no
-:MAX, but is a runtime loop, not one of constant count, with a runtime
-loop's limits: no random ugen, delay line or other runtime loop in its body,
+each channel is an instance of its own. So IF, CASE and their like (see
+DEFSYNTH) can choose by it. The errors of a branch that only another width
+chooses are found at a call of that width, not at definition. A LOOP over
+(length x) needs no :MAX, but is a runtime loop, not one of constant count,
+with a runtime loop's limits: no random ugen, delay line or other runtime loop in its body,
 for example. CHAN takes a literal index, so not (length x). An :EXPAND NIL input may declare
 :WIDTH n, a positive integer: every call must give it exactly n channels,
 else a compile error names the input and both widths, and the body is
@@ -1713,8 +1738,8 @@ The body is the language of DEFSYNTH bodies (without OUT), plus (state
 starting at INIT (a constant or init-rate expression: constants and
 (sample-rate) only; (var init :type u32) gives the variable a numeric type,
 f64 or an integer type, else it has INIT's), and (setf var expr) at the
-body's top level (or in the body of a LET or LET* there, but not in an
-argument, such as SELECT's, or a binding's value), after which later forms of
+body's top level (or in the body of a LET or LET* there, or a form that an
+IF, WHEN, UNLESS, COND, CASE or ECASE chooses there, but not in an argument, such as SELECT's, or a binding's value), after which later forms of
 the same sample see the new value, and so does the next sample (EXPR must
 have the variable's type: an integer literal takes it, and an integer given
 to an f64 variable is converted). A state array, (var #(init ...)) (with
@@ -1806,6 +1831,13 @@ Examples:
 (defsynth doc-centred () (out 0 (doc-remove-mean (list 1 2 6))))
 (synthdef-num-outputs 'doc-centred)
 => 3
+(defugen doc-average ((x :expand nil))
+  :description "The mean of X's channels; X itself when it has one."
+  (if (= (length x) 1) x (/ (mix x) (f64 (length x)))))
+=> DOC-AVERAGE
+(defsynth doc-averages () (out 0 (list (doc-average 5) (doc-average (list 1 2 6)))))
+(synthdef-num-outputs 'doc-averages)
+=> 2
 (defugen doc-mid-side ((x :expand nil :width 2))
   :description "Mid and side of a stereo pair."
   (list (+ (chan x 0) (chan x 1)) (- (chan x 0) (chan x 1))))

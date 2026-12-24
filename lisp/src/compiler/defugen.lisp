@@ -22,7 +22,8 @@
 ;;;;                           constant of TYPE, and an integer INIT of an f64
 ;;;;                           variable is converted.
 ;;;;   (setf var expr)         at the top level of the body (or in the body of
-;;;;                           a LET or LET* there): later forms of the same
+;;;;                           a LET or LET* there, or a form that an IF or
+;;;;                           its like chooses there): later forms of the same
 ;;;;                           sample see the new value, and so does the next
 ;;;;                           sample. EXPR is one channel wide (per channel
 ;;;;                           of the call), of the variable's element type:
@@ -130,13 +131,13 @@ template of UGEN-METADATA and of a ugen's fingerprint."
   (and (find :rng-seed (template-nodes template) :key #'second) t))
 
 (defun ugen-random-p (ugen)
-  "True when UGEN draws random numbers, itself or through a ugen it calls
-(whatever the widths of its inputs)."
-  (let ((template (or (ugen-base-template ugen)
-                      (bt2:with-lock-held (*ugens-lock*)
-                        (loop for template being the hash-values of (ugen-templates ugen)
-                              return template)))))
-    (and template (template-random-p template))))
+  "True when UGEN draws random numbers, itself or through a ugen it calls, at
+the widths of its definition or at any other it has been compiled for (a
+condition may choose another branch there)."
+  (ugen-base-template ugen)             ; compiled, if it can be
+  (bt2:with-lock-held (*ugens-lock*)
+    (loop for template being the hash-values of (ugen-templates ugen)
+            thereis (template-random-p template))))
 
 (defun template-dependence (nodes expands)
   "By id, whether each of NODES depends on an input that expands (EXPANDS,
@@ -262,7 +263,7 @@ STATE-BINDINGs in order."
 channel), from here on and for the next sample. Returns the last value."
   (unless statement
     (compile-error form "SETF is only valid at the top level of a DEFUGEN body (or in the body ~
-                         of a LET there)."))
+                         of a LET there, or a form that an IF or its like chooses there)."))
   (unless (and (proper-list-p form) (rest form) (evenp (length (rest form))))
     (compile-error form "SETF takes pairs of a state variable and a value."))
   (let ((last nil))
@@ -342,6 +343,7 @@ width-limited). CHECK: a width error from an :expand nil input does not
 signal, and WIDTH-LIMITED is then true (the template is not usable)."
   (let* ((name (symbol-name (ugen-name ugen)))
          (*narrow-args* '())
+         (*narrow-choices* '())
          (*width-check* (and check (list nil)))
          (*single-floats* '())
          (*graph-name* (ugen-name ugen))
@@ -378,8 +380,7 @@ signal, and WIDTH-LIMITED is then true (the template is not usable)."
           (value nil))
       (unless body
         (compile-error (ugen-body ugen) "The body of ~A needs a form giving its value." name))
-      (dolist (form body)
-        (setf value (let ((*statement* t)) (compile-expression graph form))))
+      (setf value (compile-forms graph body t))
       (when (consp value)
         (compile-error (car (last body)) "The value of a ugen must be flat, not nested; pick ~
                                           its elements with CHAN."))
@@ -411,8 +412,16 @@ compiled once and cached. (Its single-float literals warned when it was
 defined.)"
   (or (bt2:with-lock-held (*ugens-lock*) (gethash widths (ugen-templates ugen)))
       (let ((template (compile-template ugen widths)))
+        (note-template-calls ugen template)
         (bt2:with-lock-held (*ugens-lock*)
           (setf (gethash widths (ugen-templates ugen)) template)))))
+
+(defun note-template-calls (ugen template)
+  "Adds the ugens that TEMPLATE, one of UGEN's, calls to UGEN-CALLS: templates
+of other widths may call others."
+  (bt2:with-lock-held (*ugens-lock*)
+    (setf (ugen-calls ugen)
+          (sort (union (ugen-calls ugen) (template-calls template) :test #'string=) #'string<))))
 
 (defun ugen-base-widths (ugen)
   "The input widths of UGEN's template at its definition: an array input's
@@ -681,7 +690,9 @@ f64, padded with zeros to the input's :max."
 one whose body it is (the first of *INLINING*) or calls it, directly or
 through others, the names from that ugen to itself in the order they call
 each other; else NIL. What a ugen calls is known without inlining it, so a
-call that is not inlined counts, and so does one whose template is cached."
+call that is not inlined counts, and so does one whose template is cached. A
+ugen that is only now being compiled at a width where it calls others is found
+in *INLINING*."
   (let ((self (first *inlining*))
         (seen '()))
     (labels ((path (name)
@@ -692,7 +703,11 @@ call that is not inlined counts, and so does one whose template is cached."
                           (loop for called in (and ugen (ugen-calls ugen))
                                 for path = (path called)
                                 when path return (cons name path)))))))
-      (let ((path (and self (path name))))
+      (let ((path (and self
+                       (or (path name)
+                           ;; NAME's body, being compiled, led here.
+                           (let ((outer (position name *inlining* :test #'string=)))
+                             (and outer (reverse (subseq *inlining* 0 (1+ outer)))))))))
         (and path (cons self path))))))
 
 (defun check-not-recursive (form name)
@@ -895,7 +910,7 @@ Signals SYNTH-COMPILE-ERROR; returns the single-float literals."
         (compile-template ugen widths :check (ugen-narrow-inputs-p ugen))
       (unless width-limited
         (setf (gethash widths (ugen-templates ugen)) template))
-      (setf (ugen-calls ugen) (template-calls template))
+      (note-template-calls ugen template)
       single-floats)))
 
 (defun install-ugens (ugens)
@@ -926,9 +941,11 @@ compiled for its width at each call (a body that needs it wider than one
 channel is checked there, not at definition). In the body, (length x) of
 such an input X is its number of channels, an i64 constant (F64 converts
 it, as integer division truncates); of an input that expands it is 1, as
-each channel is an instance of its own. A LOOP over (length x) needs no
-:MAX, but is a runtime loop, not one of constant count, with a runtime
-loop's limits: no random ugen, delay line or other runtime loop in its body,
+each channel is an instance of its own. So IF, CASE and their like (see
+DEFSYNTH) can choose by it. The errors of a branch that only another width
+chooses are found at a call of that width, not at definition. A LOOP over
+(length x) needs no :MAX, but is a runtime loop, not one of constant count,
+with a runtime loop's limits: no random ugen, delay line or other runtime loop in its body,
 for example. CHAN takes a literal index, so not (length x). An :EXPAND NIL input may declare
 :WIDTH n, a positive integer: every call must give it exactly n channels,
 else a compile error names the input and both widths, and the body is
@@ -953,8 +970,8 @@ The body is the language of DEFSYNTH bodies (without OUT), plus (state
 starting at INIT (a constant or init-rate expression: constants and
 (sample-rate) only; (var init :type u32) gives the variable a numeric type,
 f64 or an integer type, else it has INIT's), and (setf var expr) at the
-body's top level (or in the body of a LET or LET* there, but not in an
-argument, such as SELECT's, or a binding's value), after which later forms of
+body's top level (or in the body of a LET or LET* there, or a form that an
+IF, WHEN, UNLESS, COND, CASE or ECASE chooses there, but not in an argument, such as SELECT's, or a binding's value), after which later forms of
 the same sample see the new value, and so does the next sample (EXPR must
 have the variable's type: an integer literal takes it, and an integer given
 to an f64 variable is converted). A state array, (var #(init ...)) (with
@@ -1044,6 +1061,13 @@ Examples:
 (defsynth doc-centred () (out 0 (doc-remove-mean (list 1 2 6))))
 (synthdef-num-outputs 'doc-centred)
 => 3
+(defugen doc-average ((x :expand nil))
+  :description \"The mean of X's channels; X itself when it has one.\"
+  (if (= (length x) 1) x (/ (mix x) (f64 (length x)))))
+=> DOC-AVERAGE
+(defsynth doc-averages () (out 0 (list (doc-average 5) (doc-average (list 1 2 6)))))
+(synthdef-num-outputs 'doc-averages)
+=> 2
 (defugen doc-mid-side ((x :expand nil :width 2))
   :description \"Mid and side of a stereo pair.\"
   (list (+ (chan x 0) (chan x 1)) (- (chan x 0) (chan x 1))))

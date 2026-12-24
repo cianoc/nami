@@ -243,9 +243,11 @@ a symbol named by one of NAMES (strings)."
     (nreverse sites)))
 
 (defun fresh-ugen (ugen)
-  "A copy of UGEN with an empty template cache of its own."
+  "A copy of UGEN with an empty template cache of its own, and so no calls
+(UGEN-CALLS) yet."
   (let ((copy (copy-ugen ugen)))
-    (setf (ugen-templates copy) (make-hash-table :test 'equal))
+    (setf (ugen-templates copy) (make-hash-table :test 'equal)
+          (ugen-calls copy) '())
     copy))
 
 (defun by-name (items key)

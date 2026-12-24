@@ -14,7 +14,7 @@
 ;;;; functions SBCL's TAN, SIN, ... call for a double, so references can match
 ;;;; bit for bit.
 
-(defparameter *compiler-version* "0.26.0"
+(defparameter *compiler-version* "0.27.0"
   "The version of the defsynth compiler, a string; part of every synthdef
 hash, so a new compiler rebuilds every synthdef.
 
@@ -91,7 +91,7 @@ digits becomes _, and a leading digit gets a s_ prefix."
     ("FLOOR" 1 :floor) ("SQRT" 1 :sqrt) ("SIN" 1 :sin) ("COS" 1 :cos)
     ("TAN" 1 :tan) ("EXP" 1 :exp) ("LOG" 1 :log)
     ("<" 2 :<) ("<=" 2 :<=) (">" 2 :>) (">=" 2 :>=) ("=" 2 :=) ("/=" 2 :/=)
-    ("SELECT" 3 :if) ("IF" 3 :if)
+    ("SELECT" 3 :if)
     ("SAMPLE-RATE" 0 :sample-rate)))
 
 (defparameter *reserved-operator-names*
@@ -109,9 +109,10 @@ digits becomes _, and a leading digit gets a s_ prefix."
             "%DELAY-LINE" "DELAY"
             ;; local-feedback (delays.lisp) and its IR ops.
             "LOCAL-FEEDBACK" "LFB-VAR" "LFB"
-            ;; SELECT-NTH (graph.lisp), and names reserved for the forms that
-            ;; will choose as the body compiles (plan 3b3, Task 6).
-            "SELECT-NTH" "WHEN" "UNLESS" "COND" "CASE" "ECASE"
+            ;; SELECT-NTH (graph.lisp).
+            "SELECT-NTH"
+            ;; The forms that choose as the body compiles (conditions.lisp).
+            "IF" "WHEN" "UNLESS" "COND" "CASE" "ECASE"
             ;; Random numbers (graph.lisp) and their IR op.
             "%RANDOM-BITS" "RNG-SEED")
           (mapcar #'first *expression-operators*))
@@ -161,9 +162,10 @@ Examples:
   ;; holds the ugens its body calls inlined. Not read-only only so that
   ;; FRESH-UGEN (propagate.lisp) can give a COPY-UGEN its own table.
   (templates (make-hash-table :test 'equal))
-  ;; The names (strings, sorted) of the ugens its body calls itself, as
-  ;; compiled when it was defined (or last checked by propagate.lisp); see
-  ;; UGEN-USES.
+  ;; The names (strings, sorted) of the ugens its body calls itself, in any
+  ;; template compiled so far (NOTE-TEMPLATE-CALLS): at the widths of its
+  ;; definition and at those of its calls, where a condition may choose another
+  ;; branch. See UGEN-USES.
   (calls '()))
 
 ;; A ugen's body compiled (defugen.lisp).
@@ -203,8 +205,8 @@ synthdefs, or it waits for the LOAD it is holding up.")
 
 (defun ugen-uses (ugen)
   "The names (strings, sorted) of the ugens UGEN's body calls, directly or
-through other ugens, by what each one in the registry calls now. So a
-redefinition counts at once, whether or not the ugens that use the one
+through other ugens, by what each one in the registry calls now (at the widths
+it has been compiled for). So a redefinition counts at once, whether or not the ugens that use the one
 redefined have been compiled again."
   (let ((uses '()))
     (labels ((walk (names)

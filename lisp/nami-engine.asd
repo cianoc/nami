@@ -22,6 +22,7 @@
                (:file "compiler/ugens")
                (:file "compiler/graph")
                (:file "compiler/types")
+               (:file "compiler/conditions")
                (:file "compiler/defugen")
                (:file "compiler/delays")
                (:file "compiler/ugen-library")

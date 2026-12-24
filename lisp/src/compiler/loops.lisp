@@ -420,8 +420,7 @@ none."
         (compile-expression graph (first (loop-spec-forms spec)))))
 
 (defun compile-statements (graph forms statement)
-  (let ((*statement* statement))
-    (dolist (f forms) (compile-expression graph f))))
+  (compile-forms graph forms statement nil t))
 
 (defun expanded-iterations (graph spec clauses n)
   "Each iteration's (test . term) from the body compiled once, every

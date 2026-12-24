@@ -2314,6 +2314,363 @@ through conversions to f64; NIL when it is not a constant."
       (dolist (proc '("start" "update" "prepare" "reset"))
         (is = 0 (count-of "_prev" (proc-text source proc)) "~A assigns state" proc)))))
 
+;;; IF, WHEN, UNLESS, COND, CASE and ECASE choose as the body compiles
+;;; (conditions.lisp; plan 3b3 Task 6).
+
+(defun form-ir (form)
+  "The IR of the synthdef (out 0 FORM), with the parameters X and FREQ."
+  (nami:synthdef-ir (nami::define-synthdef 'form-ir '((x 0d0) (freq 100d0)) `((out 0 ,form))
+                                           :internal t)))
+
+(defun form-error (form)
+  "The message of the compile error of FORM, compiled as FORM-IR does, or NIL."
+  (let ((c (compile-error-of (lambda () (form-ir form)))))
+    (and c (nami:synth-compile-error-message c))))
+
+(defun ugen-error (form)
+  "The message of the compile error of the DEFUGEN form FORM, or NIL."
+  (let ((c (compile-error-of (lambda () (eval form)))))
+    (and c (nami:synth-compile-error-message c))))
+
+(defun ugen-nodes (name &rest widths)
+  "The nodes of ugen NAME's template at the input WIDTHS."
+  (nami::template-nodes (nami::ugen-template (nami::find-ugen name) widths)))
+
+(define-test if-chooses-branch
+  ;; Only the chosen branch is compiled, and the IR is that of the branch: the
+  ;; other one may call a ugen that does not exist.
+  (let ((saw (form-ir '(saw 100))))
+    (dolist (form '((if (> 3 2) (saw 100) (no-such-ugen))
+                    (if (< 3 2) (no-such-ugen) (saw 100))
+                    (if t (saw 100))
+                    (if :any-keyword (saw 100) (no-such-ugen))
+                    (if nil (no-such-ugen) (saw 100))
+                    (when (> 3 2) (saw 100))
+                    (unless (> 2 3) (saw 100))
+                    (cond ((> 2 3) (no-such-ugen)) ((> 3 2) (saw 100)) ((no-such-test) 1))
+                    (cond (nil (no-such-ugen)) (t (saw 100)))
+                    ;; A clause of several forms, whose value is the last one's.
+                    (cond ((> 2 3)) (t (when nil 1) (if nil 2) (saw 100)))
+                    (case 2 (1 (no-such-ugen)) (2 (saw 100)) (3 (no-such-ugen)))
+                    (case (+ 1 2) ((1 2) (no-such-ugen)) ((3 4) (saw 100)))
+                    (case :b (:a (no-such-ugen)) ((:b :c) (saw 100)) (t (no-such-ugen)))
+                    (case :z (:a (no-such-ugen)) (t (saw 100)))
+                    (case :z (:a (no-such-ugen)) (otherwise (saw 100)))
+                    (case nil (nil (no-such-ugen)) ((nil) (saw 100)))
+                    (case t ((nil) (no-such-ugen)) ((t) (saw 100)))
+                    (case 1/2 (0.5d0 (saw 100)))
+                    (ecase 2 (1 (no-such-ugen)) ((2 3) (saw 100)))
+                    (ecase t ((nil) (no-such-ugen)) (t (saw 100)))
+                    ;; One in another.
+                    (if (> 3 2) (case 1 (1 (saw 100))) (no-such-ugen))))
+      (is equal saw (form-ir form) "~S" form)))
+  ;; In place: a chosen literal is that literal, whatever it meets.
+  (loop for (form want)
+          in '(((let ((k 1)) (if (= k 1) (saw 100) (no-such-ugen))) (let ((k 1)) (saw 100)))
+               ((+ (i32 x) (if t 3 4)) (+ (i32 x) 3))
+               ((+ (i32 x) (let ((k (if nil 3 4))) k)) (+ (i32 x) (let ((k 4)) k)))
+               ((aref #(5 6 7) (case :b (:a 0) (:b 1))) (aref #(5 6 7) 1))
+               ((loop for i below (if t 3 9) sum (sin (* i x))) (loop for i below 3 sum (sin (* i x))))
+               ((let ((a (if t #(1 2) #(3)))) (aref a 1)) (let ((a #(1 2))) (aref a 1)))
+               ((if t (list x freq) x) (list x freq)))
+        do (is equal (form-ir want) (form-ir form) "~S" form)))
+
+(define-test if-known-conditions
+  (flet ((chosen (condition)
+           ;; :then, :else or the error message.
+           (or (form-error `(if ,condition 1 2))
+               (let ((ir (form-ir `(if ,condition 1 2))))
+                 (cond ((equal ir (form-ir 1)) :then) ((equal ir (form-ir 2)) :else) (t ir))))))
+    (loop for (want . conditions)
+            in '((:then
+                  t :a (= 1 1) (= 1 1 1) (/= 1 2) (/= 1 2 3) (< 1 2) (< 1 2 3) (<= 1 1 2) (> 2 1) (>= 2 2 1)
+                  (eq :a :a) (eql 3 3) (eql nil nil) (not nil) (not (> 1 2))
+                  (and) (and t :a) (and (> 2 1) (< 2 3)) (or nil t) (or nil :a)
+                  (= (+ 1 2 3) 6) (= (- 5 2 1) 2) (= (- 5) -5) (= (* 2 3 4) 24)
+                  (= (/ 1 3) 1/3) (= (/ 4) 1/4) (= (/ 12 2 3) 2)
+                  (= (min 3 1 2) 1) (= (max 3 1 2) 3) (= (abs -7/2) 7/2)
+                  (= (mod -7 3) 2) (= (rem -7 3) -1) (= (mod 7/2 1) 1/2)
+                  (= (floor 7/2) 3) (= (floor -7/2) -4) (= (floor 7 2) 3) (= (floor -7 2) -4)
+                  ;; Exact, where doubles are not.
+                  (= (* 3 1/3) 1) (/= (+ 0.1d0 0.2d0) 0.3d0) (< 9007199254740992 9007199254740993)
+                  (= (- (+ 1d300 1) 1d300) 1) (= 0.5d0 1/2) (eql 1 1d0)
+                  ;; Known without its unknown part.
+                  (or t (> x 1)) (not (and nil (> x 1)))
+                  (eq (and 1 :a) :a) (eql (or nil 4) 4) (eql (or (and t 8) 4) 8)
+                  ;; Lengths.
+                  (= (length #(1 2 3)) 3) (= (length (list x freq x)) 3) (= (length x) 1)
+                  (= (length (saw (list 1 2))) 2) (= (length (channels #(1 2 3 4))) 4)
+                  (> pi 3))
+                 (:else
+                  nil (= 1 2) (/= 1 1) (/= 1 2 1) (< 1 1) (< 1 3 2) (<= 2 1) (> 1 1) (>= 1 2)
+                  (eq :a :b) (eql 1 2) (eq :a nil) (not t) (not :a) (and t nil) (and nil t) (or) (or nil nil)
+                  (= (* 3 0.1d0) 3/10) (and nil (> x 1))))
+          do (dolist (condition conditions)
+               (is equal want (chosen condition) "~S" condition))))
+  ;; Variables bound to known forms; the value they emit is unchanged.
+  (dolist (form '((let ((k 3)) (if (> k 2) 1 (no-such-ugen)))
+                  (let* ((k 3) (j (* k 2)) (big (> j 5))) (if big 1 (no-such-ugen)))
+                  (let ((mode :x4)) (case mode (:plain (no-such-ugen)) (:x4 1)))
+                  (let* ((a :x4) (b a)) (if (eq b :x4) 1 (no-such-ugen)))
+                  (let ((on nil)) (if on (no-such-ugen) 1))
+                  (let ((key (or nil 4))) (ecase key (4 1)))
+                  (let ((half (floor 7 2))) (ecase half (3 1)))
+                  (let ((odd (= (mod 7 2) 1))) (when odd 1))
+                  (let ((mode (if (> 3 2) :a :b))) (ecase mode (:a 1)))
+                  (let ((n (length (list x x)))) (ecase n (2 1)))
+                  (let ((a #(1 2 3))) (ecase (length a) (3 1)))))
+    (is equal '(1d0) (output-constant (form-ir form)) "~S" form)
+    (false (ir-ops (form-ir form) :if) "~S" form))
+  (is equal (form-ir '(* x (+ 1 2))) (form-ir '(let ((k (+ 1 2))) (if (= k 3) (* x k) 0))))
+  ;; The current length of an array input is not known, its maximum is; that of
+  ;; an :EXPAND NIL input is the call's, and an input that expands is 1 wide.
+  (with-scratch-ugens (cw cw-one cw-array cw-state)
+    (eval '(nami:defugen cw ((x :expand nil)) (if (= (length x) 4) (chan x 3) (chan x 0))))
+    (dolist (width '(1 4))
+      (is equal `((0 :arg 0 ,width) ,@(when (= width 4) '((1 :chan 0 3)))) (ugen-nodes 'cw width)))
+    (eval '(nami:defugen cw-one (x) (if (= (length x) 1) x (no-such-ugen))))
+    (true (nami::find-ugen 'cw-one))
+    (eval '(nami:defugen cw-array ((a :type (array :max 8)))
+            (if (= (length (channels a)) 8) (aref a 0) (no-such-ugen))))
+    (true (nami::find-ugen 'cw-array))
+    (eval '(nami:defugen cw-state (x) (state (s #(0 0 0))) (setf (aref s 0) x)
+            (if (= (length s) 3) (aref s 0) (no-such-ugen))))
+    (true (nami::find-ugen 'cw-state))
+    (true (search "(LENGTH A)" (ugen-error '(nami:defugen cw-array ((a :type (array :max 8)))
+                                             (if (= (length a) 8) 1 2)))))))
+
+(define-test if-condition-scope
+  ;; An inner binding hides an outer one, known or not, and only inside its
+  ;; form; a LET value sees the outer names, a LET* value the earlier ones.
+  (dolist (form '((let ((k 1)) (if (= k 1) 1 9))
+                  (let ((k 1)) (let ((k 2)) (if (= k 2) 1 9)))
+                  (let ((x 1)) (if (= x 1) 1 9))
+                  (let ((k x)) (let ((k 1)) (if (= k 1) 1 9)))
+                  (let ((pi 1)) (if (= pi 1) 1 9))
+                  ;; LET's J is the outer K.
+                  (let ((k 1)) (let ((k x) (j k)) (if (= j 1) 1 9)))
+                  ;; The outer K again after the inner form.
+                  (let ((k 1)) (let ((l (let ((k x)) k))) (if (= k 1) 1 9)))))
+    (is equal '(1d0) (output-constant (form-ir form)) "~S" form))
+  (dolist (form '((let ((k 1)) (let ((k x)) (if (= k 1) 1 9)))
+                  (let ((k 1)) (fb (k) (if (= k 1) 1 9)))
+                  (let ((k 1)) (local-feedback (k :delay 4) (if (= k 1) 1 9)))
+                  (let ((i 1)) (loop for i below 4 sum (if (= i 1) 1 9)))
+                  (let ((k x)) (let ((k k)) (if (= k 1) 1 9)))
+                  (let ((k 1)) (let ((k x) (j k)) (if (= k j) 1 9)))
+                  ;; LET*'s J is the inner K.
+                  (let ((k 1)) (let* ((k x) (j k)) (if (= j 1) 1 9)))))
+    (let ((message (form-error form)))
+      (true (and message (search "SELECT" message)) "~S: ~A" form message)))
+  ;; SETF can set only state, never a LET variable, so none stops being known.
+  (with-scratch-ugens (bad-ugen)
+    (true (search "not a state variable"
+                  (ugen-error '(nami:defugen bad-ugen (x) (state (s 0)) (let ((k 1)) (setf k 2) (if (= k 1) x s))))))
+    ;; A LET of a state variable is not known.
+    (true (search "SELECT" (ugen-error '(nami:defugen bad-ugen (x) (state (s 0)) (let ((k s)) (if (= k 0) x 1))))))))
+
+(define-test if-runtime-condition
+  (flet ((check (message &rest parts)
+           (dolist (part (cons "SELECT" parts))
+             (true (and message (search part message)) "~S not in ~A" part message))))
+    ;; The whole condition, what it depends on, and SELECT.
+    (check (form-error '(if (> freq 200) 1 2)) "IF" "(> FREQ 200)" "depends on FREQ")
+    (check (form-error '(if x 1 2)) "The condition X of IF")
+    (check (form-error '(when (and (> 2 1) (< (+ 1 x) 2)) 1)) "WHEN" "(AND (> 2 1) (< (+ 1 X) 2))" "depends on X")
+    (check (form-error '(unless (> 1 (%input 0)) 1)) "UNLESS" "(> 1 (%INPUT 0))" "depends on (%INPUT 0)")
+    (check (form-error '(cond ((> 1 2) 1) ((> x 0) 2))) "COND" "(> X 0)" "depends on X")
+    (check (form-error '(case x (1 2) (t 3))) "The key X of CASE" "SELECT-NTH")
+    (check (form-error '(ecase (floor x) (1 2))) "The key (FLOOR X) of ECASE" "depends on X" "SELECT-NTH")
+    (check (form-error '(if (> (sample-rate) 50000) 1 2)) "(> (SAMPLE-RATE) 50000)" "depends on (SAMPLE-RATE)")
+    ;; Computed as the synth runs, though its arguments are literals.
+    (check (form-error '(if (> (sqrt 4) 1) 1 2)) "depends on (SQRT 4)")
+    (check (form-error '(let ((f (* 2 freq))) (if (> f 200) 1 2))) "(> F 200)" "depends on F")
+    (with-scratch-ugens (bad-ugen)
+      (check (ugen-error '(nami:defugen bad-ugen (in) (if (> in 0) 1 2))) "(> IN 0)" "depends on IN")
+      (check (ugen-error '(nami:defugen bad-ugen (in) (state (s 0)) (setf s in) (if (> s 0) 1 2)))
+             "(> S 0)" "depends on S")
+      (false (nami::find-ugen 'bad-ugen)))))
+
+(define-test if-number-condition
+  ;; 0 is true in Lisp and false in SELECT: neither.
+  (loop for (form . parts) in '(((if 0 1 2) "The condition 0 of IF" "(/= 0 0)")
+                                ((if 1 1 2) "The condition 1 of IF" "(/= 1 0)")
+                                ((when (length x) 1) "(/= (LENGTH X) 0)")
+                                ((unless (+ 1 2) 1) "(/= (+ 1 2) 0)")
+                                ((cond (0.5d0 1)) "(/= 0.5d0 0)")
+                                ((if (or nil 4) 1 2) "(/= (OR NIL 4) 0)")
+                                ((if (not 0) 1 2) "(/= 0 0)"))
+        for message = (form-error form)
+        do (dolist (part (cons "number" parts))
+             (true (and message (search part message)) "~S: ~S not in ~A" form part message))))
+
+(define-test if-condition-errors
+  (loop for (form . parts)
+          in '(((if (> :a 1) 1 2) "> takes numbers" ":A")
+               ((if (= (+ 1 nil) 1) 1 2) "+ takes numbers" "NIL")
+               ((if (= (/ 1 (- 2 2)) 1) 1 2) "Division by zero in (/ 1 (- 2 2))")
+               ((if (= (/ 0) 1) 1 2) "Division by zero in (/ 0)")
+               ((if (= (mod 3 0) 1) 1 2) "MOD by zero in (MOD 3 0)")
+               ((if (= (rem 3 0) 1) 1 2) "REM by zero in (REM 3 0)")
+               ((if (= (floor 3 0) 1) 1 2) "FLOOR by zero in (FLOOR 3 0)")
+               ((if (evenp 2) 1 2) "Unknown operator EVENP" "FLOOR")
+               ((if (> no-such-name 2) 1 2) "NO-SUCH-NAME is not bound")
+               ((if (eq :a) 1 2) "EQ takes 2 arguments, got 1")
+               ((if (= (floor 1 2 3) 0) 1 2) "FLOOR takes 1 or 2 arguments, got 3")
+               ((if (<) 1 2) "< takes at least 1 argument, got 0")
+               ((if (= (length 3) 0) 1 2) "LENGTH takes an array")
+               ;; Malformed forms.
+               ((if t) "IF takes a condition and 1 or 2 forms")
+               ((if t 1 2 3) "IF takes a condition and 1 or 2 forms")
+               ((when) "WHEN takes a condition")
+               ((cond 1) "clause" "COND")
+               ((cond (nil 1) ()) "clause" "COND")
+               ((case) "CASE takes a key")
+               ((case 1 2) "clause" "CASE")
+               ((case 1 (t 1) (1 2)) "last")
+               ((case 1 (otherwise 1) (1 2)) "last")
+               ((case 1 (one 1)) "ONE" "keyword")
+               ((ecase 1 (otherwise 1)) "OTHERWISE")
+               ;; A variable with no signal value.
+               ((let ((m :x4)) (* 2 m)) "M" ":X4" "not a signal")
+               ((let ((m (floor 7 2))) (* 2 m)) "M" "(FLOOR 7 2)" "FLOOR takes 1 argument"))
+        for message = (form-error form)
+        do (dolist (part parts)
+             (true (and message (search part message)) "~S: ~S not in ~A" form part message)))
+  ;; An error in the branch not taken is not reported; one in a LET value is,
+  ;; as before, and so is one in a value only a condition reads.
+  (false (form-error '(if t 1 (+ (undefined-thing) :a))))
+  (true (form-error '(let ((k (undefined-thing 1))) 1)))
+  (true (search "Division by zero in (/ 4 (- 1 1))"
+                (or (form-error '(let ((k (/ 4 (- 1 1)))) (if (> k 1) 1 2))) "")))
+  ;; There it is computed as the synth runs, so it is no error by itself.
+  (false (form-error '(let ((k (/ 4 (- 1 1)))) k))))
+
+(define-test if-no-value
+  (loop for (form . parts)
+          in '(((* 2 (when (> 1 2) 3)) "(WHEN (> 1 2) 3)" "no value")
+               ((* 2 (if nil 3)) "(IF NIL 3)" "no value")
+               ((* 2 (unless t 3)) "no value")
+               ((* 2 (cond (nil 3) ((> 1 2) 4))) "no value")
+               ((* 2 (cond (t))) "no value")
+               ((* 2 (case 3 (1 3) (2 4))) "no value")
+               ((* 2 (case 3 (3))) "no value")
+               ((let ((k (when nil 1))) 2) "no value")
+               ((let ((k 1)) (when nil k)) "no value")
+               ((if t (when nil 1)) "(WHEN NIL 1)" "no value")
+               ((ecase 3 (1 3) ((2 :b) 4)) "ECASE" "3" "1, 2, :B")
+               ((ecase :c (:a 1) ((nil) 2)) ":C" ":A, NIL"))
+        for message = (form-error form)
+        do (dolist (part parts)
+             (true (and message (search part message)) "~S: ~S not in ~A" form part message)))
+  (with-scratch-ugens (bad-ugen)
+    (true (search "no value" (ugen-error '(nami:defugen bad-ugen (x) x (when nil x)))))
+    ;; An ECASE without a match is an error in a statement too.
+    (true (search "matches none" (ugen-error '(nami:defugen bad-ugen (x) (ecase 3 (1 x)) x))))))
+
+(define-test if-width-errors-wait-for-the-call
+  ;; At definition an :EXPAND NIL input is one channel wide: a choice that only
+  ;; that width fails is left to the calls, as a CHAN past the end is.
+  (with-scratch-ugens (we-ecase we-when we-divide we-let we-value bad-ugen)
+    (eval '(nami:defugen we-ecase ((x :expand nil)) (ecase (length x) (2 (chan x 1)) (4 (chan x 3)))))
+    (eval '(nami:defugen we-when ((x :expand nil)) (* 2 (when (> (length x) 1) (chan x 1)))))
+    (eval '(nami:defugen we-divide ((x :expand nil)) (if (= (/ 6 (- (length x) 1)) 2) (chan x 3) (chan x 1))))
+    (eval '(nami:defugen we-let ((x :expand nil)) (let ((n (- (length x) 1))) (ecase n (3 (chan x 3)) (1 (chan x 1))))))
+    (is equal '((0 :arg 0 4) (1 :chan 0 3)) (ugen-nodes 'we-ecase 4))
+    (is equal '((0 :arg 0 2) (1 :chan 0 1)) (ugen-nodes 'we-ecase 2))
+    (is equal '((0 :arg 0 4) (1 :chan 0 3)) (ugen-nodes 'we-divide 4))
+    (is equal '(:chan 0 3) (rest (first (last (ugen-nodes 'we-let 4)))))
+    (dolist (call '((we-ecase (list 1 2 3)) (we-when 1) (we-divide 1) (we-let (list 1 2 3))))
+      (let ((message (form-error call)))
+        (true (and message (search (symbol-name (first call)) message)) "~S: ~A" call message)))
+    ;; So is one from the width of the value chosen, itself of any kind.
+    (eval '(nami:defugen we-value ((x :expand nil)) (chan (if (= (length x) 1) 5 (list 1 2)) 1)))
+    (is equal '(2d0) (output-constant (form-ir '(we-value (list 8 9)))))
+    (true (search "WE-VALUE" (form-error '(we-value 1))))
+    (eval '(nami:defugen we-value ((x :expand nil))
+            (let ((v (case (length x) (1 (list 5 (list 6 7))) (t (list 1 2 3))))) (chan v 2))))
+    (is equal '(3d0) (output-constant (form-ir '(we-value (list 8 9)))))
+    ;; Any other error is one at definition.
+    (true (search "matches none" (ugen-error '(nami:defugen bad-ugen ((x :expand nil)) (ecase 3 (4 x))))))
+    (true (search "UNDEFINED-THING"
+                  (ugen-error '(nami:defugen bad-ugen ((x :expand nil))
+                                (+ (ecase (length x) (2 (chan x 1))) undefined-thing)))))))
+
+(define-test if-single-float-warning
+  ;; A single float in a condition counts as the double the compiler would
+  ;; emit, 0.1d0 and not the single's own value, and warns, once.
+  (flet ((warned (form)
+           (let ((values '()))
+             (handler-bind ((nami:single-float-literal
+                              (lambda (w)
+                                (setf values (append values (nami::single-float-literal-values w)))
+                                (muffle-warning w))))
+               (values (form-ir form) values)))))
+    (loop for (form want) in '(((if (= 0.1f0 0.1d0) 1 2) (0.1f0))
+                               ((let ((k 0.5f0)) (if (= k 1/2) 1 2)) (0.5f0))
+                               ((let ((k (floor 7.5f0 2))) (if (= k 3) 1 2)) (7.5f0))
+                               ((case 1/4 (0.25f0 1) (t 2)) (0.25f0))
+                               ((if t 1 0.75f0) ()))
+          do (multiple-value-bind (ir values) (warned form)
+               (is equal want values "~S" form)
+               (is equal '(1d0) (output-constant ir) "~S" form)))))
+
+(define-test if-statements
+  ;; Review Focus 5. A SETF in the branch not taken does not happen, and a form
+  ;; that chooses nothing between two statements changes neither the state nor
+  ;; the value of the body.
+  (with-scratch-ugens (st-plain st-if bad-ugen)
+    (with-scratch-synthdef-cache (cache)
+      (eval '(nami:defugen st-plain (step)
+              (state (a 0) (b 0))
+              (setf a (+ a step))
+              (setf b (- b step))
+              (+ a (* 100 b))))
+      (let ((plain (ugen-nodes 'st-plain 1)))
+        (define-internal 'st-plain-synth '(out 0 (st-plain 1)))
+        (dolist (body '(;; Taken, in every form, with and without a LET.
+                        ((if t (setf a (+ a step)) (setf a 1000))
+                         (when nil (setf a 1000))
+                         (cond (nil (setf a 1000)) (t (setf b (- b step))))
+                         (+ a (* 100 b)))
+                        ((when t (setf a (+ a step)) (unless nil (setf b (- b step))))
+                         (unless t (setf a 1000) (setf b 1000))
+                         (case 1 (2 (setf a 1000)))
+                         (if nil (setf b 1000))
+                         (let ((on nil)) (when on (setf a 1000)))
+                         (+ a (* 100 b)))
+                        ((case :go (:stop (setf a 1000))
+                           (:go (let ((k step)) (setf a (+ a k)))
+                            (ecase 2 (1 (setf b 1000)) (2 (setf b (- b step))))
+                            (when nil a)
+                            (+ a (* 100 b)))))))
+          (eval `(nami:defugen st-if (step) (state (a 0) (b 0)) ,@body))
+          (is equal plain (ugen-nodes 'st-if 1) "~S" body)
+          (define-internal 'st-if-synth '(out 0 (st-if 1)))
+          (is equal (render-mono 'st-plain-synth 128) (render-mono 'st-if-synth 128) "~S" body)))
+      ;; In a LOOP's DO.
+      (eval '(nami:defugen st-if (step) (state (a 0))
+              (loop for i below 4 do (when t (setf a (+ a step))) (when nil (setf a 1000)))
+              a))
+      (define-internal 'st-if-synth '(out 0 (st-if 1)))
+      (is equal '(4d0 8d0 12d0) (subseq (render-mono 'st-if-synth 128) 0 3))
+      ;; As an argument a conditional is no statement.
+      (true (search "SETF is only valid"
+                    (ugen-error '(nami:defugen bad-ugen (x) (state (a 0)) (+ x (if t (setf a 1) 2))))))
+      (true (search "SETF is only valid"
+                    (ugen-error '(nami:defugen bad-ugen (x) (state (a 0)) (let ((k (when t (setf a 1)))) k))))))))
+
+(define-test loop-when-unchanged
+  ;; LOOP's own WHEN tests every iteration as the synth runs, with a constant
+  ;; and a run-time count; WHEN as a form in its body still chooses.
+  (with-scratch-synthdef-cache (cache)
+    (define-internal 'loop-when-1 '(out 0 (loop for i below 6 when (> i 2) sum (* 10 i))))
+    (define-internal 'loop-when-2
+        '(out 0 (loop for i below (i64 (+ 5 (sin 0))) :max 8 when (> i 2) sum (when t (* 10 i)))))
+    (is equal '(120d0) (remove-duplicates (render-mono 'loop-when-1 128)))
+    (is equal '(70d0) (remove-duplicates (render-mono 'loop-when-2 128))))
+  (true (ir-ops (form-ir '(loop for i below 4 when (> x i) sum i)) :if)))
+
 ;;; Propagation (Task 13): redefining a ugen rebuilds every synthdef that
 ;;; uses it, directly or through other ugens, all or nothing (spec,
 ;;; "Updating ugens and synthdefs while running"). Each test removes its
@@ -2397,6 +2754,98 @@ through conversions to f64; NIL when it is not a constant."
             ;; So DD-LEAF may call DD-ATOP: no ugen would call itself.
             (finish (eval '(nami:defugen dd-leaf ((x :expand nil)) (dd-atop x))))
             (is equal '("DD-ATOP" "DD-IN" "DD-MID") (uses 'dd-leaf) "~S" mode)))))))
+
+(define-test width-dependent-call-is-a-dependency
+  ;; WC-MID calls WC-IN only where its input is four channels wide, not at its
+  ;; definition's width: redefining WC-IN still reaches the synthdefs and ugens
+  ;; that call WC-MID so, in whatever order they are compiled again (WC-ATOP
+  ;; before WC-MID, WC-Z after), and the report names WC-MID's calls.
+  (dolist (mode '(:auto :explicit))
+    (with-propagation-scratch (:ugens (wc-in wc-mid wc-atop wc-z)
+                               :synthdefs (wc-synth wc-atop-synth wc-z-synth wc-narrow))
+      (with-scratch-synthdef-cache (cache)
+        (let ((nami:*profile-overrides* (list :propagate mode))
+              (synths '(wc-synth wc-atop-synth wc-z-synth)))
+          (flet ((uses (name) (nami::ugen-uses (nami::find-ugen name)))
+                 (values-now ()
+                   (loop for s in synths append (remove-duplicates (render-mono s 128))))
+                 (redefine (form)
+                   (eval form)
+                   (when (eq mode :explicit) (nami:propagate-ugen (second form)))))
+            (eval '(nami:defugen wc-in (x) (* 2 x)))
+            (eval '(nami:defugen wc-mid ((x :expand nil))
+                    (if (= (length x) 4) (wc-in (chan x 3)) (chan x 0))))
+            (is equal '() (uses 'wc-mid))
+            (eval '(nami:defugen wc-atop (y) (+ 1 (wc-mid (list y y y y)))))
+            (eval '(nami:defugen wc-z (y) (+ 2 (wc-mid (list y y y y)))))
+            (is equal '("WC-IN") (uses 'wc-mid))
+            (is equal '("WC-IN" "WC-MID") (uses 'wc-atop))
+            (define-internal 'wc-synth '(out 0 (wc-mid (list 1 2 3 4))))
+            (define-internal 'wc-atop-synth '(out 0 (wc-atop 10)))
+            (define-internal 'wc-z-synth '(out 0 (wc-z 10)))
+            (define-internal 'wc-narrow '(out 0 (wc-mid 7)))
+            (is equal '(8d0 21d0 22d0) (values-now) "~S" mode)
+            (let ((hashes (mapcar (lambda (s) (nami:synthdef-hash s 64)) synths))
+                  (narrow (nami:synthdef-hash 'wc-narrow 64)))
+              (redefine '(nami:defugen wc-in (x) (* 3 x)))
+              (is equal '(12d0 31d0 32d0) (values-now) "~S" mode)
+              (loop for s in synths for h in hashes do (isnt string= h (nami:synthdef-hash s 64)))
+              ;; WC-NARROW's call does not reach WC-IN.
+              (is string= narrow (nami:synthdef-hash 'wc-narrow 64)))
+            ;; Compiled again, and still known to be used.
+            (is equal '("WC-IN") (uses 'wc-mid))
+            (redefine '(nami:defugen wc-in (x) (* 5 x)))
+            (is equal '(20d0 51d0 52d0) (values-now) "~S" mode)
+            ;; A change that breaks the call: refused, naming it.
+            (let ((e (handler-case (progn (redefine '(nami:defugen wc-in (x y) (* x y))) nil)
+                       (nami:ugen-propagation-error (e) e))))
+              (true e)
+              (when e
+                (let ((failure (find 'wc-synth (nami:ugen-propagation-error-failures e)
+                                     :key (lambda (f) (getf f :name)))))
+                  (is equal '((wc-mid (list 1 2 3 4))) (getf failure :forms))
+                  (true (search "WC-MID" (princ-to-string (getf failure :error)))))
+                (is equal '(wc-atop wc-z)
+                    (loop for f in (nami:ugen-propagation-error-failures e)
+                          when (eq (getf f :kind) :ugen) collect (getf f :name)))))
+            (is equal '(20d0 51d0 52d0) (values-now) "~S" mode)))))))
+
+(define-test recursion-at-another-width
+  ;; A ugen that calls itself, or one that calls it, only at a width its
+  ;; definition does not compile: a compile error where that width is asked
+  ;; for, not an endless compile.
+  (with-scratch-ugens (rw-self rw-a rw-b rw-c rw-d)
+    (eval '(nami:defugen rw-self ((x :expand nil)) (if (= (length x) 1) x (rw-self (chan x 0)))))
+    (false (form-error '(rw-self 1)))
+    (true (search "RW-SELF calls itself" (or (form-error '(rw-self (list 1 2))) "")))
+    ;; Each calls the other at width 2 only: neither definition sees it.
+    (eval '(nami:defugen rw-b ((x :expand nil)) x))
+    (eval '(nami:defugen rw-a ((x :expand nil)) (if (= (length x) 2) (rw-b x) x)))
+    (eval '(nami:defugen rw-b ((x :expand nil)) (if (= (length x) 2) (rw-a x) x)))
+    (dolist (call '((rw-a (list 1 2)) (rw-b (list 1 2))))
+      (let ((message (form-error call)))
+        (true (and message (search "a ugen cannot be recursive" message)
+                   (or (search "RW-A calls RW-B, which calls RW-A" message)
+                       (search "RW-B calls RW-A, which calls RW-B" message)))
+              "~S: ~A" call message)))
+    ;; RW-D's definition reaches RW-C at a width where that calls RW-D.
+    (eval '(nami:defugen rw-d (x) x))
+    (eval '(nami:defugen rw-c ((x :expand nil)) (if (= (length x) 2) (rw-d (chan x 0)) (chan x 0))))
+    (let ((message (ugen-error '(nami:defugen rw-d (x) (rw-c (list x x))))))
+      (true (and message (search "RW-C calls RW-D, which calls RW-C" message)) "~A" message))
+    (is equal '(x) (nami::ugen-body (nami::find-ugen 'rw-d)))
+    ;; The same once RW-C has been compiled at that width.
+    (false (form-error '(rw-c (list 1 2))))
+    (let ((message (ugen-error '(nami:defugen rw-d (x) (rw-c (list x x))))))
+      (true (and message (search "RW-D calls RW-C, which calls RW-D" message)) "~A" message))))
+
+(define-test random-at-another-width
+  ;; A ugen that draws random numbers at some width is a random one.
+  (with-scratch-ugens (ra-wide)
+    (eval '(nami:defugen ra-wide ((x :expand nil)) (if (= (length x) 2) (white-noise) (chan x 0))))
+    (false (nami::ugen-random-p (nami::find-ugen 'ra-wide)))
+    (form-ir '(ra-wide (list 1 2)))
+    (true (nami::ugen-random-p (nami::find-ugen 'ra-wide)))))
 
 (define-test mutual-recursion-refused
   ;; A redefinition through which a ugen would call itself by way of others is

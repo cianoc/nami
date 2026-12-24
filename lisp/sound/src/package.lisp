@@ -147,10 +147,13 @@
    #:pan
    #:to-mono
    #:to-stereo
-   ;; Levels, fades & silence (levels.lisp)
+   ;; Levels, fades, loudness & silence (levels.lisp, loudness.lisp)
    #:gain
    #:normalize-peak
    #:normalize-rms
+   #:loudness
+   #:true-peak
+   #:normalize-loudness
    #:fade
    #:fade-in
    #:fade-out

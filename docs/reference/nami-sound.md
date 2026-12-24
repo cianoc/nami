@@ -858,6 +858,31 @@ Examples:
 => #(1.0d0 2.0d0 3.0d0 1.0d0 2.0d0)
 ```
 
+### loudness
+
+`(sound &key region)`
+
+Computes EBU R128 / ITU-R BS.1770-4 loudness metrics for SOUND (or REGION).
+Returns a property list with keys:
+- :INTEGRATED     — gated integrated loudness in LUFS, or NIL if shorter than
+                    400 ms or all blocks fall below the -70 LUFS absolute gate;
+- :MOMENTARY-MAX  — maximum 400 ms momentary loudness in LUFS, or NIL;
+- :SHORT-TERM-MAX — maximum 3 s short-term loudness in LUFS, or NIL if shorter
+                    than 3 s or silent;
+- :MOMENTARY      — vector of 400 ms momentary loudness values (100 ms hop,
+                    NIL for silent blocks);
+- :SHORT-TERM     — vector of 3 s short-term loudness values (100 ms hop,
+                    NIL for silent blocks);
+- :TRUE-PEAK      — 4x oversampled true peak in dBTP, or NIL if silent/empty;
+- :LRA            — loudness range in LU (EBU Tech 3342), or NIL.
+
+Examples:
+
+```lisp
+(getf (loudness (make-silence 1.0d0 :sample-rate 48000 :format :f64)) :integrated)
+=> NIL
+```
+
 ### make-envelope
 
 `(levels times &key (curves :linear))`
@@ -1043,6 +1068,24 @@ Examples:
       (b (make-sound-from-arrays #(0.5d0 -0.25d0) :format :f64)))
   (aref (sound-samples (mix (list a b))) 0))
 => #(0.75d0 0.25d0)
+```
+
+### normalize-loudness
+
+`(sound &key (target-lufs -23.0d0) region (crossfade *default-crossfade*))`
+
+Loudness-normalises SOUND (or REGION) so its EBU R128 integrated loudness
+equals TARGET-LUFS (default -23.0 LUFS). Sounds whose integrated loudness is
+undefined (silent, shorter than 400 ms, or below the -70 LUFS absolute gate)
+are left unchanged. Evaluated as :ANALYSE-LOCAL.
+
+Examples:
+
+```lisp
+(let* ((s (make-silence 1.0d0 :sample-rate 48000 :format :f64))
+       (n (normalize-loudness s :target-lufs -14.0d0)))
+  (aref (aref (sound-samples n) 0) 0))
+=> 0.0d0
 ```
 
 ### normalize-peak
@@ -1973,6 +2016,24 @@ Examples:
   (setf (aref arr 3) 0.5d0 (aref arr 6) 0.5d0)
   (sound-frames (trim-silence (make-sound-from-arrays arr :format :f64))))
 => 4
+```
+
+### true-peak
+
+`(sound &key region)`
+
+Computes the 4x oversampled true peak of SOUND (or REGION) using a 64-tap
+Kaiser-windowed sinc polyphase FIR filter. Returns two values: the true peak in
+dBTP (or NIL for silent/empty audio) and the linear true peak (0.0d0 for
+silent/empty audio).
+
+Examples:
+
+```lisp
+(multiple-value-bind (db lin)
+    (true-peak (make-silence (nami:samples 100) :sample-rate 48000 :format :f64))
+  (list db lin))
+=> (NIL 0.0d0)
 ```
 
 ### truncate-silence

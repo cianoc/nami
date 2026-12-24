@@ -730,20 +730,25 @@ NEW of one version differ."
 
 (defun field-change (name old new)
   "Compares the field called NAME in two lines. Returns in a few words what changes from OLD
-to NEW, and the kinds of mismatches that such a change can fix. The model says nothing about
-the order of annotations, or which of them are copies, only which loop is which."
+to NEW, the kinds of mismatches that such a change can fix, and those that the new code can't
+have after it. The model says nothing about the order of annotations, or which of them are
+copies, only which loop is which; and a wrong loop name excuses no change but one of names."
   (flet ((rows (field)
            (let ((*read-eval* nil)) (read-from-string field t nil :start (1+ (length name)))))
          (without-names (row)           ; :N5.2-7 and so on, and the 0 of an original
            (remove-if (lambda (x) (or (eql x 0) (and (keywordp x) (find #\. (symbol-name x))))) row)))
-    (let ((kinds (rest (assoc name *field-kinds* :test #'string=))))
-      (if (not (member name '("regions" "labels" "marks" "loops") :test #'string=))
-          (values name kinds)
-          (let ((old (rows old)) (new (rows new)))
-            (cond ((equal (sort-rows old) (sort-rows new)) (values (format nil "order of ~A" name) '()))
-                  ((equal (sort-rows (mapcar #'without-names old)) (sort-rows (mapcar #'without-names new)))
-                   (values (format nil "identity of ~A" name) (intersection kinds '(:loop-name))))
-                  (t (values name kinds))))))))
+    (let* ((kinds (rest (assoc name *field-kinds* :test #'string=)))
+           (rows-p (member name '("regions" "labels" "marks" "loops") :test #'string=))
+           (old-rows (when rows-p (rows old))) (new-rows (when rows-p (rows new)))
+           (old-content (mapcar #'without-names old-rows))
+           (new-content (mapcar #'without-names new-rows)))
+      (cond ((not (and rows-p (equal (sort-rows old-content) (sort-rows new-content))))
+             (values name (remove :loop-name kinds) kinds))
+            ((and (equal old-content new-content)
+                  (not (equal (sort-rows old-rows) (sort-rows new-rows))))
+             (let ((names (intersection kinds '(:loop-name))))
+               (values (format nil "identity of ~A" name) names names)))
+            (t (values (format nil "order of ~A" name) '() '()))))))
 
 (defun fixed-kinds (old new)
   "The kinds of mismatches that the line OLD has and NEW hasn't, if that accounts for all that
@@ -757,8 +762,9 @@ differs between the two. If not, NIL, and why not."
         (when more (no (format nil "new mismatches ~A" (printed more))))
         (let ((unexplained
                 (loop for (name old-field new-field) in (differing-fields old new)
-                      for (change kinds) = (multiple-value-list (field-change name old-field new-field))
-                      unless (and (intersection kinds fixed) (not (intersection kinds new-kinds)))
+                      for (change fixable excluded)
+                        = (multiple-value-list (field-change name old-field new-field))
+                      unless (and (intersection fixable fixed) (not (intersection excluded new-kinds)))
                         collect change)))
           (when unexplained (no (format nil "~{~A~^, ~}" unexplained))))
         ;; A verdict on what is the same can change after an earlier line did.

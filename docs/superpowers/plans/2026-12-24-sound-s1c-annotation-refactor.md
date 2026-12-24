@@ -99,6 +99,7 @@ Line numbers in `reference-model-tests.lisp` below are from before `bb579c7`; fr
 - Long checks are split over at most 7 processes. Timings run alone, never beside other work.
 - The full suite runs once before each commit; targeted tests while working. That run goes through `/usr/bin/time -l`, and the report gives its peak memory (maximum resident set size), always with the 2 GB heap.
 - Reports name tests by file:line, and show each changed test failing on the old code or its result proven equal.
+- Each task's report says whether CI was green on its commits (draft pull request #32).
 - Commits end with the session's attribution line. Stage files by path.
 - Work only in `~/Projects/nami-refactor`. macOS, then `nami-linux`, then CI.
 
@@ -139,7 +140,9 @@ The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand
 | 5 | 1,820 | loops moved |
 | 6 | **1,030 (−330)** | old path deleted |
 
-The final figure is an estimate; I expect between −250 and −400. If it comes out above −200, the design hasn't paid off, and I'll say so before opening the pull request. Tests grow by about 350 lines, most of it `stress.lisp`.
+The final figure was an estimate, and if it came out above −200, the design wouldn't have paid off in size.
+
+**Corrected after Task 3 (2026-12-24):** the file has 1,960 lines, and the final figure is out of reach. Task 6 can delete about 650 lines, counted definition by definition, not 950. With what Tasks 4 and 5 add, the file ends at about 1,350 to 1,450 lines, so no shorter than at the start. The review found the lanes about right for their job, with 20 to 30 lines to save. Tests grow by more than the 350 lines expected: `stress.lisp` alone is about 1,000.
 
 ---
 
@@ -240,6 +243,7 @@ Per-task review: **yes**. Channel masks and mixes; two known mismatches are fixe
 
 **Interfaces:** Consumes Task 3's functions. Produces: `(%settled-runs layout channels)` → list of `(LANE CHANNEL-MASK RUN)`; this is the only place that makes masks.
 
+- [ ] **Step 0: From Task 3's review.** Say in the docstring of `%place-lanes` that a segment may bring at most one source lane of a copy to an output channel, since everything after relies on parts in playing order. Say at `%raw` that its label list holds settled labels, of which only those of no length are read later.
 - [ ] **Step 1: Write the failing tests** in `segment-map-tests.lisp`. Each fails now and passes after step 3:
   - Case 3 (`:1312`): remove the `skip`; it already expects `((:r 0 2 nil))`.
   - `regions-mixed-after-scaling-tests`: the recipe of `region-scaled-then-channels-mixed` (`reference-model-tests.lisp:1763-1770`) gives `((0 1) (1 2))` on both sides; the recipe in Appendix B has `(26 29)` on both sides, where the code now has `(26 30)`, and agrees with the model for every version made inside it.
@@ -248,8 +252,9 @@ Per-task review: **yes**. Channel masks and mixes; two known mismatches are fixe
   - `regions-at-one-frame-keep-their-order-tests`: three regions added in the order `:b`, `:a`, `:c`, all starting at 2, stay in that order after a cut, a reverse, a mix and a region function.
   - `merged-slivers-keep-their-place-tests`: `mixes-in-functions` seed 5 trial 78 of the stress run gives `:all`, then `:right`, both at [0, 1). Fixing Q7 by sorting slivers by channel swaps them, and the model can't see it.
   - The regions' case of `snapshot-in-an-edit-keeps-slivers-tests` (Task 3, step 7b).
-  - `three-channel-mix-tests`: three mono channels, 1 and 2 scaled alike and 0 differently, merged and then mixed with rows `(0 1 1)` and `(1 1 1)`. Compared with the model through `ref-merge` and `ref-separate-channels`.
-- [ ] **Step 3:** Move regions over. Where a segment adds channels together, the source layout goes through `%separate-copies` first. Settled runs that are the same on several channels become one region; `%run-channels` still keeps a channel list as it was written.
+  - `three-channel-mix-tests`: three mono channels, 1 and 2 scaled alike and 0 differently, merged and then mixed with rows `(0 1 1)` and `(1 1 1)`. Also the case in step 3, with runs at 0 and 4. Compared with the model through `ref-merge` and `ref-separate-channels`.
+- [ ] **Step 3:** Move regions over. Where a segment adds channels together, the source layout goes through `%separate-copies` first, with `:spread` over just the channels that are added. Without it, two lanes of one copy can reach one output channel, and their parts end up out of order: with runs at 0 and 4 on channel 0, only the one at 4 on channel 1 and only the one at 0 on channel 2, adding 1 and 2 gives parts at 4, then 0.
+  `%separate-copies` maps a part only to a copy, so a merged part is the lowest channel's, unchanged. That gives the right side, but not the earlier place in the listing: map it to a copy and a replacement part. Task 5 needs the same to unite origins. Settled runs that are the same on several channels become one region; `%run-channels` still keeps a channel list as it was written.
   Alike slivers that a mix makes into one keep the lower channel's side (Q7), and `sound-regions` keeps its order. In the old code one place in a list decides both the order and what the next step joins a sliver to, so a region carries its place in the listing apart from its place in a lane, slivers included. A merged sliver takes the earlier of the two places in the listing.
   A scratch version that does this (`region-fix-prototype.diff` in the ledger's folder) has no region mismatch left. Against the old code it changes only what was wrong, but for one swap, which Cian accepted: in `mixes-in-functions` seed 513 trial 82, two copies of a region with the same name, start, end and channels change places, because the k-th sliver now goes to its own copy (Q3). E3 rejects those two lines on seed 501; any other rejected region line stops the task.
   Add Q7's rule to the end of the "Regions follow edits" paragraph of the spec, in the same commit: "When a mix joins matching parts of a region that were compressed to zero frames on two channels, and they lie on different sides of a cut, the lower channel's side is kept."
@@ -273,6 +278,7 @@ Per-task review: **yes**. Identity, warnings and what is written to files.
   - `merge-keeps-a-loops-name-on-its-copy-tests`: Appendix C's recipe gives the warning "Loop [0, 8) did not survive edit and was dropped." once, as the model does; now none.
 - [ ] **Step 2: Write a test that must hold before and after,** `step-that-changes-nothing-keeps-lost-loops-tests`: the chain in Q1, with and without the extra trim, gives loops `((0 2))` and the warning for [2, 4) once. Add the loops' case of `snapshot-in-an-edit-keeps-slivers-tests` (Task 3, step 7b).
 - [ ] **Step 3:** Move loops over. Cut-off parts, and slivers without a heard part, stay on the settled sound for later edits. Origin intervals are clipped as `%clip-origin-intervals` does (`segments.lisp:213`), mirrored when reversed. Mirroring gets a test of its own: the stress run barely notices when it is left out.
+- [ ] **Step 3b: Origin intervals in the lanes,** left out of Task 3: `%append-part` makes adjacent intervals of the same loops into one, and a part that several channels had takes the origins of all of them. The slot is there; the places are `%place-part`, `%append-part`, `%hand-off` and `%separate-copies`.
 - [ ] **Step 4: Names after a join.** Today a part joined from two loops is named after the first for all its frames (`run-first-object`), so what a trim leaves of it can have the wrong name. Each origin interval therefore keeps the name of its own loop, and a loop is named after its first interval in playing order, which after a reversal isn't the first in the list. Cut-off parts keep these names once settled, for later edits. A scaled span takes the name of its first frame in the source, also when reversed; a part that takes on a sliver is named after the first of the two for its first frame only. In `step-that-changes-nothing-tests`, show the three `:code-differs` checks failing on the old code, then make them normal checks: remove the skip, `:code-differs` and the lines of the comment that say the code differs. Nothing else in that file changes.
 - [ ] **Step 5: Identity.** Settled loops are sorted by start, then by copy number. New copies are numbered in order of layer, then of lowest channel, so the original comes before mixed-in copies and the lower channel decides between equals. Check with `loop-identity-tests` (`reference-model-tests.lisp:1714`).
   Copies that still tie, because they start at one frame, have been split off equally often and were on one channel before a merge, go in the order they had there, so the one with the name keeps it (Q6). A copy number alone doesn't say this: the merge gives the copy that had the name a new, higher number.
@@ -288,7 +294,7 @@ Per-task review: no; the whole-branch review follows at once.
 
 **Files:** Modify `lisp/sound/src/segments.lisp`, `lisp/sound/src/annotations.lisp` (the comment on `SPANS`, :12-19), `lisp/sound/tests/segment-map-tests.lisp`, `roadmap.md`, `docs/roadmap-patterns.md`.
 
-**Interfaces:** Produces: `(defstruct edit layouts origins lost)` and `*edit*`, in place of `pending-loops`, `*pending-loops*` and `*defer-handoff*`; `%as-one-edit` keeps its name and arguments.
+**Interfaces:** Produces: `(defstruct edit layouts origins lost)` and `*edit*`, in place of `pending-loops`, `*pending-loops*` and `*defer-handoff*`; `%as-one-edit` keeps its name and arguments. `*edit*` also keeps the order of labels of no length that a step adds, which `%raw` gives today.
 
 - [ ] **Step 1: Write tests that must hold before and after.**
   - `failed-edit-leaves-nothing-behind-tests`: a region function scales, cuts, then signals an error. Afterwards the same edit without the error gives the same rows and warnings as on a fresh sound.

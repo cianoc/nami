@@ -492,8 +492,29 @@ runs. PIECES are in output order and don't overlap."
                                       :objects (copy-list p-objs)
                                       :origins (copy-list p-origins)
                                       :origin-intervals (copy-list p-ivs)
-                                      :first-object (piece-object p)))
+                                      :first-object (piece-object p)
+                                      :seq (piece-seq p)))
                   (push run runs))))))))
+
+(defun %merge-origin-intervals (a b)
+  "Merges two origin-interval lists, keeping one entry per (START, END) and
+uniting their origins."
+  (cond ((null a) b)
+        ((null b) a)
+        (t
+         (let ((by-span (make-hash-table :test #'equal))
+               (order '()))
+           (dolist (list (list a b))
+             (dolist (iv list)
+               (let* ((key (cons (first iv) (second iv)))
+                      (existing (gethash key by-span)))
+                 (if existing
+                     (setf (third existing)
+                           (union (third existing) (third iv) :test #'eq))
+                     (let ((copy (list (first iv) (second iv) (copy-list (third iv)))))
+                       (setf (gethash key by-span) copy)
+                       (push copy order))))))
+           (nreverse order)))))
 
 (defun %run-span-key (spans)
   "Span comparison key for merging identical runs across channels (ignoring STRETCH)."
@@ -526,7 +547,8 @@ that is the same on several channels is one run."
                                  (run-objects same) (union (run-objects same) (run-objects run))
                                  (run-origins same) (union (run-origins same) (run-origins run) :test #'eq)
                                  (run-origin-intervals same)
-                                 (append (run-origin-intervals same) (run-origin-intervals run)))
+                                 (%merge-origin-intervals (run-origin-intervals same)
+                                                          (run-origin-intervals run)))
                            (push (setf (gethash key same-runs) run) runs)))))
           (nreverse runs)))))
 
@@ -659,7 +681,8 @@ don't double labels or loops. Returns a list of (COPY RUN)."
                   (run-objects same) (union (run-objects same) (run-objects run) :test #'eq)
                   (run-origins same) (union (run-origins same) (run-origins run) :test #'eq)
                   (run-origin-intervals same)
-                  (append (run-origin-intervals same) (run-origin-intervals run)))
+                  (%merge-origin-intervals (run-origin-intervals same)
+                                           (run-origin-intervals run)))
             (push (setf (gethash key seen) run) unique))))
     (setf unique (nreverse unique))
     (let ((lowest (reduce #'min unique :key (lambda (run) (%lowest-channel (run-mask run))))))
@@ -1026,7 +1049,10 @@ if it isn't whole in the result, whichever versions of it the steps used."
 
 (defun %derive-loops (parent map channels namer &optional defer-p)
   "Returns the loop tracks for the output, whole and cut off, and reports each
-loop that is lost: with a warning, or to the edit that this is a step of."
+loop that is lost: with a warning, or to the edit that this is a step of.
+When copies of a loop compete at the same frame, the original keeps its
+identity over a mixed-in copy, and the lower channel decides only between
+copies of equal standing."
   (let ((runs (stable-sort
                (stable-sort
                 (%follow-spans map channels :loop
@@ -1038,10 +1064,7 @@ loop that is lost: with a warning, or to the edit that this is a step of."
                                                           (%sliver-origin tr) (%sliver-side tr))))
                                namer defer-p)
                 (if defer-p
-                    (lambda (a b)
-                      (let ((sa (run-seq (third a)))
-                            (sb (run-seq (third b))))
-                        (and sa sb (< sa sb))))
+                    (lambda (a b) (< (run-seq (third a)) (run-seq (third b))))
                     (lambda (a b) (< (second a) (second b)))))
                #'< :key (lambda (entry) (run-start (third entry)))))
         (names (make-hash-table))

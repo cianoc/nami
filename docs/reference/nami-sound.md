@@ -2223,6 +2223,31 @@ Examples:
 => "/opt/lib/libsndfile.dylib"
 ```
 
+### varispeed
+
+`(sound ratio &key (method :resample) region (crossfade *default-crossfade*))`
+
+Changes both playback speed and pitch of SOUND (or REGION) together by RATIO
+(like tape speed), keeping SOUND-RATE unchanged. RATIO > 1 speeds up and raises
+pitch (length scales by 1/RATIO); 0 < RATIO < 1 slows down and lowers pitch.
+METHOD selects the algorithm:
+- :RESAMPLE (default) — libsamplerate best-quality sinc (clean, anti-aliased);
+- :TAPE — cheap linear interpolation with aliasing;
+- :ZERO-ORDER — zero-order hold with no interpolation at all.
+
+Regions, marks, labels, and loops scale with the length change; regions
+straddling a :REGION-scoped varispeed continue across its boundaries. Exactness
+is dropped.
+
+Examples:
+
+```lisp
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (v (varispeed s 2.0d0 :method :tape)))
+  (list (sound-rate v) (sound-frames v)))
+=> (48000 2400)
+```
+
 ### warp-envelope
 
 `(env &key (scale 1.0d0) (offset 0.0d0) invert (exaggerate 1.0d0) (smooth 0) (time-scale 1.0d0))`

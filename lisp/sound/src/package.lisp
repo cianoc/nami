@@ -34,6 +34,7 @@
    #:unload-samplerate-library
    #:samplerate-version
    #:resample
+   #:varispeed
    ;; Time conversion (time.lisp)
    #:time->frames
    #:frames->seconds

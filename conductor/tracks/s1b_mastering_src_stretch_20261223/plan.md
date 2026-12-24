@@ -33,9 +33,9 @@ Approved by Cian on 2026-12-23. **Medium tier**: direct TDD implementation, **Cl
   - [x] Implement `ffi-samplerate.lisp` and `resample`; add `libsamplerate0` to `.github/workflows/sound.yml`.
   - [x] Measure passband flatness, SNR, stopband aliasing (`:best` vs `:drop`) and propose final bounds to Cian.
   - [x] **Listening check 2 (wait for Cian):** SRC `:best` vs `:drop`.
-- [ ] Task 6: `varispeed`
-  - [ ] Write failing tests (`:resample`, `:tape`, `:zero-order`, `:region`, random-chain property test additions).
-  - [ ] Implement `varispeed`.
+- [x] Task 6: `varispeed`
+  - [x] Write failing tests (`:resample`, `:tape`, `:zero-order`, `:region`, random-chain property test additions).
+  - [x] Implement `varispeed`.
 
 ## Phase 4: Length, Pitch & Characterful Methods
 

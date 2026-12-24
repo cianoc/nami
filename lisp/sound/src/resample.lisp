@@ -101,3 +101,108 @@ Examples:
        :frames out-frames
        :rate target-rate
        :extra-metadata (list :resample-algorithm alg-name)))))
+
+;;; Varispeed (linked pitch + length change, like tape speed)
+
+(defun %varispeed-method-info (method)
+  "Validates varispeed METHOD and returns (VALUES KIND ALGORITHM-NAME)."
+  (case method
+    (:resample   (values :src        "libsamplerate:sinc-best"))
+    (:tape       (values :linear     "nami:tape-linear"))
+    (:zero-order (values :zero-order "nami:zero-order"))
+    (otherwise
+     (error 'sound-error
+            :message (format nil "Unknown varispeed method ~S; expected :RESAMPLE, :TAPE, or :ZERO-ORDER."
+                             method)))))
+
+(defun %varispeed-linear-channels (in-channels ratio out-frames &optional cancel-check)
+  "Cheap linear-interpolation varispeed (characterful :TAPE method, no anti-aliasing)."
+  (let* ((nch (length in-channels))
+         (in-frames (if (plusp nch) (length (aref in-channels 0)) 0))
+         (out (allocate-f64-channels nch out-frames)))
+    (when (or (zerop in-frames) (zerop out-frames))
+      (return-from %varispeed-linear-channels out))
+    (let ((step (float ratio 1.0d0))
+          (last-in (1- in-frames)))
+      (declare (type double-float step))
+      (dotimes (c nch out)
+        (%check-cancel cancel-check)
+        (let ((src (aref in-channels c))
+              (dst (aref out c)))
+          (declare (type (simple-array double-float (*)) src dst))
+          (dotimes (i out-frames)
+            (let* ((pos (* (float i 1.0d0) step))
+                   (i0 (min last-in (floor pos)))
+                   (i1 (min last-in (1+ i0)))
+                   (frac (- pos (float i0 1.0d0)))
+                   (s0 (aref src i0))
+                   (s1 (aref src i1)))
+              (setf (aref dst i) (+ s0 (* frac (- s1 s0)))))))))
+    out))
+
+(defun %varispeed-zero-order-channels (in-channels ratio out-frames &optional cancel-check)
+  "Zero-order hold varispeed (no interpolation at all, gritty and aliased)."
+  (let* ((nch (length in-channels))
+         (in-frames (if (plusp nch) (length (aref in-channels 0)) 0))
+         (out (allocate-f64-channels nch out-frames)))
+    (when (or (zerop in-frames) (zerop out-frames))
+      (return-from %varispeed-zero-order-channels out))
+    (let ((step (float ratio 1.0d0))
+          (last-in (1- in-frames)))
+      (declare (type double-float step))
+      (dotimes (c nch out)
+        (%check-cancel cancel-check)
+        (let ((src (aref in-channels c))
+              (dst (aref out c)))
+          (declare (type (simple-array double-float (*)) src dst))
+          (dotimes (i out-frames)
+            (let ((idx (min last-in (floor (* (float i 1.0d0) step)))))
+              (setf (aref dst i) (aref src idx)))))))
+    out))
+
+(defun varispeed (sound ratio &key (method :resample) region (crossfade *default-crossfade*))
+  "Changes both playback speed and pitch of SOUND (or REGION) together by RATIO
+(like tape speed), keeping SOUND-RATE unchanged. RATIO > 1 speeds up and raises
+pitch (length scales by 1/RATIO); 0 < RATIO < 1 slows down and lowers pitch.
+METHOD selects the algorithm:
+- :RESAMPLE (default) — libsamplerate best-quality sinc (clean, anti-aliased);
+- :TAPE — cheap linear interpolation with aliasing;
+- :ZERO-ORDER — zero-order hold with no interpolation at all.
+
+Regions, marks, labels, and loops scale with the length change; regions
+straddling a :REGION-scoped varispeed continue across its boundaries. Exactness
+is dropped.
+
+Examples:
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (v (varispeed s 2.0d0 :method :tape)))
+  (list (sound-rate v) (sound-frames v)))
+=> (48000 2400)"
+  (check-type sound sound)
+  (unless (and (realp ratio) (plusp ratio))
+    (error 'sound-error
+           :message (format nil "varispeed: RATIO must be a positive real number, got ~S." ratio)))
+  (multiple-value-bind (kind alg-name) (%varispeed-method-info method)
+    (if region
+        (apply-to-region sound region
+                         (lambda (sub) (varispeed sub ratio :method method))
+                         :crossfade crossfade)
+        (let* ((in-frames (sound-frames sound))
+               (ratio-r (rational ratio))
+               (out-frames (if (zerop in-frames)
+                               0
+                               (max 1 (round (/ in-frames ratio-r)))))
+               (src-ratio (/ 1.0d0 (float ratio 1.0d0)))
+               (map (scaled-map sound out-frames)))
+          (make-whole-buffer-sound
+           sound
+           (list :varispeed (float ratio 1.0d0) :method method :algorithm alg-name)
+           map
+           (lambda (parent cancel-check)
+             (let ((in (pull-frames parent 0 (sound-frames parent))))
+               (ecase kind
+                 (:src (%src-resample-channels in src-ratio out-frames +src-sinc-best-quality+ cancel-check))
+                 (:linear (%varispeed-linear-channels in ratio out-frames cancel-check))
+                 (:zero-order (%varispeed-zero-order-channels in ratio out-frames cancel-check)))))
+           :frames out-frames
+           :extra-metadata (list :varispeed-algorithm alg-name))))))

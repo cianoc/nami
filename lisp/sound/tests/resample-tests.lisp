@@ -169,3 +169,146 @@
                    (supp (- (%dither-band-power-db v 48000 10000 11900 :n-fft 2048)
                             (%dither-band-power-db v 48000 12100 23900 :n-fft 2048))))
               (true (<= supp max-supp)))))))))
+
+(define-test varispeed-basic-region-and-loops-tests
+  :parent nami-sound/tests
+  ;; All three methods (:resample, :tape, :zero-order) preserve sample-rate,
+  ;; scale frame count by 1/ratio, record :varispeed-algorithm, and drop exactness.
+  (let ((s (dither (make-sine-sound 997.0d0 0.1d0 :sample-rate 48000 :amplitude 0.5d0 :channels 2)
+                   :bits 16)))
+    (dolist (method '(:resample :tape :zero-order))
+      (let ((fast (varispeed s 2.0d0 :method method))
+            (slow (varispeed s 0.5d0 :method method)))
+        (is = 48000 (sound-rate fast))
+        (is = 2400 (sound-frames fast))
+        (is = 2 (sound-channels fast))
+        (is eq nil (nami-sound::sound-exact-pcm-bits fast))
+        (is eq :varispeed (first (sound-operation fast)))
+        (true (stringp (getf (sound-metadata fast) :varispeed-algorithm)))
+        (is = 2400 (length (aref (sound-samples fast) 0)))
+        (is = 48000 (sound-rate slow))
+        (is = 9600 (sound-frames slow))
+        (is = 9600 (length (aref (sound-samples slow) 0))))))
+
+  ;; Regions, marks, and loops scale with varispeed
+  (let* ((s (make-sound-from-arrays (make-array 4800 :element-type 'double-float :initial-element 0.0d0)
+                                    :sample-rate 48000 :format :f64
+                                    :metadata '(:loops ((:mode :forward :start 1000 :end 3000 :count 0)))))
+         (s (add-region s :r (engine:samples 1000) (engine:samples 3000)))
+         (s (add-mark s :m (engine:samples 2000)))
+         (v (varispeed s 2.0d0 :method :tape)))
+    (is = 2400 (sound-frames v))
+    (is = 500 (region-start (find-region v :r)))
+    (is = 1500 (region-end (find-region v :r)))
+    (is = 1000 (mark-position (find-mark v :m)))
+    (is equal '((500 1500))
+        (mapcar (lambda (lp) (list (getf lp :start) (getf lp :end)))
+                (getf (sound-metadata v) :loops))))
+
+  ;; :region support: straddling region continues across boundaries and outside
+  ;; samples are untouched with :crossfade 0
+  (let* ((s (make-sine-sound 440.0d0 0.1d0 :sample-rate 48000 :amplitude 0.5d0))
+         (s (add-region s :all (engine:samples 0) (engine:samples 4800)))
+         (s (add-region s :mid (engine:samples 1600) (engine:samples 3200)))
+         (v (varispeed s 2.0d0 :method :tape :region :mid :crossfade 0)))
+    ;; 1600 frames halved to 800 -> total 4800 - 800 = 4000 frames
+    (is = 4000 (sound-frames v))
+    ;; :all continues as one region [0, 4000)
+    (is = 0 (region-start (find-region v :all)))
+    (is = 4000 (region-end (find-region v :all)))
+    (is = 1600 (region-start (find-region v :mid)))
+    (is = 2400 (region-end (find-region v :mid)))
+    (is = (aref (aref (sound-samples s) 0) 100)
+        (aref (aref (sound-samples v) 0) 100))
+    (is = (aref (aref (sound-samples s) 0) 4700)
+        (aref (aref (sound-samples v) 0) 3900)))
+
+  ;; Empty sound & invalid args
+  (let ((empty (make-silence (engine:samples 0) :sample-rate 48000 :format :f64))
+        (s (make-silence 0.01d0 :sample-rate 48000 :format :f64)))
+    (is = 0 (sound-frames (varispeed empty 2.0d0)))
+    (fail (varispeed s 0.0d0) sound-error)
+    (fail (varispeed s -1.0d0) sound-error)
+    (fail (varispeed s 2.0d0 :method :bogus) sound-error)))
+
+(defun %estimate-tone-freq (vec sr f-guess)
+  "Refines the dominant tone frequency in VEC near F-GUESS Hz via golden-section
+search on the Hann-windowed DFT magnitude."
+  (let* ((n (length vec))
+         (win (make-array n :element-type 'double-float)))
+    (dotimes (i n)
+      (setf (aref win i) (* (aref vec i)
+                            (* 0.5d0 (- 1.0d0 (cos (/ (* 2.0d0 pi i) (float n 1.0d0))))))))
+    (flet ((mag2 (freq)
+             (let ((re 0.0d0) (im 0.0d0)
+                   (w (/ (* -2.0d0 pi freq) (float sr 1.0d0))))
+               (declare (type double-float re im w))
+               (dotimes (i n)
+                 (let ((x (aref win i))
+                       (a (* w i)))
+                   (incf re (* x (cos a)))
+                   (incf im (* x (sin a)))))
+               (+ (* re re) (* im im)))))
+      (let* ((phi (/ (- (sqrt 5.0d0) 1.0d0) 2.0d0))
+             (a (* f-guess 0.98d0))
+             (b (* f-guess 1.02d0))
+             (c (- b (* phi (- b a))))
+             (d (+ a (* phi (- b a))))
+             (fc (mag2 c))
+             (fd (mag2 d)))
+        (dotimes (iter 40 (* 0.5d0 (+ a b)))
+          (if (> fc fd)
+              (setf b d d c fd fc
+                    c (- b (* phi (- b a)))
+                    fc (mag2 c))
+              (setf a c c d fc fd
+                    d (+ a (* phi (- b a)))
+                    fd (mag2 d))))))))
+
+(define-test varispeed-measured-tests
+  :parent nami-sound/tests
+  ;; Approved bounds:
+  ;; - :resample flatness +/- 0.01 dB and SNR >= 130 dB at 2.0x, 0.5x, 1.5x;
+  ;;   2.0x alias attenuation >= 135 dB
+  ;; - :tape SNR in [50, 65] dB at 0.5x and 1.5x; :zero-order SNR <= 35 dB;
+  ;;   both crude methods <= 1.0 dB alias attenuation
+  ;; - Pitch accuracy within +/- 0.05 cents and length within +/- 1 frame at
+  ;;   0.5x, 1.5x, and 1.0594631 (one semitone) for all methods
+  (let* ((sr 48000)
+         (s997 (make-sine-sound 997.0d0 0.5d0 :sample-rate sr :amplitude 0.5d0))
+         (s19k (make-sine-sound 19003.0d0 0.5d0 :sample-rate sr :amplitude 0.5d0))
+         (in-f (sound-frames s997))
+         (ref-amp-db (* 20.0d0 (log 0.5d0 10.0d0)))
+         (in-rms-db (* 20.0d0 (log (/ 0.5d0 (sqrt 2.0d0)) 10.0d0))))
+    (flet ((mid (s)
+             (let ((v (aref (sound-samples s) 0)))
+               (subseq v 1500 (- (length v) 1500)))))
+      ;; :resample flatness & SNR at 2.0x, 0.5x, 1.5x
+      (dolist (ratio '(2.0d0 0.5d0 1.5d0))
+        (let ((v (varispeed s997 ratio :method :resample)))
+          (multiple-value-bind (snr amp-db) (%resample-sine-snr-and-amp (mid v) sr (* 997.0d0 ratio))
+            (true (<= (abs (- amp-db ref-amp-db)) 0.01d0))
+            (true (>= snr 130.0d0)))))
+      ;; :tape and :zero-order SNR at 0.5x and 1.5x
+      (dolist (ratio '(0.5d0 1.5d0))
+        (let ((snr-tape (%resample-sine-snr-and-amp (mid (varispeed s997 ratio :method :tape)) sr (* 997.0d0 ratio)))
+              (snr-zoh  (%resample-sine-snr-and-amp (mid (varispeed s997 ratio :method :zero-order)) sr (* 997.0d0 ratio))))
+          (true (<= 50.0d0 snr-tape 65.0d0))
+          (true (<= snr-zoh 35.0d0))))
+      ;; 2.0x speed-up aliasing on 19003 Hz
+      (let ((att-res (- in-rms-db (%resample-rms-db (mid (varispeed s19k 2.0d0 :method :resample)))))
+            (att-tap (- in-rms-db (%resample-rms-db (mid (varispeed s19k 2.0d0 :method :tape)))))
+            (att-zoh (- in-rms-db (%resample-rms-db (mid (varispeed s19k 2.0d0 :method :zero-order))))))
+        (true (>= att-res 135.0d0))
+        (true (<= att-tap 1.0d0))
+        (true (<= att-zoh 1.0d0)))
+      ;; Pitch (+/- 0.05 cents) and length (+/- 1 frame) at 0.5x, 1.5x, and 1.0594631
+      (dolist (ratio '(0.5d0 1.5d0 1.0594631d0))
+        (let ((f-exp (* 997.0d0 ratio))
+              (len-exp (/ (float in-f 1.0d0) ratio)))
+          (dolist (m '(:resample :tape :zero-order))
+            (let* ((v (varispeed s997 ratio :method m))
+                   (f-meas (%estimate-tone-freq (mid v) sr f-exp))
+                   (cents (* 1200.0d0 (log (/ f-meas f-exp) 2.0d0))))
+              (true (<= (abs cents) 0.05d0))
+              (true (<= (abs (- (float (sound-frames v) 1.0d0) len-exp)) 1.0d0)))))))))

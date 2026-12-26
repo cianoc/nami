@@ -1612,12 +1612,11 @@ SRC/stretch ops exist."
            (loop for group in (mapcan #'nami-sound::%same-on-channels (nami-sound::%lanes-by-copy layout))
                  collect (loop for (channels nil parts) in group
                                collect (cons channels (mapcar #'nami-sound::part-start parts)))))
-         (separated (layout &rest options)
-           (let ((new (apply #'nami-sound::%separate-copies layout
-                             (lambda (key channel copy)
-                               (declare (ignore key copy))
-                               (+ 100 channel))
-                             options)))
+         (separated (layout &rest rows)
+           (let ((new (nami-sound::%separate-copies layout (coerce rows 'vector)
+                                                    (lambda (key channel copy)
+                                                      (declare (ignore key copy))
+                                                      (+ 100 channel)))))
              (loop for lanes across new
                    collect (loop for lane in lanes
                                  collect (cons (nami-sound::lane-copy lane) (lane-rows lane)))))))
@@ -1631,11 +1630,13 @@ SRC/stretch ops exist."
       ;; The second sliver and the run of its own go to a copy named after channel 1.
       (let ((own '(101 (3 0 1 6 7) (5 2 1 0 2)))
             (shared '(0 (0 2 1 0 2) (2 1 1 2 6) (3 0 1 6 7))))
-        (is equal `((,shared) (,shared ,own) (,shared ,own)) (separated layout))
-        (is equal `((,shared ,own) (,shared ,own) (,shared ,own)) (separated layout :spread t)))
+        (is equal `((,shared) (,shared ,own) (,shared ,own) (,shared ,own))
+            (separated layout '(0) '(1) '(2) '(0 1 2)))
+        (is equal `((,shared ,own) (,shared ,own) (,shared ,own))
+            (separated layout '(0 1 2) '(0 1 2) '(0 1 2))))
       ;; A copy that isn't on channel 0 stays what it was.
       (is equal '(((0 (1 2 1 0 2))) ((0 (1 2 1 0 2))))
-          (separated (vector '() (list (lane-from 0 0 '(1 2 1 0 2)))) :spread t))))
+          (separated (vector '() (list (lane-from 0 0 '(1 2 1 0 2)))) '(0 1) '(0 1)))))
   ;; Channels that play the same share their lanes, also when they're merged from two sounds.
   (let* ((s (repeat (add-label (silent-sound 4) :l (fr 0) :end (fr 3)) 3))
          (stereo (merge-channels (list s s))))
@@ -1896,6 +1897,95 @@ SRC/stretch ops exist."
                              (first kept))
                      :crossfade 0)
     (is equal '((:r 0 4 nil) (:point 2 2 nil)) (region-rows (first kept)))))
+
+(define-test silent-outputs-of-a-remix-tests
+  :parent nami-sound/tests
+  ;; An output that a remix leaves silent has the regions that are on every channel.
+  (let* ((s (add-region (silent-sound 4 :channels 2) :r (fr 0) (fr 4)))
+         (half (merge-channels (list (first (split-channels s)) (silent-sound 4))))
+         (left '((1 0) (0 0))))
+    ;; The copy is on every channel in one place, and only on channel 0 in another. Each of
+    ;; its regions is decided for itself, whichever is listed first.
+    (is equal '((:r 0 4 nil) (:r 4 8 (0))) (region-rows (remix (join-sounds (list s half)) left)))
+    (is equal '((:r 0 4 (0)) (:r 4 8 nil)) (region-rows (remix (join-sounds (list half s)) left)))
+    ;; In a region function, a region that each channel was given by a scaling of its own is
+    ;; on each of them, but not one on every channel.
+    (flet ((mixed (rows function)
+             (region-rows (apply-to-region s nil (lambda (x) (remix (funcall function x) rows))
+                                           :crossfade 0)))
+           (apart (x)
+             (merge-channels (loop for channel in (split-channels x)
+                                   collect (test-scale-sound channel 8))))
+           (together (x) (test-scale-sound x 8)))
+      (is equal '((:r 0 8 (0))) (mixed left #'apart))
+      (is equal '() (mixed '((0 0)) #'apart))
+      (is equal '((:r 0 8 nil)) (mixed left #'together))
+      (is equal '((:r 0 8 nil)) (mixed '((0 0)) #'together))
+      ;; Unscaled, what's the same on every channel is one again once they're merged.
+      (is equal '((:r 0 4 nil)) (mixed left (lambda (x) (merge-channels (split-channels x)))))))
+  ;; A part of no length that a mix gives to both outputs is one, so silence keeps it too, and
+  ;; :R stays listed before :P.
+  (let ((s (add-region (add-region (silent-sound 6 :channels 2) :r (fr 0) (fr 6))
+                       :p (fr 0) (fr 6) :channels '(0))))
+    (is equal '((:r 0 1 nil) (:p 0 1 nil))
+        (region-rows
+         (apply-to-region s nil
+                          (lambda (x)
+                            (let ((y (test-scale-sound (join-sounds (list x x)) 1)))
+                              (reduce #'remix '(((0 0 0 0.4d0) (0.4d0 0 0 0)) ((0.4d0 0.4d0) (0 0.4d0)) ((0 0)))
+                                      :initial-value (merge-channels (list y y)))))
+                          :crossfade 0)))))
+
+(define-test copies-at-a-mix-tests
+  :parent nami-sound/tests
+  (labels ((edited (s function) (sound-regions (apply-to-region s nil function :crossfade 0)))
+           (rows (regions)
+             (mapcar (lambda (r) (list (region-start r) (region-end r) (region-channels r))) regions))
+           (apart (x frames odd)        ; each channel by a scaling of its own, ODD by two
+             (merge-channels
+              (loop for channel in (split-channels x)
+                    for c from 0
+                    collect (test-scale-sound (if (= c odd)
+                                                  (test-scale-sound channel (1+ (floor (sound-frames x) 2)))
+                                                  channel)
+                                              frames)))))
+    ;; What channels 1 and 2 have alike is one region where they're added together.
+    (let ((s (add-region (silent-sound 4 :channels 3) :r (fr 1) (fr 4))))
+      (is equal '((0 2 nil)) (rows (edited s (lambda (x) (remix (apart x 2 0) '((0 0.4d0 0.4d0))))))))
+    ;; Copies that overlap and aren't alike stay separate, also with the same start and end,
+    ;; and also when a third channel is added.
+    (let ((s (add-region (silent-sound 6) :r (fr 0) (fr 6))))
+      (flet ((mixes (x)
+               (let ((reversed (reverse-sound x))
+                     (late (join-sounds (list (silent-sound 2) (trim x (fr 0) (fr 4))))))
+                 (list (remix (merge-channels (list x reversed)) '((0.5d0 0.5d0)))
+                       (remix (merge-channels (list x reversed late)) '((0.3d0 0.3d0 0.3d0)))
+                       (remix (merge-channels (list x reversed late))
+                              '((0 0.3d0 0.3d0) (0.3d0 0.3d0 0.3d0)))
+                       (overlay x x :at (fr 0))))))
+        (loop for expected in '(((0 6 nil) (0 6 nil))
+                                ((0 6 nil) (0 6 nil) (2 6 nil))
+                                ((0 6 (1)) (0 6 nil) (2 6 nil))
+                                ((0 6 nil) (0 6 nil)))
+              for i from 0
+              do (is equal expected (rows (sound-regions (nth i (mixes s)))) "mix ~A" i)
+                 (is equal expected (rows (edited s (lambda (x) (nth i (mixes x))))) "mix ~A, in an edit" i))))
+    ;; Two regions alike but for their text never change places. In the first two edits, the
+    ;; copies of each are listed in the order of where the mix's lowest channel has them.
+    (flet ((texts (frames function)
+             (let ((s (silent-sound frames :channels 3)))
+               (dolist (text '("a" "b"))
+                 (setf s (add-region s :r (fr 1) (fr frames) :text text)))
+               (mapcar #'region-text
+                       (edited s (lambda (x) (remix (funcall function x) '((0 0.4d0 0.4d0)))))))))
+      (is equal '("a" "a" "b" "b") (texts 6 (lambda (x) (trim (apart x 3 1) (fr 1) (fr 2)))))
+      (is equal '("a" "a" "b" "b") (texts 8 (lambda (x) (apart (cut x (fr 5) (fr 7)) 2 1))))
+      (is equal '("b" "b" "a" "a") (texts 6 (lambda (x) (apart (reverse-sound x) 2 2)))))
+    ;; A list of channels stays in the order it's written in when an edit splits the channels
+    ;; and merges them again.
+    (let ((s (add-region (silent-sound 6 :channels 3) :r (fr 0) (fr 6) :channels '(2 0))))
+      (is equal '((0 6 (2 0)))
+          (rows (edited s (lambda (x) (merge-channels (split-channels x)))))))))
 
 (define-test three-channel-mix-tests
   :parent nami-sound/tests

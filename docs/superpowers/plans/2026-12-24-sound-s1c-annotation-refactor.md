@@ -41,8 +41,10 @@
   - *Answer (2026-12-25):* the lower channel plays first, as the model does (checked with the lower channel on either side of the cut). Spec sentence, approved word for word, in the same commit as the code, after Q7's: "When a mix brings parts of different copies of a region that were compressed to zero frames, from opposite sides of a cut, to the same frame, the lower channel's part counts as playing first." The recipe is a test, with the lower channel on each side of the cut. If the stress run finds a case where the model orders such parts differently, stop and tell Cian.
 - **Q10. Copies of a region that change places in `sound-regions`.**
   - *Answer (2026-12-25):* allowed only between copies of the same region: same id, so the same text. Two different regions never change places, even if they share name, start, end and channels.
+  - *Changed (2026-12-26):* the rare places where two different regions do change places are accepted, for the order in the list only: known difference 3 below.
 - **Q11. Regions on a silent output of `remix`.** The old code and the model differ here, and the model isn't changed.
   - *Answer (2026-12-25):* the old behaviour stays exactly. A region with no channel list stays on every output, silent ones included; a region limited to channels follows their audio. The case inside an edit where the old code drops the region stays too. If this takes more than a small special case, stop and tell Cian what it costs.
+  - *Changed (2026-12-26):* the exact fix (32 more lines) and a partial one (6) are left out: known difference 1 below. Only regions on silent outputs may differ. Audio, and regions on any other channel, may not.
 - **Changes found in Task 4 that stay (2026-12-25), each with a test:** a mix of three channels no longer lists one region twice; the stretches beside a dropped zero-length part are one again, for labels too; a region limited to channels `(2 0)` keeps that order when its channels are split and merged in one edit. Real overlapping copies from a mix are still listed separately, with a test.
 - **Stop before Task 5 (2026-12-25):** report the cut on 16,000 copies beside S1a in the same session, the suite's peak memory, and the expected size of `segments.lisp`, split into code and comments. Push once the suite is green, then wait for Cian.
 - **Added: cut speed.** Try to recover S1a's speed for one cut (11.3 ms on 16,000 copies, now 29–30 ms), and report absolute times at every stage. See D8.
@@ -129,9 +131,41 @@ Each check runs at the end of every task from Task 2 on.
 
 The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand-off`, case 3, the chain in Q3, the loop put together again after a join (`step-that-changes-nothing-tests`), the tied loop copies in Q6, and the merged sliver's side in Q7. The chain in Q1 isn't on it: the model is corrected. Each log line ends with the model's verdict, so the comparison applies this rule itself. Each report says how many the old code got wrong on those seeds and how many are left.
 
-**Known difference that stays: silent outputs (Q11).** On an output that a `remix` leaves silent, the model has no region at all, and the code keeps one that has no channel list. So the model doesn't judge regions there: the new code must give what the old code gives, line for line. The stress run has its own generator for silent outputs, so the chains of the others stay the same for a seed. A difference from the old code on a silent output is never accepted because the model agrees with it.
+**Known difference that stays: silent outputs (Q11).** On an output that a `remix` leaves silent, the model has no region at all, and the code keeps one that has no channel list. So the model doesn't judge regions there: the new code must give what the old code gives, line for line. The stress run has its own generator for silent outputs, so the chains of the others stay the same for a seed. A difference from the old code on a silent output is never accepted because the model agrees with it. After a mix, the model judges every channel that isn't silent.
 
 **Order (Q10).** `compare` accepts a change of places only between copies with one region id, and counts such lines separately.
+
+**Known differences from the old code (accepted by Cian, 2026-12-26).** `compare` accepts them only in the chains listed in `*known-differences*` in `stress.lisp`, and only if the line differs in just the way described. A chain that isn't listed is rejected, however much it looks like these: check it against the three descriptions and report it to Cian. "Step" is the first one that differs.
+
+1. **Regions on a silent output inside a region function** (`:silent-coverage`). A region there covers another part of the original, or is divided into copies differently. Audio is the same, and so are the regions on every channel that isn't silent; both were checked in each of these chains.
+
+   | Generator | Seed | Trial | Step | In `compare` |
+   |---|---|---|---|---|
+   | `silent-outputs` | 1 | 4 | 6 | yes |
+   | `silent-outputs` | 2 | 133 | 7 | yes |
+   | `silent-outputs` | 502 | 68 | 4 | yes |
+   | `silent-outputs` | 511 | 90 | 6 | yes |
+   | `silent-outputs` | 777002 | 111 | 9 | yes |
+   | `silent-outputs` | 1035 | 87 | 6 | yes |
+   | `silent-outputs` | 1006 | 329 | 3 | no |
+   | `silent-outputs` | 1008 | 196 | 2 | no |
+   | `silent-outputs` | 1037 | 322 | 1 | no |
+
+   The last four are the 4 of 16,000 (seeds 1000–1039, 400 chains each). A log has only trials 0–149 of a seed, so `compare` never meets those marked "no".
+
+2. **A region listed once on channels that also have a silent stretch** (`:listed-once`). The old code lists it twice there with the same start, end and coverage: `silent-outputs`, seed 777005, trial 37, step 2.
+
+3. **Two different regions that start at the same frame change places in the list.** Start, end, channels and coverage are right. Both are from `fz7.lisp` in the ledger's folder, a random test outside the stress run, in mode `fn` with 6 steps: seed 12, trial 5958, and seed 21, trial 5317. So `compare` lists none and rejects every such line.
+
+**Found since, not accepted yet (2026-12-26; Cian decides before the push).** `compare` rejects those it meets.
+
+- *Fits description 2:* `silent-outputs` 1029/130, 1031/44, 1038/30, and on fresh seeds 41002/21, 41011/31, 41011/85, 52003/47. Beyond a log's trials: 1001/200, 1007/272, 1029/335, 1033/305, 1039/349.
+- *Nearly description 2:* `silent-outputs` 1010/256. The old code lists `:some` once on channel 3 and once on channel 0, the new code once on both.
+- *Fits description 3:* `silent-outputs` 1038/161; `fz7.lisp`, `fn` 60/1379.
+- *Only a copy's name in the log:* `mixes-in-functions` 20261226/91, step 5. The other 17 lines of that chain are accepted as copies of one region changing places.
+- *Swaps reach `use-first`.* It takes the first of several that start together. Two different regions with one name can swap, so it can pick the other one, with another length (`samename2.lisp`). Copies of one region do so more often: in 180,000 chains of `fz7.lisp` (`fn`), 11 with another length and 3 with other channels.
+- *More than description 1 says* (`rv.lisp`): a region can be missing on a silent output inside a region function, about 14 in 120,000 random chains of the reviewer's. Because a region is now listed once, on every channel, where the old code listed it per channel, silence keeps it at top level too. Laid over an audible sound, that version then brings the region along: 1 in 60,000 chains differed on audible channels.
+- *A mismatch with the model, the same in the old code:* `silent-outputs` 70609/386. A remix adds channels 0 and 1 for one output and passes channel 2 on alone. The model's step in `stress.lisp` names the copies on channel 2 anew too, so a region that goes on there is split at the edge of the edit; the code keeps it whole. If only added channels are renamed in that step, this chain agrees, and so do 16,000 others.
 
 **What the old code gets wrong in the stress run** (seed 1, 98,700 chains): 27 chains, and 2,148 of the 605,194 versions in the log. Scratch patches found the causes:
 - 24 loop chains, all for Task 5, step 4: the loop named after the wrong part. One of them, `channels-in-functions-2-deep` 7/203, turned up once merges were real; it was only tried with the patches for names and for the k-th sliver together.
@@ -306,7 +340,7 @@ Per-task review: **yes**. Identity, warnings and what is written to files.
   Add the rule to the docstring of `%settle-loops` and to the end of the spec's Loops paragraph, in the same commit: "A merge never moves a loop's identity between copies that were already on one channel: the copy that had it before keeps it."
 - [ ] **Step 6:** Change how `model3-regression-tests` case 5 gets its number (Q4). Show that the assertion still fails if intervals are appended instead of merged.
 - [ ] **Step 7:** Tests: `loops-survive-only-whole-tests` (`:254`), `scaled-segment-loops-tests` (`:684`), `model3-regression-tests` (`:1386`), `spread-and-origin-interval-tests` 4a–4c, `s1b-mixed-chain-annotation-tests` (`s1b-integration-tests.lisp:391`).
-- [ ] **Step 8:** E1, E2, E3, timings. Commit: `sound: follow loops as lanes; separate copies before hand-off`.
+- [ ] **Step 8:** E1, E2, E3, timings. Measure one cut again, time and memory, on 1,600 and 16,000 copies, with S1a in the same session: after Task 4 memory is only 0.3 MB under the target (11.39 of 11.7 MB), and loops add data to every part. Commit: `sound: follow loops as lanes; separate copies before hand-off`.
 
 ### Task 6: Delete the old path; one way to settle; full proof
 

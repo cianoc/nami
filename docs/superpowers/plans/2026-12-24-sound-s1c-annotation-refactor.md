@@ -131,7 +131,7 @@ Each check runs at the end of every task from Task 2 on.
 
 The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand-off`, case 3, the chain in Q3, the loop put together again after a join (`step-that-changes-nothing-tests`), the tied loop copies in Q6, and the merged sliver's side in Q7. The chain in Q1 isn't on it: the model is corrected. Each log line ends with the model's verdict, so the comparison applies this rule itself. Each report says how many the old code got wrong on those seeds and how many are left.
 
-**Known difference that stays: silent outputs (Q11).** On an output that a `remix` leaves silent, the model has no region at all, and the code keeps one that has no channel list. So the model doesn't judge regions there: the new code must give what the old code gives, line for line. The stress run has its own generator for silent outputs, so the chains of the others stay the same for a seed. A difference from the old code on a silent output is never accepted because the model agrees with it. After a mix, the model judges every channel that isn't silent.
+**Known difference that stays: silent outputs (Q11).** On an output that a `remix` leaves silent, the model has no region at all, and the code keeps one that has no channel list. So the model doesn't judge regions there: the new code must give what the old code gives, line for line. The stress run has its own generator for silent outputs, so the chains of the others stay the same for a seed. A difference from the old code on a silent output is never accepted because the model agrees with it. The model judges regions on a channel only if nothing on it comes from a silent output: not on one that a mix adds a silent channel to, or that is silent for a few frames. About 14 in 100 of the channels it leaves out can be heard. `compare` checks those against the old code, and `stress model` prints how many were judged.
 
 **Order (Q10).** `compare` accepts a change of places only between copies with one region id, and counts such lines separately.
 
@@ -170,9 +170,15 @@ The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand
 
 4. **Only the name that the log gives a copy** (`:copy-names`): `mixes-in-functions` 20261226/91, step 5. The log names a copy by where it was first met. The old code has that region too long at step 1, which is one of its known mistakes, so the name differs from then on.
 
-**Open, and doesn't block the push:** `silent-outputs` 1010/256, step 6. It nearly fits description 2: the old code lists `:some` once on channel 3 and once on channel 0, the new code and the model once on both.
+**Open, not accepted:** two chains of `silent-outputs` that nearly fit description 2. The old code lists a region once on one channel and once on another, as two copies with the same start, end and coverage; the new code and the model have it once on both.
+   - 1010/256, step 6, inside a region function: `:some` 3–5 on (3) and on (0), now on (0 3). Cian said it doesn't block the push.
+   - 83001/24, step 3, found on fresh seeds: `:all` 0–2 on (2) and on (1), now on (1 2). It has no silent channel at all. Audio is identical. `compare` rejects it.
 
-**A mismatch with the model that was the stress run's own:** `silent-outputs` 70609/386, where the old and the new code agree. The model's step for a remix gave a separate copy to every region on more than one channel. By the spec, only overlapping copies made by a mix are tracked separately, and else a region goes on while its source moves on. So only regions on channels that are added together get one.
+**Open, waits for Cian: a channel that is both mixed and passed on alone.** Found by the review of `stress.lisp`. The old and the new code are the same here, and `main` has it too.
+- *What happens* (`s3.lisp` in the ledger's folder): three channels, `:r` on 0–6, frames 0–3 of channel 1 reversed. A region function on 2–5 swaps channels 0 and 1, then does `(remix x '((0 1 0) (1 0 0) (0 0.3 0.3)))`. Channel 0's samples don't change, but `:r` there becomes 0–2, 2–5 and 5–6. With `(0 0 1)` as the last row it stays 0–6.
+- *By the spec*, a region goes on while its source moves on, so it should stay 0–6: nothing overlaps on that output.
+- *Why the stress run is silent about it:* the model's step for a remix (`separate-mixed-channels`) gives a separate copy to what is on a mixed channel, on every output. That is what the code does. The step was changed for `silent-outputs` 70609/386, where a region is on no mixed channel at all and rightly goes on.
+- *Deciding it for each output* (`remix-per-output.patch`) reports this, in 2 of 22,400 `silent-outputs` chains. But it's wrong in 12 others: a later mix then takes the two copies of one region for different ones and lists it twice (`twice.lisp`), against the model's rule that the same frame of a copy on several channels is one when they are mixed.
 
 **What the old code gets wrong in the stress run** (seed 1, 98,700 chains): 27 chains, and 2,148 of the 605,194 versions in the log. Scratch patches found the causes:
 - 24 loop chains, all for Task 5, step 4: the loop named after the wrong part. One of them, `channels-in-functions-2-deep` 7/203, turned up once merges were real; it was only tried with the patches for names and for the k-th sliver together.

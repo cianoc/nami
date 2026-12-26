@@ -1165,16 +1165,37 @@ why not."
     ("silent-outputs seed 511 trial 90" :silent-coverage)
     ("silent-outputs seed 1035 trial 87" :silent-coverage)
     ("silent-outputs seed 777002 trial 111" :silent-coverage)
-    ("silent-outputs seed 777005 trial 37" :listed-once))
+    ("silent-outputs seed 777005 trial 37" :listed-once)
+    ("silent-outputs seed 1029 trial 130" :listed-once)
+    ("silent-outputs seed 1031 trial 44" :listed-once)
+    ("silent-outputs seed 1038 trial 30" :listed-once)
+    ("silent-outputs seed 41002 trial 21" :listed-once)
+    ("silent-outputs seed 41011 trial 31" :listed-once)
+    ("silent-outputs seed 41011 trial 85" :listed-once)
+    ("silent-outputs seed 52003 trial 47" :listed-once)
+    ("mixes-in-functions seed 20261226 trial 91" :copy-names))
   "The chains in which regions may differ from the old code's though the model doesn't ask for
 it, each with the one way in which they may. The plan of S1c says why. A chain that isn't here
 is an error, however much it looks like these.")
 
+(defun copies-renamed-p (old new)
+  "True if the rows of regions OLD and NEW are the same, in the same order, but for the names of
+copies, and each name in one stands for one name in the other. The log names a copy by where it
+was first met, so a copy gets another name if an earlier version had it in another place."
+  (flet ((but-name (row) (append (subseq row 0 6) (nthcdr 7 row)))
+         (name (row) (list (nth 5 row) (nth 6 row)))) ; with the region's id
+    (and (equal (mapcar #'but-name old) (mapcar #'but-name new))
+         (let ((pairs (remove-duplicates (mapcar (lambda (a b) (list (name a) (name b))) old new)
+                                         :test #'equal)))
+           (flet ((names (key) (remove-duplicates (mapcar key pairs) :test #'equal)))
+             (= (length pairs) (length (names #'first)) (length (names #'second))))))))
+
 (defun known-difference (old new)
   "The kind in *KNOWN-DIFFERENCES* for the chain of the lines OLD and NEW, if that's all that
 differs between them, or NIL:
-  :SILENT-COVERAGE   the regions on silent channels, and nothing on any other; or
-  :LISTED-ONCE       a region that the old code lists more than once, with all else alike."
+  :SILENT-COVERAGE   the regions on silent channels, and nothing on any other;
+  :LISTED-ONCE       a region that the old code lists more than once, with all else alike; or
+  :COPY-NAMES        the names that the log gives to copies."
   (let ((kind (second (assoc (line-chain old) *known-differences* :test #'string=))))
     (when (and kind
                (equal (line-version old) (line-version new))
@@ -1190,7 +1211,9 @@ differs between them, or NIL:
                   (:listed-once (and (alike-p channels (lambda (rows)
                                                          (remove-duplicates rows :test #'equal)))
                                      (< (length (regions-by-channel new channels))
-                                        (length (regions-by-channel old channels))))))
+                                        (length (regions-by-channel old channels)))))
+                  (:copy-names (copies-renamed-p (line-value "regions" old)
+                                                 (line-value "regions" new))))
             kind))))))
 
 (defun chain-reader (stream)

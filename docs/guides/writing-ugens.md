@@ -5,8 +5,9 @@ the compiled code must match bit for bit, run the contract tests every ugen
 should pass, and measure its frequency response, distortion, aliasing,
 intermodulation, zipper noise and cost. You will then turn it into a cascade
 of a variable number of stages with a state array and a `loop`, write a comb
-filter on a delay line, excite it with noise that repeats from a seed, model a
-string with a check that refuses sample rates it can't run at, and see where to
+filter on a delay line, see how an equation solver can get stuck and how to
+prevent it, excite the comb with noise that repeats from a seed, model a string
+with a check that refuses sample rates it can't run at, and see where to
 keep such ugens in a system of your own. Last, you play two of them
 through the engine and listen.
 
@@ -870,6 +871,62 @@ tests:
         '(contract/my-comb contract/my-comb-48))
 => (:PASSED :PASSED)
 ```
+
+## An equation solver that holds its last answer
+
+`solve-newton` solves an equation at every sample, by Newton's method: it
+starts from a value you give it and takes up to 8 steps towards the answer.
+The last sample's answer, kept in a state variable, is often a good start.
+This ugen finds the x for which e^(p·x) = y, which is log(y)/p:
+
+```lisp
+(defugen held-log (y p)
+  :description "log(Y) / P, by Newton's method from the last answer."
+  (state (last 0))
+  (setf last (solve-newton (lambda (x) (- (exp (* p x)) y)) last))
+  last)
+=> HELD-LOG
+```
+
+Run it on y = 3, with p = 1 except for ten samples of p = 1/1000. The
+answer is log(3), 1.10, before and after them, and 1098.61 during them:
+
+```lisp
+(defun held-log-run (spec)
+  "The output of SPEC at samples 99, 109 and 4799; P is 1/1000 from 100 to 109."
+  (let ((p (measure:dc 4800 1)))
+    (fill p 1d-3 :start 100 :end 110)
+    (let ((out (measure:ugen-output spec 4800 :inputs (list (measure:dc 4800 3) p))))
+      (mapcar (lambda (n) (format nil "~,2F" (aref out n))) '(99 109 4799)))))
+=> HELD-LOG-RUN
+(held-log-run '(held-log))
+=> ("1.10" "1098.61" "1098.61")
+```
+
+It never comes back. With p = 1 again, the next sample starts from 1098.61,
+where `exp` overflows. The step isn't a number, so `solve-newton` keeps x as
+it was, and every later sample starts from the same place. A start held in
+state, with `exp` in the equation, can stick like this at a finite, wrong
+value for good, and nothing in the output marks it as wrong. It takes only
+a few samples at which the derivative is close to 0 (for a vector, at which
+its matrix is close to singular), because one step can then be huge.
+
+So clamp a held start:
+
+```lisp
+(defugen held-log-clamped (y p)
+  :description "HELD-LOG, starting from no further than 10 from 0."
+  (state (last 0))
+  (setf last (solve-newton (lambda (x) (- (exp (* p x)) y)) (max -10 (min 10 last))))
+  last)
+=> HELD-LOG-CLAMPED
+(held-log-run '(held-log-clamped))
+=> ("1.10" "1098.61" "1.10")
+```
+
+The clamp limits the start, not the answer, which still reaches 1098.61.
+Choose limits a little wider than the answers you expect, and small enough
+that `exp` can't overflow there: e^x does so above about 709.
 
 ## Noise and seeds
 

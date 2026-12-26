@@ -872,7 +872,7 @@ derivative DF, written by the rules."
     (at::with-scratch-ugens (newton-held newton-circle newton-gate)
       (eval `(nami:defugen newton-held (u0)
               (state (last 0))
-              (setf last (solve-newton ,*diode* last))
+              (setf last (solve-newton ,*diode* (max -4 (min 4 last))))
               last))
       (eval `(nami:defugen newton-circle (u0) (dot (solve-newton ,*circle* #(2 0.6d0)) #(1 10))))
       ;; Only the tolerance and only the start follow the input.
@@ -898,8 +898,50 @@ derivative DF, written by the rules."
         ;; The state holds what the reference holds.
         (let ((last 0d0))
           (check-newton '(newton-held u0) (list (third inputs))
-                        (lambda (u) (setf last (first (ref-newton (ref-diode-step u) (list last)))))
+                        (lambda (u) (setf last (first (ref-newton (ref-diode-step u) (list (max -4d0 (min 4d0 last)))))))
                         "held"))))))
+
+(defparameter *diode-pair*
+  '(lambda (v)
+    (let* ((x (aref v 0)) (y (aref v 1)) (a (/ x 0.04568d0)))
+      (vec (+ (- (+ x (* u1 y)) u0) (* 2200 2.52d-9 (- (exp a) (exp (- a))))) (- (+ (* u1 x) y) 1/4))))
+  "Two nodes coupled by U1, one with the diodes of *DIODE*, U0 its input.")
+
+(define-test newton-clamped-start
+  ;; Ten samples at which the matrix is nearly singular (its determinant about
+  ;; 1e-4) throw a held start far away. Clamped, it finds its way back to the bits
+  ;; of a run without them; unclamped, exp overflows from there and it sticks, so
+  ;; these samples do test the clamp.
+  (at::with-scratch-synthdef-cache (cache)
+    (at::with-scratch-ugens (ncs-held ncs-clamped)
+      (loop for (name start) in '((ncs-held (vec a b)) (ncs-clamped (vec (max -4 (min 4 a)) (max -4 (min 4 b)))))
+            do (eval `(nami:defugen ,name (u0 u1)
+                        (state (a 0) (b 0))
+                        (let ((v (solve-newton ,*diode-pair* ,start)))
+                          (setf a (aref v 0))
+                          (setf b (aref v 1))
+                          (list a b)))))
+      (let* ((frames 4800)
+             (drive (newton-sine 1d0 997.3d0 frames))
+             (good (make-array frames :element-type 'double-float :initial-element 0.5d0))
+             (bad (copy-seq good)))
+        (flet ((run (name coupling simd)
+                 (run-newton `(,name u0 u1) (list drive coupling) frames :simd simd)))
+          ;; The determinant is 1 + (2 r Is / vt) cosh(x / vt) - u1^2: small at x, the
+          ;; solution just before them.
+          (let ((x (aref (first (run 'ncs-clamped good t)) 99))
+                (k (/ (* 2 2200 2.52d-9) 0.04568d0)))
+            (fill bad (sqrt (- (+ 1 (* k (cosh (/ x 0.04568d0)))) 1d-4)) :start 100 :end 110))
+          (dolist (simd '(t nil))
+            (loop for clean in (run 'ncs-clamped good simd)
+                  for clamped in (run 'ncs-clamped bad simd)
+                  for held in (run 'ncs-held bad simd)
+                  for k from 0
+                  do (check-bit-equal (subseq clamped 3800) (subseq clean 3800)
+                                      (format nil "clamped, element ~D, ~:[scalar~;SIMD~]" k simd))
+                     (true (every (lambda (x) (= x (aref held 110))) (subseq held 110))
+                           "element ~D does not stick without the clamp" k)
+                     (false (some #'non-finite-p held)))))))))
 
 (define-test newton-places
   ;; Where it can be, and what its function may use.

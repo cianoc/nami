@@ -1767,8 +1767,9 @@ every element of the step is below the tolerance. The value is the last X, in f6
 converged or not: nothing tells the two apart, so choose X0 near the answer. Where
 the derivative is close to 0, or its matrix close to singular, a step can be huge.
 So if X0 is the last answer, kept in a state variable, clamp it, as in (max -10
-(min 10 last)): from a huge start the form can overflow at every later sample, and
-the answer then never comes back. The function may use any value from outside it,
+(min 10 last)). Without the clamp, when the form has an EXP in it, X can stick at a
+finite, wrong value for good: from a huge start the EXP overflows at every later
+sample, and no step is taken again. The function may use any value from outside it,
 but has no memory: Z1, FB, LOCAL-FEEDBACK, SETF, delays, random numbers and ugens
 with any of these in it are compile errors. So are an integer operation on X
 without :DERIVATIVE, a derivative that is 0 whatever X is, and a SOLVE-NEWTON in

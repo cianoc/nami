@@ -18,6 +18,10 @@
 ;;;; the channel stops if every element of the step is below TOLERANCE in absolute
 ;;;; value. The value is the last x, converged or not.
 ;;;;
+;;;; A start held in state must be clamped: a step can be huge but finite, and with
+;;;; EXP in f every later sample then overflows, so x sticks at a finite, wrong
+;;;; value for good.
+;;;;
 ;;;; It is a runtime loop (loops.lisp, loop-ir.lisp) of its own kind, computed at
 ;;;; the rate of what it reads, at least block rate:
 ;;;;

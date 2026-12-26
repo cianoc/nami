@@ -263,9 +263,37 @@ of regions that aren't LISTED and are one thing on every channel, not scaled for
                          lanes))
           collect (copy-cell cell)))
 
+(defun separate-mixed-channels (m rows)
+  "The model M with a separate copy for each region that a remix to ROWS mixes with another
+copy of it, as REF-SEPARATE-CHANNELS makes them.
+The spec tracks each overlapping copy made by a mix separately, and else a region goes on while
+its source moves on. Only channels that are added together overlap. So a run or a sliver that is
+on none of these keeps its copy: passing its channel on alone doesn't end the region."
+  (let ((mixed (loop for row in rows when (rest row) append row))
+        (kept (make-hash-table :test #'eq))) ; the cells that keep their copy
+    (loop for (nil nil nil channels cells) in (ref-runs m :region)
+          unless (intersection (or channels (ref-all-channels m)) mixed)
+            do (dolist (cell cells) (setf (gethash cell kept) t)))
+    ;; Of slivers alike at one boundary, the first on one channel is the first on another.
+    (flet ((alike (cell cells) (remove-if-not (lambda (other) (same-audio-p cell other)) cells)))
+      (loop for gaps across (ref-gaps m)
+            do (loop for cells across gaps
+                     for p from 0
+                     do (loop for cell in cells
+                              for nth = (position cell (alike cell cells) :test #'eq)
+                              unless (loop for c in mixed
+                                             thereis (nthcdr nth (alike cell (aref (aref (ref-gaps m) c) p))))
+                                do (setf (gethash cell kept) t)))))
+    (flet ((in (lanes)
+             (lambda (c i cells)
+               (loop for cell in (aref (aref lanes c) i)
+                     for separate in cells
+                     collect (if (gethash cell kept) cell separate)))))
+      (ref-map-cells (ref-separate-channels m '(:region)) (in (ref-cells m)) (in (ref-gaps m))))))
+
 (defun remixed-model (x rows)
   "The model X after a remix to ROWS, a list of the source channels for each output."
-  (let* ((from (if (some #'rest rows) (ref-separate-channels x '(:region)) x))
+  (let* ((from (separate-mixed-channels x rows))
          (new (ref-arrange (ref-frames x) (length rows)
                            (list (list :model from :kinds '(:region) :route (lambda (c) (nth c rows)))
                                  ;; The others are the whole sound's, so any channel has them all.

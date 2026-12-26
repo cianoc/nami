@@ -14,7 +14,7 @@
 ;;;; functions SBCL's TAN, SIN, ... call for a double, so references can match
 ;;;; bit for bit.
 
-(defparameter *compiler-version* "0.30.0"
+(defparameter *compiler-version* "0.31.0"
   "The version of the defsynth compiler, a string; part of every synthdef
 hash, so a new compiler rebuilds every synthdef.
 
@@ -111,6 +111,8 @@ digits becomes _, and a leading digit gets a s_ prefix."
             "LOCAL-FEEDBACK" "LFB-VAR" "LFB"
             ;; SELECT-NTH (graph.lisp).
             "SELECT-NTH"
+            ;; Time values (graph.lisp).
+            "SAMPLE-TIME" "SESSION-SECONDS" "NODE-ELAPSED"
             ;; The forms that choose as the body compiles (conditions.lisp).
             "IF" "WHEN" "UNLESS" "COND" "CASE" "ECASE"
             ;; The operators of their conditions that are none here otherwise.

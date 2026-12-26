@@ -1649,6 +1649,14 @@ those. When no form is chosen, or a cond clause that has only a condition,
 there is no value, a compile error where one is used, and so is an ecase
 without a match.
 
+Time: (sample-time) is the engine's sample counter, an i64;
+(session-seconds) is the same time in seconds. (node-elapsed), or
+(node-elapsed :seconds), is the time since the node's start, and (node-elapsed
+:samples) the same in samples. Both count from the exact, sub-sample start: a
+node started at sample 1000.25 reads 0.75 samples at sample 1001. At its first
+sample, which can lie just before the exact start, it reads 0. The units :beats
+and :bars are a compile error until plan 5.
+
 Numeric types: signals are f64 unless converted with (i8 x), (i16 x),
 (i32 x), (i64 x), (u8 x), (u16 x), (u32 x), (u64 x) or back with (f64 x).
 Integers wrap on overflow and take +, -, *, / (truncating), (mod a b) (the
@@ -1742,6 +1750,12 @@ Examples:
 (handler-case (defsynth doc-no-if ((x 1)) (out 0 (if (> x 0) 1 2)))
   (synth-compile-error (c) (synth-compile-error-message c)))
 => "The condition (> X 0) of IF must be known when the body compiles, but it depends on X, which is known only as the synth runs. SELECT chooses per sample, computing every value: (SELECT c a b)."
+(defsynth doc-fade ((freq 220) (seconds 2))
+  (out 0 (* (min 1 (/ (node-elapsed) seconds)) (saw freq))))
+=> DOC-FADE
+(handler-case (defsynth doc-beats () (out 0 (node-elapsed :beats)))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "The unit :BEATS of NODE-ELAPSED arrives with plan 5 (clocks); for now it is :SECONDS or :SAMPLES."
 (defsynth doc-crush ((x 1/3)) (out 0 (/ (f64 (i16 (* x 32767))) 32767)))
 => DOC-CRUSH
 (handler-case (defsynth doc-mixed ((x 1) (y 2)) (out 0 (+ (i32 x) (u8 y))))

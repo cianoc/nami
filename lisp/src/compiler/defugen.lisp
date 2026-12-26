@@ -167,7 +167,8 @@ the value stored into it."
                  (destructuring-bind (id op &rest operands) node
                    (when (case op
                            (:arg (nth (first operands) expands))
-                           ((:const :sample-rate :fb-var :lfb-var :rng-seed) nil)
+                           ((:const :sample-rate :sample-time :node-elapsed :fb-var :lfb-var :rng-seed)
+                            nil)
                            (:chan (aref dependent (first operands)))
                            (t (some (lambda (o) (aref dependent o)) (node-operand-ids op operands))))
                      (mark id))
@@ -191,7 +192,7 @@ once."
                                ((:arg :param :param-elt :param-len :input :fb-var :z1 :fb
                                  :loop :loop-reduce :loop-collect :loop-do :loop-elt :loop-len
                                  :loop-carry :loop-next :loop-final :param-at :delay :lfb-var :lfb
-                                 :rng-seed)
+                                 :rng-seed :sample-time :node-elapsed)
                                 nil)
                                (:chan (walk (third node)))
                                (t (every #'walk (node-operand-ids (second node) (cddr node)))))))))))
@@ -508,7 +509,7 @@ calls."
           (setf (aref map id)
                 (case op
                   (:arg (nth (first operands) args))
-                  ((:const :sample-rate) (add-node graph op operands))
+                  ((:const :sample-rate :sample-time :node-elapsed) (add-node graph op operands))
                   ;; Each random call of TEMPLATE is a new one of GRAPH.
                   (:rng-seed
                    (destructuring-bind (call word) operands

@@ -754,20 +754,232 @@ channels). Returns the number of outputs per op, in order."
 (define-test int-counter
   (at::with-scratch-synthdef-cache (cache)
     (unwind-protect
-         (progn
+         (let ((want (make-array 48000 :element-type 'double-float)))
+           (dotimes (n 48000)
+             (setf (aref want n)
+                   (/ (coerce (logand (* n (logand (ash n -8) 42)) 255) 'double-float) 128d0)))
            (nami::register-ugen 'int-bytebeat '()
                                 '((state (n 0 :type i64))
                                   (let ((y (/ (f64 (logand (* n (logand (ash n -8) 42)) 255)) 128d0)))
                                     (setf n (+ n 1))
                                     y)))
            (nami::define-synthdef 'int-counter '() '((out 0 (int-bytebeat))))
-           (let ((got (first (am:run-synthdef 'int-counter :frames 48000)))
-                 (want (make-array 48000 :element-type 'double-float)))
-             (dotimes (n 48000)
-               (setf (aref want n)
-                     (/ (coerce (logand (* n (logand (ash n -8) 42)) 255) 'double-float) 128d0)))
-             (false (first-mismatch got want))))
+           (false (first-mismatch (first (am:run-synthdef 'int-counter :frames 48000)) want))
+           ;; (sample-time) in place of the counter: the same samples.
+           (nami::register-ugen 'int-bytebeat '()
+                                '((let ((n (sample-time)))
+                                    (/ (f64 (logand (* n (logand (ash n -8) 42)) 255)) 128d0))))
+           (nami::define-synthdef 'int-counter '() '((out 0 (int-bytebeat))))
+           (dolist (simd '(t nil))
+             (false (first-mismatch (first (am:run-synthdef 'int-counter :frames 48000 :simd simd)) want)
+                    "with (sample-time), ~:[scalar~;SIMD~]" simd)))
       (remhash "INT-BYTEBEAT" nami::*ugens*))))
+
+;;; Time values (spec, "Time inside synths"): (sample-time), (session-seconds)
+;;; and (node-elapsed).
+
+(defun elapsed-reference (frames start-frame frac &optional divisor)
+  "FRAMES samples of (node-elapsed :samples) for a node started at frame
+START-FRAME + FRAC of the run: 0 before it and at its first sample, where the
+exact answer is at most 0; divided by DIVISOR when given."
+  (let ((want (make-array frames :element-type 'double-float :initial-element 0d0)))
+    (loop for i from start-frame below frames
+          do (let ((x (max 0d0 (- (float (- i start-frame) 1d0) (float frac 1d0)))))
+               (setf (aref want i) (if divisor (/ x divisor) x))))
+    want))
+
+(define-test time-values
+  (at::with-scratch-synthdef-cache (cache)
+    (destructuring-bind (elapsed counters) (at::define-time-value-synthdefs)
+      ;; A node started at sample 1000.25: 0 at 1000, where the exact answer
+      ;; is -0.25; then 0.75, 1.75.
+      (destructuring-bind (samples seconds)
+          (am:run-synthdef elapsed :frames 3 :sample-time 1000 :start-offset 1/4)
+        (is equalp #(0d0 0.75d0 1.75d0) samples)
+        (is equalp (vector 0d0 (/ 0.75d0 48000d0) (/ 1.75d0 48000d0)) seconds))
+      (destructuring-bind (seconds samples)
+          (am:run-synthdef counters :frames 3 :sample-time 1000 :start-offset 1/4)
+        (is = (/ 1001d0 48000d0) (aref seconds 1))
+        (is equalp #(1000d0 1001d0 1002d0) samples))
+      ;; The harness from sample 0, and the engine offline: the same bits.
+      (let ((from-0 (loop for name in (list elapsed counters)
+                          append (am:run-synthdef name :frames 1100 :start-offset 4001/4)))
+            (engine (loop for name in (list elapsed counters)
+                          append (at::render-time-values name 1100 4001/4))))
+        (false (first-mismatch (first from-0) (elapsed-reference 1100 1000 0.25d0)))
+        (false (first-mismatch (second from-0) (elapsed-reference 1100 1000 0.25d0 48000d0)))
+        (is = 4 (length engine))
+        (loop for got in from-0
+              for want in engine
+              for c from 0
+              do (check-bit-equal got want (format nil "harness against engine, output ~D" c)))))))
+
+(define-test time-values-late
+  (at::with-scratch-synthdef-cache (cache)
+    (destructuring-bind (elapsed counters) (at::define-time-value-synthdefs)
+      ;; 2^53 + 1 is no double: the counters are subtracted as integers.
+      (dolist (n0 (list (+ (expt 10 9) 1) (+ (expt 2 53) 1)))
+        (let ((seconds (first (am:run-synthdef counters :frames 1000 :sample-time n0)))
+              (want (make-array 1000 :element-type 'double-float)))
+          (dotimes (i 1000)
+            (setf (aref want i) (/ (float (+ n0 i) 1d0) 48000d0)))
+          (false (first-mismatch seconds want) "(session-seconds) from ~D" n0))
+        (let ((samples (first (am:run-synthdef elapsed :frames 1000 :sample-time n0))))
+          (is equalp #(0d0 1d0 2d0) (subseq samples 0 3))
+          (false (first-mismatch samples (elapsed-reference 1000 0 0)) "(node-elapsed) from ~D" n0))
+        (false (first-mismatch (first (am:run-synthdef elapsed :frames 1000 :sample-time n0
+                                                               :start-offset 1001/8))
+                               (elapsed-reference 1000 125 0.125d0))
+               "(node-elapsed) from ~D + 125.125" n0)))))
+
+(defun call-with-time-value-library (name block-size function)
+  (let ((lib (am:open-synthdef-library (nami:build-synthdef name :block-size block-size)
+                                       :block-size block-size)))
+    (unwind-protect (funcall function lib)
+      (am:close-synthdef-library lib))))
+
+(define-test node-elapsed-restart
+  (at::with-scratch-synthdef-cache (cache)
+    (call-with-time-value-library
+     (first (at::define-time-value-synthdefs)) 64
+     (lambda (lib)
+       (am:with-synthdef-instance (inst lib)
+         (am:start-synthdef-instance inst :start-offset 3/2)
+         (true (am:state-equals-image-p inst) "start changed the state")
+         (false (first-mismatch (first (am:render-synthdef-instance inst :frames 100))
+                                (elapsed-reference 100 1 0.5d0)))
+         ;; The next call continues.
+         (is = 98.5d0 (aref (first (am:render-synthdef-instance inst :frames 100)) 0))
+         (false (am:state-equals-image-p inst) "the start is not in the state")
+         (am:reset-synthdef-instance inst)
+         (true (am:state-equals-image-p inst) "reset did not clear the start")
+         ;; Started again, elsewhere on the timeline: from 0.
+         (am:start-synthdef-instance inst :sample-time 7000 :start-offset 41/4)
+         (false (first-mismatch (first (am:render-synthdef-instance inst :frames 100))
+                                (elapsed-reference 100 10 0.25d0))))))))
+
+(define-test node-elapsed-blocks
+  ;; The start is in the middle of a block of 64 and of 512.
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((name (first (at::define-time-value-synthdefs))))
+      (dolist (block-size '(1 64 512))
+        (destructuring-bind (samples seconds)
+            (am:run-synthdef name :frames 2048 :block-size block-size :sample-time 12345
+                                  :start-offset 2801/4)
+          (false (first-mismatch samples (elapsed-reference 2048 700 0.25d0))
+                 "samples, block size ~D" block-size)
+          (false (first-mismatch seconds (elapsed-reference 2048 700 0.25d0 48000d0))
+                 "seconds, block size ~D" block-size))))))
+
+(define-test time-values-simd
+  ;; Each kind of region reads the three values: SIMD across channels, four
+  ;; samples at a time, and in a local-feedback's chunks. The start and the
+  ;; events are off the multiples of 4.
+  (at::with-scratch-synthdef-cache (cache)
+    (loop for (kind width body) in
+          `(,@(loop for width in '(2 3 4 5)
+                    collect `(:per-sample ,width
+                              (fb (y)
+                                (+ (* 1/2 y)
+                                   (* (list ,@(loop for c from 1 to width collect c))
+                                      g (node-elapsed :samples))
+                                   (session-seconds)
+                                   (f64 (rem (sample-time) (list ,@(loop for c from 3 repeat width
+                                                                         collect `(i64 ,c)))))))))
+            (:vector 2 (+ (sin (* g (list 100 200) (node-elapsed)))
+                          (session-seconds)
+                          (f64 (logand (sample-time) 7))
+                          (node-elapsed :samples)))
+            (:chunked 2 (local-feedback (y :delay 37)
+                          (+ (* 1/2 y) (* (list 1 g) (node-elapsed)) (session-seconds)
+                             (f64 (logand (sample-time) 7))))))
+          do (nami::define-synthdef 'time-simd '((g 1/2)) `((out 0 ,body)))
+             (is equal (list (list kind width))
+                 (mapcar (lambda (r) (list (getf r :kind) (getf r :width)))
+                         (nami:synthdef-regions 'time-simd)))
+             (flet ((run (simd)
+                      (am:run-synthdef 'time-simd :frames 1000 :simd simd :sample-time 1000001
+                                                  :start-offset 181/4
+                                                  :events '((99 :g 3/4) (514 :g 1/3)))))
+               (let ((simd (run t))
+                     (scalar (run nil)))
+                 (is = width (length simd))
+                 (loop for a in simd
+                       for b in scalar
+                       for c from 0
+                       do (true (/= 0 (aref b 999)))
+                          (check-bit-equal a b (format nil "~(~A~), width ~D, channel ~D"
+                                                       kind width c))))))))
+
+(define-test time-values-in-ugens-and-loops
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (progn
+           (nami::register-ugen 'time-ramp '(rate) '((* rate (node-elapsed :samples))))
+           (nami::define-synthdef 'time-nested '()
+             '((out 0 (time-ramp (list 2 3)))
+               (out 2 (loop for k below 4 sum (* k (sample-time))))))
+           (dolist (simd '(t nil))
+             (destructuring-bind (a b c)
+                 (am:run-synthdef 'time-nested :frames 9 :sample-time 50 :start-offset 1/2 :simd simd)
+               (dotimes (i 9)
+                 (let ((elapsed (max 0d0 (- i 0.5d0))))
+                   (is = (* 2 elapsed) (aref a i))
+                   (is = (* 3 elapsed) (aref b i))
+                   (is = (* 6 (+ 50 i)) (aref c i)))))))
+      (remhash "TIME-RAMP" nami::*ugens*))))
+
+(define-test time-value-ir
+  (nami::define-synthdef 'time-ir '()
+    '((out 0 (list (sample-time) (sample-time) (node-elapsed) (node-elapsed :seconds)))))
+  ;; One node each, sample rate; the seconds are the samples over the rate.
+  (let ((ir (nami:synthdef-ir 'time-ir)))
+    (is = 1 (count :sample-time ir :key #'second))
+    (is = 1 (count :node-elapsed ir :key #'second))
+    (is = 1 (count :/ ir :key #'second))
+    (is equal '(:i64) (ir-elements 'time-ir :sample-time))
+    (is equal '(:f64) (ir-elements 'time-ir :node-elapsed))
+    (let ((rates (nami::node-rate-classes ir)))
+      (dolist (node ir)
+        (when (member (second node) '(:sample-time :node-elapsed))
+          (is eq :sample (aref rates (first node)))))))
+  (let ((dot (with-output-to-string (s) (nami:synthdef-graphviz 'time-ir s))))
+    (true (search ":SAMPLE-TIME\\nw1 sample" dot) "~A" dot)
+    (true (search ":NODE-ELAPSED\\nw1 sample" dot) "~A" dot))
+  ;; The ranges: the counter is an i64 from 0.
+  (is equal (list 0d0 (expt 2d0 63) nil)
+      (multiple-value-list (nami:synthdef-value-range 'time-ir '(sample-time))))
+  (is equal (list 0d0 (expt 2d0 63) nil)
+      (multiple-value-list (nami:synthdef-value-range 'time-ir '(node-elapsed :samples))))
+  ;; Only a synthdef that reads (node-elapsed) keeps its start.
+  (flet ((source (form)
+           (nami::define-synthdef 'time-ir '() `((out 0 ,form)))
+           (at::emitted-source (quote time-ir))))
+    (true (search "start_sample" (source '(node-elapsed))))
+    (false (search "start_sample" (source '(session-seconds))))))
+
+(define-test time-value-errors
+  (flet ((check (form &rest parts)
+           (let ((m (compile-message '() `((out 0 ,form)))))
+             (true m "no error for ~S" form)
+             (dolist (p parts)
+               (true (and m (search p m)) "~S: ~S does not mention ~S" form m p)))))
+    ;; Beats and bars come with the clocks.
+    (check '(node-elapsed :beats) ":BEATS" "plan 5")
+    (check '(node-elapsed :bars) ":BARS" "plan 5")
+    (check '(node-elapsed :bars :clock :main) ":BARS" "plan 5")
+    (check '(node-elapsed :minutes) ":MINUTES" ":SECONDS" ":SAMPLES")
+    (check '(node-elapsed :samples 1) "NODE-ELAPSED" "1 argument")
+    (check '(sample-time 1) "SAMPLE-TIME" "0 arguments")
+    (check '(session-seconds 1) "SESSION-SECONDS" "0 arguments")
+    ;; Known only as the synth runs.
+    (check '(if (> (sample-time) 5) 1 2) "(SAMPLE-TIME)" "SELECT"))
+  ;; No ugen can take the names.
+  (dolist (name '(sample-time session-seconds node-elapsed))
+    (fail (nami::register-ugen name '() '(1d0))))
+  ;; A state variable starts at a constant or init-rate value.
+  (dolist (init '((sample-time) (session-seconds) (node-elapsed) (+ 1 (node-elapsed))))
+    (fail (nami::register-ugen 'time-state '() `((state (s ,init)) s)) 'nami:synth-compile-error)))
 
 (define-test int-state
   (at::with-scratch-synthdef-cache (cache)

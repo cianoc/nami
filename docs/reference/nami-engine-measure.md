@@ -870,7 +870,7 @@ Examples:
 
 ### run-synthdef
 
-`(lib &rest keys &key def frames inputs args events (start-offset 0) (block-size nil block-size-p) (ftz t) (seed 0) (simd t simd-p) (sample-rate *sample-rate* sample-rate-p))`
+`(lib &rest keys &key def frames inputs args events (start-offset 0) (block-size nil block-size-p) (ftz t) (seed 0) (sample-time 0) (simd t simd-p) (sample-rate *sample-rate* sample-rate-p))`
 
 Runs synthdef DEF of LIB (an index; default: the one
 OPEN-SYNTHDEF-LIBRARY's :HASH chose, or the only one) for FRAMES frames and returns its
@@ -902,6 +902,10 @@ SEED, an (unsigned-byte 64) (default 0; anything else is a TYPE-ERROR), is
 the node's random seed, as PLAY's :SEED: random call K of the synthdef
 draws the numbers of (WHITE-NOISE n :SEED (+ SEED K)).
 
+SAMPLE-TIME, an integer from 0 to 2^63 - 1 (default 0), is the engine's sample
+counter at the first frame, what (SAMPLE-TIME) reads there; START-OFFSET counts
+from it, so :SAMPLE-TIME 1000 :START-OFFSET 1/4 starts the node at sample 1000.25.
+
 FTZ (default T) runs the synthdef with flush-to-zero, as the engine does
 (arm64 FPCR.FZ; x86-64 FTZ and DAZ): subnormal results and inputs are zero. The
 harness sets the mode for the duration of ah_start and ah_run and restores the
@@ -922,6 +926,9 @@ Examples:
 (nami:defsynth doc-noise () (out 0 (white-noise)))
 (equalp (run-synthdef 'doc-noise :frames 100 :seed 7) (list (white-noise 100 :seed 7)))
 => T
+(nami:defsynth doc-since () (out 0 (list (sample-time) (node-elapsed :samples))))
+(run-synthdef 'doc-since :frames 3 :sample-time 1000 :start-offset 1/4)
+=> (#(1000.0d0 1001.0d0 1002.0d0) #(0.0d0 0.75d0 1.75d0))
 ```
 
 ### silence
@@ -1008,10 +1015,12 @@ Examples:
 
 ### start-synthdef-instance
 
-`(inst &key args (start-offset 0) (seed 0))`
+`(inst &key args (start-offset 0) (seed 0) (sample-time 0))`
 
-Runs `start` on INST with ARGS, START-OFFSET and SEED, as RUN-SYNTHDEF's,
-and returns INST.
+Runs `start` on INST with ARGS, START-OFFSET, SEED and SAMPLE-TIME, as
+RUN-SYNTHDEF's, and returns INST. SAMPLE-TIME is the engine's sample counter at
+the first frame INST renders; later calls of RENDER-SYNTHDEF-INSTANCE count on
+from there.
 
 Examples:
 
@@ -1023,6 +1032,15 @@ Examples:
                     (eq inst (start-synthdef-instance inst :args '(:amp 1))))
     (close-synthdef-library lib)))
 => T
+(nami:defsynth doc-clock () (out 0 (sample-time)))
+(let ((lib (open-synthdef-library (nami:build-synthdef 'doc-clock :block-size 64)
+                                  :block-size 64)))
+  (unwind-protect (with-synthdef-instance (inst lib)
+                    (start-synthdef-instance inst :sample-time 1000)
+                    (list (render-synthdef-instance inst :frames 2)
+                          (render-synthdef-instance inst :frames 2)))
+    (close-synthdef-library lib)))
+=> ((#(1000.0d0 1001.0d0)) (#(1002.0d0 1003.0d0)))
 ```
 
 ### state-equals-image-p

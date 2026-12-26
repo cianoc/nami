@@ -11,8 +11,8 @@
 ;;;;   :block     depends on a parameter and on nothing :sample: constant
 ;;;;              between parameter events, computed in UPDATE
 ;;;;   :sample    depends on an audio input or on state (z1's, fb's or an
-;;;;              inlined ugen's state variable): computed every sample, in
-;;;;              SEGMENT
+;;;;              inlined ugen's state variable), or on the time (sample-time,
+;;;;              node-elapsed): computed every sample, in SEGMENT
 ;;;;
 ;;;; (:out and :param-range nodes have none.) :pack and :chan nodes compute
 ;;;; nothing (they name channels of other nodes): they get the fastest class of their operands,
@@ -67,7 +67,9 @@ runtime loop (LOOP-RUN-OP-P) reads what its body reads from outside the
 loop (LOOP-OUTER-READS); a :loop-final node reads its loop."
   (destructuring-bind (op &rest operands) (rest node)
     (case op
-      ((:arg :const :param :param-elt :param-len :input :sample-rate :fb-var :lfb-var :rng-seed) '())
+      ((:arg :const :param :param-elt :param-len :input :sample-rate :sample-time :node-elapsed
+        :fb-var :lfb-var :rng-seed)
+       '())
       (:chan (list (first operands)))
       ((:out :param-range :param-default) (rest operands))
       ((:loop-reduce :loop-collect :loop-do) (loop-outer-reads node))
@@ -210,7 +212,7 @@ body (computed by the node that runs the loop)."
                       ((member op '(:param :param-elt :param-len)) :block)
                       ;; Set in START, from the node's seed.
                       ((eq op :rng-seed) :block)
-                      ((eq op :input) :sample)
+                      ((member op '(:input :sample-time :node-elapsed)) :sample)
                       ((member op '(:out :param-range :param-default)) nil)
                       ((alias-op-p op)
                        (reduce (lambda (a b) (if (slower-rate-p a b) b a)) (input-rates)))
@@ -374,6 +376,10 @@ LOOP-IR-DELAY-LINES and LOOP-IR-FEEDBACK-LINES.)"
     ((:z1 :fb-var) (channel-fields lir id '("prev")))
     (:delay (channel-fields lir id '("pos")))
     (:lfb-var (list (format nil "n~D_pos" id)))))
+
+(defun loop-ir-reads-op-p (lir op)
+  "True when SEGMENT computes a node of OP."
+  (some (lambda (id) (eq (second (loop-ir-node lir id)) op)) (loop-ir-segment lir)))
 
 (defun loop-ir-delay-lines (lir)
   "The delay lines of LIR (delays.lisp), one per channel of each :delay node
@@ -581,8 +587,8 @@ that start at a value: (field init k length), every element."
 ;;; A region is :per-sample when it holds a node with state (:z1, :fb-var
 ;;; or :fb, which an inlined ugen's state is): its samples depend on the one
 ;;; before. Otherwise it is
-;;; :vector (arithmetic, expression operators, libm calls and audio inputs
-;;; only), and can be computed several samples at a time; or :chunked when
+;;; :vector (arithmetic, expression operators, libm calls, audio inputs and
+;;; time values only), and can be computed several samples at a time; or :chunked when
 ;;; its only state is local-feedback lines (delays.lisp): it is computed in
 ;;; chunks of at most d samples, several samples at a time within a chunk.
 ;;; A region with local-feedback lines also has :chunks t, whatever its

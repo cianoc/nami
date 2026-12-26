@@ -19,6 +19,7 @@ package harness
 //   ah_num_defs(lib) -> i32
 //   ah_def_info(lib, i, out: ^Def_Info) -> i32  pointers in Def_Info live as long as lib
 //   ah_new(lib, def) -> inst                    aligned zeroed state, then prepare
+//   ah_set_time(inst, sample_time) -> i32       the instance's sample counter at its first frame (default 0); before ah_start only
 //   ah_start(inst, start_offset, start_frac, nargs, idx, counts, vals, seed) -> i32
 //   ah_set_ftz(inst, enabled) -> i32            flush-to-zero (default) or forced off during this instance's ah_start and ah_run
 //   ah_ftz_enabled() -> i32                     1 if the calling thread flushes subnormals now
@@ -39,9 +40,10 @@ package harness
 // The harness checks a count against its parameter as the engine's control
 // thread does (1 for a scalar, at most max_length for an array).
 //
-// Timeline. An instance has its own sample counter, starting at 0 and
-// advancing by `frames` with every ah_run. ah_start's start_offset is a
-// position on it: the instance outputs zeros before it, and the first call of
+// Timeline. An instance has its own sample counter, starting at 0, or at
+// ah_set_time's sample_time, and advancing by `frames` with every ah_run.
+// ah_start's start_offset counts from that first frame: the instance outputs
+// zeros before it, and the first call of
 // `process` has Process_Ctx.start = the offset within that block and
 // start_frac = the sub-sample part (floor carried into the offset, as the
 // engine does). Process_Ctx.sample_time is the counter at the block's frame 0.
@@ -128,7 +130,7 @@ Instance :: struct {
 	state:        rawptr,
 	started:      bool, // ah_start was called
 	running:      bool, // the start offset has been reached
-	start_time:   i64, // start offset on the instance timeline
+	start_time:   i64, // the start on the instance's sample counter
 	start_frac:   f64,
 	time:         i64, // instance sample counter at the next frame to run
 	held:         [dynamic]Held_Event, // events before the start, applied at it
@@ -370,6 +372,21 @@ count_problem :: proc(d: ^abi.Synth_Desc, index: u16, count: int) -> string {
 	return ""
 }
 
+// Sets the instance's sample counter, so its first frame is engine sample
+// `sample_time` (not negative). An error once the instance is started; ah_reset
+// puts the counter back at 0.
+@(export)
+ah_set_time :: proc "c" (inst: rawptr, sample_time: i64) -> i32 {
+	context = runtime.default_context()
+	defer free_all(context.temp_allocator)
+	n := (^Instance)(inst)
+	if n == nil {return set_error(AH_ERR_ARG, "ah_set_time: instance is null")}
+	if n.started {return set_error(AH_ERR_STATE, "ah_set_time: the instance was already started")}
+	if sample_time < 0 {return set_error(AH_ERR_ARG, "ah_set_time: negative sample time %d", sample_time)}
+	n.time = sample_time
+	return 0
+}
+
 @(export)
 ah_start :: proc "c" (inst: rawptr, start_offset: i32, start_frac: f64, nargs: i32, idx: [^]u16, counts: [^]u16, vals: [^]f64, seed: u64) -> i32 {
 	context = runtime.default_context()
@@ -398,8 +415,8 @@ ah_start :: proc "c" (inst: rawptr, start_offset: i32, start_frac: f64, nargs: i
 		for &c in ones {c = 1}
 	}
 	// As engine_make_node: floor(frac) carried into the time, frac kept f64.
-	n.start_time, n.start_frac = core.split_frac(i64(start_offset), start_frac)
-	if n.start_time < 0 {
+	n.start_time, n.start_frac = core.split_frac(n.time + i64(start_offset), start_frac)
+	if n.start_time < n.time {
 		return set_error(AH_ERR_ARG, "ah_start: start %d + %v is before 0", start_offset, start_frac)
 	}
 	args := abi.Start_Args {

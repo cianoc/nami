@@ -546,6 +546,9 @@ NOTES (or NIL)."
                  (:param-len (make-range 0d0 (integer-up (nth 6 (gethash (first operands) params)))))
                  (:input (unbounded (list :input (first operands))))
                  (:sample-rate (make-range (float +min-sample-rate+ 1d0) (float +max-sample-rate+ 1d0)))
+                 ;; The sample counter, from 0; NODE-ELAPSED is a difference of
+                 ;; two, less a fraction, and never negative.
+                 ((:sample-time :node-elapsed) (make-range 0d0 (integer-up (element-max :i64))))
                  (:rng-seed (unbounded (list :seed) (integer-down 0) (integer-up (element-max :u64)) nil))
                  ((:< :<= :> :>= := :/=) (make-range 0d0 1d0))
                  (:if (hull id (list (r (second operands)) (r (third operands)))))

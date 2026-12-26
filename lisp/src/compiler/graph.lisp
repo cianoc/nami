@@ -23,6 +23,10 @@
 ;;;;   (id :if c a b)                   (select c a b): a where c /= 0 (NaN included) else b, per
 ;;;;                                    sample; both are computed (see *EXPRESSION-OPERATORS*)
 ;;;;   (id :sample-rate)                the sample rate
+;;;;   (id :sample-time)                the engine's sample counter at this sample, an i64
+;;;;   (id :node-elapsed)               the samples since the node's exact start, 0 at its first
+;;;;                                    sample (state, once per synthdef: the start, kept by
+;;;;                                    PROCESS; see emit.lisp)
 ;;;;   (id :pack a b ...)               a width-N value whose channels are the width-1 nodes
 ;;;;                                    a, b, ... (N of them, N >= 2)
 ;;;;   (id :chan a k)                   channel K (a literal) of the node A, of width > 1
@@ -80,8 +84,8 @@
 ;;;; element type (:f64 or an integer type, NODE-ELEMENT in types.lisp, the
 ;;;; same on every channel) and a layout, reserved for channel layouts
 ;;;; (spec, Spatial audio) and always NIL. The width follows from the node
-;;;; (NODE-WIDTH): 1 for :const, :param,
-;;;; :input, :sample-rate and :chan; N for a :pack of N; otherwise the widest
+;;;; (NODE-WIDTH): 1 for :const, :param, :input, :sample-rate, :sample-time,
+;;;; :node-elapsed and :chan; N for a :pack of N; otherwise the widest
 ;;;; of the operands. An expanded operation is ONE node of width N whose
 ;;;; operands are width N or width 1 (used on every channel), not N nodes: an
 ;;;; operand of another width is repacked to width N first, by a :pack of its
@@ -240,7 +244,9 @@ width may change with that input's."
                                 (destructuring-bind (op &rest operands) (rest (graph-node graph id))
                                   (case op
                                     ((:arg :const) (member id *narrow-args*))
-                                    ((:sample-rate :param :param-elt :param-len :input :fb-var :lfb-var :rng-seed) nil)
+                                    ((:sample-rate :sample-time :node-elapsed :param :param-elt :param-len :input
+                                      :fb-var :lfb-var :rng-seed)
+                                     nil)
                                     (:chan (walk (first operands)))
                                     (t (some #'walk (node-operand-ids op operands)))))))))
                   (value (v) (if (listp v) (some #'value v) (walk v))))
@@ -333,7 +339,9 @@ recorded for the style warning."
   "The width of the node (id OP . OPERANDS), WIDTH-OF giving the width of an
 operand id; NIL for :out and :param-range."
   (case op
-    ((:const :param :param-elt :param-len :input :sample-rate :rng-seed :chan) 1)
+    ((:const :param :param-elt :param-len :input :sample-rate :sample-time :node-elapsed :rng-seed
+      :chan)
+     1)
     (:pack (length operands))
     ((:fb-var :lfb-var) (first operands))
     (:arg (second operands))
@@ -826,6 +834,8 @@ STATEMENT is true. Only the last one's value is used, or none when DROPPED."
           (compile-select-nth graph form))
          ((string= name "LENGTH")
           (compile-length graph form))
+         ((member name '("SAMPLE-TIME" "SESSION-SECONDS" "NODE-ELAPSED") :test #'string=)
+          (compile-time-value graph form name args))
          ((string= name "CHANNELS")
           (unless (= (length args) 1)
             (compile-error form "CHANNELS takes 1 argument, got ~D." (length args)))
@@ -887,6 +897,32 @@ STATEMENT is true. Only the last one's value is used, or none when DROPPED."
           (compile-error form "Unknown operator ~S.~:[~; A ugen can call only the ugens ~
                                defined before it.~]"
                          op (string= *graph-kind* "ugen"))))))))
+
+;;; Time values (spec, "Time inside synths").
+
+(defun compile-time-value (graph form name args)
+  "The value of FORM, a call of NAME (a string) on ARGS: (sample-time), an i64;
+(session-seconds), it over the sample rate; or (node-elapsed [unit]), UNIT the
+keyword :SECONDS (the default) or :SAMPLES."
+  (flet ((node (op &rest operands) (add-node graph op operands)))
+    (if (string= name "NODE-ELAPSED")
+        (let ((unit (if args (first args) :seconds)))
+          ;; Before the count: those units will take arguments of their own.
+          (when (member unit '(:beats :bars))
+            (compile-error form "The unit ~S of NODE-ELAPSED arrives with plan 5 (clocks); for now it ~
+                                 is :SECONDS or :SAMPLES." unit))
+          (when (rest args)
+            (compile-error form "NODE-ELAPSED takes at most 1 argument, got ~D." (length args)))
+          (case unit
+            (:samples (node :node-elapsed))
+            (:seconds (node :/ (node :node-elapsed) (node :sample-rate)))
+            (t (compile-error form "The unit of NODE-ELAPSED must be :SECONDS or :SAMPLES, not ~S." unit))))
+        (progn
+          (when args
+            (compile-error form "~A takes 0 arguments, got ~D." name (length args)))
+          (if (string= name "SAMPLE-TIME")
+              (node :sample-time)
+              (node :/ (convert-node graph (node :sample-time) :f64) (node :sample-rate)))))))
 
 ;;; Random numbers (spec, "Random numbers"; ugen-library-random.lisp).
 

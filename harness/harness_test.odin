@@ -89,6 +89,51 @@ test_harness_start_offset :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_harness_set_time :: proc(t: ^testing.T) {
+	// fixture_ramp outputs its sample time; the start offset counts from the
+	// first frame, wherever the counter is.
+	lib := ah_open(fixture_path(), 48000, 64)
+	testing.expectf(t, lib != nil, "ah_open: %s", ah_last_error())
+	if lib == nil {return}
+	defer ah_close(lib)
+	inst := ah_new(lib, find_def(lib, "fixture_ramp"))
+	testing.expect(t, inst != nil)
+	if inst == nil {return}
+	defer ah_free(inst)
+	FRAMES :: 200
+	out: [FRAMES]f64
+	outs := [1][^]f64{raw_data(out[:])}
+	run :: proc(t: ^testing.T, inst: rawptr, outs: [^][^]f64, first: i64) {
+		n := ah_run(inst, FRAMES, 64, nil, outs, 0, nil, nil, nil, nil, nil)
+		testing.expectf(t, n == FRAMES, "ah_run returned %d: %s", n, ah_last_error())
+		for i in 0 ..< FRAMES {
+			want := i < 10 ? 0.0 : f64(first + i64(i))
+			if outs[0][i] != want {
+				testing.expectf(t, false, "out[%d] = %v, want %v", i, outs[0][i], want)
+				break
+			}
+		}
+	}
+	testing.expect(t, ah_set_time(nil, 0) < 0)
+	testing.expect(t, ah_set_time(inst, -1) < 0, "a negative time")
+	testing.expect_value(t, ah_set_time(inst, 1_000_000_001), 0)
+	testing.expect_value(t, ah_start(inst, 10, 0, 0, nil, nil, nil, 0), 0)
+	testing.expect_value(t, ah_set_time(inst, 5), AH_ERR_STATE)
+	run(t, inst, raw_data(outs[:]), 1_000_000_001)
+	testing.expect_value(t, ah_set_time(inst, 5), AH_ERR_STATE)
+	// After a reset the counter is 0 again, and can be set.
+	testing.expect_value(t, ah_reset(inst), 0)
+	testing.expect_value(t, ah_start(inst, 10, 0, 0, nil, nil, nil, 0), 0)
+	run(t, inst, raw_data(outs[:]), 0)
+	testing.expect_value(t, ah_reset(inst), 0)
+	testing.expect_value(t, ah_set_time(inst, 5), 0)
+	// A start before the counter is refused, as one before 0 is.
+	testing.expect(t, ah_start(inst, 0, -0.5, 0, nil, nil, nil, 0) < 0)
+	testing.expect_value(t, ah_start(inst, 10, 0, 0, nil, nil, nil, 0), 0)
+	run(t, inst, raw_data(outs[:]), 5)
+}
+
+@(test)
 test_harness_errors :: proc(t: ^testing.T) {
 	testing.expect(t, ah_open("build/fixtures/does-not-exist.dylib", 48000, 64) == nil)
 	testing.expect(t, len(string(ah_last_error())) > 0)

@@ -143,6 +143,46 @@ differ; FIRST is (index got want)."
                                     count first))))))
             (uiop:delete-file-if-exists path)))))))
 
+;;; Time values (spec, "Time inside synths") in the engine. The harness is
+;;; compared with these renders in types-tests.lisp.
+
+(defun define-time-value-synthdefs ()
+  "Defines two synthdefs of two channels that output the time values, and
+returns their names: (node-elapsed :samples) and (node-elapsed); then
+(session-seconds) and (sample-time)."
+  (nami:defsynth time-elapsed () (out 0 (list (node-elapsed :samples) (node-elapsed))))
+  (nami:defsynth time-counters () (out 0 (list (session-seconds) (sample-time))))
+  (list 'time-elapsed 'time-counters))
+
+(defun render-time-values (name frames start)
+  "The two channels of synthdef NAME rendered offline for FRAMES frames at 48
+kHz from a node started at sample START, a rational."
+  (let ((path (scratch-wav "time-values")))
+    (unwind-protect
+         (progn
+           (nami:render-offline (lambda () (nami:play name :at (/ start 48000)))
+                                path :duration (nami:samples frames) :format :f64)
+           (read-wav path))
+      (uiop:delete-file-if-exists path))))
+
+(define-test time-values-in-the-engine
+  (with-scratch-synthdef-cache (cache)
+    (destructuring-bind (elapsed counters) (define-time-value-synthdefs)
+      ;; Started at sample 1000.25, in the middle of a block.
+      (destructuring-bind (samples seconds) (render-time-values elapsed 1200 4001/4)
+        (is equalp #(0d0 0d0 0.75d0 1.75d0) (subseq samples 999 1003))
+        (loop for i from 1001 below 1200
+              for want = (- (float (- i 1000) 1d0) 0.25d0)
+              unless (and (= want (aref samples i)) (= (/ want 48000d0) (aref seconds i)))
+                do (true nil "sample ~D: ~S samples, ~S seconds" i (aref samples i) (aref seconds i))
+                   (return)))
+      (destructuring-bind (seconds samples) (render-time-values counters 1200 4001/4)
+        (is = 0d0 (aref samples 999))
+        (loop for i from 1000 below 1200
+              unless (and (= i (aref samples i)) (= (/ (float i 1d0) 48000d0) (aref seconds i)))
+                do (true nil "sample ~D: ~S samples, ~S seconds" i (aref samples i) (aref seconds i))
+                   (return))))))
+
 (define-test late-notification
   (define-test-tone)
   (with-scratch-synthdef-cache (cache)

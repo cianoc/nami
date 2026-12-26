@@ -232,6 +232,10 @@ Conversions of future times use the current tempo map and return its version; a 
 
 **Time inside synths:** `(sample-time)`, `(session-seconds)`, `(node-elapsed :bars :clock :main)`, `(clock-beats :main)`, `(beat-phase :main 4)`, `(tempo :main)` and `(beats->samples 1/4 :clock :main)` are ordinary values in the language. Elapsed time (in synths and in Lisp) is available as seconds, samples (int64 plus fraction, so sub-sample starts are exact), beats or bars on any clock. Beats and bars are measured as a difference of positions on the clock, so they follow tempo and meter changes rather than assuming a fixed tempo; bar positions, from (bar-position :main), are fractional (bar 1 starts at 1.0, so 2.5 is halfway through bar 2). Buffers with a length in beats can play tempo-synced, `(play-buf b :sync :main)`, by rate (repitching) or through the time-stretcher (keeping pitch).
 
+`(sample-time)` is the engine's sample counter, an `i64`; `(session-seconds)` is the same time in seconds. `(node-elapsed)`, or `(node-elapsed :seconds)`, is the time since the node's start, and `(node-elapsed :samples)` the same in samples. Both count from the exact, sub-sample start: a node started at sample 1000.25 reads 0.75 samples at sample 1001. At its first sample, which can lie just before the exact start, it reads 0.
+
+**Spec note:** beats and bars come with the clocks in plan 5; until then those units are a compile error.
+
 **External sync** (VJ software, other machines): Ableton Link where the other side supports it; MIDI clock output (24 ppqn) generated sample-accurately from any clock and latency-compensated per device; and optional OSC beat messages (`/beat`, `/bar`, at a chosen subdivision) sent ahead and timestamped with the NTP time at which the beat reaches the speakers.
 
 **Tempo maps**

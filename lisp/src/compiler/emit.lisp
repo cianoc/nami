@@ -27,6 +27,15 @@
 ;;;; has to be (:param-default). Without either the code is what it was before
 ;;;; parameters were clamped.
 ;;;;
+;;;; Time values: (sample-time) at frame i is ctx.sample_time + i, and
+;;;; (node-elapsed) is that less the node's exact start, kept in the state
+;;;; fields start_sample and start_frac (only when SEGMENT reads it). PROCESS
+;;;; sets them in the node's first call, the only one whose ctx has the start,
+;;;; and start_set with them; the three are 0 in the image, so RESET clears
+;;;; them. The counters are subtracted as integers and only then the fraction,
+;;;; so nothing is lost however late the node starts. At the node's first
+;;;; sample the difference is -start_frac, and the value 0.
+;;;;
 ;;;; UPDATE recomputes the block values, kept in the state, after an event for
 ;;;; a parameter they depend on; PROCESS splits
 ;;;; the block at each parameter event (the event's frac is ignored in this
@@ -232,12 +241,35 @@ lane (simd_extract), so every lane is exactly the scalar code's."
                                             args)
                                     element elements))))))))
 
+(defun time-node-lines (base op lanes)
+  "The lines of the node BASE of OP, :sample-time or :node-elapsed, at sample i
+or, with LANES (4), at the samples from i. SEGMENT declares time0, elapsed0 and
+start_frac. Sums are of ints: the input locals would shadow the name i64."
+  (flet ((at-samples (from element)
+           (let ((type (scalar-odin-type element)))
+             (if lanes
+                 (format nil "~A{~{~A(~A + i~@[ + ~D~])~^, ~}}" (vector-type element lanes)
+                         (loop for lane below lanes append (list type from (and (plusp lane) lane))))
+                 (format nil "~A(~A + i)" type from)))))
+    (ecase op
+      (:sample-time
+       (list (format nil "~A := ~A" base (at-samples "time0" :i64))))
+      (:node-elapsed
+       (let ((type (and lanes (lane-type lanes))))
+         (list (format nil "~A := ~A - ~:[start_frac~;~:*~A(start_frac)~]" base
+                       (at-samples "elapsed0" :f64) type)
+               (if lanes
+                   (format nil "~A = intrinsics.simd_select(intrinsics.simd_lanes_gt(~A, ~A(0)), ~A, ~A(0))"
+                           base base type base type)
+                   (format nil "~A = ~A if ~A > 0 else 0" base base base))))))))
+
 (defun scalar-node-lines (lir id k ref)
   "The per-sample lines of channel K of the :sample node ID, one sample at
 index i, with operands (FUNCALL REF operand-id channel)."
   (destructuring-bind (op &rest operands) (rest (loop-ir-node lir id))
     (let ((base (channel-base lir id k)))
       (cond ((eq op :input) (list (format nil "~A := i~D[i]" base (first operands))))
+            ((member op '(:sample-time :node-elapsed)) (time-node-lines base op nil))
             ;; z1: the value kept from the last sample, then keep this one's.
             ((eq op :z1) (list (format nil "~A := ~A_prev" base base)
                                (format nil "~A_prev = ~A" base (funcall ref (first operands) k))))
@@ -272,6 +304,7 @@ channel)."
       (case op
         (:input
          (list (format nil "~A := intrinsics.unaligned_load((^f64x4)(&i~D[i]))" base (first operands))))
+        ((:sample-time :node-elapsed) (time-node-lines base op 4))
         ;; local-feedback, in a chunk: four samples of the line, which no
         ;; sample of the chunk wrote, then the four values stored there.
         (:lfb-var
@@ -589,7 +622,7 @@ local-feedback, which runs in chunks, EMIT-CHUNKED-REGION)."
 
 (defun simd-node-p (lir region id)
   "True when node ID of the SIMD region REGION is computed in vectors: it
-has the region's width (an :input is one channel)."
+has the region's width (an :input or a time value is one channel)."
   (and (= (loop-ir-width lir id) (getf region :width))
        (not (eq (second (loop-ir-node lir id)) :input))))
 
@@ -897,7 +930,9 @@ library."
          ;; :block one as long as the block.
          (feedback-lines (loop for (base id d) in (loop-ir-feedback-lines lir)
                                collect (list base id (if (eq d :block) block-size d))))
-         (lines (or delay-lines feedback-lines)))
+         (lines (or delay-lines feedback-lines))
+         ;; The node's start, in the state (see the file comment).
+         (elapsed (loop-ir-reads-op-p lir :node-elapsed)))
     (labels ((out (control &rest args)
                (apply #'format stream (substitute-prefix control prefix) args))
              (bound (id)
@@ -992,6 +1027,9 @@ library."
                     index max index index))
       (dolist (f state-fields) (out "	~A: ~A,~%" f (element-odin-type (loop-ir-field-element lir f))))
       (loop for (f type) in (loop-ir-loop-fields lir) do (out "	~A: ~A,~%" f type))
+      (when elapsed
+        (out "	start_sample: i64, // the node's start, set in its first process call~%")
+        (out "	start_frac: f64,~%	start_set: bool,~%"))
       ;; Layout rule: the image is Shared's first field, at offset 0, so the
       ;; harness (ah_state_equals_image) finds it at the start of shared.
       (out "}~%~%$Shared :: struct {~%	image: $State, // the initial state; first, at offset 0~%	sample_rate: f64,~%")
@@ -1224,6 +1262,12 @@ library."
             do (out "	o~D := ctx.outputs[~D]~%" c c))
       (dolist (k (sort (mapcar #'third inputs) #'<))
         (out "	i~D := ctx.inputs[~D]~%" k k))
+      ;; The sample counter and the node's elapsed samples at frame 0.
+      (when (loop-ir-reads-op-p lir :sample-time)
+        (out "	time0 := int(ctx.sample_time)~%"))
+      (when elapsed
+        (out "	elapsed0 := int(ctx.sample_time - s.start_sample)~%")
+        (out "	start_frac := s.start_frac~%"))
       ;; Values from the slower phases, read by the loops.
       (dolist (i (sort (loop-ir-segment-reads lir) #'<))
         (let ((node (loop-ir-node lir i)))
@@ -1376,6 +1420,12 @@ library."
       (out "$process :: proc \"c\" (state: rawptr, shared: rawptr, ctx: ^abi.Process_Ctx) {~%")
       (out "	s := (^$State)(state)~%")
       (out "	sh := (^$Shared)(shared)~%")
+      (when elapsed
+        (out "	if !s.start_set { // the node's first call: ctx has its exact start~%")
+        (out "		s.start_sample = ctx.sample_time + i64(ctx.start)~%")
+        (out "		s.start_frac = ctx.start_frac~%")
+        (out "		s.start_set = true~%")
+        (out "	}~%"))
       (out "	end := ctx.start + ctx.frames~%")
       (out "	pos := ctx.start~%")
       (when params

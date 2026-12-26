@@ -560,6 +560,62 @@ Examples:
                                                     :kind :load-failed))))
 => T")
 
+(define-condition stability-check-failed (synthdef-load-refused)
+  ((check-message :initarg :check-message :reader stability-check-failed-message)
+   (sample-rate :initarg :sample-rate :reader stability-check-failed-sample-rate))
+  (:documentation "Signalled by PLAY when a stability check of the synthdef, a
+LOAD-CHECK in its body or in a ugen it uses (see DEFSYNTH), fails at the engine's
+sample rate. It is a SYNTHDEF-LOAD-REFUSED: no node was started, the engine still
+holds the version it held before under that name (if any), whose nodes keep
+playing, and the next PLAY tries again. STABILITY-CHECK-FAILED-MESSAGE and
+-SAMPLE-RATE read the check's message and the rate, SYNTHDEF-LOAD-REFUSED-SYNTHDEF
+the synthdef's name. A ugen or parameter type whose redefinition makes a check fail
+gives it as a failure of the warning PROPAGATION-LOAD-FAILED. When one LOAD holds
+several synthdefs, the condition names the first whose check failed, and its
+ENGINE-ERROR-MESSAGE lists the others.
+
+Examples (engine):
+(defsynth doc-strict ()
+  (load-check (< (sample-rate) 40000) \"~A Hz is too high\" (sample-rate))
+  (out 0 0))
+(boot :driver :null)
+(handler-case (play 'doc-strict)
+  (stability-check-failed (c)
+    (list (synthdef-load-refused-synthdef c) (stability-check-failed-message c))))
+=> (DOC-STRICT \"48000 Hz is too high\")
+(quit)")
+  (:report (lambda (c s)
+             (format s "A stability check of synthdef ~S failed at ~A Hz, so ~A did not load it and no ~
+node was started. The engine still holds the version it had before under that name (if any); the next ~
+PLAY tries again. The check's message:~%~A"
+                     (synthdef-load-refused-synthdef c)
+                     (sample-rate-text (stability-check-failed-sample-rate c))
+                     (synthdef-load-refused-server c)
+                     ;; With the other entries of the LOAD that failed.
+                     (engine-error-message c)))))
+
+(setf (documentation 'stability-check-failed-message 'function)
+      "Returns the message of the stability check that failed, a string, from the
+STABILITY-CHECK-FAILED condition C: the check's control string with its arguments,
+a whole number below 1e15 as an integer and any other with 6 significant digits.
+
+Examples:
+(stability-check-failed-message
+ (make-condition 'stability-check-failed :synthdef 'tone :kind :load-check-failed
+                                         :check-message \"dx 0.01 is too small\"
+                                         :sample-rate 22050d0))
+=> \"dx 0.01 is too small\""
+      (documentation 'stability-check-failed-sample-rate 'function)
+      "Returns the sample rate in Hz at which the stability check failed, the
+server's, a double-float, from the STABILITY-CHECK-FAILED condition C.
+
+Examples:
+(stability-check-failed-sample-rate
+ (make-condition 'stability-check-failed :synthdef 'tone :kind :load-check-failed
+                                         :check-message \"dx 0.01 is too small\"
+                                         :sample-rate 22050d0))
+=> 22050.0d0")
+
 (defvar *load-failure-hook* nil
   "Test only: NIL, or a function of a display name (a string). A LOAD with an
 entry for which it returns true fails in the client, after the bindings are
@@ -592,6 +648,30 @@ Examples (engine):
 (quit)"
   (send-command (current-server server) :load-synthdef entries))
 
+(defun failed-check-message (message index count)
+  "The message of the stability check that failed for entry INDEX of a LOAD of
+COUNT entries, from MESSAGE, the engine's: what comes before its list of the other
+entries that failed, a line for each (control_load_entries,
+engine/core/control.odin)."
+  (subseq message 0 (loop for i below count
+                          for start = (and (/= i index)
+                                           (search (format nil "~%  entry ~D (path " i) message))
+                          when start minimize start into end
+                          finally (return (and end (plusp end) end)))))
+
+(defun signal-load-error (server error synthdefs)
+  "Signals ERROR, the ENGINE-ERROR of a LOAD on SERVER with an entry for each of
+SYNTHDEFS, in order: as a STABILITY-CHECK-FAILED naming the synthdef when it is
+that a check failed."
+  (let ((index (engine-error-node-id error)))
+    (if (and (eq (engine-error-kind error) :load-check-failed) (< -1 index (length synthdefs)))
+        (error 'stability-check-failed
+               :server server :synthdef (%synthdef-name (nth index synthdefs)) :cause error
+               :kind :load-check-failed :node-id index :message (engine-error-message error)
+               :check-message (failed-check-message (engine-error-message error) index (length synthdefs))
+               :sample-rate (server-sample-rate server))
+        (error error))))
+
 (defun load-built-synthdefs (server built synthdefs)
   "Makes SERVER's engine bind the display name of each of SYNTHDEFS to the hash of
 the matching (library hash) of BUILT, sending one LOAD_SYNTHDEF (and awaiting
@@ -599,7 +679,8 @@ the reply) with an entry for each name whose hash last sent on SERVER
 differs; a name given twice ends on its last entry, as in the engine. Then
 records the hashes sent, and warns of the defaults that the engine's sample rate
 clamps in the synthdefs loaded (DEFAULT-CLAMPED). Synthdefs built in one batch
-share a path."
+share a path. When a stability check of one of them fails, nothing is loaded and
+it signals STABILITY-CHECK-FAILED."
   (let ((entries '())
         (loaded '()))
     (loop for (library hash) in built
@@ -611,7 +692,8 @@ share a path."
                (push (list (uiop:native-namestring library) hash name) entries)
                (push synthdef loaded)))
     (when entries
-      (setf entries (nreverse entries))
+      (setf entries (nreverse entries)
+            loaded (nreverse loaded))   ; the synthdef of each entry
       ;; Forget the old bindings first: if the load fails, the engine's
       ;; bindings are unknown, and the next PLAY loads again.
       (dolist (e entries) (remhash (third e) (server-def-hashes server)))
@@ -622,9 +704,10 @@ share a path."
           (:unreachable (error 'engine-gone :pid (server-pid server)))
           (t (error 'engine-error :kind :invalid-argument
                                   :message "LOAD failed by *LOAD-FAILURE-HOOK* (test only)"))))
-      (await (load-synthdef-entries entries :server server) :timeout 60)
+      (handler-case (await (load-synthdef-entries entries :server server) :timeout 60)
+        (engine-error (e) (signal-load-error server e loaded)))
       (dolist (e entries) (setf (gethash (third e) (server-def-hashes server)) (second e)))
-      (dolist (synthdef (reverse loaded))
+      (dolist (synthdef loaded)
         (let ((checks (%synthdef-default-checks synthdef)))
           (when checks
             (warn-clamped-defaults (%synthdef-name synthdef) checks (server-sample-rate server))))))))
@@ -882,7 +965,8 @@ members (sent as its index), an array a vector of at most its :max reals
 its parameter's range is sent unchanged, and the synth clamps it unless the
 parameter is :CLAMP NIL (see DEFSYNTH). If the LOAD fails, no node is started
 and nothing more is sent: it signals SYNTHDEF-LOAD-REFUSED if the engine
-rejected the LOAD, else the timeout (FUTURE-TIMEOUT) or connection error
+rejected the LOAD (STABILITY-CHECK-FAILED, a kind of it, if one of the synthdef's
+stability checks failed at the server's sample rate), else the timeout (FUTURE-TIMEOUT) or connection error
 (ENGINE-GONE, ...). Either way no loaded version is recorded for the synthdef
 on SERVER, so the next PLAY sends the LOAD again: a node started by PLAY never
 runs a version the client has not successfully loaded on that server. Signals
@@ -916,6 +1000,7 @@ Examples (engine):
         ;; A rejected LOAD (the engine still holds what it held before)
         ;; starts no node.
         (handler-case (ensure-synthdef-loaded server synthdef)
+          (stability-check-failed (e) (error e))
           (engine-error (e)
             (error 'synthdef-load-refused
                    :server server :synthdef (%synthdef-name synthdef) :cause e

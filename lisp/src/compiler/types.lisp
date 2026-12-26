@@ -85,11 +85,12 @@ a string (\"I32\"), or NIL."
 
 (defun node-operand-ids (op operands)
   "The node ids among OPERANDS of a node (op . operands) computed from its
-operands: all of them, but the element of :convert and the bit count of
-:wrap-bits, which are literals."
+operands: all of them, but the element of :convert, the bit count of
+:wrap-bits and the message of :load-check, which are literals."
   (case op
     (:convert (list (second operands)))
     (:wrap-bits (list (first operands)))
+    (:load-check (cons (first operands) (nthcdr 2 operands)))
     ;; Loops (loops.lisp): the literal max, reduction op, test NIL and
     ;; carry width are not node ids.
     (:loop (list (first operands)))
@@ -107,7 +108,7 @@ operands: all of them, but the element of :convert and the bit count of
 
 (defun node-element (op operands element-of)
   "The element type of the node (OP . OPERANDS), ELEMENT-OF giving that of
-an operand id; NIL for :out and :param-range. A state variable (:fb-var w init) has its
+an operand id; NIL for :out, :param-range and :load-check. A state variable (:fb-var w init) has its
 INIT's type; an fb form's variable, without init, is :f64."
   (flet ((of (id) (funcall element-of id)))
     (case op
@@ -118,7 +119,7 @@ INIT's type; an fb form's variable, without init, is :f64."
       (:rng-seed :u64)
       ;; An array input's length placeholder is (:arg i 1 :i64).
       (:arg (or (third operands) :f64))
-      ((:out :param-range :param-default) nil)
+      ((:out :param-range :param-default :load-check) nil)
       (:convert (first operands))
       ((:< :<= :> :>= := :/= :floor :sqrt :sin :cos :tan :exp :log) :f64)
       (:if (of (second operands)))

@@ -138,6 +138,9 @@
    #:synthdef-load-refused-server
    #:synthdef-load-refused-synthdef
    #:synthdef-load-refused-cause
+   #:stability-check-failed
+   #:stability-check-failed-message
+   #:stability-check-failed-sample-rate
    #:propagation-load-failed-ugen
    #:propagation-load-failed-kind
    #:propagation-load-failed-failures

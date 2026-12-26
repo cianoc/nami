@@ -12,7 +12,10 @@
 ;;;;            (clamped: a range can follow the sample rate),
 ;;;;            UPDATE run for every parameter, and the state of z1, fb and
 ;;;;            ugen state variables (0 unless the loop IR gives an initial
-;;;;            value).
+;;;;            value). Last, it runs the stability checks (:load-check) in
+;;;;            order: the first whose test is 0 or NaN sets the check fields
+;;;;            of Load_Env and returns, and the loader refuses the synthdef.
+;;;;            Without checks nothing is written for them.
 ;;;;   PREPARE  copies the image into the instance (RESET does the same), and
 ;;;;            clears the delay lines, which follow the State in the
 ;;;;            instance (state_size adds them; see delays.lisp).
@@ -1109,8 +1112,11 @@ library."
               do (out "	sh.~A_off = delay_off~%" base)
                  (out "	delay_off += ~D~%" length))
         (out "	sh.delay_total = delay_off~%"))
-      (emit-constant-locals (sort (remove-duplicates (append (reads-of (loop-ir-load lir))
-                                                             (mapcar #'second initial-values)))
+      (emit-constant-locals (sort (remove-duplicates
+                                   (append (reads-of (loop-ir-load lir))
+                                           (mapcar #'second initial-values)
+                                           (loop for id in (loop-ir-checks lir)
+                                                 append (resolved-reads lir (node-inputs (loop-ir-node lir id))))))
                                   #'<)
                             :opaque t)
       (dolist (step (loop-ir-load lir)) (emit-step step local 1))
@@ -1138,6 +1144,17 @@ library."
                    (out "	for j in 0 ..< ~D {sh.image.~A[j] = ~A}~%" length f (channel-base lir id k))
                    (out "	sh.image.~A = ~A~%" f (channel-base lir id k))))
       (out "	$update(&sh.image, sh, -1)~%")
+      (dolist (check (loop-ir-checks lir))
+        (destructuring-bind (test control &rest args) (cddr (loop-ir-node lir check))
+          (let ((value (funcall local test 0)))
+            (out "	if ~A == 0 || ~A != ~A { // 0 or NaN~%" value value value))
+          (out "		env.failed = true~%")
+          (out "		env.check_control = ~A~%" (odin-string-literal control))
+          (out "		env.num_check_args = ~D~%" (length args))
+          (loop for arg in args
+                for i from 0
+                do (out "		env.check_args[~D] = ~A~%" i (funcall local arg 0)))
+          (out "		return~%	}~%")))
       (out "}~%~%")
 
       (if lines

@@ -391,9 +391,9 @@ are its operands' ranges (NODE-OPERAND-IDS order)."
 ;;; The analysis
 
 (defun compute-ranges (ir param-ranges notes)
-  "A vector by node id of the RANGE of each node of IR (NIL for :out and
-:param-range), with the parameter ranges PARAM-RANGES (see IR-RANGES) and the GRAPH-RANGE-NOTES
-NOTES (or NIL)."
+  "A vector by node id of the RANGE of each node of IR (NIL for :out,
+:param-range and :load-check), with the parameter ranges PARAM-RANGES (see
+IR-RANGES) and the GRAPH-RANGE-NOTES NOTES (or NIL)."
   (let* ((n (length ir))
          (nodes (coerce ir 'vector))
          (ranges (make-array n :initial-element nil))
@@ -605,7 +605,7 @@ NOTES (or NIL)."
           (setf (gethash (third node) params) (cddr node))))
       (dolist (node ir)
         (destructuring-bind (id op &rest operands) node
-          (unless (member op '(:out :param-range :param-default))
+          (unless (member op '(:out :param-range :param-default :load-check))
             (setf (aref ranges id) (declared-range id (node-range id op operands))))))
       ranges)))
 

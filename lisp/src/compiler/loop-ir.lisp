@@ -14,8 +14,8 @@
 ;;;;              inlined ugen's state variable), or on the time (sample-time,
 ;;;;              node-elapsed): computed every sample, in SEGMENT
 ;;;;
-;;;; (:out and :param-range nodes have none.) :pack and :chan nodes compute
-;;;; nothing (they name channels of other nodes): they get the fastest class of their operands,
+;;;; (:out, :param-range and :load-check nodes have none.) :pack and :chan nodes
+;;;; compute nothing (they name channels of other nodes): they get the fastest class of their operands,
 ;;;; :constant included, and no phase computes them. A ugen is inlined
 ;;;; (defugen.lisp), so its coefficients are ordinary nodes: init-rate ones are
 ;;;; computed in LOAD and kept in Shared, block-rate ones in UPDATE and kept in
@@ -155,12 +155,13 @@ a runtime loop (its :loop or run node) inside another's body, else NIL."
           #'<)))
 
 (defun live-nodes (ir)
-  "By id, whether each node of IR can reach an output or a parameter's range:
-an :out or :param-range node, a node one reads, a state variable's init, and
-the store into a state variable that is live."
-  ;; The roots are the :out nodes, the only ops with an effect beyond their
-  ;; value, and the :param-range nodes, whose bounds are kept. Any future op
-  ;; with a side effect (a write to a buffer or bus, a send, a random
+  "By id, whether each node of IR can reach an output, a parameter's range or a
+stability check: an :out, :param-range or :load-check node, a node one reads, a
+state variable's init, and the store into a state variable that is live."
+  ;; The roots are the :out nodes and the :load-check nodes, the only ops with
+  ;; an effect beyond their value (a check can refuse the LOAD, whether or not
+  ;; the value it guards is used), and the :param-range nodes, whose bounds are
+  ;; kept. Any future op with a side effect (a write to a buffer or bus, a send, a random
   ;; generator's draw that others observe) must be added as a root here,
   ;; or SEGMENT will drop it when nothing reads its value.
   (let* ((nodes (coerce ir 'vector))
@@ -170,7 +171,7 @@ the store into a state variable that is live."
              (unless (aref live id)
                (setf (aref live id) t changed t))))
       (loop for node across nodes
-            when (member (second node) '(:out :param-range :param-default)) do (mark (first node)))
+            when (member (second node) '(:out :param-range :param-default :load-check)) do (mark (first node)))
       (loop while changed
             do (setf changed nil)
                (loop for node across nodes
@@ -185,8 +186,8 @@ the store into a state variable that is live."
 
 (defun node-rate-classes (ir)
   "A vector of the rate class of each node of IR, by id: :constant, :init,
-:block or :sample (NIL for :out and :param-range), or :loop for a member of a runtime loop's
-body (computed by the node that runs the loop)."
+:block or :sample (NIL for :out, :param-range and :load-check), or :loop for a
+member of a runtime loop's body (computed by the node that runs the loop)."
   (let* ((rates (make-array (length ir)))
          (members (ir-loop-members ir))
          ;; The loops whose body has state.
@@ -213,7 +214,7 @@ body (computed by the node that runs the loop)."
                       ;; Set in START, from the node's seed.
                       ((eq op :rng-seed) :block)
                       ((member op '(:input :sample-time :node-elapsed)) :sample)
-                      ((member op '(:out :param-range :param-default)) nil)
+                      ((member op '(:out :param-range :param-default :load-check)) nil)
                       ((alias-op-p op)
                        (reduce (lambda (a b) (if (slower-rate-p a b) b a)) (input-rates)))
                       ((feedback-op-p op) :sample)
@@ -254,6 +255,7 @@ body (computed by the node that runs the loop)."
   (types #() :read-only t)              ; IR-VALUE-TYPES
   (rates #() :read-only t)              ; NODE-RATE-CLASSES
   (load '() :read-only t)               ; steps computed once in LOAD, in IR order
+  (checks '() :read-only t)             ; ids of the :load-check nodes, run after them, in IR order
   (update '() :read-only t)             ; ((param-index ...) (step ...)) groups, see LOWER-TO-LOOP-IR
   (segment '() :read-only t)            ; ids of the :sample nodes, in IR order
   ;; The layout, set by LOWER-TO-LOOP-IR:
@@ -417,7 +419,8 @@ channel of each :lfb-var node SEGMENT computes, in IR order: ((base id d)
 (defun lower-to-loop-ir (ir)
   "The loop IR of the graph IR IR:
 
-LOAD: the init nodes, in IR order: computed once, into Shared.
+LOAD: the init nodes, in IR order: computed once, into Shared. Then the
+stability checks (CHECKS), in IR order, which is the order of the source.
 
 UPDATE: the block nodes (but parameters), grouped by the parameters they
 depend on, as ((param-index ...) (step ...)), the indices sorted: a group
@@ -461,6 +464,8 @@ a list that is never read), the others in IR order."
                     :ir ir :nodes nodes :types types
                     :rates rates
                     :load (nreverse load)
+                    :checks (loop for (id op) in ir
+                                  when (and (eq op :load-check) (aref live id)) collect id)
                     :update (stable-sort (mapcar (lambda (g) (list (first g) (reverse (rest g))))
                                                  (reverse groups))
                                          #'< :key (lambda (g) (length (first g))))

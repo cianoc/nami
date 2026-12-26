@@ -3860,3 +3860,97 @@ FTZ off: normal ~,3F, decaying ~,3F ns/sample, ratio ~,3F (max ns/block decaying
       (is eql (am:alias-energy d 48000 1234.5d0) (am:alias-energy scaled 48000 1234.5d0)))
     (fail (am:fft-real #(1 :x 0 0)) am:harness-error)
     (fail (am:dc-offset (list 1 "a")) am:measurement-error)))
+
+;;; Stability checks (LOAD-CHECK), as LOAD computes them: the harness opens no
+;;; library with a synthdef whose check fails at its rate.
+
+(defun load-check-failure (name &optional (sample-rate 48000))
+  "The message of the check that fails when synthdef NAME is opened at SAMPLE-RATE,
+or NIL when it opens."
+  (multiple-value-bind (library hash) (nami:build-synthdef name :block-size 64)
+    (let ((prefix (format nil "open-synthdef-library: ~A: " hash)))
+      (handler-case
+          (progn (am:close-synthdef-library
+                  (am:open-synthdef-library library :block-size 64 :sample-rate sample-rate))
+                 nil)
+        (am:harness-error (e)
+          (let ((text (princ-to-string e)))
+            (is eql 0 (search prefix text) "~A" text)
+            (subseq text (length prefix))))))))
+
+(defun checks-failure (&rest body)
+  "LOAD-CHECK-FAILURE of a synthdef with the forms BODY."
+  (nami::define-synthdef 'lc-harness '((x 1d0)) body)
+  (unwind-protect (load-check-failure 'lc-harness)
+    (remhash 'lc-harness nami::*synthdefs*)))
+
+(define-test load-check-harness
+  (at::with-scratch-synthdef-cache (cache)
+    (at::with-checked-string ()
+      (is equal "dx 0.01 is below the minimum 0.0154195" (load-check-failure 'at::checked-string 22050))
+      (false (load-check-failure 'at::checked-string 48000))
+      (let ((out (first (am:run-synthdef 'at::checked-string :frames 4800))))
+        (true (some #'plusp out))
+        (true (every (lambda (y) (< (abs y) 10)) out))))))
+
+(define-test load-check-order
+  (at::with-scratch-synthdef-cache (cache)
+    ;; The first to fail, in the order written, wherever the others are.
+    (is equal "second" (checks-failure '(load-check 1 "first") '(load-check 0 "second") '(out 0 x)
+                                       '(load-check 0 "third")))
+    (is equal "2 a" (checks-failure '(load-check 0 "~A a" 2) '(load-check 0 "~A b" 1) '(out 0 x)))
+    (is equal "1 b" (checks-failure '(load-check 0 "~A b" 1) '(load-check 0 "~A a" 2) '(out 0 x)))
+    ;; 0, -0 and NaN fail; every other number holds, infinity too.
+    (loop for (test holds) in '((1 t) (0 nil) (-0d0 nil) (1/2 t) (-1 t) (1d-300 t) ((i64 0) nil) ((i64 -3) t)
+                                ((/ 0 (- (sample-rate) (sample-rate))) nil)
+                                ((sqrt -1) nil)
+                                ((/ 1 (- (sample-rate) (sample-rate))) t)
+                                ((< 1 2) t) ((< 2 1) nil))
+          do (is equal (if holds nil "failed") (checks-failure `(load-check ,test "failed") '(out 0 x))
+                 "test ~S" test))
+    ;; Arguments: numbers of every kind, eight of them.
+    (is equal "1 -2.5 0.333333 48000 NaN 7 1e+20 8"
+        (checks-failure '(load-check 0 "~A ~A ~A ~A ~A ~A ~A ~A" 1 -2.5d0 1/3 (sample-rate) (sqrt -1) (i32 7)
+                                       1d20 8)
+                        '(out 0 x)))))
+
+(define-test load-check-ugens
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (progn
+           (eval '(nami:defugen lc-inner (x (limit :default 2))
+                   (load-check (< limit 5) "limit ~A is not below 5" limit)
+                   (+ x limit)))
+           (eval '(nami:defugen lc-outer (x top) (load-check (< top 100) "top ~A" top) (lc-inner x (* 2 top))))
+           (false (checks-failure '(out 0 (lc-inner x))))
+           (is equal "limit 6 is not below 5" (checks-failure '(out 0 (list (lc-inner x) (lc-inner x 6)))))
+           (is equal "limit 8 is not below 5" (checks-failure '(out 0 (lc-outer x 4))))
+           (is equal "top 100" (checks-failure '(out 0 (lc-outer x 100))))
+           ;; The channel that fails, in ugens and in a synthdef's own check.
+           (is equal "limit 7 is not below 5" (checks-failure '(out 0 (lc-inner x (list 1 7 9)))))
+           (is equal "limit 9 is not below 5" (checks-failure '(out 0 (lc-inner (list x x) (list 1 9)))))
+           (is equal "b 20" (checks-failure '(load-check (list 1 0) "b ~A" (list 10 20 30)) '(out 0 x)))
+           (is equal "b 10" (checks-failure '(load-check (< (* (list 1 2) (sample-rate)) 50000) "b ~A" 10)
+                                            '(out 0 x)))
+           ;; A branch that is not taken has no checks.
+           (false (checks-failure '(out 0 (let () (when nil (load-check 0 "never")) x)))))
+      (remhash "LC-INNER" nami::*ugens*)
+      (remhash "LC-OUTER" nami::*ugens*))))
+
+(define-test load-check-leaves-output
+  ;; A check that holds changes no sample, with or without other work in LOAD.
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (flet ((outputs (check signal)
+                  (nami::define-synthdef 'lc-same '((freq 441)) `(,@check (out 0 ,signal)))
+                  (am:run-synthdef 'lc-same :frames 1000)))
+           (dolist (signal '(freq (lpf (lf-saw freq) 1000 1)))
+             (is equalp (outputs '() signal)
+                 (outputs '((load-check 1 "plain") (load-check (< (/ 340 (sample-rate)) 1) "~A" (sample-rate)))
+                          signal))))
+      (remhash 'lc-same nami::*synthdefs*))))
+
+(define-test load-check-message-text
+  (at::with-scratch-synthdef-cache (cache)
+    (dolist (text (at::load-check-hard-texts))
+      (is equal text (checks-failure `(load-check 0 ,(at::tilde-doubled text)) '(out 0 x))))))

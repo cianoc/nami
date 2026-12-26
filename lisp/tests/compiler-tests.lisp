@@ -4281,3 +4281,211 @@ node lines from there up to the cluster's closing `  }` line, in order."
            (is equal "Doubles." (documentation 'doc-x 'nami::ugen))
            (is equal "Still a function." (documentation 'doc-x 'function)))
       (fmakunbound 'doc-x))))
+
+;;; LOAD-CHECK (spec, "Stability checks"): a statement of DEFSYNTH and DEFUGEN
+;;; bodies, compiled to a :load-check node. Here the compile errors and the IR;
+;;; the checks run in LOAD in measure-tests.lisp (the harness) and
+;;; server-tests.lisp (the engine).
+
+(defun define-checked-string ()
+  "CHECKED-STRING: a finite-difference string of 20 segments of 1 cm, waves at 340
+m/s, which is stable only while a wave crosses less than a segment in a sample."
+  (nami:defsynth checked-string ()
+    (load-check (< (* 340 (/ 1 (sample-rate))) 0.01d0)
+                "dx ~A is below the minimum ~A" 0.01d0 (/ 340 (sample-rate)))
+    (out 0 (fd-string (impulse-at-start) 340 0.01d0))))
+
+(defun define-string-ugens ()
+  "FD-STRING, the string without its check, and IMPULSE-AT-START, 1 at the node's
+first sample and 0 after."
+  (eval '(nami:defugen impulse-at-start ()
+          (state (x 1))
+          (let ((y x)) (setf x 0) y)))
+  (eval '(nami:defugen fd-string (in (c :default 340) (dx :default 1/100))
+          (state (u #(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+                 (old #(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+          (let* ((k (/ c (* dx (sample-rate))))
+                 (k2 (* k k)))
+            (loop for i from 1 to 19
+                  do (setf (aref old i)
+                           (- (+ (* 2 (- 1 k2) (aref u i)) (* k2 (+ (aref u (- i 1)) (aref u (+ i 1)))))
+                              (aref old i))))
+            (setf (aref old 4) (+ (aref old 4) in))
+            (loop for i from 1 to 19
+                  do (let ((new (aref old i)))
+                       (setf (aref old i) (aref u i)
+                             (aref u i) new)))
+            (aref u 13)))))
+
+(defmacro with-checked-string (() &body body)
+  "BODY with CHECKED-STRING and its ugens defined."
+  `(with-propagation-scratch (:ugens (fd-string impulse-at-start) :synthdefs (checked-string))
+     (define-string-ugens)
+     (define-checked-string)
+     ,@body))
+
+(defun load-check-error (check &rest params)
+  "The message of the compile error of a synthdef with the form CHECK and PARAMS,
+or NIL."
+  (let ((c (compile-error-of
+            (lambda () (nami::define-synthdef 'lc-bad params `(,check (out 0 0d0)))))))
+    (remhash 'lc-bad nami::*synthdefs*)
+    (and c (nami:synth-compile-error-message c))))
+
+(define-test load-check-errors
+  (flet ((check (words check &rest params)
+           (let ((message (apply #'load-check-error check params)))
+             (true message "~S compiled" check)
+             (dolist (word words)
+               (true (search word message) "~S does not say ~S: ~A" check word message)))))
+    ;; A test or an argument that LOAD does not know, naming it.
+    (check '("test" "(< FREQ 100)") '(load-check (< freq 100) "x") '(freq 1))
+    (check '("argument" "(* 2 FREQ)") '(load-check 1 "~A ~A" 5 (* 2 freq)) '(freq 1))
+    (check '("argument" "FREQ") '(load-check 1 "~A" freq) '(freq :type :int :default 1))
+    (check '("argument" "(LENGTH A)") '(load-check 1 "~A" (length a))
+           '(a :type (array :max 4) :default #(1 2)))
+    (dolist (form '((sample-time) (session-seconds) (node-elapsed) (node-elapsed :samples)
+                    (sin-osc 100) (z1 1) (white-noise) (list 1 (sample-time))
+                    (fb (y) (+ y 1)) (delay-n 1 0.01d0 :max 0.1d0)))
+      (check (list "test" (prin1-to-string form)) `(load-check ,form "x"))
+      (check (list "argument" (prin1-to-string form)) `(load-check 1 "~A" ,form)))
+    ;; Directives.
+    (loop for (control directive) in '(("~a" "~a") ("~D" "~D") ("x ~5A" "~5") ("x~%" "~%") ("x ~" "~")
+                                       ("~A ~~~" "~") ("~:A" "~:"))
+          do (check (list "~A and ~~" (format nil "not ~S" directive)) `(load-check 1 ,control 5)))
+    ;; Their number.
+    (check '("1 ~A" "0 arguments") '(load-check 1 "~A"))
+    (check '("0 ~A" "1 argument") '(load-check 1 "x" 5))
+    (check '("0 ~A" "1 argument") '(load-check 1 "~~A" 5))
+    (check '("2 ~A" "3 arguments") '(load-check 1 "~A~~~A" 1 2 3))
+    (check '("at most 8" "9") '(load-check 1 "~A~A~A~A~A~A~A~A~A" 1 2 3 4 5 6 7 8 9))
+    (false (load-check-error '(load-check 1 "~A~A~A~A~A~A~A~A~~" 1 2 3 4 5 6 7 8)))
+    ;; The message is a literal string, and one that C can hold.
+    (check '("literal string" "MESSAGE") '(load-check 1 message))
+    (check '("literal string" "5") '(load-check 1 5))
+    (check '("null character") `(load-check 1 ,(format nil "a~Ab" (code-char 0))))
+    (check '("LOAD-CHECK takes") '(load-check))
+    (check '("LOAD-CHECK takes") '(load-check 1))
+    ;; It has no value.
+    (dolist (form '((load-check 1 "x") (+ 1 (load-check 1 "x")) (let ((a 1)) (load-check a "x"))
+                    (let ((a (load-check 1 "x"))) a) (if t (load-check 1 "x"))))
+      (let ((message (form-error form)))
+        (true (and message (search "LOAD-CHECK" message) (search "no value" message)) "~S: ~A" form message)))
+    ;; A body needs an OUT beside its checks.
+    (let ((c (compile-error-of (lambda () (nami:defsynth lc-bad () (load-check 1 "x"))))))
+      (true (and c (search "at least one (OUT bus signal)" (nami:synth-compile-error-message c))) "~A" c))
+    ;; An error in the test is the test's.
+    (check '("NO-SUCH-UGEN") '(load-check (no-such-ugen) "x")))
+  (true (search "LOAD-CHECK" (definition-error '(nami:defugen load-check (x) x)))))
+
+(define-test load-check-errors-in-ugens
+  (with-scratch-ugens (lc-ugen lc-outer lc-array)
+    ;; At the definition: what no call can make known.
+    (dolist (form '((sample-time) (node-elapsed) z (sin-osc 100) (+ x z)))
+      (let ((message (ugen-error `(nami:defugen lc-ugen (x) (state (z 0)) (load-check ,form "x") x))))
+        (true (and message (search "test" message) (search (prin1-to-string form) message))
+              "~S: ~A" form message)))
+    (let ((message (ugen-error '(nami:defugen lc-ugen (x) (load-check x "x")))))
+      (true (and message (search "no value" message)) "~A" message))
+    ;; At a call: an input that the check reads and LOAD does not know.
+    (eval '(nami:defugen lc-ugen (x (limit :default 2) (gain :default 1))
+            (load-check (< limit 3) "limit ~A" limit)
+            (* x gain)))
+    (eval '(nami:defugen lc-outer (x top) (lc-ugen x :limit (* 2 top))))
+    (flet ((message-of (form)
+             (form-error form)))
+      ;; X and GAIN take any signal: the check does not read them.
+      (false (message-of '(lc-ugen (sin-osc freq) 1 x)))
+      (loop for (form input) in '(((lc-ugen 1 freq) "LIMIT")
+                                  ((lc-ugen 1 (list 1 freq)) "LIMIT")
+                                  ((lc-ugen 1 (list 1 (list 1 freq))) "LIMIT")
+                                  ((lc-ugen 1 (sample-time)) "LIMIT")
+                                  ((lc-outer 1 freq) "TOP"))
+            do (let ((message (message-of form)))
+                 (true message "~S compiled" form)
+                 (dolist (word (list input "(LOAD-CHECK (< LIMIT 3) \"limit ~A\" LIMIT)"))
+                   (true (search word message) "~S does not say ~S: ~A" form word message)))))
+    ;; An array input, by its elements or its length.
+    (eval '(nami:defugen lc-array ((xs :type (array :max 4)))
+            (load-check (> (length xs) 1) "x")
+            (mix (channels xs))))
+    (false (form-error '(lc-array #(1 2))))
+    (let ((c (compile-error-of (lambda () (nami:defsynth lc-bad ((a :type (array :max 4) :default #(1 2)))
+                                            (out 0 (lc-array a)))))))
+      (true (and c (search "XS" (nami:synth-compile-error-message c))) "~A" c))))
+
+(defun load-check-texts (name)
+  "The messages of the checks of synthdef NAME, in the order LOAD runs them."
+  (mapcar #'fourth (ir-ops (nami:synthdef-ir name) :load-check)))
+
+(define-test load-check-ir
+  (with-propagation-scratch (:ugens (lc-low lc-mid lc-wide) :synthdefs (lc-ir))
+    (flet ((texts (&rest body)
+             (nami::define-synthdef 'lc-ir '((freq 100d0)) body)
+             ;; Whatever is in the IR is in the code.
+             (is = (length (load-check-texts 'lc-ir))
+                 (count-of "env.check_control = " (proc-text (emitted-source 'lc-ir) "load")))
+             (load-check-texts 'lc-ir)))
+      (is equal '() (texts '(out 0 freq)))
+      (false (search "env.failed" (emitted-source 'lc-ir)))
+      ;; In source order, also among the OUTs.
+      (is equal '("a" "b" "c")
+          (texts '(load-check 1 "a") '(out 0 freq) '(load-check 2 "b") '(out 1 freq) '(load-check 1 "c")))
+      ;; Statements of a LET, a condition's chosen branch and a loop's DO.
+      (is equal '("a" "b" "taken")
+          (texts '(out 0 (let ((dx 1/2))
+                           (load-check dx "a")
+                           (let ((c 2)) (load-check c "b"))
+                           (when (> dx 1) (load-check 0 "when"))
+                           (if (< dx 1) (load-check 1 "taken") (load-check 0 "not taken"))
+                           freq))))
+      ;; Ugens, called from the synthdef and from another ugen; equal checks
+      ;; are one, whoever makes them.
+      (eval '(nami:defugen lc-low (x (limit :default 2)) (load-check (< limit 5) "low ~A" limit) (z1 x)))
+      (eval '(nami:defugen lc-mid (x) (load-check 1 "mid") (+ (lc-low x) (lc-low (* 2 x) 3))))
+      (is equal '("low ~A") (texts '(out 0 (lc-low freq))))
+      (is equal '("low ~A") (texts '(out 0 (list (lc-low freq) (lc-low (* 2 freq))))))
+      (is equal '("low ~A" "low ~A") (texts '(out 0 (list (lc-low freq) (lc-low freq 3)))))
+      (is equal '("mid" "low ~A" "low ~A") (texts '(out 0 (list (lc-mid freq) (lc-low freq 3)))))
+      ;; Also when nothing uses the ugen's value; a check is live in itself.
+      (is equal '("low ~A") (texts '(out 0 (let ((y (lc-low freq))) freq))))
+      (true (search "LOAD-CHECK \\\"low ~A" (with-output-to-string (s) (nami:synthdef-graphviz 'lc-ir s))))
+      (is equal '("same") (texts '(load-check 1 "same") `(load-check 1 ,(coerce "same" 'simple-base-string))
+                                 '(out 0 freq)))
+      ;; One per channel of the test or an argument, the shorter wrapping, in a
+      ;; synthdef and in ugens that are widened or inlined once per channel.
+      (is equal '("a ~A" "a ~A") (texts '(load-check (list 1 2) "a ~A" 5) '(out 0 freq)))
+      (is equal '("a ~A" "a ~A" "a ~A") (texts '(load-check (list 1 2) "a ~A" (list 5 6 7)) '(out 0 freq)))
+      (is equal '("a" "a" "a") (texts '(load-check (list 1 (list 2 3)) "a") '(out 0 freq)))
+      (is equal '("low ~A" "low ~A") (texts '(out 0 (lc-low freq (list 2 3)))))
+      (is equal '("low ~A") (texts '(out 0 (lc-low (list freq 1) 3))))
+      (eval '(nami:defugen lc-wide (x limit)
+              (load-check (< limit 5) "wide ~A" limit)
+              (mix (* x (list limit 1)))))
+      (is equal '("wide ~A" "wide ~A") (texts '(out 0 (lc-wide freq (list 2 3))))))))
+
+(define-test load-check-in-loops
+  (with-propagation-scratch (:ugens (lc-do) :synthdefs (lc-loop))
+    (nami:defsynth lc-loop ((freq 100))
+      (out 0 (loop for i below 3
+                   sum (let ((k (+ i 1))) (load-check (< k 9) "k ~A" k) (* k freq)))))
+    (is = 3 (length (load-check-texts 'lc-loop)))
+    (nami:defsynth lc-loop ((freq 100))
+      (out 0 (loop for i below 1
+                   sum (let () (load-check (< i 9) "i ~A" i) (* (+ i 1) freq)))))
+    (is = 1 (length (load-check-texts 'lc-loop)))
+    (eval '(nami:defugen lc-do (x)
+            (loop for i below 3 do (load-check (< (* i (/ x (sample-rate))) 9) "i ~A" i))
+            x))
+    (nami:defsynth lc-loop () (out 0 (lc-do 5)))
+    (is = 3 (length (load-check-texts 'lc-loop)))
+    ;; In a runtime loop, one that does not read the index runs once.
+    (nami:defsynth lc-loop ((n :type :int :range (0 4) :default 2))
+      (out 0 (loop for i below n sum (let () (load-check (< (sample-rate) 9) "x") (f64 i)))))
+    (is = 1 (length (load-check-texts 'lc-loop)))
+    ;; A runtime loop's index is not known in LOAD.
+    (let ((c (compile-error-of
+              (lambda ()
+                (nami:defsynth lc-loop ((n :type :int :range (0 4) :default 2))
+                  (out 0 (loop for i below n sum (let () (load-check (< i 9) "x") (f64 i)))))))))
+      (true (and c (search "(< I 9)" (nami:synth-compile-error-message c))) "~A" c))))

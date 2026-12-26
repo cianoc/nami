@@ -5,8 +5,9 @@ the compiled code must match bit for bit, run the contract tests every ugen
 should pass, and measure its frequency response, distortion, aliasing,
 intermodulation, zipper noise and cost. You will then turn it into a cascade
 of a variable number of stages with a state array and a `loop`, write a comb
-filter on a delay line, excite it with noise that repeats from a seed, and see
-where to keep such ugens in a system of your own. Last, you play two of them
+filter on a delay line, excite it with noise that repeats from a seed, model a
+string with a check that refuses sample rates it can't run at, and see where to
+keep such ugens in a system of your own. Last, you play two of them
 through the engine and listen.
 
 The guide assumes you have read [the getting-started
@@ -958,6 +959,84 @@ scheduled for a later time keeps the seed it was given. `play` takes a
 (server-seed)
 (play 'two-noises :seed 7)
 ```
+
+## A string, and a check that it is stable
+
+Some models only work at some sample rates. This string is cut into 20
+segments of `dx` metres, and each sample moves every point by what its
+neighbours did in the sample before:
+
+```lisp
+(defugen my-string (in (c :default 340) (dx :default 1/100))
+  :description "A string fixed at both ends, 20 segments of DX m, its waves at C m/s."
+  (state (u #(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+         (old #(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+  (load-check (< (* c (/ 1 (sample-rate))) dx)
+              "dx ~A is below the minimum ~A" dx (/ c (sample-rate)))
+  (let* ((k (/ c (* dx (sample-rate))))
+         (k2 (* k k)))
+    ;; The next sample of each point, in OLD.
+    (loop for i from 1 to 19
+          do (setf (aref old i)
+                   (- (+ (* 2 (- 1 k2) (aref u i))
+                         (* k2 (+ (aref u (- i 1)) (aref u (+ i 1)))))
+                      (aref old i))))
+    (setf (aref old 4) (+ (aref old 4) in))
+    ;; Swap: U is the newer again.
+    (loop for i from 1 to 19
+          do (let ((new (aref old i)))
+               (setf (aref old i) (aref u i))
+               (setf (aref u i) new)))
+    (aref u 13)))
+=> MY-STRING
+```
+
+In one sample a wave must cross less than one segment. If it crosses more,
+the output grows until it overflows. `load-check` states that limit. It runs once, when a synth that uses
+the ugen is loaded, and nothing of it is left in the code that makes the
+sound. When the test is false (0, or NaN) the load is refused, with your message: each
+`~A` is replaced by the next argument, and `~~` gives a tilde.
+
+This synth plucks the string with a 1 at its first sample. At 48 kHz a wave
+crosses 7 mm in a sample, and the string rings:
+
+```lisp
+(defsynth plucked-string ()
+  (out 0 (my-string (< (node-elapsed :samples) 1))))
+=> PLUCKED-STRING
+(< 0 (reduce #'max (first (measure:run-synthdef 'plucked-string :frames 4800))) 10)
+=> T
+```
+
+At 22.05 kHz it would cross 15 mm, so the harness doesn't open it:
+
+```lisp
+(handler-case (measure:run-synthdef 'plucked-string :frames 4800 :sample-rate 22050)
+  (measure:harness-error (c)
+    (and (search "dx 0.01 is below the minimum 0.0154195" (princ-to-string c)) t)))
+=> T
+```
+
+In the engine, `play` signals `stability-check-failed`, which holds the
+message and the sample rate. No node starts. If you redefine a synth while it
+plays and the new version fails its check, the old version goes on playing.
+
+A check can use only what is known when the synth is loaded: numbers,
+`(sample-rate)` and values computed from them. A ugen's check may read its
+inputs, and then every call must give those inputs such values. A parameter is
+a compile error:
+
+```lisp
+(handler-case (defsynth loose-string ((dx 1/100))
+                (out 0 (my-string (< (node-elapsed :samples) 1) :dx dx)))
+  (synth-compile-error (c)
+    (and (search "Input DX of MY-STRING" (synth-compile-error-message c)) t)))
+=> T
+```
+
+The contract tests drive a ugen's inputs with parameters and signals, so they
+can't run one whose check reads an ordinary input. Make such an input literal,
+as `(dx :one-of (1/100 1/50) :default 1/100)`, and they can.
 
 ## Keep your ugens in a system of your own
 

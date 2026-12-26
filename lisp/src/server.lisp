@@ -22,7 +22,8 @@
    (message :initarg :message :initform "" :reader engine-error-message))
   (:documentation "An ERROR reply from the engine, signalled by AWAIT on the
 command's future. ENGINE-ERROR-KIND is the error kind (a keyword, see
-DECODE-REPLY), ENGINE-ERROR-NODE-ID the node it concerns (0 for none) and
+DECODE-REPLY), ENGINE-ERROR-NODE-ID the node it concerns (0 for none; for
+:LOAD-CHECK-FAILED no node, but the index of a LOAD's entry) and
 ENGINE-ERROR-MESSAGE the engine's text.
 
 Examples (engine):
@@ -32,10 +33,13 @@ Examples (engine):
 => \"Nami engine error :UNKNOWN-NODE (node 999999): unknown node 999999\"
 (quit)")
   (:report (lambda (c s)
-             (format s "Nami engine error ~S~:[~; (node ~:*~D)~]: ~A"
-                     (engine-error-kind c)
-                     (let ((n (engine-error-node-id c))) (and n (plusp n) n))
-                     (engine-error-message c)))))
+             (let ((kind (engine-error-kind c))
+                   (n (engine-error-node-id c)))
+               (format s "Nami engine error ~S~@[ (~A)~]: ~A" kind
+                       (cond ((null n) nil)
+                             ((eq kind :load-check-failed) (format nil "LOAD entry ~D" n))
+                             ((plusp n) (format nil "node ~D" n)))
+                       (engine-error-message c))))))
 
 (define-condition engine-gone (error)
   ((pid :initarg :pid :initform nil :reader engine-gone-pid))
@@ -101,7 +105,8 @@ Examples:
 => :BAD-PARAM"
       (documentation 'engine-error-node-id 'function)
       "Returns the node ID the ENGINE-ERROR C concerns, or 0 when it concerns
-no node.
+no node. For the kind :LOAD-CHECK-FAILED it is no node ID but the index, from 0,
+of the LOAD entry whose synthdef's stability check failed.
 
 Examples (engine):
 (boot :driver :null)

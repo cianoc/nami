@@ -1,7 +1,10 @@
 package harness
 
+import "core:c"
 import "core:fmt"
 import "core:math"
+import "core:os"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 import "engine:core"
@@ -162,6 +165,40 @@ test_harness_load_check :: proc(t: ^testing.T) {
 	if lib == nil {return}
 	defer ah_close(lib)
 	testing.expect_value(t, ah_num_defs(lib), 2)
+}
+
+// Whether this process has the library at `path` open (RTLD_NOLOAD, which
+// core:sys/posix lacks, opens nothing).
+library_is_open :: proc(path: cstring) -> bool {
+	RTLD_NOLOAD: c.int = 0x10 when ODIN_OS == .Darwin else 0x4
+	handle := posix.dlopen(path, transmute(posix.RTLD_Flags)RTLD_NOLOAD + {.NOW})
+	if handle == nil {return false}
+	posix.dlclose(handle)
+	return true
+}
+
+// A failed ah_open unloads the library's other defs, whose checks held: the
+// library is closed.
+@(test)
+test_harness_load_check_closes_library :: proc(t: ^testing.T) {
+	// A copy, which no other test has open. (ah_open frees the temporary allocator.)
+	path := fmt.caprintf("build/test-harness-load-check.%s", core.dylib_ext())
+	defer delete(path)
+	data, read_err := os.read_entire_file(fmt.tprintf("build/fixtures/failing_check.%s", core.dylib_ext()), context.allocator)
+	defer delete(data)
+	if !testing.expect_value(t, read_err, nil) {return}
+	if !testing.expect_value(t, os.write_entire_file(string(path), data), nil) {return}
+	defer os.remove(string(path))
+
+	testing.expect(t, ah_open(path, 22050, 64) == nil)
+	testing.expect_value(t, string(ah_last_error()), "failing_check: unstable at 22050 Hz (needs 40000, ~)")
+	testing.expect(t, !library_is_open(path), "a failed ah_open left the library open")
+	// The same copy, when its checks hold: open until ah_close.
+	lib := ah_open(path, 48000, 64)
+	if !testing.expectf(t, lib != nil, "ah_open: %s", ah_last_error()) {return}
+	testing.expect(t, library_is_open(path))
+	ah_close(lib)
+	testing.expect(t, !library_is_open(path))
 }
 
 @(test)

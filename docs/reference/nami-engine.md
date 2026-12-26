@@ -535,7 +535,8 @@ members (sent as its index), an array a vector of at most its :max reals
 its parameter's range is sent unchanged, and the synth clamps it unless the
 parameter is :CLAMP NIL (see DEFSYNTH). If the LOAD fails, no node is started
 and nothing more is sent: it signals SYNTHDEF-LOAD-REFUSED if the engine
-rejected the LOAD, else the timeout (FUTURE-TIMEOUT) or connection error
+rejected the LOAD (STABILITY-CHECK-FAILED, a kind of it, if one of the synthdef's
+stability checks failed at the server's sample rate), else the timeout (FUTURE-TIMEOUT) or connection error
 (ENGINE-GONE, ...). Either way no loaded version is recorded for the synthdef
 on SERVER, so the next PLAY sends the LOAD again: a node started by PLAY never
 runs a version the client has not successfully loaded on that server. Signals
@@ -1609,7 +1610,8 @@ An array parameter, (name :type (array :max n [:element type]) :default
 current length is the length of the vector last sent.
 The BODY forms are
 (OUT bus signal), BUS a literal integer: the signal's channels go to
-consecutive channels from BUS. Signals are numbers, parameter names,
+consecutive channels from BUS; and stability checks, (LOAD-CHECK test message
+argument ...) (below). Signals are numbers, parameter names,
 ugen calls such as (SAW freq), (SIN-OSC freq), (PULSE freq width), (LPF in
 freq q), (HPF in freq q), (BPF in freq q) and (ONEPOLE in freq) (see
 ugen-library.lisp; inputs by position, then by keyword, as (LPF x :q 2), a
@@ -1656,6 +1658,19 @@ Time: (sample-time) is the engine's sample counter, an i64;
 node started at sample 1000.25 reads 0.75 samples at sample 1001. At its first
 sample, which can lie just before the exact start, it reads 0. The units :beats
 and :bars are a compile error until plan 5.
+
+Stability checks: (load-check test message argument ...) runs once, when the
+synthdef is loaded at the engine's sample rate, and refuses the load if TEST is 0
+or NaN: PLAY signals STABILITY-CHECK-FAILED, and the version loaded before keeps
+playing. Use it where a model works only at some sample rates. MESSAGE is a literal
+string, in which ~A stands for the next argument and ~~ for a tilde; it takes no
+other directive, and at most 8 arguments. TEST and the arguments may use only
+numbers, (sample-rate) and values computed from them; anything else, such as a
+parameter or the time, is a compile error. Checks run in the order written, and
+the first to fail is reported. A check has no value: it is a form of the body
+beside OUT, or a form before the last in the body of a LET or of a ugen, where it
+runs whether or not the ugen's value is used. Equal checks, as of a ugen called
+twice, run once; a multichannel test or argument makes one check per channel.
 
 Numeric types: signals are f64 unless converted with (i8 x), (i16 x),
 (i32 x), (i64 x), (u8 x), (u16 x), (u32 x), (u64 x) or back with (f64 x).
@@ -1756,6 +1771,13 @@ Examples:
 (handler-case (defsynth doc-beats () (out 0 (node-elapsed :beats)))
   (synth-compile-error (c) (synth-compile-error-message c)))
 => "The unit :BEATS of NODE-ELAPSED arrives with plan 5 (clocks); for now it is :SECONDS or :SAMPLES."
+(defsynth doc-string-step ()
+  (load-check (< (/ 340 (sample-rate)) 1/100) "~A m is too long a step" (/ 340 (sample-rate)))
+  (out 0 (/ 340 (sample-rate))))
+=> DOC-STRING-STEP
+(handler-case (defsynth doc-bad-check ((freq 220)) (load-check (> freq 0) "no") (out 0 freq))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "The test (> FREQ 0) of LOAD-CHECK is not known when the synthdef is loaded: it may use only numbers, (sample-rate) and values computed from them."
 (defsynth doc-crush ((x 1/3)) (out 0 (/ (f64 (i16 (* x 32767))) 32767)))
 => DOC-CRUSH
 (handler-case (defsynth doc-mixed ((x 1) (y 2)) (out 0 (+ (i32 x) (u8 y))))
@@ -1889,7 +1911,11 @@ element, read as an array of their current values (AREF, LENGTH,
 CHANNELS) and set an element at a time with (setf (aref var i) expr), I
 clamped to the array's indices like AREF's; a literal I sets one element,
 any other sets the element it selects. SETF of state is also allowed in
-the forms of a LOOP's DO (docs/spec.md, Arrays and loops). The value of
+the forms of a LOOP's DO (docs/spec.md, Arrays and loops). A stability check,
+(load-check test message argument ...) (see DEFSYNTH), goes before the last form,
+after STATE. It may read the ugen's inputs; then each call must give those only
+numbers, (sample-rate) and values computed from them, else it is a compile error
+naming the input. The value of
 the last form is the ugen's output. Its inputs are f64. A ugen may call the ugens defined before it,
 but not itself, nor one that calls it, directly or through others. The body is compiled when the DEFUGEN
 form is evaluated (an error then is a SYNTH-COMPILE-ERROR naming the ugen)
@@ -2179,7 +2205,8 @@ Examples (engine):
 `(condition)`
 
 Returns the node ID the ENGINE-ERROR C concerns, or 0 when it concerns
-no node.
+no node. For the kind :LOAD-CHECK-FAILED it is no node ID but the index, from 0,
+of the LOAD entry whose synthdef's stability check failed.
 
 Examples (engine):
 
@@ -2378,6 +2405,41 @@ Examples:
 (propagation-load-failed-ugen
  (make-condition 'propagation-load-failed :ugen 'doc-twice :failures '()))
 => DOC-TWICE
+```
+
+### stability-check-failed-message
+
+`(condition)`
+
+Returns the message of the stability check that failed, a string, from the
+STABILITY-CHECK-FAILED condition C: the check's control string with its arguments,
+a whole number below 1e15 as an integer and any other with 6 significant digits.
+
+Examples:
+
+```lisp
+(stability-check-failed-message
+ (make-condition 'stability-check-failed :synthdef 'tone :kind :load-check-failed
+                                         :check-message "dx 0.01 is too small"
+                                         :sample-rate 22050d0))
+=> "dx 0.01 is too small"
+```
+
+### stability-check-failed-sample-rate
+
+`(condition)`
+
+Returns the sample rate in Hz at which the stability check failed, the
+server's, a double-float, from the STABILITY-CHECK-FAILED condition C.
+
+Examples:
+
+```lisp
+(stability-check-failed-sample-rate
+ (make-condition 'stability-check-failed :synthdef 'tone :kind :load-check-failed
+                                         :check-message "dx 0.01 is too small"
+                                         :sample-rate 22050d0))
+=> 22050.0d0
 ```
 
 ### synth-build-error-command
@@ -2964,7 +3026,8 @@ Examples:
 
 An ERROR reply from the engine, signalled by AWAIT on the
 command's future. ENGINE-ERROR-KIND is the error kind (a keyword, see
-DECODE-REPLY), ENGINE-ERROR-NODE-ID the node it concerns (0 for none) and
+DECODE-REPLY), ENGINE-ERROR-NODE-ID the node it concerns (0 for none; for
+:LOAD-CHECK-FAILED no node, but the index of a LOAD's entry) and
 ENGINE-ERROR-MESSAGE the engine's text.
 
 Examples (engine):
@@ -3172,6 +3235,33 @@ Examples:
   (defsynth doc-half () (out 0 0.5))
   (synthdef-ir 'doc-half))
 => ((0 :CONST 0.5d0) (1 :OUT 0 0))
+```
+
+### stability-check-failed
+
+Signalled by PLAY when a stability check of the synthdef, a
+LOAD-CHECK in its body or in a ugen it uses (see DEFSYNTH), fails at the engine's
+sample rate. It is a SYNTHDEF-LOAD-REFUSED: no node was started, the engine still
+holds the version it held before under that name (if any), whose nodes keep
+playing, and the next PLAY tries again. STABILITY-CHECK-FAILED-MESSAGE and
+-SAMPLE-RATE read the check's message and the rate, SYNTHDEF-LOAD-REFUSED-SYNTHDEF
+the synthdef's name. A ugen or parameter type whose redefinition makes a check fail
+gives it as a failure of the warning PROPAGATION-LOAD-FAILED. When one LOAD holds
+several synthdefs, the condition names the first whose check failed, and its
+ENGINE-ERROR-MESSAGE lists the others.
+
+Examples (engine):
+
+```lisp
+(defsynth doc-strict ()
+  (load-check (< (sample-rate) 40000) "~A Hz is too high" (sample-rate))
+  (out 0 0))
+(boot :driver :null)
+(handler-case (play 'doc-strict)
+  (stability-check-failed (c)
+    (list (synthdef-load-refused-synthdef c) (stability-check-failed-message c))))
+=> (DOC-STRICT "48000 Hz is too high")
+(quit)
 ```
 
 ### synth-build-error

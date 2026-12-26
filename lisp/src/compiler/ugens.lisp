@@ -14,7 +14,7 @@
 ;;;; functions SBCL's TAN, SIN, ... call for a double, so references can match
 ;;;; bit for bit.
 
-(defparameter *compiler-version* "0.32.0"
+(defparameter *compiler-version* "0.33.0"
   "The version of the defsynth compiler, a string; part of every synthdef
 hash, so a new compiler rebuilds every synthdef.
 
@@ -113,6 +113,8 @@ digits becomes _, and a leading digit gets a s_ prefix."
             "SELECT-NTH"
             ;; Time values (graph.lisp).
             "SAMPLE-TIME" "SESSION-SECONDS" "NODE-ELAPSED"
+            ;; Stability checks (graph.lisp) and their IR op.
+            "LOAD-CHECK"
             ;; The forms that choose as the body compiles (conditions.lisp).
             "IF" "WHEN" "UNLESS" "COND" "CASE" "ECASE"
             ;; The operators of their conditions that are none here otherwise.
@@ -184,6 +186,8 @@ Examples:
   (ugens '() :read-only t)              ; names of the ugens it inlines, transitively
   (calls '() :read-only t)              ; names of the ugens the body itself calls, inlined or not
   (held-defaults '() :read-only t)      ; *HELD-DEFAULTS* of its body and the ugens it inlines
+  (checks '() :read-only t)             ; (id . form): its :load-check nodes and the LOAD-CHECK
+                                        ; form of each, its own or an inlined ugen's
   (declared '() :read-only t))          ; (id lo hi arg-ids): the outputs of calls in it of ugens
                                         ; with an :output-range, for range analysis (ranges.lisp)
 

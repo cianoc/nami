@@ -31,6 +31,14 @@
 ;;;;                           given to an f64 variable is converted, and any
 ;;;;                           other mismatch is an error.
 ;;;;
+;;;;   (load-check test message arg ...)  before the last form, as in a DEFSYNTH:
+;;;;                           a :load-check node. Its test and arguments may
+;;;;                           read the ugen's inputs; a call that gives one
+;;;;                           of those a value LOAD does not know is a
+;;;;                           compile error (CHECK-LOAD-CHECK-INPUTS).
+;;;;                           Checks are interned, so equal ones of several
+;;;;                           calls are one.
+;;;;
 ;;;; The value of the last form is the ugen's output. A state variable is an
 ;;;; (:fb-var 1 init) node holding the value it had at the end of the last
 ;;;; sample; a SETF rebinds the name to the new value, and after the last form
@@ -176,9 +184,10 @@ the value stored into it."
                      (mark (first operands)))))))
     dependent))
 
-(defun constant-or-init-p (graph id)
+(defun constant-or-init-p (graph id &key inputs)
   "True when node ID of GRAPH depends on nothing but constants and the
-sample rate (its rate class is :constant or :init). Each node is visited
+sample rate (its rate class is :constant or :init) and, with INPUTS, the inputs of
+the ugen being compiled, which a call may give such values. Each node is visited
 once."
   (let ((seen (make-hash-table)))
     (labels ((walk (id)
@@ -189,7 +198,8 @@ once."
                            (let ((node (graph-node graph id)))
                              (case (second node)
                                ((:const :sample-rate) t)
-                               ((:arg :param :param-elt :param-len :input :fb-var :z1 :fb
+                               (:arg inputs)
+                               ((:param :param-elt :param-len :input :fb-var :z1 :fb
                                  :loop :loop-reduce :loop-collect :loop-do :loop-elt :loop-len
                                  :loop-carry :loop-next :loop-final :param-at :delay :lfb-var :lfb
                                  :rng-seed :sample-time :node-elapsed)
@@ -433,10 +443,14 @@ template is not usable)."
           :nodes nodes :output value :expands expands :widths node-widths :dependent dependent
           :widenable (and (= (aref node-widths value) 1)
                           (loop for id below (length nodes)
-                                never (and (aref dependent id) (> (aref node-widths id) 1))))
+                                ;; (A :load-check has no width.)
+                                never (and (aref dependent id) (> (or (aref node-widths id) 1) 1))))
           :ugens (sort (copy-list *ugens-used*) #'string<)
           :calls (sort (copy-list *ugens-called*) #'string<)
           :held-defaults (reverse *held-defaults*)
+          :checks (loop for (id op) in nodes
+                        when (eq op :load-check)
+                          collect (cons id (gethash id (graph-forms graph))))
           :declared (loop for id being the hash-keys of (graph-declared graph)
                             using (hash-value declared)
                           collect (destructuring-bind (lo hi args) declared
@@ -555,6 +569,15 @@ calls."
                   ;; Literal operands (types.lisp) are kept.
                   (:convert (add-node graph op (list (first operands) (m (second operands)))))
                   (:wrap-bits (add-node graph op (list (m (first operands)) (second operands))))
+                  ;; A stability check, on each channel; its form names it in
+                  ;; the errors of a call (CHECK-LOAD-CHECK-INPUTS).
+                  (:load-check
+                   (destructuring-bind (test control &rest check-args) operands
+                     (dolist (check (add-load-checks graph (m test) control (mapcar #'m check-args)))
+                       (unless (nth-value 1 (gethash check (graph-forms graph)))
+                         (setf (gethash check (graph-forms graph))
+                               (cdr (assoc id (template-checks template)))))))
+                   nil)
                   ;; A delay line (delays.lisp): a new one, its literals kept.
                   (:delay (destructuring-bind (kind in time max) operands
                             (add-node graph op (list kind (m in) (m time) (or max delay-max))
@@ -594,6 +617,31 @@ runtime LOOP's count is one channel (spec, \"Arrays and loops\")."
                                           channel."
                                     (symbol-name (input-name input)) (symbol-name (ugen-name ugen))
                                     (graph-width graph arg) (symbol-name (ugen-name ugen)))))))))
+
+(defun check-load-check-inputs (graph ugen form template flat)
+  "Signals a compile error, naming the input and the check, when a LOAD-CHECK in
+TEMPLATE (UGEN's) reads an input whose value in FLAT, FORM's, is not known when
+the synthdef is loaded. (In a ugen's body, that body's own inputs may be: the
+calls of that ugen are checked in turn.)"
+  (when (template-checks template)
+    (loop with inputs = (ugen-inputs ugen)
+          with arrays = (remove-if-not #'input-array-max inputs)
+          for arg in flat
+          for i from 0
+          ;; After the inputs, the array inputs' lengths.
+          for input = (if (< i (length inputs)) (nth i inputs) (nth (- i (length inputs)) arrays))
+          when (and arg (not (constant-or-init-p graph arg :inputs t)))
+            do (let* ((dependent (template-dependence (template-nodes template)
+                                                      (loop for k to i collect (= k i))))
+                      (check (find-if (lambda (check) (aref dependent (car check)))
+                                      (template-checks template)))
+                      (*print-pretty* nil))
+                 (when check
+                   (compile-error form "Input ~A of ~A is read by a check that runs when the synthdef is ~
+                                        loaded, ~S, and this call gives it a value not known then: it may ~
+                                        use only numbers, (sample-rate) and values computed from them."
+                                  (symbol-name (input-name input)) (symbol-name (ugen-name ugen))
+                                  (cdr check)))))))
 
 (defun check-input-width (graph form ugen input value)
   "NIL when VALUE, the flat value FORM, a call of UGEN, gives INPUT, has the
@@ -644,6 +692,7 @@ share this one."
     (mapc #'note-held-default (template-held-defaults template))
     (when (> width 1)
       (check-loop-counts-one-channel graph ugen form template flat input-expands))
+    (check-load-check-inputs graph ugen form template flat)
     (values
      (cond ((= width 1)
             (replay-template template graph flat nil ugen delay-max))
@@ -1261,7 +1310,11 @@ element, read as an array of their current values (AREF, LENGTH,
 CHANNELS) and set an element at a time with (setf (aref var i) expr), I
 clamped to the array's indices like AREF's; a literal I sets one element,
 any other sets the element it selects. SETF of state is also allowed in
-the forms of a LOOP's DO (docs/spec.md, Arrays and loops). The value of
+the forms of a LOOP's DO (docs/spec.md, Arrays and loops). A stability check,
+(load-check test message argument ...) (see DEFSYNTH), goes before the last form,
+after STATE. It may read the ugen's inputs; then each call must give those only
+numbers, (sample-rate) and values computed from them, else it is a compile error
+naming the input. The value of
 the last form is the ugen's output. Its inputs are f64. A ugen may call the ugens defined before it,
 but not itself, nor one that calls it, directly or through others. The body is compiled when the DEFUGEN
 form is evaluated (an error then is a SYNTH-COMPILE-ERROR naming the ugen)

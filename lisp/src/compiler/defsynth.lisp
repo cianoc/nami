@@ -104,7 +104,8 @@ An array parameter, (name :type (array :max n [:element type]) :default
 current length is the length of the vector last sent.
 The BODY forms are
 (OUT bus signal), BUS a literal integer: the signal's channels go to
-consecutive channels from BUS. Signals are numbers, parameter names,
+consecutive channels from BUS; and stability checks, (LOAD-CHECK test message
+argument ...) (below). Signals are numbers, parameter names,
 ugen calls such as (SAW freq), (SIN-OSC freq), (PULSE freq width), (LPF in
 freq q), (HPF in freq q), (BPF in freq q) and (ONEPOLE in freq) (see
 ugen-library.lisp; inputs by position, then by keyword, as (LPF x :q 2), a
@@ -151,6 +152,19 @@ Time: (sample-time) is the engine's sample counter, an i64;
 node started at sample 1000.25 reads 0.75 samples at sample 1001. At its first
 sample, which can lie just before the exact start, it reads 0. The units :beats
 and :bars are a compile error until plan 5.
+
+Stability checks: (load-check test message argument ...) runs once, when the
+synthdef is loaded at the engine's sample rate, and refuses the load if TEST is 0
+or NaN: PLAY signals STABILITY-CHECK-FAILED, and the version loaded before keeps
+playing. Use it where a model works only at some sample rates. MESSAGE is a literal
+string, in which ~A stands for the next argument and ~~ for a tilde; it takes no
+other directive, and at most 8 arguments. TEST and the arguments may use only
+numbers, (sample-rate) and values computed from them; anything else, such as a
+parameter or the time, is a compile error. Checks run in the order written, and
+the first to fail is reported. A check has no value: it is a form of the body
+beside OUT, or a form before the last in the body of a LET or of a ugen, where it
+runs whether or not the ugen's value is used. Equal checks, as of a ugen called
+twice, run once; a multichannel test or argument makes one check per channel.
 
 Numeric types: signals are f64 unless converted with (i8 x), (i16 x),
 (i32 x), (i64 x), (u8 x), (u16 x), (u32 x), (u64 x) or back with (f64 x).
@@ -249,6 +263,13 @@ Examples:
 (handler-case (defsynth doc-beats () (out 0 (node-elapsed :beats)))
   (synth-compile-error (c) (synth-compile-error-message c)))
 => \"The unit :BEATS of NODE-ELAPSED arrives with plan 5 (clocks); for now it is :SECONDS or :SAMPLES.\"
+(defsynth doc-string-step ()
+  (load-check (< (/ 340 (sample-rate)) 1/100) \"~A m is too long a step\" (/ 340 (sample-rate)))
+  (out 0 (/ 340 (sample-rate))))
+=> DOC-STRING-STEP
+(handler-case (defsynth doc-bad-check ((freq 220)) (load-check (> freq 0) \"no\") (out 0 freq))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> \"The test (> FREQ 0) of LOAD-CHECK is not known when the synthdef is loaded: it may use only numbers, (sample-rate) and values computed from them.\"
 (defsynth doc-crush ((x 1/3)) (out 0 (/ (f64 (i16 (* x 32767))) 32767)))
 => DOC-CRUSH
 (handler-case (defsynth doc-mixed ((x 1) (y 2)) (out 0 (+ (i32 x) (u8 y))))

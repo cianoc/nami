@@ -660,8 +660,10 @@ Without it, or with a name that has no synthdef under the hash (which is no erro
 the hash alone tells: the warning names the one synthdef that was hashed as it, or,
 when several were, names none and is only of defaults that all of them declare.
 Returns a HARNESS-LIBRARY. Signals HARNESS-ERROR for a missing or invalid
-BLOCK-SIZE or SAMPLE-RATE, a library the harness cannot open, or one without a
-synthdef of HASH.
+BLOCK-SIZE or SAMPLE-RATE, a library the harness cannot open, one without a
+synthdef of HASH, or one holding a synthdef, chosen or not, with a stability check
+(LOAD-CHECK, see NAMI:DEFSYNTH) that fails at SAMPLE-RATE: the error then has that
+synthdef's hash and the check's message.
 
 Examples:
 
@@ -1020,8 +1022,8 @@ Examples:
 
 Runs `start` on INST with ARGS, START-OFFSET, SEED and SAMPLE-TIME, as
 RUN-SYNTHDEF's, and returns INST. SAMPLE-TIME is the engine's sample counter at
-the first frame INST renders; later calls of RENDER-SYNTHDEF-INSTANCE count on
-from there.
+the first frame INST renders, an integer from 0 to 2^62 (default 0; anything else
+is a TYPE-ERROR); later calls of RENDER-SYNTHDEF-INSTANCE count on from there.
 
 Examples:
 

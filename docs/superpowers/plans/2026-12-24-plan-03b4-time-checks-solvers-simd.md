@@ -41,7 +41,13 @@ From Cian, 2026-12-26, after Task 5:
 1. S4's sentence on singular matrices is replaced (decision 8; S4 below has the new text), in the `defsynth` docstring too.
 2. The spec's "Arrays" paragraph lists everything that takes an array: also `loop`'s `across`, `(setf s a)` of a whole state array and, for a vector, S4's operators. S4 defines "vector": an array whose length is a constant from 2 to 8, so a vector literal of that length is one, and an array parameter or input is not.
 3. Task 6 tests a nearly singular derivative matrix and reports what happens (its Step 4). No step limit is added without asking Cian; if one is needed, propose it with its cost.
-4. The Linux check runs on Tasks 1–5 before Task 9 (Task 9's Step 0), so that a platform difference shows before the SIMD work.
+4. The Linux check runs on Tasks 1–5 before Task 9, so that a platform difference shows before the SIMD work.
+
+From Cian, 2026-12-26, after Task 6:
+
+5. `solve-newton` gets no step limit. A start held in state, with `exp` in f, can stick at a finite, wrong value for good after nearly singular samples, so it is clamped in the synth, as in `(max -4 (min 4 last))`. The `defsynth` docstring and `docs/guides/writing-ugens.md` say so, and what happens without it. Every example, test synth or library ugen that holds its start and has `exp` in f clamps it, unless it is about sticking. This holds for Task 7's section too. One test shows that a clamped start recovers; a measured number of samples in it goes to Cian first.
+6. The stopping test is on the new x, not on the step. S5 says "before a step that would make x infinite or NaN" (text below changed). Output on the existing tests is bit-identical, and the cost is within 1% on the diode and vector cases.
+7. The Linux check runs after Task 7 and is reported to Cian before any SIMD work, so before Task 8 (its Step 0; this replaces ruling 4's "before Task 9").
 
 Also in force: stop for Cian at each listening check, each measured-number proposal, each spec change beyond S1–S8, and at Task 9's results if SIMD beside delays has to be limited, even by a simple rule, or dropped.
 
@@ -88,7 +94,7 @@ macOS arm64, and Linux arm64 where given; 48 kHz, block 64; ns per frame for all
 - **S4 (Task 5), after the first "Numeric types" paragraph:**
   > **Vectors and matrices.** A vector is an array whose length is a constant from 2 to 8: `(vec a b ...)`, whose elements are any one-channel values, a vector literal of that length such as `#(1 2 3)`, a state array of that length, or a `collect` that always gives that many. A longer or shorter vector literal is an array but not a vector here, and so is an array parameter or array input, whose length can change. `(mat (a b) (c d))` is a matrix of up to 8 × 8. `+ - * /` work element by element on equal shapes, or with a single number. `(aref v i)`, `(mref m i j)` with literal indices, `(identity-mat n)`, `(dot u v)`, `(mat* a b)`, `(transpose m)` and `(solve m v)` are the linear algebra. Shapes are checked when compiling. Operations run in the order of the textbook loops, row by row, and are never reordered. `solve` uses Gaussian elimination with partial pivoting; a singular matrix has no single answer: `solve` gives infinite or NaN values, or, when rounding hides that it is singular, finite ones, which may be very large or look ordinary. `(setf s v)` sets a whole state array from a vector of its length.
 - **S5 (Task 6), after S4:**
-  > **`solve-newton`.** `(solve-newton (lambda (x) f) x0 :max-iterations 8 :tolerance 1e-9)` finds x with f = 0 by Newton's method, from x0. x may be a vector, with f a vector of the same length. The compiler works out the derivative; `:derivative` replaces it. Each channel stops by itself, after the step whose size is below the tolerance (for a vector, every element's) or before a step that is infinite or NaN, so results don't depend on SIMD. `:max-iterations` is a literal up to 64. f has no memory: state, delays, feedback and random numbers in it are compile errors. The result is the last x, converged or not, so choose x0 with care.
+  > **`solve-newton`.** `(solve-newton (lambda (x) f) x0 :max-iterations 8 :tolerance 1e-9)` finds x with f = 0 by Newton's method, from x0. x may be a vector, with f a vector of the same length. The compiler works out the derivative; `:derivative` replaces it. Each channel stops by itself, after the step whose size is below the tolerance (for a vector, every element's) or before a step that would make x infinite or NaN, so results don't depend on SIMD. `:max-iterations` is a literal up to 64. f has no memory: state, delays, feedback and random numbers in it are compile errors. The result is the last x, converged or not, so choose x0 with care.
 
   **Spec note:** `solve-newton` inside a runtime loop's body is a compile error, like a loop there.
 - **S6 (Task 8):** in "Numeric types", "The widths exist for exact overflow behaviour rather than speed, although 32-bit integers also get twice the SIMD lanes of 64-bit ones" becomes "The widths exist for exact overflow behaviour, not speed". The Spec note on integer SIMD becomes: "integers use as many SIMD lanes as f64. 64-bit division and remainder, and shifts by a computed amount, run lane by lane."
@@ -251,7 +257,7 @@ Per-task review: **yes** (derivative rules, freezing).
 **Interfaces:**
 - Consumes: Task 5's `vec`, `matrix-value` and `solve`.
 - Produces: `(solve-newton (lambda (x) f) x0 &key (max-iterations 8) (tolerance 1d-9) derivative)`. For a vector X the Jacobian is a matrix and the step is `(solve J f)`; `:derivative` then returns a matrix.
-- Produces: one step: compute f, f′ and step = f / f′. If any element of the step is NaN or infinite, the lane stops with x unchanged; the operator's documentation says so. Otherwise x ← x − step, and the lane stops if every |step| < tolerance. The emitted loop leaves early once the lane has stopped. Lanes run one after another, as carried loops do today.
+- Produces: one step: compute f, f′ and step = f / f′. If any element of x − step would be NaN or infinite, the lane stops with x unchanged; the operator's documentation says so. Otherwise x ← x − step, and the lane stops if every |step| < tolerance. The emitted loop leaves early once the lane has stopped. Lanes run one after another, as carried loops do today.
 - Derivative rules (dx = 1; a zero derivative adds no node, a factor of 1 no multiplication), written in this order because the bits depend on it: a·b → da·b + a·db; a/b → (da − (a/b)·db)/b; sqrt → da/(2·y); exp → y·da; log → da/a; sin → cos(a)·da; cos → −(sin(a)·da); tan → (1 + y·y)·da; abs → `(select (>= a 0) da (- da))`; min, max and select → `select` on the operation's own choice; floor and comparisons → 0. y is the operation's own result. Integer operations on x are a compile error naming the operation.
 
 - [ ] **Step 1: Write the failing tests:**
@@ -270,7 +276,7 @@ Per-task review: **yes** (derivative rules, freezing).
 
 Per-task review: no.
 
-**Files:** Modify `docs/guides/writing-ugens.md` (a section after "A comb filter on a delay line").
+**Files:** Modify `docs/guides/writing-ugens.md` (a section after "A comb filter on a delay line", before "An equation solver that holds its last answer", which Task 6 added). Also the small leftovers of the reviews of Tasks 4 and 6 (`t4a`, `t4b`, `t6a` to `t6g` in the ledger), in the guide, `loops.lisp`, `newton.lisp` and `linalg-tests.lisp`.
 
 - [ ] **Step 1:** Write the section "A diode clipper: `solve-newton`": the circuit's equation in one paragraph; the `defugen`, with r, Is and vt as above and the asinh start written with `log` and `sqrt`; why it doesn't start at 0, showing the unconverged result at 10 V; its Lisp reference; its contract tests; its THD and alias energy, read as in the earlier sections.
 - [ ] **Step 2: Run** the guide tests, then `make check-docs`. Expected: PASS. **Commit** `docs: a diode clipper with solve-newton`.
@@ -286,6 +292,7 @@ Per-task review: **yes** (exactness).
 - The scalar signed→unsigned barrier (`opaque_<t>`) stays; vector conversions don't use it.
 - Only the helpers a synthdef uses are emitted.
 
+- [ ] **Step 0: The Linux check for Tasks 1–7 (Cian, 2026-12-26),** before any change in this task: `tools/linux-check.sh` in nami-linux, from a fresh clone of the branch. It includes `library_is_open` in `loader_test.odin` and `test_harness_load_check_closes_library`, which use a per-OS `RTLD_NOLOAD` value. Expected: PASS; fix or report any difference from macOS first. Report the result to Cian before starting Step 1.
 - [ ] **Step 1: Write the failing test** `int-simd-native`: the emitted code of a width-4 bitcrusher (i32 division) and bytebeat calls no lane-by-lane helper.
 - [ ] **Step 2: Write** `int-simd-edges` (it passes today, and must keep passing): for every integer type at widths 2, 3, 4 and 8, each operation above equals scalar bit for bit on its type's minimum, maximum, −1, 0, 1 and neighbours, all pairs; conversions from f64 on NaN, ±infinity, ±0, ±0.5, each limit and one ulp either side of it, and 2^53 + 1 for 64-bit types; `wrap-bits` at 1, the width − 1 and the width; shifts by 0, ± (width − 1), ± width and beyond.
 - [ ] **Step 3: Run.** Expected: Step 1's test fails, Step 2's passes. **Step 4: Implement;** add S6.
@@ -300,7 +307,6 @@ Per-task review: **yes** (the emitter).
 **Interfaces:**
 - Produces: a region with delay lines is a SIMD region, wherever Step 5's gate allows it. Its `:delay` nodes are computed lane by lane, as `:input` is; values cross between vectors and lanes at their edges. Regions with a runtime loop or local feedback are still scalar.
 
-- [ ] **Step 0: The Linux check for Tasks 1–5 (Cian, 2026-12-26),** before any change in this task: `tools/linux-check.sh` in nami-linux, from a fresh clone of the branch. It includes `library_is_open` in `loader_test.odin` and `test_harness_load_check_closes_library`, which use a per-OS `RTLD_NOLOAD` value. Expected: PASS; fix or report any difference from macOS first.
 - [ ] **Step 1: Write the failing test** `delay-region-simd`: the emitted code of `(delay-l (saw (list ...4 pitches)) 1/100 :max 1/50)` contains vector code for the `saw`.
 - [ ] **Step 2: Write** `delay-simd-exact` (passes today, must keep passing): at widths 2, 3, 4, 5 and 8, SIMD equals scalar bit for bit for `delay-n`, `delay-l`, a feedback comb (the delay's input depends on its output), a delay whose time varies per channel, and two delays in series. Run at block sizes 1 and 64.
 - [ ] **Step 3: Run.** Expected: Step 1's fails. **Step 4: Implement.**

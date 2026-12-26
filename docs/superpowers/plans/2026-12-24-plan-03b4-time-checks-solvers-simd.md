@@ -49,6 +49,12 @@ From Cian, 2026-12-26, after Task 6:
 6. The stopping test is on the new x, not on the step. S5 says "before a step that would make x infinite or NaN" (text below changed). Output on the existing tests is bit-identical, and the cost is within 1% on the diode and vector cases.
 7. The Linux check runs after Task 7 and is reported to Cian before any SIMD work, so before Task 8 (its Step 0; this replaces ruling 4's "before Task 9").
 
+From Cian, 2026-12-26, after Task 7:
+
+8. The branch is pushed and has a draft pull request before any SIMD work, so that CI's linux-amd64 checks Tasks 1–7 first. No SIMD code is committed until it passes. If a bit-for-bit test fails there, stop and tell Cian; don't loosen it.
+9. The guide's two voltages, 9.68 (unfinished, from 0) and 0.65 (correct), are approved.
+10. Task 8's code may be written while CI runs, but nothing is timed then. Its before and after timings are taken in the same quiet run, with "before" built from the last commit without SIMD. Tell Cian when they are ready to run: Cian keeps the other session idle for them.
+
 Also in force: stop for Cian at each listening check, each measured-number proposal, each spec change beyond S1–S8, and at Task 9's results if SIMD beside delays has to be limited, even by a simple rule, or dropped.
 
 ## What the prototypes showed
@@ -78,7 +84,7 @@ macOS arm64, and Linux arm64 where given; 48 kHz, block 64; ns per frame for all
 **Matrices (Task 5):** an unrolled `solve` with partial pivoting costs 9 ns per sample at 4 × 4 (205 nodes, 0.4 s to build), 30 at 6 × 6 and 67 at 8 × 8 (1,074 nodes, 1.0 s to build). Unrolling is therefore fine up to the spec's 8 × 8.
 
 **Newton on a diode clipper (Task 6),** r = 2200, Is = 2.52e-9, vt = 0.04568:
-- From 0, as in the 3b plan's example, it does **not** converge in 8 iterations above about 1 V (10 to 64 needed), and overflows at 100 V.
+- From 0, as in the 3b plan's example, it does **not** converge in 8 iterations above about 0.6 V, and overflows at 100 V. It needs 17 steps at 1 V, 59 at 3 V and 211 at 10 V. (Corrected 2026-12-26 from Task 7's measurements; this said "10 to 64 needed".)
 - From the previous sample's solution it also fails (up to 58).
 - From the smaller of |u| and vt·asinh(|u| / (2·r·Is)), with u's sign, it converges in at most 6, for 0.1 to 1000 V and 100 to 9000 Hz. The guide uses this start.
 
@@ -340,4 +346,4 @@ Per-task review: **yes**, if anything is kept.
 - [ ] **Step 3:** Repeat Task 9's gate on the finished branch against main. Compare `tools/bench-build.sh` with main: a synthdef that uses none of the new features should build as fast as before. Report the numbers.
 - [ ] **Step 4:** Give Cian one real-time check, about a minute: the diode clipper on a stereo `saw` into a delay, sweeping the drive. Listen for clicks and dropouts; report the engine's late-callback and underrun counts.
 - [ ] **Step 5:** `docs/roadmap.md` and `roadmap.md`: 3b4 done. `lisp/ugens-workshop/IDEAS.md`: if this plan supplies a prerequisite listed there, add that helper with tests, as `AGENTS.md` asks; none is listed today.
-- [ ] **Step 6:** Open the PR: what was done, what moved, the spec notes, protocol v9 for 3c, anything the client track needs to know (new error kind and condition). Cian merges.
+- [ ] **Step 6:** Finish the draft PR's description and mark it ready: what was done, what moved, the spec notes, protocol v9 for 3c, anything the client track needs to know (new error kind and condition). Cian merges.

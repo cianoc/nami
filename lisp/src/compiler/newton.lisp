@@ -220,10 +220,12 @@ decides."
   "Adds the loop of FORM and its functions' nodes to GRAPH, x's elements being
 WIDTH channels wide and starting at INITS, X0's elements: (values loop carries
 values derivatives), VALUES the function's elements and DERIVATIVES the rows of
-DERIVATIVE, a function or NIL. Fifth value: instead of them, a value that stands
-for FORM's (COMPILE-NEWTON-FUNCTION)."
+DERIVATIVE, a function or NIL. A start narrower than x wraps. Fifth value:
+instead of them, a value that stands for FORM's (COMPILE-NEWTON-FUNCTION)."
   (let* ((l (add-node graph :loop (list (add-node graph :const (list iterations :i64)) iterations) :intern nil))
-         (carries (mapcar (lambda (init) (add-node graph :loop-carry (list l init width) :intern nil)) inits))
+         (carries (mapcar (lambda (init)
+                            (add-node graph :loop-carry (list l (repack graph init width) width) :intern nil))
+                          inits))
          (size (and (array-value-p x0) (length inits)))
          (x (if size (vector-of graph carries (array-value-narrow x0)) (first carries))))
     (flet ((rows (function what matrix)
@@ -307,7 +309,12 @@ vector."
             ;; The elements of a vector are one channel each.
             (begin graph (if vector 1 (newton-width graph form (graph-width graph x0) #'begin)))
           (or stand-in
-              (let* ((members (check-newton-loop graph form l carries (reduce #'append derivatives
+              (let* ((width (graph-width graph (first carries)))
+                     ;; Narrower than x, they wrap, as an operand does.
+                     (values (mapcar (lambda (id) (repack graph id width)) values))
+                     (derivatives (loop for row in derivatives
+                                        collect (loop for id in row collect (repack graph id width))))
+                     (members (check-newton-loop graph form l carries (reduce #'append derivatives
                                                                                :initial-value values)))
                      (rows (or derivatives
                                (progn

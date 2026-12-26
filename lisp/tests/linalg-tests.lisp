@@ -841,7 +841,16 @@ derivative DF, written by the rules."
           (destructuring-bind (a bad b) (run-newton (form '(0 1 2)) inputs 300 :simd simd)
             (false (some #'non-finite-p bad))
             (true (every (lambda (x) (= x 1d0)) (subseq bad 0 200)) "not left at its start")
-            (true (< (abs (- (aref bad 201) (log 2d0))) 1d-9) "not solved once its function is well behaved")
+            (check-bit-equal bad
+                             (with-ieee-arithmetic
+                               (map '(vector double-float)
+                                    (lambda (a b)
+                                      (first (ref-newton (lambda (x)
+                                                           (let ((y (exp (* a (first x)))))
+                                                             (list (/ (- y b) (* y a)))))
+                                                         '(1d0))))
+                                    (second inputs) (fifth inputs)))
+                             "the reference")
             (destructuring-bind (a2 b2) (run-newton (form '(0 2)) inputs 300 :simd simd)
               (check-bit-equal a a2 "the channel before")
               (check-bit-equal b b2 "the channel after")))))
@@ -914,6 +923,25 @@ derivative DF, written by the rules."
               ((solve-newton (lambda (x) (- (* x x) c)) (list 1 -1)) 2 -2)
               ((solve-newton (lambda (x) (- (* x x) (list c 9))) 1) 2 3)
               ((solve-newton (lambda (x) (- (* x x) (list c 9))) (list 1 -1 -1)) 2 -3 -2)
+              ;; A start, function or derivative with fewer channels than x wraps, when each
+              ;; channel still uses its own x only.
+              ((solve-newton (lambda (x) (- (* x x) (list c 9 16))) (list 1 -1)) 2 -3 4)
+              ((solve-newton (lambda (x) (- x 1)) (list 1 -1) :derivative (lambda (x) (list 1 2 4))
+                             :max-iterations 1)
+               1 0 1)
+              ((solve-newton (lambda (x) (list 5 (- (chan x 1) c))) (list 1 2 3) :derivative (lambda (x) 2)
+                             :max-iterations 1)
+               -3/2 3 1/2)
+              ((solve-newton (lambda (x) (list 5 c)) (list 1 2 3) :derivative (lambda (x) 2) :max-iterations 1)
+               -3/2 0 1/2)
+              ((solve-newton (lambda (x) (list 5 c)) (list 1 2 3) :derivative (lambda (x) (list 2 4))
+                             :max-iterations 1)
+               -3/2 1 1/2)
+              ((solve-newton (lambda (x) (- x c)) (list 1 2 3) :derivative (lambda (x) (list 1 2)) :max-iterations 1)
+               4 3 4)
+              ((solve-newton (lambda (x) (- x c)) (list 1 2 3) :derivative (lambda (x) (list 2 (chan x 1)))
+                             :max-iterations 1)
+               5/2 3 7/2)
               ;; Used in f: state and random numbers from outside it, the time, another
               ;; solution, one that doesn't use x, a loop that doesn't.
               ((let ((z (z1 c)) (n (* 0 (white-noise)))) (solve-newton (lambda (x) (+ (- x z) n)) 1)) 0)
@@ -938,7 +966,7 @@ derivative DF, written by the rules."
                  (is = (length want) (length got) "~S has ~D channels" form (length got))
                  (loop for g in got
                        for w in want
-                       do (true (< (abs (- g w)) 1d-9) "~S: ~S, not ~S" form g w))))))
+                       do (true (= g w) "~S: ~S, not ~S" form g w))))))
   ;; Its range is unbounded, whatever its function's.
   (nami::define-synthdef 'newton-ranged '((c :range (1 2))) '((out 0 c)))
   (is equal '(:newton (solve-newton (lambda (x) (- (* x x) c)) 1))
@@ -1009,6 +1037,16 @@ derivative DF, written by the rules."
             ;; Each channel is solved on its own.
             ((solve-newton (lambda (x) (- (mix x) c)) (list 1 2)) "SOLVE-NEWTON" "channel" "vector")
             ((solve-newton (lambda (x) (- (list (chan x 1) (chan x 0)) c)) (list 1 2)) "channel" "vector")
+            ;; Of three channels of x, the third takes f's or the derivative's first.
+            ((solve-newton (lambda (x) (list (- (chan x 0) 1) (- (chan x 1) 2))) (list 1 2 3))
+             "Channel 2 of the function" "channel 0" "vector")
+            ((solve-newton (lambda (x) (* 2 (list (chan x 0) (chan x 1)))) (list 1 1 1))
+             "Channel 2 of the function" "channel 0" "vector")
+            ((solve-newton (lambda (x) (- (* x x) c)) (list 1 1 1)
+                           :derivative (lambda (x) (list (* 2 (chan x 0)) (* 2 (chan x 1)))))
+             "Channel 2 of the function" "channel 0" "vector")
+            ;; Without :DERIVATIVE, a constant channel divides by its derivative, 0.
+            ((solve-newton (lambda (x) (list 5 (- (chan x 1) c))) (list 1 2 3)) "Division by zero" "SOLVE-NEWTON")
             ;; In a runtime loop's body, a runtime loop on x, one in another's function.
             ((loop for i below (i64 c) :max 4 sum (solve-newton (lambda (x) (- x i)) 0)) "SOLVE-NEWTON" "runtime LOOP")
             ((loop for i below (i64 c) :max 4 sum (solve-newton (lambda (x) (- x c)) i)) "SOLVE-NEWTON" "runtime LOOP")

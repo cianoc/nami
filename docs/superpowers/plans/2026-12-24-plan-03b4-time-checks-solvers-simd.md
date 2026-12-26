@@ -32,7 +32,18 @@ Each recommendation is approved as written, Q5 with a condition.
    **Cian's condition:** SIMD beside delays must not make any existing library or workshop ugen slower than today. They are measured before and after, on macOS and Linux, and the change is kept only where it isn't slower. The guide's advice is for users' own code. The prototype as it stands doesn't meet this: beside a delay at 4 channels, four `lpf` went from 11.7 to 12.8 ns. See Task 9.
 6. **SIMD beside a runtime loop or local feedback.** Delays are prototyped and worth it. These two are not prototyped. **Recommend:** Task 10 measures first, and keeps each only where it is at least 1.2 times faster. Otherwise it goes back to the roadmap with its numbers.
 7. **Setting a whole state array.** `(setf s v)` is an error today, but a state-space filter needs it. **Recommend:** allow it for a vector of the same length.
-8. **`solve` on a singular matrix.** The 3b plan says NaN. Without a trap or a test per solve, the result is infinite or NaN depending on the right-hand side: `[1 2; 2 4]` gives infinities for (1, 1) and NaN for (1, 2). **Recommend:** say "infinite or NaN" (S4).
+8. **`solve` on a singular matrix.** The 3b plan says NaN. Without a trap or a test per solve, the result is infinite or NaN depending on the right-hand side: `[1 2; 2 4]` gives infinities for (1, 1) and NaN for (1, 2). **Recommend:** say "infinite or NaN" (S4). **Corrected 2026-12-26:** when rounding hides that the matrix is singular, the result is finite, and may look ordinary (`[1 2 3; 4 5 6; 7 8 9]` with (1, 1, 1) gives −2.5, 4, −1.5). S4 now says so. No test or guide may treat the result as a sign that a matrix is singular.
+
+## Rulings during implementation
+
+From Cian, 2026-12-26, after Task 5:
+
+1. S4's sentence on singular matrices is replaced (decision 8; S4 below has the new text), in the `defsynth` docstring too.
+2. The spec's "Arrays" paragraph lists everything that takes an array: also `loop`'s `across`, `(setf s a)` of a whole state array and, for a vector, S4's operators. S4 defines "vector": an array whose length is a constant from 2 to 8, so a vector literal of that length is one, and an array parameter or input is not.
+3. Task 6 tests a nearly singular derivative matrix and reports what happens (its Step 4). No step limit is added without asking Cian; if one is needed, propose it with its cost.
+4. The Linux check runs on Tasks 1–5 before Task 9 (Task 9's Step 0), so that a platform difference shows before the SIMD work.
+
+Also in force: stop for Cian at each listening check, each measured-number proposal, each spec change beyond S1–S8, and at Task 9's results if SIMD beside delays has to be limited, even by a simple rule, or dropped.
 
 ## What the prototypes showed
 
@@ -75,7 +86,7 @@ macOS arm64, and Linux arm64 where given; 48 kHz, block 64; ns per frame for all
   > **Stability checks.** `(load-check test "message ~A" args...)` in a `defsynth` or `defugen` body is evaluated once, when the synthdef is loaded at the engine's sample rate. The test and arguments may use only numbers, `(sample-rate)` and values computed from them. If the test is 0 or NaN the load is refused: the client signals `stability-check-failed`, with the synthdef, the message and the sample rate, and the version loaded before keeps playing. The message takes `~A` and `~~` only, and at most 8 arguments. Several checks run in order, and the first to fail is reported.
 - **S3 (Task 3), the ABI:** `Synth_Desc` gains `image_size: int`, "bytes of the initial state image: the state without its delay lines"; the comment on `load` gains "; reports a failed stability check in env". The version text says v6.
 - **S4 (Task 5), after the first "Numeric types" paragraph:**
-  > **Vectors and matrices.** `(vec a b ...)` is a vector of 2 to 8 values, the same thing as an array of that constant length; `(mat (a b) (c d))` is a matrix of up to 8 × 8. `+ - * /` work element by element on equal shapes, or with a single number. `(aref v i)`, `(mref m i j)` with literal indices, `(identity-mat n)`, `(dot u v)`, `(mat* a b)`, `(transpose m)` and `(solve m v)` are the linear algebra. Shapes are checked when compiling. Operations run in the order of the textbook loops, row by row, and are never reordered. `solve` uses Gaussian elimination with partial pivoting; a singular matrix gives infinite or NaN values. `(setf s v)` sets a whole state array from a vector of its length.
+  > **Vectors and matrices.** A vector is an array whose length is a constant from 2 to 8: `(vec a b ...)`, whose elements are any one-channel values, a vector literal of that length such as `#(1 2 3)`, a state array of that length, or a `collect` that always gives that many. A longer or shorter vector literal is an array but not a vector here, and so is an array parameter or array input, whose length can change. `(mat (a b) (c d))` is a matrix of up to 8 × 8. `+ - * /` work element by element on equal shapes, or with a single number. `(aref v i)`, `(mref m i j)` with literal indices, `(identity-mat n)`, `(dot u v)`, `(mat* a b)`, `(transpose m)` and `(solve m v)` are the linear algebra. Shapes are checked when compiling. Operations run in the order of the textbook loops, row by row, and are never reordered. `solve` uses Gaussian elimination with partial pivoting; a singular matrix has no single answer: `solve` gives infinite or NaN values, or, when rounding hides that it is singular, finite ones, which may be very large or look ordinary. `(setf s v)` sets a whole state array from a vector of its length.
 - **S5 (Task 6), after S4:**
   > **`solve-newton`.** `(solve-newton (lambda (x) f) x0 :max-iterations 8 :tolerance 1e-9)` finds x with f = 0 by Newton's method, from x0. x may be a vector, with f a vector of the same length. The compiler works out the derivative; `:derivative` replaces it. Each channel stops by itself, after the step whose size is below the tolerance (for a vector, every element's) or before a step that is infinite or NaN, so results don't depend on SIMD. `:max-iterations` is a literal up to 64. f has no memory: state, delays, feedback and random numbers in it are compile errors. The result is the last x, converged or not, so choose x0 with care.
 
@@ -252,7 +263,8 @@ Per-task review: **yes** (derivative rules, freezing).
   - `newton-simd`: width 3 equals three single runs.
   - `newton-errors`: `z1`, `fb`, a delay, state, `white-noise` or an integer operation on x in f; `:max-iterations` 0, 65 or computed; a vector f of the wrong length; `solve-newton` in a runtime loop's body.
 - [ ] **Step 2: Run.** Expected: FAIL. **Step 3: Implement;** add S5. The result's range is unbounded (source `:newton`), so using it as a delay time asks for `:max`.
-- [ ] **Step 4: Run** `make test`. Expected: PASS. Mutation checks: give the quotient rule a wrong sign; drop the infinite-step test; stop before applying the last step. Each fails a test. **Commit** `feat(compiler): solve-newton, differentiated by the compiler`.
+- [ ] **Step 4: A nearly singular derivative matrix (Cian, 2026-12-26).** It can give a step that is huge but finite, which the rule on infinite and NaN steps doesn't catch. Run a vector `solve-newton` whose derivative matrix is nearly singular at some samples and well behaved at later ones, once with x0 computed afresh each sample and once with x0 the last sample's solution held in state. Report what the output does at those samples, and whether it recovers afterwards, in how many samples. Don't add a step limit: if one seems needed, propose it to Cian with its cost in ns per sample, and stop. Any new assertion on a measured number is proposed to Cian too.
+- [ ] **Step 5: Run** `make test`. Expected: PASS. Mutation checks: give the quotient rule a wrong sign; drop the infinite-step test; stop before applying the last step. Each fails a test. **Commit** `feat(compiler): solve-newton, differentiated by the compiler`.
 
 ### Task 7: The guide's nonlinear ugen
 
@@ -288,6 +300,7 @@ Per-task review: **yes** (the emitter).
 **Interfaces:**
 - Produces: a region with delay lines is a SIMD region, wherever Step 5's gate allows it. Its `:delay` nodes are computed lane by lane, as `:input` is; values cross between vectors and lanes at their edges. Regions with a runtime loop or local feedback are still scalar.
 
+- [ ] **Step 0: The Linux check for Tasks 1–5 (Cian, 2026-12-26),** before any change in this task: `tools/linux-check.sh` in nami-linux, from a fresh clone of the branch. It includes `library_is_open` in `loader_test.odin` and `test_harness_load_check_closes_library`, which use a per-OS `RTLD_NOLOAD` value. Expected: PASS; fix or report any difference from macOS first.
 - [ ] **Step 1: Write the failing test** `delay-region-simd`: the emitted code of `(delay-l (saw (list ...4 pitches)) 1/100 :max 1/50)` contains vector code for the `saw`.
 - [ ] **Step 2: Write** `delay-simd-exact` (passes today, must keep passing): at widths 2, 3, 4, 5 and 8, SIMD equals scalar bit for bit for `delay-n`, `delay-l`, a feedback comb (the delay's input depends on its output), a delay whose time varies per channel, and two delays in series. Run at block sizes 1 and 64.
 - [ ] **Step 3: Run.** Expected: Step 1's fails. **Step 4: Implement.**

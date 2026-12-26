@@ -324,9 +324,10 @@ The pivot of column K is the first row, from K on, whose element there has the
 largest absolute value. Each channel picks its own as the synth runs: every
 candidate is computed, and the rows are swapped with :if nodes, so there is no
 branch and no index to go out of bounds. A NaN is never larger, nor is anything
-larger than a NaN. A singular matrix divides by 0, which gives infinities or
-NaN; only a pivot that is the constant 0, possible when N is 1, is a compile
-error."
+larger than a NaN. A singular matrix has no single answer: a pivot of 0 gives
+infinities or NaN, and one that rounding leaves a little off 0 finite values,
+which may look ordinary. Only a pivot that is the constant 0, possible when N is
+1, is a compile error."
   (let* ((n (length right))
          ;; ROWS, with RIGHT as column N.
          (a (make-array (list n (1+ n))

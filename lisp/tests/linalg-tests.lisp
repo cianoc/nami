@@ -221,6 +221,10 @@ those of the scalar build."
               do (true (<= (abs (- got want)) 1d-12) "~S: ~S, not ~S" case got want))))))
 
 (define-test solve-singular
+  ;; The elimination of this matrix is exact, so its last pivot is 0. That is not
+  ;; so of every singular matrix: where rounding leaves a pivot a little off 0,
+  ;; the values are finite and may look ordinary, so they don't tell that a
+  ;; matrix is singular.
   (at::with-scratch-synthdef-cache (cache)
     ;; Known when the synthdef is loaded, and only as it runs.
     (dolist (entries '((1 2 2 4) (a (* 2 a) (* 2 a) (* 4 a))))

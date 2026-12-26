@@ -229,19 +229,22 @@ clamped to [0, length - 1]; 0 for an empty array), (length a) (an i64),
 length), LOOP's ACROSS, ugen inputs declared :type (array :max n) and, when it
 is a vector, the operators below; anywhere else it is a compile error.
 
-Vectors and matrices: (vec a b ...) is a vector of 2 to 8 one-channel values,
-the same thing as an array of that constant length, and (mat (a b) (c d)) a
-matrix of 1 to 8 rows and columns, given row by row. + - * / work element by
-element on operands of one shape, or with one-channel numbers. (aref v i) and
-(mref m i j), I and J literals from 0, take an element; (identity-mat n), N a
-literal, is the N by N identity matrix; (dot u v) is the sum of the products of
-two vectors; (mat* a b) multiplies the matrix A by a matrix or a vector;
-(transpose m) swaps rows and columns; (solve m v) is the vector X for which
-(mat* m x) is V, by Gaussian elimination with partial pivoting. Sums run left to
-right, row by row. A singular matrix gives infinite or NaN elements. Shapes that
-do not agree are a compile error, and so is a matrix anywhere but in a LET
-binding and these operators. The elements have one type, by the rules of LIST;
-SOLVE computes in f64.
+Vectors and matrices: a vector is an array whose length is a constant from 2 to
+8: (vec a b ...), of any one-channel values, a vector literal or a state array
+of that length, or a COLLECT that always gives that many; an array parameter or
+array input is not one. (mat (a b) (c d)) is a matrix of 1 to 8 rows and
+columns, given row by row. + - * / work element by element on operands of one
+shape, or with one-channel numbers. (aref v i) and (mref m i j), I and J
+literals from 0, take an element; (identity-mat n), N a literal, is the N by N
+identity matrix; (dot u v) is the sum of the products of two vectors; (mat* a b)
+multiplies the matrix A by a matrix or a vector; (transpose m) swaps rows and
+columns; (solve m v) is the vector X for which (mat* m x) is V, by Gaussian
+elimination with partial pivoting. Sums run left to right, row by row. A
+singular matrix has no single answer: SOLVE gives infinite or NaN values, or,
+when rounding hides that it is singular, finite ones, which may be very large or
+look ordinary. Shapes that do not agree are a compile error, and so is a matrix
+anywhere but in a LET binding and these operators. The elements have one type,
+by the rules of LIST; SOLVE computes in f64.
 
 The definition is compiled to the graph IR when the DEFSYNTH form is
 evaluated (anything else in the body is a SYNTH-COMPILE-ERROR then);

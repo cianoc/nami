@@ -12,7 +12,7 @@
 
 **Tech Stack:** SBCL 2.6.11 (`tools/sbcl-version`), ASDF, Parachute.
 
-**Spec:** `docs/superpowers/specs/2026-12-05-sound-design.md` (Regions, Loops). One sentence is added to its regions paragraph in Task 4 (Q7, approved) and one to its Loops paragraph in Task 5 (Q6, approved); nothing else changes, and its table of plans isn't edited to list S1c (that would need your approval as a spec change). The rules in detail are the header comment of `lisp/sound/tests/reference-model-tests.lisp:9-60`.
+**Spec:** `docs/superpowers/specs/2026-12-05-sound-design.md` (Regions, Loops). Two sentences are added to its regions paragraph in Task 4 (Q7 and Q9, approved) and one to its Loops paragraph in Task 5 (Q6, approved); nothing else changes, and its table of plans isn't edited to list S1c (that would need your approval as a spec change). The rules in detail are the header comment of `lisp/sound/tests/reference-model-tests.lisp:9-60`.
 
 **Branch:** `sound-refactor`, off `8c6b4ce` (S1b, #29); one pull request; Cian merges.
 
@@ -38,7 +38,7 @@
 - **Q8. Memory for the default suite.** It passes with a 1,000 MB heap and dies at 960; SBCL's default here is 1,024. Later tasks add tests.
   - *Answer:* `lisp/sound/test.sh` may ask for 2 GB in all its modes. Every stage also reports the suite's peak memory and what a cut allocates, and Task 4 should bring that allocation back towards S1a's.
 - **Q9. Which part plays first when a mix brings two different copies to one frame** (found by Task 4; recipe in `task-4-scratch/tie.lisp` in the ledger's folder). An edit can use both sides of a cut, one on each channel, in different copies of a region. The side that plays first keeps the zero-length part, and no rule said which that is at one frame.
-  - *Answer (2026-12-25):* the lower channel plays first, as the model does (checked with the lower channel on either side of the cut). The spec sentence needs Cian's approval of its exact words before the commit.
+  - *Answer (2026-12-25):* the lower channel plays first, as the model does (checked with the lower channel on either side of the cut). Spec sentence, approved word for word, in the same commit as the code, after Q7's: "When a mix brings parts of different copies of a region that were compressed to zero frames, from opposite sides of a cut, to the same frame, the lower channel's part counts as playing first." The recipe is a test, with the lower channel on each side of the cut. If the stress run finds a case where the model orders such parts differently, stop and tell Cian.
 - **Q10. Copies of a region that change places in `sound-regions`.**
   - *Answer (2026-12-25):* allowed only between copies of the same region: same id, so the same text. Two different regions never change places, even if they share name, start, end and channels.
 - **Q11. Regions on a silent output of `remix`.** The old code and the model differ here, and the model isn't changed.
@@ -324,7 +324,14 @@ Per-task review: no; the whole-branch review follows at once.
 - [ ] **Step 4: Laziness and progress.** `eval.lisp` has no diff, and E3 shows the same segment maps. Run `s1b-futures-progress-and-cancellation-tests` (`s1b-integration-tests.lisp:7`) and the evaluator tests (`eval-tests.lisp:89, 147, 396`). Then repeat the reviewer's check in the scratchpad: 5,000 random chains with whole-buffer steps, a random span pulled with and without a progress function on old and new code. The number of whole-buffer runs and the audio must be the same in all four.
 - [ ] **Step 5: Large runs.** E2 with at least 500,000 chains on fresh seeds, in runs of about a minute each. E3 on seeds 1–14. Report known mismatches the old code had, those left (0), and anything else (0).
 - [ ] **Step 6: Timings** before and after, alone on the machine, for every row of the baseline, with S1a's cut beside them. Say plainly, for each of the three points of the success criterion, whether it is met.
-- [ ] **Step 7:** Tell Cian it's time for the maintainer session, and wait for its commit. It has these things to do: move the `*known-mismatches*` entries, and add Q6's, Q7's and Q9's rules to the rules at the top of the model file, in the words the spec has (Q7's is quoted in Task 4, step 3). The default suite then has no skips.
+- [ ] **Step 7:** Tell Cian it's time for the maintainer session, give Cian this list, and wait for the session's commit. The default suite then has no skips. The list is complete; nobody works from memory.
+  - *Entries:* move both entries of `*known-mismatches*`, `:region-scaled-then-channels-mixed` and `:loop-copies-separated-after-hand-off`, to normal tests.
+  - *Rule lines* for the comment at the top of the model file, word for word as in the spec. The model already does all three, so its code doesn't change:
+    1. (Q7, regions) "When a mix joins matching parts of a region that were compressed to zero frames on two channels, and they lie on different sides of a cut, the lower channel's side is kept."
+    2. (Q9, regions) "When a mix brings parts of different copies of a region that were compressed to zero frames, from opposite sides of a cut, to the same frame, the lower channel's part counts as playing first."
+    3. (Q6, loops) "A merge never moves a loop's identity between copies that were already on one channel: the copy that had it before keeps it."
+  - Not on the list: silent outputs (Q11). The model isn't changed for them.
+  - A rule that Cian approves during Task 5 is added here, word for word, in the commit that brings it into the spec.
 - [ ] **Step 8:** All of these pass: `lisp/sound/test.sh`, `engine` and `docs` modes (the reference unchanged), `lisp/patterns/test.sh`, `make test`. Commit: `sound: remove the piece and run code that lanes replace`.
 - [ ] **Step 9: Linux:** a fresh clone in `nami-linux`, with the PATH and `SBCL` of its own toolchain; sound (default, engine) and patterns. Then set S1c to done in both roadmaps, open the pull request, and wait for CI.
 

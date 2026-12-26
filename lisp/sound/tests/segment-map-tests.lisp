@@ -1283,9 +1283,8 @@ SRC/stretch ops exist."
       (is equal '() (loop-spans out))
       (is equal (list (loop-warning 1 3)) warnings)))
 
-  ;; 3. Known mismatch (to be fixed in the post-S1b refactor): ch 0 has 1 sliver
-  ;;    [1, 2) at boundary 1, ch 1 has 2 slivers [1, 2) at boundary 1; the model
-  ;;    produces one region (0 2), while the code currently splits at 1.
+  ;; 3. Channel 0 has one sliver [1, 2) at boundary 1, and channel 1 has two like it. The
+  ;;    mix makes the first of those one with channel 0's, and there is one region.
   (let* ((s (add-region (silent-sound 3 :channels 2) :r (fr 0) (fr 3)))
          (out (apply-to-region
                s nil
@@ -1309,8 +1308,7 @@ SRC/stretch ops exist."
                                                        (test-scale-sound (trim r (fr 2) (fr 3)) 4)))
                                     1)))))
                    (remix (merge-channels (list c0 c1)) '((0.5d0 0.5d0) (0.5d0 0.5d0))))))))
-    (skip ("Known mismatch: folded-seen sliver dedup (to be fixed in post-S1b refactor)")
-      (is equal '((:r 0 2 nil)) (region-rows out))))
+    (is equal '((:r 0 2 nil)) (region-rows out)))
 
   ;; 4a. Origin intervals are mirrored when reversed.
   (let* ((s (looped-sound 7 '(0 7)))
@@ -1611,7 +1609,7 @@ SRC/stretch ops exist."
 (define-test lane-channel-tests
   :parent nami-sound/tests
   (flet ((groups (layout)
-           (loop for group in (nami-sound::%same-on-channels layout)
+           (loop for group in (mapcan #'nami-sound::%same-on-channels (nami-sound::%lanes-by-copy layout))
                  collect (loop for (channels nil parts) in group
                                collect (cons channels (mapcar #'nami-sound::part-start parts)))))
          (separated (layout &rest options)
@@ -1643,39 +1641,43 @@ SRC/stretch ops exist."
          (stereo (merge-channels (list s s))))
     (dolist (sound (list stereo (cut stereo (fr 1) (fr 2))))
       (let ((layout (nami-sound::%place-lanes (nami-sound::sound-segment-map sound) 2 :label
-                                              #'nami-sound::%label-layout #'list)))
+                                              (lambda (source) (nami-sound::%layout source :label))
+                                              #'list)))
         (is = 1 (length (aref layout 0)))
         (is eq (aref layout 0) (aref layout 1))))))
 
 (define-test snapshot-in-an-edit-keeps-slivers-tests
   :parent nami-sound/tests
   ;; A step that leaves the audio unchanged passes on what the edit hasn't settled yet.
-  ;; 4 frames, label [0, 3). A region function scales [2, 4) to 1 frame, so that the label's
-  ;; last frame gets none, cuts there, joins the two pieces and scales up.
-  (let ((s (add-label (silent-sound 4) :l (fr 0) :end (fr 3))))
-    (flet ((edited (swapped-p snapshots)
-             (flet ((kept (name sound) (if (member name snapshots) (snapshot sound name) sound)))
-               (apply-to-region
-                s nil
-                (lambda (x)
-                  (let* ((y (apply-to-region x (span 2 4) (lambda (sub) (test-scale-sound sub 1))
-                                             :crossfade 0))
-                         (before (kept :before (trim (kept :first y) (fr 0) (fr 2))))
-                         (after (kept :after (trim (kept :second y) (fr 2) (fr 3))))
-                         (joined (join-sounds (if swapped-p
-                                                  (list after before)
-                                                  (list before after)))))
-                    (test-scale-sound (kept :joined joined) 6)))))))
-      (dolist (snapshots '(() (:first) (:second) (:first :second) (:before) (:after) (:joined)
-                           (:first :second :before :after :joined)))
-        ;; The original's last frame goes on from the label only if the label doesn't have
-        ;; that frame already, from the sliver. The side of the cut that comes first has it.
-        (loop for (swapped-p . rows) in '((nil (:l 0 4) (:l 6 7)) (t (:l 2 7)))
-              do (multiple-value-bind (out warnings)
-                     (collecting-warnings
-                       (join-sounds (list (edited swapped-p snapshots) (trim s (fr 2) (fr 3)))))
-                   (is equal rows (label-spans out) "swapped ~A, snapshots ~A" swapped-p snapshots)
-                   (is equal '() warnings)))))))
+  ;; 4 frames, a label or region [0, 3). A region function scales [2, 4) to 1 frame, so that
+  ;; the annotation's last frame gets none, cuts there, joins the two pieces and scales up.
+  (loop
+    for (s spans) in (list (list (add-label (silent-sound 4) :l (fr 0) :end (fr 3)) #'label-spans)
+                           (list (add-region (silent-sound 4) :l (fr 0) (fr 3)) #'region-spans))
+    do (flet ((edited (swapped-p snapshots)
+                (flet ((kept (name sound) (if (member name snapshots) (snapshot sound name) sound)))
+                  (apply-to-region
+                   s nil
+                   (lambda (x)
+                     (let* ((y (apply-to-region x (span 2 4) (lambda (sub) (test-scale-sound sub 1))
+                                                :crossfade 0))
+                            (before (kept :before (trim (kept :first y) (fr 0) (fr 2))))
+                            (after (kept :after (trim (kept :second y) (fr 2) (fr 3))))
+                            (joined (join-sounds (if swapped-p
+                                                     (list after before)
+                                                     (list before after)))))
+                       (test-scale-sound (kept :joined joined) 6)))))))
+         (dolist (snapshots '(() (:first) (:second) (:first :second) (:before) (:after) (:joined)
+                              (:first :second :before :after :joined)))
+           ;; The original's last frame goes on from the annotation only if that doesn't have
+           ;; the frame already, from the sliver. The side of the cut that comes first has it.
+           (loop for (swapped-p . rows) in '((nil (:l 0 4) (:l 6 7)) (t (:l 2 7)))
+                 do (multiple-value-bind (out warnings)
+                        (collecting-warnings
+                          (join-sounds (list (edited swapped-p snapshots) (trim s (fr 2) (fr 3)))))
+                      (is equal rows (funcall spans out)
+                          "~A, swapped ~A, snapshots ~A" spans swapped-p snapshots)
+                      (is equal '() warnings)))))))
 
 (define-test labels-keep-their-order-tests
   :parent nami-sound/tests
@@ -1704,6 +1706,268 @@ SRC/stretch ops exist."
         (is equal '((:q 0 6) (:p 2 6) (:p 6 10) (:q 6 12)) (label-spans (both first)))
         (is equal '((:q 0 6) (:p 2 6) (:q 6 12) (:p 6 10))
             (label-spans (apply-to-region first nil #'both)))))))
+
+(define-test regions-at-one-frame-keep-their-order-tests
+  :parent nami-sound/tests
+  ;; The order in which SOUND-REGIONS lists regions that start together. FIND-REGION takes
+  ;; the first of them.
+  (flet ((region (s name start end &rest channels)
+           (add-region s name (fr start) (fr end) :channels channels))
+         (names (s) (mapcar #'region-name (sound-regions s)))
+         (mixed (s) (remix s '((0.5d0 0.5d0) (0.5d0 0.5d0)))))
+    (dolist (s (list (region (region (region (silent-sound 12 :channels 2) :b 2 8) :a 2 8) :c 2 8)
+                     ;; On different channels, and as long as each other only once trimmed.
+                     (trim (region (region (region (silent-sound 12 :channels 2) :b 2 9 1) :a 2 10) :c 2 8 0)
+                           (fr 0) (fr 8))))
+      (flet ((check (expected edit)
+               (is equal expected (names (funcall edit s)))
+               (is equal expected (names (apply-to-region s nil edit)) "in a region function")))
+        (check '(:b :a :c) #'identity)
+        (check '(:b :a :c) (lambda (x) (cut x (fr 4) (fr 6))))
+        (check '(:b :a :c) (lambda (x) (cut x (fr 0) (fr 3))))
+        (check '(:b :a :c) #'mixed)
+        (check '(:b :a :c) (lambda (x) (cut (mixed x) (fr 1) (fr 4))))
+        (check '(:b :a :c) (lambda (x) (test-scale-sound x 5)))
+        ;; Reversed, the last one is met first.
+        (check '(:c :a :b) #'reverse-sound)
+        (check '(:b :a :c) (lambda (x) (reverse-sound (mixed (reverse-sound x)))))))
+    ;; A merge lists them by channel, and one that a step adds comes after the others.
+    (let ((s (region (region (silent-sound 12 :channels 2) :b 2 8 1) :a 2 8 0)))
+      (is equal '(:b :a) (names s))
+      (is equal '(:a :b) (names (merge-channels (split-channels s))))
+      (is equal '(:a :b) (names (apply-to-region s nil (lambda (x) (merge-channels (split-channels x))))))
+      (is equal '(:b :a :c)
+          (names (apply-to-region s nil (lambda (x) (cut (region x :c 1 8) (fr 0) (fr 4)))))))))
+
+(define-test regions-mixed-after-scaling-tests
+  :parent nami-sound/tests
+  ;; Of alike slivers at a mix, the second on one channel isn't the first on the other: it
+  ;; goes to that channel's own copy.
+  (flet ((check (expected frames recipe)
+           (multiple-value-bind (model code) (recipe-spans frames (list :region 0 frames) recipe)
+             (is equal expected model)
+             (is equal expected code))))
+    (check '((0 1) (1 2)) 8
+           '(:edit-region (:edit-region s 4 6 (1) ((:join (0 0) ()) (:scale (1) (2)))) nil nil nil
+             ((:edit-region (0) (0 5 nil ((:split (0) (1)) (:merge (1 1) ()))))
+              (:edit-region (1) (nil nil nil ((:scale-region (0) (0 7 1)) (:blend (1) ()))))))))
+  (let* ((s (marked-sound 6 :known :channels 2))
+         (original (make-version 's s (ref-add (ref-new 6 2) :region :known 0 6))))
+    (multiple-value-bind (version lost warnings)
+        (apply-piece-edit
+         :edit-region (list (apply-piece-edit :join (list original original original) '()))
+         '(7 16 nil
+           ((:scale-region-reversed (0) (3 6 15))
+            (:edit-region (1) (nil nil nil ((:swap (0) ()) (:cut (0) (12 18)) (:replace-region (2 2) (10 11))
+                                            (:split (3) (0)) (:split (0) (0)) (:insert-silence (4) (0 3))
+                                            (:scale (6) (29)) (:merge (4 7) ()))))
+            (:edit-region (2) (22 26 nil ((:join (0 0) ()) (:scale (1) (1)))))
+            (:blend (3) ()))))
+      (dolist (rows (list (ref-view (version-model version) :region) (sound-view (version-sound version) :region)))
+        (true (find '(26 29) rows :key (lambda (row) (subseq row 1 3)) :test #'equal))
+        (false (find '(26 30) rows :key (lambda (row) (subseq row 1 3)) :test #'equal)))
+      ;; Also for each version made inside the region functions.
+      (is equal '() (remove :exactness (version-mismatches version lost warnings) :key #'first)))))
+
+(define-test mixed-slivers-keep-the-lower-channels-side-tests
+  :parent nami-sound/tests
+  ;; Channel 0 has a sliver at frame 1, after the cut there. Channel 1 has two like it, one
+  ;; before the cut and one after. The mix makes the first two into one, after the cut like
+  ;; channel 0's, so the other, in channel 1's own copy, is on the same side and stays.
+  (multiple-value-bind (model code)
+      (recipe-spans 10 '(:region 0 10)
+                    '(:edit-region s nil nil nil
+                      ((:edit-region (0) (1 5 (1) ((:insert (0 0) (1)) (:scale (1) (4)))))
+                       (:edit-region (1) (1 10 (0) ((:swap (0) ()) (:scale (1) (1)) (:scale (2) (9)))))
+                       (:blend (2) ()))))
+    (is equal '((0 1) (0 10) (1 3) (3 10)) model)
+    (is equal '((0 1) (0 10) (1 3) (3 10)) code))
+  ;; Only channels that are added count. Channel 1 has a cut's first side at frame 1, and
+  ;; channels 0 and 2, which are the same, its second. At frame 2 all have the second. Output 0
+  ;; adds channels 1 and 2, so it keeps the first side, and what's at 2 isn't on that side.
+  ;; Output 1 adds all three, and keeps the second. So the regions at 2 differ.
+  (let* ((routes '((0) (1) (0)))
+         (s (add-region (silent-sound 10) :r (fr 0) (fr 8)))
+         (m (ref-add (ref-new 10) :region :r 0 8))
+         (code (apply-to-region
+                s nil
+                (lambda (x)
+                  (let* ((shorter (apply-to-region x (span 3 5) (lambda (part) (test-scale-sound part 1))
+                                                   :crossfade 0))
+                         (y (test-scale-sound (trim shorter (fr 0) (fr 7)) 2))
+                         (gap (trim x (fr 8) (fr 9)))
+                         (a (trim y (fr 0) (fr 1)))
+                         (b (trim y (fr 1) (fr 2)))
+                         (two (join-sounds (list (merge-channels (list gap a)) (merge-channels (list b gap))
+                                                 (merge-channels (list b b))))))
+                    (remix (remix two '((1 0) (0 1) (1 0))) '((0 0.5d0 0.5d0) (0.3d0 0.3d0 0.3d0)))))
+                :crossfade 0))
+         (model (ref-edit
+                 (list m)
+                 (lambda (x)
+                   (let* ((y (ref-scale (ref-slice (ref-replace x 3 5 (ref-scale (ref-slice x 3 5) 1)) 0 7) 2))
+                          (gap (ref-slice x 8 9))
+                          (a (ref-slice y 0 1))
+                          (b (ref-slice y 1 2))
+                          (two (ref-concat (ref-merge (list gap a)) (ref-merge (list b gap))
+                                           (ref-merge (list b b))))
+                          (three (ref-arrange 3 3 (list (list :model two :route (lambda (c) (nth c routes)))))))
+                     (ref-arrange 3 2 (list (list :model (ref-separate-channels three '(:region))
+                                                  :route (lambda (c) (if (= c 0) '(1 2) '(0 1 2)))))))))))
+    (is equal '((:r 0 1 nil nil) (:r 1 2 nil nil) (:r 2 3 (0) nil) (:r 2 3 (1) nil)) (ref-view model :region))
+    (is equal (ref-view model :region) (sound-view code :region))))
+
+(define-test merged-slivers-keep-their-place-tests
+  :parent nami-sound/tests
+  ;; A sliver that a mix makes of two is listed where the earlier one was, whichever channel
+  ;; that was on.
+  (let* ((s (add-region (marked-sound 16 :all :channels 2) :right (fr 0) (fr 16) :channels '(1)))
+         (m (ref-add (ref-add (ref-new 16 2) :region :all 0 16) :region :right 0 16 :channels '(1)))
+         (version (version-from-recipe
+                   '(:edit-region (:insert s s 5) nil nil nil
+                     ((:scale (0) (7)) (:scale (1) (1))
+                      (:edit-region (2) (0 1 (1) ((:scale-region (0) (0 1 9)) (:join (1 1) ()) (:scale (2) (1)))))
+                      (:blend (3) ())))
+                   (make-version 's s m))))
+    (is equal '((:all 0 1 nil) (:right 0 1 nil)) (region-rows (version-sound version)))
+    (is equal (ref-view (version-model version) :region) (sound-view (version-sound version) :region)))
+  ;; Channel 1 has two slivers like the one of channel 0, so the second goes to a copy of its
+  ;; own. It still counts for where the lower channel's copy is listed.
+  (let* ((s (marked-sound 4 :r :channels 2))
+         (m (ref-add (ref-new 4 2) :region :r 0 4))
+         (version (version-from-recipe
+                   '(:edit-region s nil nil nil
+                     ((:join (0 0) ()) (:reverse (1) ()) (:scale (2) (1)) (:join (3 0) ())
+                      (:split (4) (0)) (:reverse (5) ()) (:scale (6) (3))
+                      (:split (4) (1)) (:scale (8) (2)) (:reverse (9) ()) (:scale (10) (3))
+                      (:merge (7 11) ()) (:blend (12) ()) (:reverse (13) ())))
+                   (make-version 's s m))))
+    (is equal '((:r 0 1 nil) (:r 0 3 nil) (:r 1 3 nil)) (region-rows (version-sound version)))
+    (is equal (ref-view (version-model version) :region) (sound-view (version-sound version) :region))))
+
+(define-test dropped-sliver-leaves-one-span-tests
+  :parent nami-sound/tests
+  ;; The first two frames of 8 become a sliver, and the others two frames. The first of those
+  ;; is taken with the sliver on both of its sides, and the second put after it again. Only the
+  ;; first sliver is kept, so nothing is between the two frames and they share its part evenly.
+  (let ((steps '((:scale-region (0) (0 2 1)) (:scale (1) (2)) (:trim (2) (0 1)) (:join (3 3 3) ())
+                 (:trim (4) (1 2)) (:trim (2) (1 2)) (:join (5 6) ()))))
+    (loop for (kind s annotations spans)
+            in (list (list :region (marked-sound 8 :r) #'sound-regions #'nami-sound::region-spans)
+                     (list :label (add-label (silent-sound 8) :r (fr 0) :end (fr 8))
+                           #'sound-labels #'nami-sound::label-spans))
+          for version = (version-from-recipe (list* :edit-region 's nil nil nil (list steps))
+                                             (make-version 's s (ref-add (ref-new 8) kind :r 0 8)))
+          do (is equal '(((0 2 1 0 8))) (mapcar spans (funcall annotations (version-sound version))) "~A" kind)
+             (is equal '((0 4) (4 8))
+                 (loop for (nil nil nil nil cells) in (ref-runs (version-model version) kind)
+                       append (loop for cell in cells collect (list (cell-cov-lo cell) (cell-cov-hi cell))))
+                 "~A, the model's" kind))))
+
+(define-test reversed-piece-keeps-its-sliver-tests
+  :parent nami-sound/tests
+  ;; The annotation's last frame becomes a sliver at a cut. It's before the cut in the first
+  ;; piece. In the second, reversed, it's after the cut as heard, but still before it in its
+  ;; own direction: the same side, so both pieces keep it.
+  (let ((steps '((:scale-region (0) (2 4 1)) (:trim (1) (0 2)) (:reverse (1) ()) (:trim (3) (1 3))
+                 (:join (2 4) ()))))
+    (loop for (kind s annotations spans)
+            in (list (list :region (add-region (silent-sound 4) :r (fr 0) (fr 3))
+                           #'sound-regions #'nami-sound::region-spans)
+                     (list :label (add-label (silent-sound 4) :r (fr 0) :end (fr 3))
+                           #'sound-labels #'nami-sound::label-spans))
+          for version = (version-from-recipe (list* :edit-region 's nil nil nil (list steps))
+                                             (make-version 's s (ref-add (ref-new 4) kind :r 0 3)))
+          do (is equal '(((0 2 1 0 3)) ((0 2 -1 0 3)))
+                 (mapcar spans (funcall annotations (version-sound version))) "~A" kind)
+             (is equal '((0 3/2) (3/2 3) (3/2 3) (0 3/2))
+                 (loop for (nil nil nil nil cells) in (ref-runs (version-model version) kind)
+                       append (loop for cell in cells collect (list (cell-cov-lo cell) (cell-cov-hi cell))))
+                 "~A, the model's" kind))))
+
+(define-test region-on-every-channel-by-name-tests
+  :parent nami-sound/tests
+  ;; A region written with every channel in its list follows those channels, so silence gets
+  ;; nothing of it. Any edit writes the list as NIL, also for a region of no length.
+  (let ((s (add-region (silent-sound 4 :channels 2) :r (fr 0) (fr 4) :channels '(0 1))) (kept '()))
+    (is equal '((:r 0 4 (0))) (region-rows (remix s '((1 0) (0 0)))))
+    (apply-to-region s nil (lambda (x)
+                             (push (add-region x :point (fr 2) (fr 2) :channels '(0 1)) kept)
+                             (first kept))
+                     :crossfade 0)
+    (is equal '((:r 0 4 nil) (:point 2 2 nil)) (region-rows (first kept)))))
+
+(define-test three-channel-mix-tests
+  :parent nami-sound/tests
+  ;; Three channels, made and mixed in one region function: channels 1 and 2 are added
+  ;; together on one output channel, and all three on the other.
+  (labels ((mixed (x)
+             (remix x '((0 0.5d0 0.5d0) (0.3d0 0.3d0 0.3d0))))
+           (model-mixed (m)
+             (ref-arrange (ref-frames m) 2 (list (list :model (ref-separate-channels m '(:region))
+                                                       :route (lambda (c) (if (= c 0) '(1 2) '(0 1 2)))))))
+           (spans-and-channels (rows) (mapcar (lambda (row) (subseq row 1 4)) rows))
+           (check (what expected s m edit model-edit)
+             (loop for (then after model-after)
+                     in (list (list "mixed" #'identity #'identity)
+                              (list "then trimmed" (lambda (x) (trim x (fr 0) (fr 3)))
+                                    (lambda (m) (ref-slice m 0 3)))
+                              (list "then scaled" (lambda (x) (test-scale-sound x 13))
+                                    (lambda (m) (ref-scale m 13)))
+                              (list "then reversed" #'reverse-sound #'ref-reverse)
+                              (list "then joined to itself, in halves"
+                                    (lambda (x) (join-sounds (list (trim x (fr 0) (fr 4)) x (trim x (fr 4) (fr 8)))))
+                                    (lambda (m) (ref-concat (ref-slice m 0 4) m (ref-slice m 4 8)))))
+                   for rows in expected
+                   do (is equal rows
+                          (spans-and-channels
+                           (ref-view (ref-edit (list m) (lambda (m) (funcall model-after (model-mixed (funcall model-edit m)))))
+                                     :region))
+                          "~A, ~A, the model's" what then)
+                      (is equal rows
+                          (spans-and-channels
+                           (sound-view (apply-to-region s nil (lambda (x) (funcall after (mixed (funcall edit x)))))
+                                       :region))
+                          "~A, ~A, the code's" what then))))
+    (let ((s (add-region (silent-sound 12) :r (fr 1) (fr 11)))
+          (m (ref-add (ref-new 12) :region :r 1 11)))
+      (check "Channels 1 and 2 alike"
+             '(((0 8 (1)) (0 8 nil))
+               ((0 3 (1)) (0 3 nil))
+               ((0 13 (1)) (0 13 nil))
+               ((0 8 (1)) (0 8 nil))
+               ((0 4 (1)) (0 4 nil) (12 16 (1)) (12 16 nil) (4 12 (1)) (4 12 nil)))
+             s m
+             (lambda (x)
+               (flet ((scaled (x) (test-scale-sound (test-scale-sound x 3) 8)))
+                 (merge-channels (list (scaled (trim x (fr 0) (fr 7))) (scaled x) (scaled x)))))
+             (lambda (m)
+               (flet ((scaled (m) (ref-scale (ref-scale m 3) 8)))
+                 (ref-merge (list (scaled (ref-slice m 0 7)) (scaled m) (scaled m)))))))
+    ;; The region is at 0 and at 4 on channel 0, only at 4 on channel 1, and only at 0 on
+    ;; channel 2. So channel 2's comes before channel 1's where they're added.
+    (let ((s (add-region (silent-sound 4) :r (fr 0) (fr 2)))
+          (m (ref-add (ref-new 4) :region :r 0 2)))
+      (check "A part of channel 0 on each of the others"
+             '(((0 2 nil) (4 6 nil))
+               ((0 2 nil))
+               ((0 3 nil) (6 10 nil))
+               ((2 4 nil) (6 8 nil))
+               ((0 2 nil) (12 14 nil) (4 6 nil) (8 10 nil)))
+             s m
+             (lambda (x)
+               (let ((gap (silent-sound 4)))
+                 (merge-channels (list (join-sounds (list x x)) (join-sounds (list gap x)) (join-sounds (list x gap))))))
+             (lambda (m)
+               (let ((gap (ref-new 4)))
+                 (ref-merge (list (ref-concat m m) (ref-concat gap m) (ref-concat m gap))))))))
+  ;; A mix that leaves channel 2 as it is leaves its region the copy that it was, so it goes
+  ;; on where channel 2 is taken by itself.
+  (let* ((s (marked-sound 8 :r))
+         (three (merge-channels (list s s (reverse-sound s)))))
+    (is equal '((:r 0 8 (0)) (:r 0 8 (1)))
+        (region-rows (join-sounds (list (remix (trim three (fr 0) (fr 4)) '((0.5d0 0.5d0 0) (0 0 1)))
+                                        (remix (trim three (fr 4) (fr 8)) '((1 0 0) (0 0 1)))))))))
 
 (define-test moving-region-stretches-speed-tests
   :parent nami-sound/tests

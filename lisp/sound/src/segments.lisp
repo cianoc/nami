@@ -93,7 +93,7 @@ values are unchanged."
             (setf (gethash source seen) t)
             (push source sources)))))))
 
-;;; Following spans of audio (regions and loops; labels follow as lanes, below)
+;;; Following spans of audio (loops; regions and labels follow as lanes, below)
 
 (defstruct (item (:constructor make-item (object id copy start end spans
                                                  &optional channels origin side)))
@@ -170,14 +170,13 @@ each loop track made by a step to the loops, from before the edit, that it's
 made of; ORIGIN-INTERVALS maps each loop track to ((REL-START REL-END ORIGINS) ...)
 so trimming off part of a temporarily joined loop drops its origins without
 splitting equal-rate spans. LOST has the loops of which some step left no whole
-one. REGION-SLIVERS and SLIVER-META hold unsettled slivers until the outermost
-%AS-ONE-EDIT finishes. LABEL-LAYOUTS has the label layout of each settled version
-made during the edit, and RAW its unsettled form, for later steps."
+one. SLIVER-META holds unsettled slivers until the outermost %AS-ONE-EDIT finishes.
+LAYOUTS has a plist of the layouts of each settled version made during the edit, by
+kind, and RAW its unsettled form, for later steps."
   (origins (make-hash-table :test #'eq))
   (origin-intervals (make-hash-table :test #'eq))
   (lost (make-hash-table :test #'eq))
-  (region-slivers (make-hash-table :test #'eq))
-  (label-layouts (make-hash-table :test #'eq))
+  (layouts (make-hash-table :test #'eq))
   (sliver-meta (make-hash-table :test #'eq))
   (raw (make-hash-table :test #'eq)))
 
@@ -185,7 +184,8 @@ made during the edit, and RAW its unsettled form, for later steps."
   "The PENDING-LOOPS of the edit that's under way, or NIL outside one.")
 
 (defun %raw (sound)
-  "SOUND as later steps of the edit under way see it: before hand-off."
+  "SOUND as later steps of the edit under way see it: before hand-off. Of its regions and
+labels, they read only those of no length; the others are in SOUND's layouts."
   (or (and *pending-loops* (gethash sound (pending-loops-raw *pending-loops*))) sound))
 
 (defvar *defer-handoff* nil
@@ -814,13 +814,12 @@ of (ID COPY RUN)."
                                               (%spread-runs runs (cdr key) namer))
                         collect (list (car key) copy run)))))
 
-(defun %run-channels (run object-channels channels)
-  "The channel list for RUN, or NIL for every channel. Keeps OBJECT-CHANNELS in
+(defun %run-channels (mask object-channels channels)
+  "The channel list for MASK, or NIL for every channel. Keeps OBJECT-CHANNELS in
 the order it was written if it's still right."
-  (let ((mask (run-mask run)))
-    (cond ((= mask (%full-mask channels)) nil)
-          ((and object-channels (= mask (%channels->mask object-channels))) object-channels)
-          (t (%mask->channels mask)))))
+  (cond ((= mask (%full-mask channels)) nil)
+        ((and object-channels (= mask (%channels->mask object-channels))) object-channels)
+        (t (%mask->channels mask))))
 
 ;;; Lanes
 ;;;
@@ -837,14 +836,17 @@ relative to the part. A sliver has ORIGIN, the same wherever an edit takes it, a
 SIDE, the side it's on of each cut through it so far.
 SEQ is for listing annotations in order, and says nothing about playing order. It
 orders slivers by where they were placed, and heard parts by their run: by its start,
-or in a settled version by its place in the list."
-  start length dir cov-start cov-end stretch object origins origin side seq)
+or in a settled version by its place in the list. LISTED-AS is for a sliver that counts
+for where another copy is listed, instead of its own: that copy."
+  start length dir cov-start cov-end stretch object origins origin side seq listed-as)
 
 (defstruct lane
   "The parts of one COPY of the annotation ID on a channel. PARTS is a vector in
 playing order; while a step fills the lane it's a list, last part first. PLACE orders
-the lanes of a layout, on all channels together, by when they were first placed."
-  id copy parts place)
+the lanes of a layout, on all channels together, by when they were first placed.
+LIMITED-P: no step has placed it yet, and its region is written with a list of channels,
+if only of every one. Silence that a mix makes gets nothing of it."
+  id copy parts place limited-p)
 
 ;;; A layout is a vector with, for each channel, the list of its lanes by PLACE.
 ;;; Channels that play the same have the same (EQ) lanes.
@@ -866,6 +868,16 @@ the lanes of a layout, on all channels together, by when they were first placed.
   (loop for lanes across layout
         thereis (loop for lane in lanes thereis (notevery #'%heard-p (lane-parts lane)))))
 
+(defun %map-lists (function layout)
+  "A vector with what FUNCTION returns for each channel's list of lanes in LAYOUT. It's
+called once for all channels that share a list."
+  (let ((done '()))
+    (map 'vector
+         (lambda (lanes)
+           (cdr (or (assoc lanes done :test #'eq)
+                    (first (push (cons lanes (funcall function lanes)) done)))))
+         layout)))
+
 (defun %share-equal-lists (layout)
   "LAYOUT, with one list for channels that have the same lanes."
   (loop for c from 1 below (length layout)
@@ -876,34 +888,73 @@ the lanes of a layout, on all channels together, by when they were first placed.
   "True if every channel has the same lanes."
   (every (lambda (lanes) (equal lanes (aref layout 0))) layout))
 
-(defun %annotation-parts (object start end spans seq)
-  "The parts of the settled annotation OBJECT, on frames [START, END)."
-  (loop for (offset length dir cov-start cov-end)
-          in (or spans (list (list 0 (- end start) 1 0 (- end start))))
-        collect (make-part :start (+ start offset) :length length :dir dir
-                           :cov-start cov-start :cov-end cov-end :object object :seq seq)))
+(defun %annotation-values (annotation)
+  "Returns (VALUES ID COPY START END SPANS CHANNELS NAME) of a region or label. The
+CHANNELS of a label are NIL, for all."
+  (etypecase annotation
+    (region (values (region-id annotation) (region-copy annotation)
+                    (region-start annotation) (region-end annotation)
+                    (region-spans annotation) (region-channels annotation) (region-name annotation)))
+    (label (values (label-id annotation) (label-copy annotation)
+                   (label-start annotation) (label-end annotation)
+                   (label-spans annotation) nil (label-name annotation)))))
 
-(defun %settled-layout (sound kind)
-  "The layout of the annotations of KIND that SOUND lists. Points aren't in it."
-  (let ((by-copy (make-hash-table :test #'equal)) (lanes '()))
-    (flet ((add (id copy parts)
-             (let* ((key (cons id copy))
-                    (lane (or (gethash key by-copy)
-                              (first (push (setf (gethash key by-copy)
-                                                 (make-lane :id id :copy copy
-                                                            :place (hash-table-count by-copy)))
-                                           lanes)))))
-               (dolist (part parts) (push part (lane-parts lane))))))
-      (ecase kind
-        (:label
-         (loop for l in (sound-labels sound)
-               for seq from 0
-               when (< (label-start l) (label-end l))
-                 do (add (label-id l) (label-copy l)
-                         (%annotation-parts l (label-start l) (label-end l) (label-spans l) seq))))))
-    (dolist (lane lanes)
-      (setf (lane-parts lane) (coerce (nreverse (lane-parts lane)) 'simple-vector)))
-    (make-array (sound-channels sound) :initial-element (nreverse lanes))))
+(defun %annotation-start (annotation)
+  (etypecase annotation (region (region-start annotation)) (label (label-start annotation))))
+
+(defun %point-p (annotation)
+  "True if the region or label ANNOTATION has no length."
+  (etypecase annotation
+    (region (= (region-start annotation) (region-end annotation)))
+    (label (= (label-start annotation) (label-end annotation)))))
+
+(defun %annotations (sound kind)
+  (ecase kind (:region (sound-regions sound)) (:label (sound-labels sound))))
+
+(defun %annotations-layout (annotations channels)
+  "The layout of ANNOTATIONS, the regions or labels that a version with CHANNELS channels
+lists. Those of no length aren't in it."
+  (let ((by-copy (make-hash-table :test #'equal))
+        (copies '())                    ; ((ID . COPY) (CHANNELS . PARTS) ...), both last first
+        (place 0)
+        (layout (make-array channels :initial-element '())))
+    (loop for annotation in annotations
+          for seq from 0
+          unless (%point-p annotation)
+            do (multiple-value-bind (id copy start end spans limited) (%annotation-values annotation)
+                 (let* ((key (cons id copy))
+                        (entry (or (gethash key by-copy)
+                                   (first (push (setf (gethash key by-copy) (list key)) copies)))))
+                   (flet ((part (offset length dir cov-start cov-end)
+                            (make-part :start (+ start offset) :length length :dir dir
+                                       :cov-start cov-start :cov-end cov-end
+                                       :object annotation :seq seq)))
+                     (push (cons limited
+                                 (if spans
+                                     (loop for (offset length dir cov-start cov-end) in spans
+                                           collect (part offset length dir cov-start cov-end))
+                                     (list (part 0 (- end start) 1 0 (- end start)))))
+                           (rest entry))))))
+    (loop for ((id . copy) . all) in (nreverse copies)
+          for lanes = '()               ; ((CHANNELS . PARTS) ...) -> lane
+          do (dotimes (c channels)
+               (let ((here (remove-if-not (lambda (limited) (or (null limited) (member c limited)))
+                                          all :key #'first)))
+                 (when here
+                   (let ((same (assoc here lanes :test #'equal)))
+                     (unless same
+                       (let ((parts (loop for (nil . parts) in (reverse here) append parts)))
+                         (setf same (cons here (make-lane :id id :copy copy :place (incf place)
+                                                          :limited-p (first (first here))
+                                                          :parts (coerce parts 'simple-vector))))
+                         (push same lanes)))
+                     (push (cdr same) (aref layout c)))))))
+    (%share-equal-lists (map-into layout #'nreverse layout))))
+
+(defun %layout (sound kind)
+  "The layout of SOUND's annotations of KIND, as the next step of an edit sees them."
+  (or (and *pending-loops* (getf (gethash sound (pending-loops-layouts *pending-loops*)) kind))
+      (%annotations-layout (%annotations sound kind) (sound-channels sound))))
 
 ;;; Placing lanes
 
@@ -991,6 +1042,11 @@ one is extended."
           (cons longer (rest parts)))
         (cons part parts))))
 
+(defun %joined-parts (parts)
+  "A vector of PARTS, a list in playing order, with those extended that now go on without a
+sliver between them."
+  (coerce (nreverse (reduce #'%append-part parts :initial-value '())) 'simple-vector))
+
 (defun %first-index (count test)
   "The first index below COUNT that passes TEST, or COUNT. All after it pass too."
   (let ((low 0) (high count))
@@ -1040,64 +1096,83 @@ for it, last first, and LANES its new lane. LISTED-P: something of it has been p
 that get it."
   seg lane placing to)
 
-(defun %same-feeds-p (feeds others)
-  "True if two channels with FEEDS and OTHERS play the same."
+(defun %same-feeds-p (feeds others kind)
+  "True if two channels with FEEDS and OTHERS get the same parts, so that they can share a
+lane. For regions, that takes the same segments: the order in which segments place slivers
+counts for each channel. Labels and loops are listed as the lowest channel has them."
   (flet ((same-p (a b)
            (let ((x (feed-seg a)) (y (feed-seg b)))
-             (or (eq a b)
-                 (and (eq (feed-lane a) (feed-lane b))
-                      (= (pos-segment-in-start x) (pos-segment-in-start y))
-                      (= (pos-segment-in-end x) (pos-segment-in-end y))
-                      (= (pos-segment-out-start x) (pos-segment-out-start y))
-                      (= (pos-segment-out-end x) (pos-segment-out-end y))
-                      (eq (pos-segment-reversed-p x) (pos-segment-reversed-p y)))))))
+             (and (eq (feed-lane a) (feed-lane b))
+                  (or (eq x y)
+                      (and (not (eq kind :region))
+                           (= (pos-segment-in-start x) (pos-segment-in-start y))
+                           (= (pos-segment-in-end x) (pos-segment-in-end y))
+                           (= (pos-segment-out-start x) (pos-segment-out-start y))
+                           (= (pos-segment-out-end x) (pos-segment-out-end y))
+                           (eq (pos-segment-reversed-p x) (pos-segment-reversed-p y))))))))
     (and (= (length feeds) (length others)) (every #'same-p feeds others))))
 
 (defun %list-feeds (map channels kind layout-of namer)
   "Returns (VALUES FEEDS PLACINGS): the feeds of each segment of MAP that has any, in
 output order, as a list of lists, and the copies they go to. Each layer after the first
 makes copies of its own."
-  (let ((indexes (make-hash-table :test #'eq))
+  (let ((indexes (make-hash-table :test #'eq)) ; source -> ((CHANNEL-MAP . LANE-INDEXES) ...)
         (placings (make-hash-table :test #'equal))
         (by-segment '()))
-    (flet ((index (source)
-             (or (gethash source indexes)
-                 ;; Labels and loops are on every channel, so any channel has them all.
-                 (setf (gethash source indexes) (%index-lanes (aref (funcall layout-of source) 0)))))
-           (placing (id copy)
-             (let ((key (cons id copy)))
-               (or (gethash key placings)
-                   (setf (gethash key placings)
-                         (make-placing :id id :copy copy
-                                       :feeds (make-array channels :initial-element '())
-                                       :lanes (make-array channels :initial-element nil)))))))
+    (labels ((lanes-for (seg)
+               ;; The source's lanes for each output channel. Labels and loops are on every
+               ;; channel, so any of its channels has them all.
+               (let ((layout (funcall layout-of (pos-segment-source seg)))
+                     (rows (pos-segment-channel-map seg)))
+                 (cond ((not (eq kind :region)) (make-array channels :initial-element (aref layout 0)))
+                       (rows (%separate-copies layout namer :spread rows))
+                       (t layout))))
+             (indexes (seg)
+               (let ((source (pos-segment-source seg))
+                     (rows (when (eq kind :region) (pos-segment-channel-map seg))))
+                 (cdr (or (assoc rows (gethash source indexes) :test #'eq)
+                          (first (push (cons rows (%map-lists #'%index-lanes (lanes-for seg)))
+                                       (gethash source indexes)))))))
+             (placing (id copy)
+               (let ((key (cons id copy)))
+                 (or (gethash key placings)
+                     (setf (gethash key placings)
+                           (make-placing :id id :copy copy
+                                         :feeds (make-array channels :initial-element '())
+                                         :lanes (make-array channels :initial-element nil))))))
+             (feeds (seg number index)
+               (loop for lane in (%lanes-in index (pos-segment-in-start seg) (pos-segment-in-end seg))
+                     for copy = (if (zerop number)
+                                    (lane-copy lane)
+                                    (funcall namer :layer number (lane-copy lane)))
+                     collect (make-feed seg lane (placing (lane-id lane) copy)))))
       (loop for layer in map
             for number from 0
             do (dolist (seg (%in-order layer (lambda (a b) (< (pos-segment-out-start a)
                                                               (pos-segment-out-start b)))))
                  (let ((mask (and (pos-segment-source seg) (%segment-carries seg kind channels)))
-                       (feeds '()))
+                       (by-index '()))  ; one entry for all channels that get the same lanes
                    (when mask
-                     (dolist (lane (%lanes-in (index (pos-segment-source seg))
-                                              (pos-segment-in-start seg) (pos-segment-in-end seg)))
-                       (let* ((copy (if (zerop number)
-                                        (lane-copy lane)
-                                        (funcall namer :layer number (lane-copy lane))))
-                              (feed (make-feed seg lane (placing (lane-id lane) copy))))
-                         (dotimes (c channels)
-                           (when (logbitp c mask)
-                             (push feed (aref (placing-feeds (feed-placing feed)) c))))
-                         (push feed feeds))))
-                   (when feeds (push (nreverse feeds) by-segment))))))
+                     (loop for index across (indexes seg)
+                           for c from 0
+                           when (logbitp c mask)
+                             do (dolist (feed (cdr (or (assoc index by-index :test #'eq)
+                                                       (first (push (cons index (feeds seg number index))
+                                                                    by-index)))))
+                                  (push feed (aref (placing-feeds (feed-placing feed)) c)))))
+                   (let ((feeds (loop for (nil . feeds) in (nreverse by-index) append feeds)))
+                     (when feeds (push feeds by-segment)))))))
     (values (nreverse by-segment)
             (loop for placing being the hash-values of placings collect placing))))
 
-(defun %share-new-lanes (placing)
-  "Gives PLACING one new lane for each different list of feeds."
+(defun %share-new-lanes (placing kind)
+  "Gives PLACING, a copy of an annotation of KIND, one new lane for each different list of
+feeds."
   (let ((feeds (placing-feeds placing)) (lanes (placing-lanes placing)))
     (dotimes (c (length feeds))
       (when (aref feeds c)
-        (let ((same (position (aref feeds c) feeds :end c :test #'%same-feeds-p)))
+        (let ((same (loop for before below c
+                          when (%same-feeds-p (aref feeds c) (aref feeds before) kind) return before)))
           (setf (aref lanes c)
                 (if same
                     (aref lanes same)
@@ -1113,8 +1188,8 @@ makes copies of its own."
 
 (defun %place-feed (feed)
   "Fills FEED's new lanes with what its segment carries. Returns (FEED PART . NEW-PARTS),
-with PART from the source, for each sliver this makes, and for the first part if FEED's copy
-isn't listed yet: what %PLACE-LANES has to put in order."
+with PART from the source, for each sliver this makes, and for the first part that lists
+FEED's copy if none has yet: what %PLACE-LANES has to put in order."
   (let* ((seg (feed-seg feed))
          (parts (lane-parts (feed-lane feed)))
          (low (%first-index (length parts) (lambda (i) (>= (%part-end (aref parts i))
@@ -1133,15 +1208,17 @@ isn't listed yet: what %PLACE-LANES has to put in order."
                           collect part)
           when (and new (not (and listed-p (%heard-p (first new)))))
             do (push (list* feed (aref parts i) new) to-order)
-               (setf listed-p t))
+               (unless (part-listed-as (first new)) (setf listed-p t)))
     (nreverse to-order)))
 
 (defun %place-lanes (map channels kind layout-of namer)
   "The layout that MAP makes of its sources' annotations of KIND, with CHANNELS
 channels. LAYOUT-OF returns a source's layout, and NAMER names new copies. New slivers
-have no origin yet, and copies that differ between channels aren't separate yet."
+have no origin yet, and copies that differ between channels are separate only where a
+segment adds channels together. A segment may bring at most one source lane of a copy to an
+output channel: everything after this relies on a lane's parts being in playing order."
   (multiple-value-bind (by-segment placings) (%list-feeds map channels kind layout-of namer)
-    (mapc #'%share-new-lanes placings)
+    (dolist (placing placings) (%share-new-lanes placing kind))
     (let ((listed '()) (slivers 0) (place 0))
       (dolist (feeds by-segment)
         (let* ((seg (feed-seg (first feeds))) (backward (%backward-p seg)))
@@ -1152,14 +1229,24 @@ have no origin yet, and copies that differ between channels aren't separate yet.
                                   (%listed-before-p (second a) (feed-lane (first a))
                                                     (second b) (feed-lane (first b))
                                                     (pos-segment-in-start seg))))
-                for placing = (feed-placing feed)
-                do (unless (placing-listed-p placing)
-                     (setf (placing-listed-p placing) t)
-                     (push placing listed))
+                for as = (part-listed-as (first new))
+                for placing = (if as
+                                  (loop with id = (lane-id (feed-lane feed))
+                                        for other in feeds
+                                        for lane = (feed-lane other)
+                                        when (and (eql (lane-id lane) id) (eql (lane-copy lane) as))
+                                          return (feed-placing other))
+                                  (feed-placing feed))
+                do (when placing
+                     (when as
+                       (dolist (part new) (setf (part-listed-as part) (placing-copy placing))))
+                     (unless (placing-listed-p placing)
+                       (setf (placing-listed-p placing) t)
+                       (push placing listed)))
                    (unless (%heard-p (first new))
                      (incf slivers)
                      (dolist (part new) (setf (part-seq part) slivers))))))
-      (setf listed (nreverse listed))
+      (setf listed (nreconc listed (remove-if #'placing-listed-p placings)))
       (dolist (placing listed)
         (loop for lane across (placing-lanes placing)
               unless (or (null lane) (lane-place lane)) ; one that several channels share is done
@@ -1198,33 +1285,41 @@ have no origin yet, and copies that differ between channels aren't separate yet.
           collect (list (- (part-start part) start) (part-length part) (part-dir part)
                         (part-cov-start part) (part-cov-end part)))))
 
+(defun %sliver-values (part)
+  "What slivers of one copy have to share to be alike."
+  (list (part-start part) (part-dir part) (part-cov-start part) (part-cov-end part)))
+
 (defun %make-sliver-key ()
   "Returns a function giving a key for each sliver of a lane, called on them in playing
 order. Two lanes' slivers have EQUAL keys if they're alike, at one frame, and as many like
 them came before."
   (let ((counts (make-hash-table :test #'equal)))
     (lambda (part)
-      (let ((alike (list (part-start part) (part-dir part) (part-cov-start part) (part-cov-end part))))
+      (let ((alike (%sliver-values part)))
         (cons (1- (incf (gethash alike counts 0))) alike)))))
 
 (defun %lanes-by-copy (layout)
   "For each copy in LAYOUT, in order, a list of (CHANNELS . LANE) for its different
 lanes, the one with the lowest channel first."
-  (let ((by-copy (make-hash-table :test #'equal)) (copies '()))
-    (loop for lanes across layout
-          for c from 0
-          do (dolist (lane lanes)
-               (let* ((key (cons (lane-id lane) (lane-copy lane)))
-                      (copy (or (gethash key by-copy)
-                                (first (push (setf (gethash key by-copy) (list lane)) copies))))
-                      (same (rassoc lane (rest copy) :test #'eq)))
-                 (if same
-                     (push c (car same))
-                     (push (cons (list c) lane) (rest copy))))))
-    (loop for (nil . lanes) in (%in-order (nreverse copies)
-                                          (lambda (a b) (< (lane-place (first a)) (lane-place (first b)))))
-          collect (loop for (channels . lane) in (reverse lanes)
-                        collect (cons (reverse channels) lane)))))
+  (if (%one-list-p layout)
+      (loop with channels = (loop for c below (length layout) collect c)
+            for lane in (aref layout 0)
+            collect (list (cons channels lane)))
+      (let ((by-copy (make-hash-table :test #'equal)) (copies '()))
+        (loop for lanes across layout
+              for c from 0
+              do (dolist (lane lanes)
+                   (let* ((key (cons (lane-id lane) (lane-copy lane)))
+                          (copy (or (gethash key by-copy)
+                                    (first (push (setf (gethash key by-copy) (list lane)) copies))))
+                          (same (rassoc lane (rest copy) :test #'eq)))
+                     (if same
+                         (push c (car same))
+                         (push (cons (list c) lane) (rest copy))))))
+        (loop for (nil . lanes) in (%in-order (nreverse copies)
+                                              (lambda (a b) (< (lane-place (first a)) (lane-place (first b)))))
+              collect (loop for (channels . lane) in (reverse lanes)
+                            collect (cons (reverse channels) lane))))))
 
 (defun %lane-items (lane)
   "The runs and slivers of LANE, each a list of parts, in the playing order of their first
@@ -1234,78 +1329,156 @@ parts."
           if (not (%heard-p part)) collect (list part)
           else if (eq part (first (first runs))) collect (pop runs))))
 
-(defun %same-on-channels (layout)
-  "Which runs and slivers are the same on several channels of LAYOUT: those of one copy
-that start at one frame and have the same coverage, whatever scalings they went through.
-Of several slivers alike at one frame, the first on one channel is the first on another,
-and so on. Returns a list of groups, copy by copy, then by lowest channel, then in playing
-order. A group is a list of (CHANNELS LANE PARTS), one for each different lane that has the
-run or sliver PARTS, the one with the lowest channel first."
-  (flet ((lane-groups (lanes)
-           (let ((groups '())
-                 ;; If the channels share one lane there's nothing to compare.
-                 (by-key (when (rest lanes) (make-hash-table :test #'equal))))
-             (loop for (channels . lane) in lanes
-                   for sliver-key = (%make-sliver-key)
-                   do (loop for parts in (%lane-items lane)
-                            for first = (first parts)
-                            for key = (cond ((not by-key) nil)
-                                            ((%heard-p first) (cons (part-start first) (%run-spans parts)))
-                                            (t (funcall sliver-key first)))
-                            for group = (and key (gethash key by-key))
-                            for member = (list channels lane parts)
-                            do (cond (group (push member (rest group)))
-                                     (t (push (list member) groups)
-                                        (when key (setf (gethash key by-key) (first groups)))))))
-             (loop for (first . others) in (nreverse groups)
-                   collect (cons first (reverse others))))))
-    (mapcan #'lane-groups (%lanes-by-copy layout))))
+(defun %same-on-channels (lanes)
+  "Which runs and slivers of one copy are the same on several channels: those that start at
+one frame and have the same coverage, whatever scalings they went through. Of several
+slivers alike at one frame, the first on one channel is the first on another, and so on.
+LANES are the copy's, as in %LANES-BY-COPY. Returns a list of groups, by lowest channel, then
+in playing order. A group is a list of (CHANNELS LANE PARTS INDEX), one for each different
+lane that has the run or sliver PARTS, as its item number INDEX, the one with the lowest
+channel first."
+  (let ((groups '())
+        ;; If the channels share one lane there's nothing to compare.
+        (by-key (when (rest lanes) (make-hash-table :test #'equal))))
+    (loop for (channels . lane) in lanes
+          for sliver-key = (when by-key (%make-sliver-key))
+          do (loop for parts in (%lane-items lane)
+                   for index from 0
+                   for first = (first parts)
+                   for key = (cond ((not by-key) nil)
+                                   ((%heard-p first) (cons (part-start first) (%run-spans parts)))
+                                   (t (funcall sliver-key first)))
+                   for group = (and key (gethash key by-key))
+                   for member = (list channels lane parts index)
+                   do (cond (group (push member (rest group)))
+                            (t (push (list member) groups)
+                               (when key (setf (gethash key by-key) (first groups)))))))
+    (loop for (first . others) in (nreverse groups)
+          collect (cons first (reverse others)))))
+
+(defstruct group
+  "A run or sliver of one copy, for %SEPARATE-COPIES. MEMBERS is a group as in
+%SAME-ON-CHANNELS, NUMBER its place among all of them, and COPY the copy it goes to.
+LISTED-AS is for that of its parts, if it's a sliver (see PART)."
+  number copy listed-as members)
+
+(defun %separate-groups (lanes namer added number)
+  "The GROUPs of the copy that has LANES, a list of (CHANNELS . LANE), numbered from
+NUMBER. One that isn't on the copy's lowest channel, but is on one of those ADDED together,
+gets a copy of its own. If it's a sliver like one on the lowest channel, it's listed as that."
+  (let ((lowest (first (car (first lanes))))
+        (slivers (make-hash-table :test #'equal))) ; the %SLIVER-VALUES on the lowest channel
+    (loop for members in (%same-on-channels lanes)
+          for number from number
+          for ((channel) lane (part)) = (first members)
+          for alike = (unless (%heard-p part) (%sliver-values part))
+          for apart-p = (and (/= channel lowest)
+                             (loop for (channels) in members thereis (intersection channels added)))
+          when (and alike (= channel lowest))
+            do (setf (gethash alike slivers) t)
+          collect (make-group
+                   :number number :members members
+                   :copy (if apart-p
+                             (funcall namer :channel channel (lane-copy lane))
+                             (lane-copy lane))
+                   :listed-as (when (and apart-p alike (gethash alike slivers)) (lane-copy lane))))))
 
 (defun %separate-copies (layout namer &key spread)
   "Gives each run and sliver of LAYOUT that isn't on the lowest channel its copy reaches
 a copy of its own, named after its lowest channel by NAMER, so that channels can be put
-together. With SPREAD, every channel gets every lane, and what was the same on several
-channels is there once, as the lowest of them had it."
-  (if (%one-list-p layout)
-      layout
-      (let ((copies (make-hash-table :test #'eq)) ; part -> its copy from now on
-            (new-lists (make-array (length layout) :initial-element '()))
-            (place 0))
-        (loop with last-lane = nil and lowest = nil
-              for group in (%same-on-channels layout)
-              for ((channel) lane) = (first group)
-              do (unless (and last-lane (= (lane-id lane) (lane-id last-lane))
-                              (= (lane-copy lane) (lane-copy last-lane)))
-                   (setf lowest channel))
-                 (setf last-lane lane)
-                 (loop with copy = (if (= channel lowest)
-                                       (lane-copy lane)
-                                       (funcall namer :channel channel (lane-copy lane)))
-                       for (nil nil parts) in (if spread (list (first group)) group)
-                       do (dolist (part parts) (setf (gethash part copies) copy))))
-        (loop for lanes in (%lanes-by-copy layout)
-              do (loop for (channels . lane) in lanes
-                       do (loop for new in (%divide-lane lane copies)
-                                do (setf (lane-place new) (incf place))
-                                   (if spread
-                                       (push new (aref new-lists 0))
-                                       (dolist (c channels) (push new (aref new-lists c)))))))
-        (map-into new-lists #'nreverse new-lists)
-        (if spread
-            (fill new-lists (aref new-lists 0))
-            (%share-equal-lists new-lists)))))
+together. With SPREAD, puts them together: T is all of them, on every channel. A channel map
+(see POS-SEGMENT) is what each output channel gets, and then what's on none of the channels
+that are added together keeps its copy. What was the same on several channels is there once
+where they're put together, as the lowest of them had it."
+  (let* ((all (loop for c below (length layout) collect c))
+         (rows (case spread
+                 ((nil) (mapcar #'list all))
+                 ((t) (make-list (length layout) :initial-element all))
+                 (t (coerce spread 'list))))
+         (added (if (listp spread)
+                    all
+                    (loop for row in rows when (and (consp row) (rest row)) append row))))
+    (cond
+      ((%one-list-p layout)
+       (map 'vector (lambda (row)
+                      (cond ((eq row :none) '())
+                            (row (aref layout 0))
+                            (t (remove-if #'lane-limited-p (aref layout 0)))))
+            rows))
+      ((and spread (every (lambda (row) (or (eq row :none) (and row (null (rest row))))) rows))
+       (map 'vector (lambda (row) (if (eq row :none) '() (aref layout (first row)))) rows))
+      (t
+       (let ((new (make-array (length rows) :initial-element '())) (number 1))
+         (dolist (lanes (%lanes-by-copy layout))
+           (let ((groups (%separate-groups lanes namer added number))
+                 (made '()))            ; ((SOURCE . LANES) ...)
+             (incf number (length groups))
+             (flet ((from (source group)
+                      ;; The members of GROUP that SOURCE has, the one with its lowest channel first.
+                      (let ((members (group-members group)))
+                        (cond ((lane-p source)
+                               (remove source members :key #'second :test-not #'eq))
+                              (source
+                               (remove-duplicates
+                                (loop for c in source
+                                      for member = (find c members :key #'first :test #'member)
+                                      when member collect member)
+                                :from-end t))
+                              ;; Silence has what's on every channel.
+                              ((and (= (length all) (loop for (channels) in members sum (length channels)))
+                                    (not (lane-limited-p (second (first members)))))
+                               members)))))
+               (loop for row in rows
+                     for i from 0
+                     ;; One lane, or a list of channels.
+                     for source = (if (and (consp row) (null (rest row)))
+                                      (or (cdr (assoc (first row) lanes :test #'member)) :none)
+                                      row)
+                     unless (eq source :none)
+                       do (let ((lanes (or (assoc source made :test #'equal)
+                                           (first (push (cons source
+                                                              (%put-together
+                                                               (loop for group in groups
+                                                                     for members = (from source group)
+                                                                     when members collect (cons group members))
+                                                               (lane-p source) (not (eq spread t))))
+                                                        made)))))
+                            (dolist (lane (rest lanes)) (push lane (aref new i))))))))
+         (%share-equal-lists (map-into new #'nreverse new)))))))
 
-(defun %divide-lane (lane copies)
-  "The lanes that LANE becomes when each of its parts goes to the copy that the table
-COPIES has for it. Parts without one are left out."
+(defun %put-together (groups one-lane-p mix-p)
+  "The lanes that GROUPS of what was one copy make. Each is (GROUP . MEMBERS), with those of
+its members to use, and gives its copy's lane the parts of the first of them. With
+ONE-LANE-P they're all of one lane, and keep its order. With MIX-P, a sliver is listed
+where the first of its members was, and LISTED-AS counts."
   (let ((new '()))
-    (loop for part across (lane-parts lane)
-          for copy = (gethash part copies)
-          when copy
-            do (push part (lane-parts (or (find copy new :key #'lane-copy)
-                                          (first (push (make-lane :id (lane-id lane) :copy copy) new))))))
-    (dolist (lane new (nreverse new))
-      (setf (lane-parts lane) (coerce (nreverse (lane-parts lane)) 'simple-vector)))))
+    (loop for (group . members) in (if one-lane-p
+                                       (sort groups #'< :key (lambda (entry) (fourth (second entry))))
+                                       groups)
+          for (nil lane parts) = (first members)
+          for number = (group-number group)
+          for copy = (group-copy group)
+          for to = (or (find copy new :key #'lane-copy)
+                       (first (push (make-lane :id (lane-id lane) :copy copy :place number) new)))
+          do (setf (lane-place to) (min number (lane-place to)))
+             (when (and mix-p (not (%heard-p (first parts)))
+                        (or (group-listed-as group) (rest members)))
+               (let ((sliver (copy-part (first parts))))
+                 (setf (part-seq sliver) (loop for (nil nil (sliver)) in members
+                                               minimize (part-seq sliver))
+                       (part-listed-as sliver) (or (group-listed-as group)
+                                                   (part-listed-as sliver))
+                       parts (list sliver))))
+             (dolist (part parts) (push part (lane-parts to))))
+    (dolist (lane new (sort new #'< :key #'lane-place))
+      (setf (lane-parts lane)
+            (%joined-parts
+             (%in-order (nreverse (lane-parts lane))
+                        ;; A run can have slivers between its parts.
+                        (lambda (a b)
+                          (or (< (part-start a) (part-start b))
+                              (and (= (part-start a) (part-start b))
+                                   (not (%heard-p a)) (%heard-p b))))))))))
 
 (defun %name-slivers (layout)
   "Gives the new slivers of LAYOUT an origin, a fresh ID. The same sliver on several
@@ -1349,16 +1522,11 @@ the side that comes first in the output. Each channel and each cut is decided fo
                        collect (if (some (lambda (part) (gethash part dropped)) (lane-parts lane))
                                    (let ((new (copy-lane lane)))
                                      (setf (lane-parts new)
-                                           (remove-if (lambda (part) (gethash part dropped)) (lane-parts lane)))
+                                           (%joined-parts (loop for part across (lane-parts lane)
+                                                                unless (gethash part dropped) collect part)))
                                      new)
                                    lane))))))
-    (if (%slivers-p layout)
-        (let ((done '())) ; (LANES . SETTLED-LANES), so that channels go on sharing them
-          (map 'vector (lambda (lanes)
-                         (cdr (or (assoc lanes done :test #'eq)
-                                  (first (push (cons lanes (settled lanes)) done)))))
-               layout))
-        layout)))
+    (%map-lists #'settled layout)))
 
 (defun %hand-off (lane keep-slivers-p)
   "Gives the coverage of each sliver of LANE to the nearest heard part in its chain,
@@ -1395,6 +1563,55 @@ KEEP-SLIVERS-P."
                        (setf start i)))
           (setf (lane-parts new) (coerce (nreverse new-parts) 'simple-vector))
           new))))
+
+(defun %listed-by-beginning (layout)
+  "LAYOUT with its lanes in the order of where their copies begin, on any channel. That's how
+the versions made during an edit list annotations."
+  (let* ((copies (%lanes-by-copy layout))
+         (beginnings (make-hash-table :test #'equal))) ; (ID . COPY) -> (PART . LANE)
+    (labels ((before-p (a b)            ; either can be NIL, for nowhere
+               (and a (or (null b) (%listed-before-p (car a) (cdr a) (car b) (cdr b)))))
+             (note (part lane copy)
+               (let ((key (cons (lane-id lane) copy)) (new (cons part lane)))
+                 (when (before-p new (gethash key beginnings))
+                   (setf (gethash key beginnings) new))))
+             (beginning (lanes)
+               (let ((lane (cdr (first lanes))))
+                 (gethash (cons (lane-id lane) (lane-copy lane)) beginnings))))
+      (dolist (lanes copies)
+        (loop for (nil . lane) in lanes
+              for own = (find nil (lane-parts lane) :key #'part-listed-as)
+              do (when own (note own lane (lane-copy lane)))
+                 (loop for part across (lane-parts lane)
+                       when (part-listed-as part) do (note part lane (part-listed-as part)))))
+      (let ((ordered (%in-order copies (lambda (a b) (before-p (beginning a) (beginning b))))))
+        (if (eq copies ordered)
+            layout
+            (let ((new (make-hash-table :test #'eq)) (place 0))
+              (dolist (lanes ordered)
+                (loop for (nil . lane) in lanes
+                      do (setf (gethash lane new) (copy-lane lane)
+                               (lane-place (gethash lane new)) (incf place))))
+              (%map-lists (lambda (lanes)
+                            (sort (loop for lane in lanes collect (gethash lane new))
+                                  #'< :key #'lane-place))
+                          layout)))))))
+
+(defun %settled-runs (layout)
+  "The runs of the version that has LAYOUT, once slivers are handed off: (LANE CHANNEL-MASK
+RUN) for each, copy by copy. A run that's the same on several channels is one run."
+  (let ((layout (if *pending-loops* (%listed-by-beginning layout) layout)))
+    (when (%slivers-p layout)
+      (setf layout (%map-lists (lambda (lanes) (loop for lane in lanes collect (%hand-off lane nil)))
+                               (%settle-sides layout))))
+    (loop for lanes in (%lanes-by-copy layout)
+          for ((channels . lane) . others) = lanes
+          nconc (if others
+                    (loop for group in (%same-on-channels lanes)
+                          for (nil lane run) = (first group)
+                          collect (list lane (%channels->mask (loop for (channels) in group append channels)) run))
+                    (loop with mask = (%channels->mask channels)
+                          for run in (%lane-runs lane) collect (list lane mask run))))))
 
 ;;; Following single positions (marks, and regions and labels of no length)
 
@@ -1454,116 +1671,89 @@ repeats of an annotation at one position."
           (cons (run-origin run) (run-side run))))
   obj)
 
-(defun %derive-regions (map channels namer &optional defer-p)
-  "Returns (VALUES REGIONS PENDING-SLIVERS)."
-  (let ((heard '())
-        (slivers '()))
-    (loop for (id copy run)
-            in (%follow-spans map channels :region
-                              (lambda (source &aux (source (%raw source)))
-                                (append
-                                 (loop for r in (sound-regions source)
-                                       when (< (region-start r) (region-end r))
-                                         collect (make-item r (region-id r) (region-copy r)
-                                                            (region-start r) (region-end r)
-                                                            (region-spans r) (region-channels r)))
-                                 (when *pending-loops*
-                                   (loop for r in (gethash source (pending-loops-region-slivers *pending-loops*))
-                                         collect (make-item r (region-id r) (region-copy r)
-                                                            (region-start r) (region-end r)
-                                                            (region-spans r) (region-channels r)
-                                                            (%sliver-origin r) (%sliver-side r))))))
-                              namer defer-p)
-          for r = (first (run-objects run))
-          for made = (%make-region :id id :copy copy :name (region-name r) :text (region-text r)
-                                   :channels (%run-channels run (region-channels r) channels)
-                                   :start (run-start run) :end (run-end run)
-                                   :spans (reverse (run-spans run)))
-          do (if (= (run-start run) (run-end run))
-                 (push (cons (run-seq run) (%record-sliver-meta made run)) slivers)
-                 (push made heard)))
-    (let ((points (loop for (r position mask)
-                          in (%follow-points map channels :region
-                                             (lambda (source &aux (source (%raw source)))
-                                               (loop for r in (sound-regions source)
-                                                     when (= (region-start r) (region-end r))
-                                                       collect (list r (region-id r) (region-start r)
-                                                                     (region-channels r)))))
-                        collect (%make-region :id (region-id r) :copy (region-copy r)
-                                              :name (region-name r) :text (region-text r)
-                                              :channels (%run-channels (make-run :mask mask) (region-channels r)
-                                                                       channels)
-                                              :start position :end position))))
-      (values (stable-sort (nconc (nreverse heard) points) #'< :key #'region-start)
-              (mapcar #'cdr (stable-sort (nreverse slivers) #'< :key #'car))))))
+(defun %moved-annotation (annotation start end channels
+                          &optional (copy (nth-value 1 (%annotation-values annotation))) spans)
+  "The region or label that COPY of ANNOTATION is on [START, END). Labels have no CHANNELS."
+  (etypecase annotation
+    (region (%make-region :id (region-id annotation) :copy copy
+                          :name (region-name annotation) :text (region-text annotation)
+                          :channels channels :start start :end end :spans spans))
+    (label (%make-label :id (label-id annotation) :copy copy
+                        :name (label-name annotation) :text (label-text annotation)
+                        :start start :end end :spans spans))))
 
-(defun %label-layout (sound)
-  "SOUND's labels as the next step of an edit sees them."
-  (or (and *pending-loops* (gethash sound (pending-loops-label-layouts *pending-loops*)))
-      (%settled-layout sound :label)))
+(defun %settle-annotations (layout points)
+  "The regions or labels that a version with LAYOUT, and with POINTS as those of no length,
+has, by start."
+  (let ((channels (length layout)))
+    (%in-order (nconc (loop for (lane mask run) in (%settled-runs layout)
+                            for annotation = (part-object (first run))
+                            for limited = (nth-value 5 (%annotation-values annotation))
+                            collect (%moved-annotation annotation
+                                                       (part-start (first run)) (%part-end (first (last run)))
+                                                       (%run-channels mask limited channels)
+                                                       (lane-copy lane) (%run-spans run)))
+                      (loop for point in points
+                            for (id copy start end spans limited)
+                              = (multiple-value-list (%annotation-values point))
+                            ;; A list of every channel is written as NIL.
+                            collect (if (and limited (= (%channels->mask limited) (%full-mask channels)))
+                                        (%moved-annotation point start end nil)
+                                        point)))
+               (lambda (a b) (< (%annotation-start a) (%annotation-start b))))))
 
-(defun %settle-labels (layout points)
-  "The labels that a version with LAYOUT and the labels POINTS of no length has, by start."
-  (let ((lanes (aref layout 0)))
-    ;; Labels that start together are listed in the order of their lanes. For a step of an
-    ;; edit that's by where the lanes begin, otherwise by when they were placed, which isn't
-    ;; the same if there are several layers.
-    (when *pending-loops*
-      (setf lanes (%in-order lanes (lambda (a b)
-                                     (%listed-before-p (aref (lane-parts a) 0) a
-                                                       (aref (lane-parts b) 0) b)))))
-    (%in-order (nconc (loop for lane in (aref (%settle-sides (vector lanes)) 0)
-                            nconc (loop for run in (%lane-runs (%hand-off lane nil))
-                                        for l = (part-object (first run))
-                                        collect (%make-label :id (lane-id lane) :copy (lane-copy lane)
-                                                             :name (label-name l) :text (label-text l)
-                                                             :start (part-start (first run))
-                                                             :end (%part-end (car (last run)))
-                                                             :spans (%run-spans run))))
-                      (copy-list points))
-               (lambda (a b) (< (label-start a) (label-start b))))))
-
-(defun %point-label-p (label) (= (label-start label) (label-end label)))
-
-(defun %derive-labels (map channels namer)
-  "Returns (VALUES LABELS LAYOUT)."
-  (let ((layout (%separate-copies
-                 (%name-slivers (%place-lanes map channels :label #'%label-layout namer))
-                 namer :spread t))
+(defun %derive-annotations (map channels kind namer)
+  "Returns (VALUES LAYOUT POINTS) for the output of MAP: the layout of its regions or labels,
+whichever KIND is, and those of no length."
+  (let ((layout (%name-slivers
+                 (%place-lanes map channels kind (lambda (source) (%layout source kind)) namer)))
         ;; An edit's raw versions list the points it added last, as the next step sees them.
-        (points (loop for (l position)
-                        in (%follow-points map channels :label
+        (points (loop for (annotation position mask)
+                        in (%follow-points map channels kind
                                            (lambda (source)
-                                             (loop for l in (sound-labels (%raw source))
-                                                   when (%point-label-p l)
-                                                     collect (list l (label-id l) (label-start l) nil))))
-                      collect (%make-label :id (label-id l) :copy (label-copy l)
-                                           :name (label-name l) :text (label-text l)
-                                           :start position :end position))))
-    (values (%settle-labels layout points) layout)))
+                                             (loop for a in (remove-if-not #'%point-p (%annotations (%raw source) kind))
+                                                   collect (multiple-value-bind (id copy start end spans limited)
+                                                               (%annotation-values a)
+                                                             (declare (ignore copy end spans))
+                                                             (list a id start limited)))))
+                      for limited = (nth-value 5 (%annotation-values annotation))
+                      collect (%moved-annotation annotation position position
+                                                 (%run-channels mask limited channels)))))
+    ;; Labels are the whole sound's, so they reach every channel.
+    (when (eq kind :label)
+      (setf layout (%separate-copies layout namer :spread t)))
+    (values layout points)))
 
-(defun %edit-label-layout (sound labels operation)
-  "The label layout of SOUND, in the edit under way, after OPERATION changed its list of
-labels to LABELS. A label removed by name goes even if only a sliver of it is left."
-  (let* ((old (sound-labels sound))
-         (gone (mapcar #'label-id (set-difference old labels :test #'eq)))
-         (name (when (and (consp operation) (eq (first operation) :remove-label)) (second operation)))
-         (lanes (remove-if (lambda (lane)
-                             (or (member (lane-id lane) gone)
-                                 (and name (equal name (label-name (part-object (aref (lane-parts lane) 0)))))))
-                           (aref (%label-layout sound) 0)))
+(defun %edit-layout (sound kind annotations operation)
+  "The layout of SOUND's annotations of KIND, in the edit under way, after OPERATION changed
+their list to ANNOTATIONS. One removed by name goes even if only a sliver of it is left."
+  (let* ((old (%annotations sound kind))
+         (gone (loop for a in (set-difference old annotations :test #'eq) collect (%annotation-values a)))
+         (removed-p (and (consp operation)
+                         (eq (first operation) (ecase kind (:region :remove-region) (:label :remove-label)))))
+         (channels (sound-channels sound))
+         (kept (%map-lists
+                (lambda (lanes)
+                  (remove-if (lambda (lane)
+                               (or (member (lane-id lane) gone)
+                                   (and removed-p
+                                        (equal (second operation)
+                                               (nth-value 6 (%annotation-values
+                                                             (part-object (aref (lane-parts lane) 0))))))))
+                             lanes))
+                (%layout sound kind)))
+         (added (%annotations-layout (set-difference annotations old :test #'eq) channels))
          ;; New ones are listed after all others.
-         (seq (loop for lane in lanes maximize (1+ (reduce #'max (lane-parts lane) :key #'part-seq))))
-         (place (loop for lane in lanes maximize (1+ (lane-place lane)))))
-    (make-array (sound-channels sound)
-                :initial-element
-                (append lanes
-                        (loop for l in (remove-if #'%point-label-p (set-difference labels old :test #'eq))
-                              for parts = (%annotation-parts l (label-start l) (label-end l) (label-spans l)
-                                                             (or seq 0))
-                              for new-place from (or place 0)
-                              collect (make-lane :id (label-id l) :copy (label-copy l) :place new-place
-                                                 :parts (coerce parts 'simple-vector)))))))
+         (seq 0) (place 0))
+    (loop for lanes across kept
+          do (dolist (lane lanes)
+               (setf place (max place (lane-place lane))
+                     seq (reduce #'max (lane-parts lane) :key (lambda (part) (1+ (part-seq part)))
+                                                         :initial-value seq))))
+    (loop for lane in (remove-duplicates (loop for lanes across added append lanes))
+          do (incf (lane-place lane) place)
+             (loop for part across (lane-parts lane) do (incf (part-seq part) seq)))
+    (%share-equal-lists (map 'vector #'append kept added))))
 
 (defun %derive-marks (map channels)
   (loop for (m position)
@@ -1585,9 +1775,9 @@ labels to LABELS. A label removed by name goes even if only a sliver of it is le
   (warn "Loop [~D, ~D) did not survive edit and was dropped."
         (loop-track-start track) (loop-track-end track)))
 
-(defun %settle-sound-after-edit (sound labels)
+(defun %settle-sound-after-edit (sound regions labels)
   "Finalizes deferred slivers on SOUND, returning a new immutable SOUND with
-settled regions, loops and metadata, and the settled LABELS."
+settled loops and metadata, and the settled REGIONS and LABELS."
   (if (zerop (sound-frames sound))
       sound
       (let* ((*defer-handoff* nil)
@@ -1595,7 +1785,6 @@ settled regions, loops and metadata, and the settled LABELS."
              (channels (sound-channels sound))
              (namer (%make-copy-namer))
              (tracks (%derive-loops sound map channels namer nil))
-             (regions (%derive-regions map channels namer nil))
              (meta (copy-plist (sound-metadata sound)))
              (loops (loop for tr in tracks
                           when (%whole-loop-p tr)
@@ -1899,45 +2088,31 @@ and labels; only DITHER passes EXACT-BITS or NONE-BITS."
                            (loop for (k v) on extra-metadata by #'cddr
                                  do (setf (getf base k) v)))
                          base))
-             (reg-slivers nil)
-             (label-layout nil)
-             (settled-labels nil))
+             (layouts '()))             ; (KIND LAYOUT ...)
         (destructuring-bind (regions marks labels)
             (cond (annotations
                    (when *pending-loops*
-                     (let ((raw (%raw parent)))
-                       (flet ((edit (new old raws id)
-                                ;; Apply the same annotation additions/removals to the raw list.
-                                (let ((gone (mapcar id (set-difference old new :test #'eq))))
-                                  (append (remove-if (lambda (x) (member (funcall id x) gone)) raws)
-                                          (set-difference new old :test #'eq))))
-                              (still (new old raws id name-fn remove-op)
-                                (let* ((gone (mapcar id (set-difference old new :test #'eq)))
-                                       (rem-name (and (consp operation) (eq (first operation) remove-op)
-                                                      (second operation))))
-                                  (remove-if (lambda (x)
-                                               (or (member (funcall id x) gone)
-                                                   (and rem-name (equal (funcall name-fn x) rem-name))))
-                                             raws))))
-                         (destructuring-bind (regions marks labels) annotations
-                           (setf reg-slivers (still regions (sound-regions parent)
-                                                    (gethash raw (pending-loops-region-slivers *pending-loops*))
-                                                    #'region-id #'region-name :remove-region)
-                                 label-layout (%edit-label-layout parent labels operation)
-                                 annotations (list (edit regions (sound-regions parent) (sound-regions raw) #'region-id)
-                                                   marks
-                                                   (edit labels (sound-labels parent) (sound-labels raw) #'label-id)))))))
+                     (destructuring-bind (regions marks labels) annotations
+                       (flet ((edit (new kind)
+                                ;; Make the same changes to the raw list, and to the layout.
+                                (let* ((old (%annotations parent kind))
+                                       (gone (mapcar #'%annotation-values (set-difference old new :test #'eq))))
+                                  (setf (getf layouts kind) (%edit-layout parent kind new operation))
+                                  (append (remove-if (lambda (a) (member (%annotation-values a) gone))
+                                                     (%annotations (%raw parent) kind))
+                                          (set-difference new old :test #'eq)))))
+                         (setf annotations (list (edit regions :region) marks (edit labels :label))))))
                    annotations)
                   ((or untouched empty-kept)
                    (when *pending-loops*
-                     (setf reg-slivers (gethash (%raw parent) (pending-loops-region-slivers *pending-loops*))
-                           label-layout (%label-layout parent)))
+                     (setf layouts (list :region (%layout parent :region) :label (%layout parent :label))))
                    (list (sound-regions (%raw parent)) (sound-marks parent) (sound-labels (%raw parent))))
                   (t
-                   (multiple-value-bind (regs rsl) (%derive-regions map channels namer defer-p)
-                     (multiple-value-bind (lbls layout) (%derive-labels map channels namer)
-                       (setf reg-slivers rsl label-layout layout settled-labels lbls)
-                       (list regs (%derive-marks map channels) lbls)))))
+                   (flet ((derive (kind)
+                            (multiple-value-bind (layout points) (%derive-annotations map channels kind namer)
+                              (setf (getf layouts kind) layout)
+                              (if *pending-loops* points (%settle-annotations layout points)))))
+                     (list (derive :region) (%derive-marks map channels) (derive :label)))))
           (let ((sound (%make-sound :frames frames :rate rate :channels channels :format format
                                     :parent parent :operation operation
                                     :metadata metadata :loop-tracks tracks
@@ -1948,13 +2123,10 @@ and labels; only DITHER passes EXACT-BITS or NONE-BITS."
                                     :op-kind op-kind :op-fn op-fn :analysis-fn analysis-fn
                                     :pull-parent-p pull-parent-p :segment-map map)))
             (when *pending-loops*
-              (when reg-slivers
-                (setf (gethash sound (pending-loops-region-slivers *pending-loops*)) reg-slivers))
-              (let ((settled (%settle-sound-after-edit
-                              sound
-                              (or settled-labels
-                                  (%settle-labels label-layout (remove-if-not #'%point-label-p labels))))))
-                (setf (gethash settled (pending-loops-raw *pending-loops*)) sound
-                      (gethash settled (pending-loops-label-layouts *pending-loops*)) label-layout
-                      sound settled)))
+              (flet ((settled (kind list)
+                       (%settle-annotations (getf layouts kind) (remove-if-not #'%point-p list))))
+                (let ((settled (%settle-sound-after-edit sound (settled :region regions) (settled :label labels))))
+                  (setf (gethash settled (pending-loops-raw *pending-loops*)) sound
+                        (gethash settled (pending-loops-layouts *pending-loops*)) layouts
+                        sound settled))))
             sound))))))

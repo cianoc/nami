@@ -1006,7 +1006,7 @@ derivative DF, written by the rules."
 (define-test newton-places
   ;; Where it can be, and what its function may use.
   (at::with-scratch-synthdef-cache (cache)
-    (at::with-scratch-ugens (np-shape np-root np-wide np-choose)
+    (at::with-scratch-ugens (np-shape np-root np-wide np-choose np-square-root np-elapsed)
       (eval '(nami:defugen np-shape (x) (+ (* x x) (loop for i below 2 sum (* i x)))))
       (eval '(nami:defugen np-root (a (start :default 1)) (solve-newton (lambda (x) (- (np-shape x) a)) start)))
       (eval '(nami:defugen np-wide ((a :expand nil))
@@ -1014,6 +1014,8 @@ derivative DF, written by the rules."
       (eval '(nami:defugen np-choose ((a :expand nil))
               (let ((x (solve-newton (lambda (x) (- (* x x) 4)) (ecase (length a) (2 1) (3 #(1 -1))))))
                 (if (= (length a) 2) x 0))))
+      (eval '(nami:defugen np-square-root (a) (solve-newton (lambda (x) (- (* x x) a)) 1)))
+      (eval '(nami:defugen np-elapsed () (node-elapsed :samples)))
       (loop for (form . want) in
             '(;; Computed once per event, and in the ugen of a call.
               ((solve-newton (lambda (x) (- (* x x) c)) 1) 2)
@@ -1045,11 +1047,13 @@ derivative DF, written by the rules."
                              :max-iterations 1)
                5/2 3 7/2)
               ;; Used in f: state and random numbers from outside it, the time, another
-              ;; solution, one that doesn't use x, a loop that doesn't.
+              ;; solution, one that doesn't use x, also in a ugen, a loop that doesn't.
               ((let ((z (z1 c)) (n (* 0 (white-noise)))) (solve-newton (lambda (x) (+ (- x z) n)) 1)) 0)
               ((solve-newton (lambda (x) (- x (sample-time) 3)) 0) 3)
               ((let ((y (solve-newton (lambda (x) (- (* x x) c)) 1))) (solve-newton (lambda (x) (- (* x y) 6)) 1)) 3)
               ((solve-newton (lambda (x) (- x (solve-newton (lambda (y) (- (* y y) c)) 1))) 1) 2)
+              ((solve-newton (lambda (x) (- x (np-square-root c))) 1) 2)
+              ((solve-newton (lambda (x) (- x (np-square-root (list c 9)))) 1) 2 3)
               ((solve-newton (lambda (x) (- x (loop for i below (i64 c) :max 8 sum i))) 0) 6)
               ;; In loops: one per iteration of a constant count, or one for all.
               ((loop for i below 3 sum (solve-newton (lambda (x) (- (* 2 x) i)) 0)) 3/2)
@@ -1068,7 +1072,10 @@ derivative DF, written by the rules."
                  (is = (length want) (length got) "~S has ~D channels" form (length got))
                  (loop for g in got
                        for w in want
-                       do (true (= g w) "~S: ~S, not ~S" form g w))))))
+                       do (true (= g w) "~S: ~S, not ~S" form g w))))
+      ;; The node's time isn't memory of f's: it is one number at each sample, here 5.
+      (dolist (elapsed '((node-elapsed :samples) (np-elapsed)))
+        (is equal '(8d0) (output-values `(solve-newton (lambda (x) (- x ,elapsed 3)) 0) :frame 5)))))
   ;; Its range is unbounded, whatever its function's.
   (nami::define-synthdef 'newton-ranged '((c :range (1 2))) '((out 0 c)))
   (is equal '(:newton (solve-newton (lambda (x) (- (* x x) c)) 1))
@@ -1139,16 +1146,27 @@ derivative DF, written by the rules."
             ;; Each channel is solved on its own.
             ((solve-newton (lambda (x) (- (mix x) c)) (list 1 2)) "SOLVE-NEWTON" "channel" "vector")
             ((solve-newton (lambda (x) (- (list (chan x 1) (chan x 0)) c)) (list 1 2)) "channel" "vector")
-            ;; Of three channels of x, the third takes f's or the derivative's first.
+            ;; Of three channels of x, the third takes f's or the derivative's first. The error
+            ;; names the one that needs the other channel.
             ((solve-newton (lambda (x) (list (- (chan x 0) 1) (- (chan x 1) 2))) (list 1 2 3))
              "Channel 2 of the function" "channel 0" "vector")
             ((solve-newton (lambda (x) (* 2 (list (chan x 0) (chan x 1)))) (list 1 1 1))
              "Channel 2 of the function" "channel 0" "vector")
             ((solve-newton (lambda (x) (- (* x x) c)) (list 1 1 1)
                            :derivative (lambda (x) (list (* 2 (chan x 0)) (* 2 (chan x 1)))))
-             "Channel 2 of the function" "channel 0" "vector")
-            ;; Without :DERIVATIVE, a constant channel divides by its derivative, 0.
-            ((solve-newton (lambda (x) (list 5 (- (chan x 1) c))) (list 1 2 3)) "Division by zero" "SOLVE-NEWTON")
+             "Channel 2 of :DERIVATIVE of SOLVE-NEWTON" "channel 0" "vector")
+            ((solve-newton (lambda (x) (- (* x x) c)) (list 1 1) :derivative (lambda (x) (* 2 (mix x))))
+             "Channel 0 of :DERIVATIVE of SOLVE-NEWTON" "channel 1" "vector")
+            ;; A derivative that is 0 on one channel, worked out or given, the last narrower
+            ;; than x.
+            ((solve-newton (lambda (x) (list 5 (- (chan x 1) c))) (list 1 2 3))
+             "SOLVE-NEWTON has no step" "the derivative of channel 0 of the function is 0")
+            ((solve-newton (lambda (x) (list (- (chan x 0) c) (* 2 (chan x 1)) 7)) (list 1 2 3))
+             "the derivative of channel 2 of the function is 0")
+            ((solve-newton (lambda (x) (- x c)) (list 1 2 3) :derivative (lambda (x) (list 1 0 2)))
+             "the derivative of channel 1 of the function is 0")
+            ((solve-newton (lambda (x) (- x c)) (list 1 2 3) :derivative (lambda (x) (list 1 0)))
+             "the derivative of channel 1 of the function is 0")
             ;; In a runtime loop's body, a runtime loop on x, one in another's function.
             ((loop for i below (i64 c) :max 4 sum (solve-newton (lambda (x) (- x i)) 0)) "SOLVE-NEWTON" "runtime LOOP")
             ((loop for i below (i64 c) :max 4 sum (solve-newton (lambda (x) (- x c)) i)) "SOLVE-NEWTON" "runtime LOOP")
@@ -1157,6 +1175,22 @@ derivative DF, written by the rules."
             ((solve-newton (lambda (x) (loop for i below (i64 x) :max 4 sum i)) 0) "SOLVE-NEWTON" "runtime LOOP")
             ((solve-newton (lambda (x) (ne-loop x c)) 0) "runtime LOOP whose count or body")
             ((solve-newton (lambda (x) (ne-loop c x)) 0) "runtime LOOP whose count or body")
+            ;; Runtime loops in f that x has no part in: the error is the loops' own.
+            ((solve-newton (lambda (x) (- x (loop for i below (i64 c) :max 4 sum (loop for j below i :max 4 sum j)))) 0)
+             "inside another runtime LOOP's body")
+            ((solve-newton (lambda (x) (- x (loop for i below (i64 c) :max 4 sum (ne-loop i c)))) 0)
+             "inside another runtime LOOP's body")
+            ((solve-newton (lambda (x) (- x (loop for i below (i64 c) :max 4 sum (ne-solve i)))) 0)
+             "A SOLVE-NEWTON inside a runtime LOOP's body")
+            ((loop for i below (i64 c) :max 4
+                   sum (solve-newton (lambda (x) (- x (loop for j below (i64 c) :max 4 sum j))) i))
+             "A SOLVE-NEWTON inside a runtime LOOP's body")
+            ;; One that depends on the x of the function around it, or of the next one out.
+            ((solve-newton (lambda (x) (- x (loop for i below (i64 c) :max 4 sum (loop for j below 3 sum (* i j x))))) 0)
+             "runtime LOOP whose count or body")
+            ((solve-newton (lambda (x) (- x (solve-newton (lambda (y) (- y (loop for i below (i64 x) :max 4 sum i))) 0)))
+                           0)
+             "runtime LOOP whose count or body")
             ((solve-newton (lambda (x) (- x (solve-newton (lambda (y) (- y x)) 0))) 0) "inside the function of another")
             ((solve-newton (lambda (x) (- x (ne-solve x))) 0) "inside the function of another")
             ;; An unbounded result.

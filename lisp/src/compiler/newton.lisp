@@ -19,8 +19,8 @@
 ;;;; step is below TOLERANCE in absolute value. The value is the last x, converged or not.
 ;;;;
 ;;;; A start held in state must be clamped: a step can be huge but finite, and with
-;;;; EXP in f every later sample then overflows, so x sticks at a finite, wrong
-;;;; value for good.
+;;;; EXP in f every later sample can then overflow, so that x sticks at a finite,
+;;;; wrong value for good.
 ;;;;
 ;;;; It is a runtime loop (loops.lisp, loop-ir.lisp) of its own kind, computed at
 ;;;; the rate of what it reads, at least block rate:
@@ -140,14 +140,25 @@ function's elements in the loop L of FORM, are computed from."
              (declare (ignore more))
              (and (eq op :const) (zerop value) (not (member derivative *narrow-args*)))))))
 
+(defun zero-derivative-channel (graph derivative)
+  "The first channel of DERIVATIVE, a :pack, that is 0 whatever x is, or NIL."
+  (and (integerp derivative)
+       (destructuring-bind (op &rest channels) (rest (graph-node graph derivative))
+         (and (eq op :pack)
+              (position-if (lambda (d) (zero-derivative-p graph d)) channels)))))
+
 (defun zero-derivative (graph rows vector)
   "What is 0 whatever x is in the derivative ROWS, so that there is no step: a row
-or a column, or for a number, not a VECTOR, all of it. A phrase, or NIL."
+or a column, or for a number, not a VECTOR, all of it or a channel. A phrase, or
+NIL."
   (flet ((zeros (lists)
            (position-if (lambda (l) (every (lambda (d) (zero-derivative-p graph d)) l)) lists)))
     (let ((row (zeros rows))
           (column (zeros (apply #'mapcar #'list rows))))
-      (cond ((not vector) (and row "the function"))
+      (cond ((not vector)
+             (let ((channel (zero-derivative-channel graph (first (first rows)))))
+               (cond (row "the function")
+                     (channel (format nil "channel ~D of the function" channel)))))
             (row (format nil "element ~D of the function" row))
             (column (format nil "the function by element ~D of X" column))))))
 
@@ -188,16 +199,16 @@ of them (STAND-IN-P)."
       (compile-error form "The start of SOLVE-NEWTON must be flat, not nested; pick its elements with CHAN."))
     x0))
 
-(defun compile-newton-function (graph form function what x size matrix)
+(defun compile-newton-function (graph form function what l x size matrix)
   "The f64 nodes of the value of FUNCTION, WHAT of FORM, of X, a value of the loop
-of a SOLVE-NEWTON: a list of rows, each a list. SIZE is X's length, NIL when it is
+L of a SOLVE-NEWTON: a list of rows, each a list. SIZE is X's length, NIL when it is
 a number. The value has X's shape, or with MATRIX that of the derivative. Second
 value: instead, a value that stands for FORM's, whose shapes a call's width
 decides."
   (multiple-value-bind (variable body) (parse-newton-function form function what)
     (let ((value (call-with-loop-bindings graph (list (cons variable x))
                                           (lambda ()
-                                            (let ((*newton-function* t))
+                                            (let ((*newton-function* (cons l *newton-function*)))
                                               (compile-forms graph body nil :matrix))))))
       (flet ((f64 (nodes) (mapcar (lambda (id) (convert-node graph id :f64)) nodes)))
         (cond ((stand-in-p graph value) (values nil value))
@@ -233,7 +244,7 @@ instead of them, a value that stands for FORM's (COMPILE-NEWTON-FUNCTION)."
          (size (and (array-value-p x0) (length inits)))
          (x (if size (vector-of graph carries (array-value-narrow x0)) (first carries))))
     (flet ((rows (function what matrix)
-             (multiple-value-bind (rows stand-in) (compile-newton-function graph form function what x size matrix)
+             (multiple-value-bind (rows stand-in) (compile-newton-function graph form function what l x size matrix)
                (when stand-in
                  (return-from begin-newton (values nil nil nil nil stand-in)))
                rows)))
@@ -258,10 +269,17 @@ when it is wider, the width of the function's value, found by calling BEGIN
         (compile-error form "The width of the function of SOLVE-NEWTON depends on the width of its variable."))
       wide)))
 
-(defun check-newton-loop (graph form l carries ids)
-  "Compile errors of the loop L of FORM, x's elements being CARRIES and what its
-functions give IDS: inside another loop, another in it, or a channel that needs another's
-x. Returns the loops of GRAPH's nodes (IR-LOOP-MEMBERS)."
+(defun newton-in-loop-error (form)
+  "The compile error that a SOLVE-NEWTON depends on the iterations of a loop."
+  (compile-error form "A SOLVE-NEWTON inside a runtime LOOP's body, or inside the function of another ~
+                       (its start or its function depends on the loop's iterations, or on the other's ~
+                       variable), is not supported."))
+
+(defun check-newton-loop (graph form l carries values derivatives)
+  "Compile errors of the loop L of FORM, x's elements being CARRIES, its
+function's VALUES, and DERIVATIVES the rows that :DERIVATIVE gives, or NIL: inside
+another loop, another in it, or a channel that needs another's x. Returns the
+loops of GRAPH's nodes (IR-LOOP-MEMBERS)."
   (multiple-value-bind (members conflict) (ir-loop-members (graph-nodes graph))
     (when conflict
       (when (loop for node across (graph-nodes graph)
@@ -271,19 +289,31 @@ x. Returns the loops of GRAPH's nodes (IR-LOOP-MEMBERS)."
                                (or (eql (aref members id) l)
                                    (eql (aref members (third (graph-node graph (loop-run-loop node)))) l))))
         (loop-in-newton-error form)) ; in a ugen that the function calls
-      (compile-error form "A SOLVE-NEWTON inside a runtime LOOP's body, or inside the function of another ~
-                           (its start or its function depends on the loop's iterations, or on the other's ~
-                           variable), is not supported."))
-    (dotimes (lane (graph-width graph (first carries)) members)
-      (loop for (id k) in (graph-loop-lane graph members l ids lane)
-            when (and (member id carries) (/= k lane))
-              do (compile-error form "Channel ~D of the function of SOLVE-NEWTON depends on channel ~D of its ~
-                                      variable, but each channel is solved on its own: to solve them together, ~
-                                      make them a vector." lane k)))))
+      (newton-in-loop-error form))
+    (loop for (what . ids) in (list (cons "the function" values)
+                                    (cons ":DERIVATIVE" (reduce #'append derivatives)))
+          do (dotimes (lane (graph-width graph (first carries)))
+               (loop for (id k) in (graph-loop-lane graph members l ids lane)
+                     when (and (member id carries) (/= k lane))
+                       do (compile-error form "Channel ~D of ~A of SOLVE-NEWTON depends on channel ~D of its ~
+                                               variable, but each channel is solved on its own: to solve them ~
+                                               together, make them a vector." lane what k))))
+    members))
 
 (defun graph-loop-lane (graph members l ids lane)
   "LOOP-LANE of the nodes IDS of GRAPH."
   (loop-lane (graph-nodes graph) members l (lambda (id) (graph-width graph id)) ids lane))
+
+(defun derivative-rows (graph form l members carries values given)
+  "The rows of the derivative, as DIFFERENTIATE gives them, of the function of
+FORM, whose elements in the loop L are VALUES, by x's elements, CARRIES: GIVEN,
+those of :DERIVATIVE, or when it is NIL worked out. MEMBERS as for DIFFERENTIATE."
+  (or given
+      (progn
+        (check-differentiable graph form members l values)
+        (loop for value in values
+              collect (loop for x in carries
+                            collect (differentiate graph form members value x))))))
 
 (defun compile-solve-newton (graph form)
   "The value of FORM, a SOLVE-NEWTON (see the file comment): a flat f64 value, or a
@@ -318,14 +348,8 @@ vector."
                      (values (mapcar (lambda (id) (repack graph id width)) values))
                      (derivatives (loop for row in derivatives
                                         collect (loop for id in row collect (repack graph id width))))
-                     (members (check-newton-loop graph form l carries (reduce #'append derivatives
-                                                                               :initial-value values)))
-                     (rows (or derivatives
-                               (progn
-                                 (check-differentiable graph form members l values)
-                                 (loop for value in values
-                                       collect (loop for x in carries
-                                                     collect (differentiate graph form members value x))))))
+                     (members (check-newton-loop graph form l carries values derivatives))
+                     (rows (derivative-rows graph form l members carries values derivatives))
                      (zero (zero-derivative graph rows vector)))
                 (if zero
                     (shape-error graph form (or *choice-narrow* (and vector (array-value-narrow x0))

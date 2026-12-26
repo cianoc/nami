@@ -431,7 +431,7 @@ template is not usable)."
          (*let-literals* '())
          (*internal-ops* nil)
          (*statement* nil)
-         (*newton-function* nil)
+         (*newton-function* '())
          (*inlining* (cons name *inlining*))
          (*ugens-used* '())
          (*ugens-called* '())

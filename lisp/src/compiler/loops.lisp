@@ -560,6 +560,17 @@ comment)."
   (compile-error form "A runtime LOOP whose count or body depends on the variable of a SOLVE-NEWTON's ~
                        function is not supported; give the loop a constant count."))
 
+(defun conflict-with-newton (nodes members conflict)
+  "How the node CONFLICT, which belongs to two loops (MEMBERS and CONFLICT are
+IR-LOOP-MEMBERS' values), involves a SOLVE-NEWTON whose function is being
+compiled: :START when its start depends on another loop, :VARIABLE when a runtime
+loop depends on its variable, NIL when neither does."
+  (destructuring-bind (op &rest operands) (rest (aref nodes conflict))
+    (cond ((and (eq op :loop-carry) (member (first operands) *newton-function*)) :start)
+          ((loop for id in (if (eq op :loop) (list (first operands)) (node-inputs (aref nodes conflict)))
+                   thereis (member (aref members id) *newton-function*))
+           :variable))))
+
 (defun runtime-loop-outer (graph form l &rest values)
   "What the runtime loop L reads from outside it: what its body reads, and
 those of VALUES (its term and WHEN test, or NIL) that do not depend on its
@@ -568,8 +579,10 @@ runtime loop's body."
   (let ((nodes (graph-nodes graph)))
     (multiple-value-bind (members conflict) (ir-loop-members nodes)
       (when conflict
-        (cond (*newton-function*
+        (cond ((eq (conflict-with-newton nodes members conflict) :variable)
                (loop-in-newton-error form))
+              ((eq (conflict-with-newton nodes members conflict) :start)
+               (newton-in-loop-error form))
               ((loop for node across nodes
                        thereis (and (eq (second node) :loop-newton)
                                     (some (lambda (id) (eql (aref members id) l)) (node-inputs node))))

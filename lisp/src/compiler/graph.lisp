@@ -221,8 +221,9 @@ Examples:
 (defvar *value-dropped* nil)            ; true while compiling a form whose value nothing uses (COMPILE-FORMS)
 (defvar *array-allowed* nil)            ; true while compiling a form whose value may be an array, :MATRIX
                                         ; when it may be a matrix too (COMPILE-VALUE)
-(defvar *newton-function* nil)          ; true while compiling the function or the derivative of a
-                                        ; SOLVE-NEWTON, which have no memory (newton.lisp)
+(defvar *newton-function* '())          ; the :loop ids of the SOLVE-NEWTONs whose function or derivative
+                                        ; is being compiled, which have no memory (newton.lisp), the
+                                        ; innermost first
 (defvar *setf-log* nil)                 ; NIL, or a cons whose car collects the state bindings SETF sets
 
 (declaim (ftype function node-element node-operand-ids typed-flat-call unify-operands
@@ -231,7 +232,7 @@ Examples:
                 compile-integer-form chosen-value-advice) ; types.lisp
          (ftype function matrix-value-p matrix-error elementwise-op linalg-operator-p
                 compile-linalg-form compile-operand) ; linalg.lisp
-         (ftype function compile-solve-newton memory-error) ; newton.lisp
+         (ftype function compile-solve-newton memory-error newton-in-loop-error) ; newton.lisp
          (ftype function state-array-p state-array-value constant-or-init-p) ; defugen.lisp
          (ftype function width-decides-p known-p known-as-signal-error conditional-form-p chosen-form
                 compile-conditional compile-let-value) ; conditions.lisp

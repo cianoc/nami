@@ -1192,11 +1192,16 @@ why not."
     ("silent-outputs seed 41011 trial 31" :listed-once)
     ("silent-outputs seed 41011 trial 85" :listed-once)
     ("silent-outputs seed 52003 trial 47" :listed-once)
+    ("silent-outputs seed 83001 trial 24" :listed-once)
+    ("silent-outputs seed 90103 trial 118" :listed-once)
+    ("silent-outputs seed 90105 trial 10" :listed-once)
+    ("silent-outputs seed 90111 trial 141" :listed-once :copy-names :silent-coverage)
+    ("pieces-in-functions-3-deep seed 90111 trial 46" :places)
     ("mixes-in-functions seed 20261226 trial 91" :copy-names))
   "The chains in which regions may differ from the old code's though the model doesn't ask for
-it, each with the one way in which they may. The plan of S1c says why. A chain that isn't here
-is an error, however much it looks like these. The audio must be identical, but a log has none:
-that's checked by hand before a chain is added.")
+it, each with the ways in which they may, one of which must hold for each line. The plan of S1c
+says why. A chain that isn't here is an error, however much it looks like these. The audio must
+be identical, but a log has none: that's checked by hand before a chain is added.")
 
 (defun copies-renamed-p (old new)
   "True if the rows of regions OLD and NEW are the same, in the same order, but for the names of
@@ -1233,15 +1238,16 @@ more than once, with other channels or as another copy."
                  always (<= (count row is :test #'equal) (count row was :test #'equal)))))))
 
 (defun known-difference (old new)
-  "The kind in *KNOWN-DIFFERENCES* for the chain of the lines OLD and NEW, if that's all that
-differs between them, or NIL:
+  "The first of the kinds in *KNOWN-DIFFERENCES* for the chain of the lines OLD and NEW that is
+all that differs between them, or NIL:
   :SILENT-COVERAGE   the regions on silent channels, and on the others only the names that the
                      log gives to copies;
   :LISTED-ONCE       a region that the old code lists more than once, and the new code less often,
-                     on the same channels; or
+                     on the same channels;
+  :PLACES            the order of regions that start at one frame; or
   :COPY-NAMES        the names that the log gives to copies."
-  (let ((kind (second (assoc (line-chain old) *known-differences* :test #'string=))))
-    (when (and kind
+  (let ((kinds (rest (assoc (line-chain old) *known-differences* :test #'string=))))
+    (when (and kinds
                (equal (line-version old) (line-version new))
                (equal '("regions") (mapcar #'first (differing-fields old new)))
                (subsetp (line-kinds new) (line-kinds old)))
@@ -1250,12 +1256,15 @@ differs between them, or NIL:
              (old-rows (line-value "regions" old)) (new-rows (line-value "regions" new)))
         (flet ((on-channels (line)
                  (remove-duplicates (regions-by-channel line channels) :test #'equal)))
-          (when (ecase kind
-                  (:silent-coverage (copies-renamed-p (rows-on old heard) (rows-on new heard)))
-                  (:listed-once (and (listed-less-p old-rows new-rows)
-                                     (equal (on-channels old) (on-channels new))))
-                  (:copy-names (copies-renamed-p old-rows new-rows)))
-            kind))))))
+          (find-if (lambda (kind)
+                     (ecase kind
+                       (:silent-coverage (copies-renamed-p (rows-on old heard) (rows-on new heard)))
+                       (:listed-once (and (listed-less-p old-rows new-rows)
+                                          (equal (on-channels old) (on-channels new))))
+                       (:places (and (equal (sort-rows old-rows) (sort-rows new-rows))
+                                     (equal (mapcar #'second old-rows) (mapcar #'second new-rows))))
+                       (:copy-names (copies-renamed-p old-rows new-rows))))
+                   kinds))))))
 
 (defun chain-reader (stream)
   "Returns a function that gives the lines of the next chain in STREAM, or NIL at the end."

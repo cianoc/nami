@@ -290,7 +290,7 @@ Examples:
 
 ;;; A phase ramp
 
-(defugen phase-advance ((freq :range (0 24000) :default 440)
+(defugen phase-advance ((freq :range (0 (:nyquist 1)) :default 440)
                         (reset :range (0 1) :default 0))
   :description "A [0, 1) phase ramp at FREQ, reset on a rising edge of RESET."
   :characteristic (:fundamental freq)

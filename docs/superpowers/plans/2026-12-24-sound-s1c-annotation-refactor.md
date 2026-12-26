@@ -37,6 +37,14 @@
   - *Answer:* the lower channel's side is kept, as the model does. It counts as known. Task 4 fixes it, with Appendix D's recipe as a test, and adds the rule to the spec's region paragraph. In Task 6 the maintainer session adds it to the model's rules.
 - **Q8. Memory for the default suite.** It passes with a 1,000 MB heap and dies at 960; SBCL's default here is 1,024. Later tasks add tests.
   - *Answer:* `lisp/sound/test.sh` may ask for 2 GB in all its modes. Every stage also reports the suite's peak memory and what a cut allocates, and Task 4 should bring that allocation back towards S1a's.
+- **Q9. Which part plays first when a mix brings two different copies to one frame** (found by Task 4; recipe in `task-4-scratch/tie.lisp` in the ledger's folder). An edit can use both sides of a cut, one on each channel, in different copies of a region. The side that plays first keeps the zero-length part, and no rule said which that is at one frame.
+  - *Answer (2026-12-25):* the lower channel plays first, as the model does (checked with the lower channel on either side of the cut). The spec sentence needs Cian's approval of its exact words before the commit.
+- **Q10. Copies of a region that change places in `sound-regions`.**
+  - *Answer (2026-12-25):* allowed only between copies of the same region: same id, so the same text. Two different regions never change places, even if they share name, start, end and channels.
+- **Q11. Regions on a silent output of `remix`.** The old code and the model differ here, and the model isn't changed.
+  - *Answer (2026-12-25):* the old behaviour stays exactly. A region with no channel list stays on every output, silent ones included; a region limited to channels follows their audio. The case inside an edit where the old code drops the region stays too. If this takes more than a small special case, stop and tell Cian what it costs.
+- **Changes found in Task 4 that stay (2026-12-25), each with a test:** a mix of three channels no longer lists one region twice; the stretches beside a dropped zero-length part are one again, for labels too; a region limited to channels `(2 0)` keeps that order when its channels are split and merged in one edit. Real overlapping copies from a mix are still listed separately, with a test.
+- **Stop before Task 5 (2026-12-25):** report the cut on 16,000 copies beside S1a in the same session, the suite's peak memory, and the expected size of `segments.lisp`, split into code and comments. Push once the suite is green, then wait for Cian.
 - **Added: cut speed.** Try to recover S1a's speed for one cut (11.3 ms on 16,000 copies, now 29–30 ms), and report absolute times at every stage. See D8.
 
 Two notes:
@@ -121,6 +129,10 @@ Each check runs at the end of every task from Task 2 on.
 
 The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand-off`, case 3, the chain in Q3, the loop put together again after a join (`step-that-changes-nothing-tests`), the tied loop copies in Q6, and the merged sliver's side in Q7. The chain in Q1 isn't on it: the model is corrected. Each log line ends with the model's verdict, so the comparison applies this rule itself. Each report says how many the old code got wrong on those seeds and how many are left.
 
+**Known difference that stays: silent outputs (Q11).** On an output that a `remix` leaves silent, the model has no region at all, and the code keeps one that has no channel list. So the model doesn't judge regions there: the new code must give what the old code gives, line for line. The stress run has its own generator for silent outputs, so the chains of the others stay the same for a seed. A difference from the old code on a silent output is never accepted because the model agrees with it.
+
+**Order (Q10).** `compare` accepts a change of places only between copies with one region id, and counts such lines separately.
+
 **What the old code gets wrong in the stress run** (seed 1, 98,700 chains): 27 chains, and 2,148 of the 605,194 versions in the log. Scratch patches found the causes:
 - 24 loop chains, all for Task 5, step 4: the loop named after the wrong part. One of them, `channels-in-functions-2-deep` 7/203, turned up once merges were real; it was only tried with the patches for names and for the k-th sliver together.
 - 3 region chains: alike slivers at a mix, for two reasons: the k-th isn't matched with the k-th (Q3), and the wrong side is kept (Q7). Both patches are needed.
@@ -134,7 +146,7 @@ Set by Cian on 2026-12-24, in place of a number of lines saved. All three hold a
 
 1. **The old key and mask machinery is fully deleted:** everything in Task 6, step 2. One function, `%same-on-channels`, decides what is the same on two channels, and channel masks are made only once a version settles.
 2. **The speed and memory targets are met:** one cut takes no more than 1.1 ms on 1,600 copies, and 11.3 ms and 11.7 MB on 16,000 (D8).
-3. **All known mismatches with the model are resolved:** the list under "How equivalence is checked", the causes the stress run turned up, and the loop slivers in Task 5, step 1, as Cian decides once their cause is known.
+3. **All known mismatches with the model are resolved:** the list under "How equivalence is checked", the causes the stress run turned up, and the loop slivers in Task 5, step 1, as Cian decides once their cause is known. Regions on silent outputs aren't a mismatch to resolve but a known difference that stays (Q11).
 
 ## Expected size
 
@@ -150,7 +162,7 @@ An estimate, not a target.
 | 5 | 1,820 | loops moved |
 | 6 | **1,030 (−330)** | old path deleted |
 
-**Corrected after Task 3 (2026-12-24):** the file has 1,960 lines, and the final figure is out of reach. Task 6 can delete about 650 lines, counted definition by definition, not 950. With what Tasks 4 and 5 add, the file ends at about 1,350 to 1,450 lines, so no shorter than at the start. The review found the lanes about right for their job, with 20 to 30 lines to save. Tests grow by more than the 350 lines expected: `stress.lisp` alone is about 1,000.
+**Corrected after Task 3 (2026-12-24):** the file has 1,960 lines, and the final figure is out of reach. Task 6 can delete about 650 lines, counted definition by definition, not 950. With what Tasks 4 and 5 add, the file ends at about 1,350 to 1,450 lines, so no shorter than at the start. The review found the lanes about right for their job, with 20 to 30 lines to save. Task 4 added 172 lines, and its review expects 1,600 to 1,650 at the end. Tests grow by more than the 350 lines expected: `stress.lisp` alone is about 1,000.
 
 ---
 
@@ -312,7 +324,7 @@ Per-task review: no; the whole-branch review follows at once.
 - [ ] **Step 4: Laziness and progress.** `eval.lisp` has no diff, and E3 shows the same segment maps. Run `s1b-futures-progress-and-cancellation-tests` (`s1b-integration-tests.lisp:7`) and the evaluator tests (`eval-tests.lisp:89, 147, 396`). Then repeat the reviewer's check in the scratchpad: 5,000 random chains with whole-buffer steps, a random span pulled with and without a progress function on old and new code. The number of whole-buffer runs and the audio must be the same in all four.
 - [ ] **Step 5: Large runs.** E2 with at least 500,000 chains on fresh seeds, in runs of about a minute each. E3 on seeds 1–14. Report known mismatches the old code had, those left (0), and anything else (0).
 - [ ] **Step 6: Timings** before and after, alone on the machine, for every row of the baseline, with S1a's cut beside them. Say plainly, for each of the three points of the success criterion, whether it is met.
-- [ ] **Step 7:** Tell Cian it's time for the maintainer session, and wait for its commit. It has three things to do: move the `*known-mismatches*` entries, and add Q6's and Q7's rules to the rules at the top of the model file, in the words the spec has (Q7's is quoted in Task 4, step 3). The default suite then has no skips.
+- [ ] **Step 7:** Tell Cian it's time for the maintainer session, and wait for its commit. It has these things to do: move the `*known-mismatches*` entries, and add Q6's, Q7's and Q9's rules to the rules at the top of the model file, in the words the spec has (Q7's is quoted in Task 4, step 3). The default suite then has no skips.
 - [ ] **Step 8:** All of these pass: `lisp/sound/test.sh`, `engine` and `docs` modes (the reference unchanged), `lisp/patterns/test.sh`, `make test`. Commit: `sound: remove the piece and run code that lanes replace`.
 - [ ] **Step 9: Linux:** a fresh clone in `nami-linux`, with the PATH and `SBCL` of its own toolchain; sound (default, engine) and patterns. Then set S1c to done in both roadmaps, open the pull request, and wait for CI.
 

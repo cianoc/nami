@@ -55,6 +55,20 @@ From Cian, 2026-12-26, after Task 7:
 9. The guide's two voltages, 9.68 (unfinished, from 0) and 0.65 (correct), are approved.
 10. Task 8's code may be written while CI runs, but nothing is timed then. Its before and after timings are taken in the same quiet run, with "before" built from the last commit without SIMD. Tell Cian when they are ready to run: Cian keeps the other session idle for them.
 
+From Cian, 2026-12-26, after Task 8's timings:
+
+11. Task 8's vector code is kept as it is, with one known small loss: integer division at 2 channels on Linux arm64 (the bitcrusher, 3 to 4%). Scalar code is faster than both versions there; choosing it per region is a separate question. The timings:
+
+    | ns per frame, before / after / scalar | 2 channels | 4 | 8 |
+    |---|---|---|---|
+    | Bitcrusher, macOS | 16.86 / 15.57 / 10.59 | 24.96 / 23.11 / 20.45 | 41.23 / 38.26 / 40.15 |
+    | Bytebeat, macOS | 11.08 / 10.94 / 10.24 | 20.33 / 18.52 / 19.21 | 39.97 / 35.78 / 39.55 |
+    | Bitcrusher, Linux | **15.28 / 15.87** / 10.86 | 23.83 / 23.24 / 20.52 | 42.49 / 39.05 / 41.51 |
+    | Bytebeat, Linux | 11.37 / 11.10 / 10.35 | 20.38 / 18.65 / 19.12 | 41.09 / 36.63 / 40.36 |
+
+    Medians of about 1,100 rounds in one run with the Mac quiet, before (`314a2e1`), after (`3e68fb6`) and scalar in turn; a second run agreed within 1%. All channels together, with the test oscillators and the writing of the output included, so they can't be compared with the prototypes' table below.
+12. No library or workshop ugen uses integer `/`, `mod` or `rem`, so none has that loss. Checked in the code emitted for all 47 at 1, 2 and 4 channels, before and after Task 8: apart from helpers that are no longer emitted when unused, only `irand` changed, by one i64 to f64 conversion that is now a vector one.
+
 Also in force: stop for Cian at each listening check, each measured-number proposal, each spec change beyond S1–S8, and at Task 9's results if SIMD beside delays has to be limited, even by a simple rule, or dropped.
 
 ## What the prototypes showed

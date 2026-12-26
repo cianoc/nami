@@ -29,7 +29,9 @@
 ;;;;                           of the call), of the variable's element type:
 ;;;;                           an integer literal takes it, an integer value
 ;;;;                           given to an f64 variable is converted, and any
-;;;;                           other mismatch is an error.
+;;;;                           other mismatch is an error. When VAR is a state
+;;;;                           array, EXPR is an array of its length, whose
+;;;;                           elements are all computed before one is set.
 ;;;;
 ;;;;   (load-check test message arg ...)  before the last form, as in a DEFSYNTH:
 ;;;;                           a :load-check node. Its test and arguments may
@@ -286,7 +288,8 @@ STATE-BINDINGs in order."
 
 (defun compile-setf (graph form statement)
   "(setf var value ...): each VAR, a state variable, takes VALUE (one
-channel), from here on and for the next sample. Returns the last value."
+channel), from here on and for the next sample; VAR may also be a state array
+(COMPILE-SETF-ARRAY) or an element of one. Returns the last value."
   (unless statement
     (compile-error form "SETF is only valid at the top level of a DEFUGEN body (or in the body ~
                          of a LET there, or a form that an IF or its like chooses there)."))
@@ -294,21 +297,25 @@ channel), from here on and for the next sample. Returns the last value."
     (compile-error form "SETF takes pairs of a state variable and a value."))
   (let ((last nil))
     (loop for (name value) on (rest form) by #'cddr
-          do (if (and (consp name) (symbolp (car name)) (string= (symbol-name (car name)) "AREF"))
-                 (setf last (compile-setf-element graph form name value))
-                 (let ((binding (cdr (assoc name (graph-params graph)))))
-                   (when (state-array-p binding)
-                     (compile-error form "~S is a state array: SETF sets one of its elements, as in ~
-                                          (SETF (AREF ~S i) x)." name name))
-                   (unless (state-binding-p binding)
-                     (compile-error form "~S is not a state variable: SETF sets only the variables of ~
-                                          the ugen's STATE form." name))
-                   (let ((v (setf-value graph form name value (graph-element graph (state-binding-var binding)))))
-                     (when *setf-log*
-                       (pushnew binding (car *setf-log*)))
-                     (setf (state-binding-value binding) v
-                           last v)))))
+          for binding = (and (symbolp name) (cdr (assoc name (graph-params graph))))
+          do (setf last
+                   (cond ((and (consp name) (symbolp (car name)) (string= (symbol-name (car name)) "AREF"))
+                          (compile-setf-element graph form name value))
+                         ((state-array-p binding)
+                          (compile-setf-array graph form binding value))
+                         ((state-binding-p binding)
+                          (set-state binding (setf-value graph form name value
+                                                         (graph-element graph (state-binding-var binding)))))
+                         (t (compile-error form "~S is not a state variable: SETF sets only the ~
+                                                 variables of the ugen's STATE form." name)))))
     last))
+
+(defun set-state (binding value)
+  "Makes the node VALUE the current value of the state variable of BINDING, and
+returns it."
+  (when *setf-log*
+    (pushnew binding (car *setf-log*)))
+  (setf (state-binding-value binding) value))
 
 (defun setf-value (graph form name value element)
   "The node of VALUE, given by SETF to state variable NAME of type ELEMENT:
@@ -317,16 +324,41 @@ to an f64 variable is converted)."
   (let ((v (compile-expression graph value)))
     (unless (flat-width-1-p graph v)
       (compile-error form "The value given to state variable ~S must be one channel." name))
-    ;; The variable's element type (types.lisp).
-    (if (eq (graph-element graph v) element)
-        v
-        (cond ((eq element :f64) (convert-node graph v :f64))
-              ((literal-integer graph value)
-               (integer-literal-node graph form (literal-integer graph value) element))
-              (t (compile-error form "The value given to state variable ~S is ~(~A~), not ~(~A~); ~
-                                      convert it, as in (~(~A~) x).~A"
-                                name (graph-element graph v) element element
-                                (chosen-value-advice graph (list v))))))))
+    (let ((literal (literal-integer graph value)))
+      (if (and literal (not (member element (list :f64 (graph-element graph v)))))
+          (integer-literal-node graph form literal element)
+          (state-element graph form name v element)))))
+
+(defun state-element (graph form name v element)
+  "The one-channel node V, given by SETF to state variable NAME, as its type
+ELEMENT (types.lisp): an integer given to an f64 variable is converted, and any
+other mismatch is a compile error."
+  (if (or (eq (graph-element graph v) element) (eq element :f64))
+      (convert-node graph v element)
+      (compile-error form "The value given to state variable ~S is ~(~A~), not ~(~A~); ~
+                           convert it, as in (~(~A~) x).~A"
+                     name (graph-element graph v) element element
+                     (chosen-value-advice graph (list v)))))
+
+(defun compile-setf-array (graph form array value)
+  "(setf s value): the state array ARRAY takes the elements of VALUE, an array of
+its length, a constant. They are nodes before any is set, so VALUE may read S.
+Returns VALUE's array."
+  (let* ((name (state-array-name array))
+         (bindings (state-array-bindings array))
+         (n (length bindings))
+         (v (compile-value graph value)))
+    (cond ((stand-in-p graph v) v)      ; a wider call chooses the array
+          ((and (array-value-p v) (eql (array-value-literal-length v) n))
+           (loop for binding in bindings
+                 for e in (loop for e in (array-value-elements v)
+                                collect (state-element graph form name e (state-array-element array)))
+                 do (set-state binding e))
+           v)
+          (t (shape-error graph form (shape-narrow-p v) (and (array-value-p v) v)
+                          "~S is a state array of ~D: SETF sets it from a vector of ~:*~D, or one element, as ~
+                           in (SETF (AREF ~S i) x), not from ~A."
+                          name n name (shape-text graph v))))))
 
 (defun compile-setf-element (graph form place value)
   "(setf (aref s i) value): element I of the state array S takes VALUE, I
@@ -344,23 +376,19 @@ where it is I and to itself elsewhere. Returns VALUE's node."
            (literal (literal-integer graph (third place)))
            (index (and (not literal) (compile-aref-index graph place)))
            (v (setf-value graph form (second place) value (state-array-element array))))
-      (flet ((set-element (binding value)
-               (when *setf-log*
-                 (pushnew binding (car *setf-log*)))
-               (setf (state-binding-value binding) value)))
-        (if literal
-            (set-element (nth (max 0 (min literal (1- n))) bindings) v)
-            (let ((k (add-node graph :max (list (add-node graph :const (list 0 :i64))
-                                                (add-node graph :min (list index (add-node graph :const
-                                                                                           (list (1- n) :i64))))))))
-              (loop for binding in bindings
-                    for j from 0
-                    do (set-element binding
-                                    (typed-flat-call graph form :if
-                                                     (list (add-node graph := (list k (add-node graph :const
-                                                                                                 (list j :i64))))
-                                                           v (state-binding-value binding))
-                                                     '(nil nil nil)))))))
+      (if literal
+          (set-state (nth (max 0 (min literal (1- n))) bindings) v)
+          (let ((k (add-node graph :max (list (add-node graph :const (list 0 :i64))
+                                              (add-node graph :min (list index (add-node graph :const
+                                                                                         (list (1- n) :i64))))))))
+            (loop for binding in bindings
+                  for j from 0
+                  do (set-state binding
+                                (typed-flat-call graph form :if
+                                                 (list (add-node graph := (list k (add-node graph :const
+                                                                                             (list j :i64))))
+                                                       v (state-binding-value binding))
+                                                 '(nil nil nil))))))
       v)))
 
 (defun bind-literal-input (graph input value)
@@ -1309,7 +1337,9 @@ variable is converted). A state array, (var #(init ...)) (with
 element, read as an array of their current values (AREF, LENGTH,
 CHANNELS) and set an element at a time with (setf (aref var i) expr), I
 clamped to the array's indices like AREF's; a literal I sets one element,
-any other sets the element it selects. SETF of state is also allowed in
+any other sets the element it selects. (setf var vector) sets the whole array
+from a vector (see DEFSYNTH) or another array of its length, every element of
+which is computed before any is set. SETF of state is also allowed in
 the forms of a LOOP's DO (docs/spec.md, Arrays and loops). A stability check,
 (load-check test message argument ...) (see DEFSYNTH), goes before the last form,
 after STATE. It may read the ugen's inputs; then each call must give those only
@@ -1432,6 +1462,12 @@ Examples:
     (setf pos (mod (+ pos 1) 4))
     y))
 => DOC-DELAY4
+(defugen doc-resonator (in)
+  :description \"A two-variable linear system: x becomes A x + B in; the output is C x.\"
+  (state (x #(0 0)))
+  (setf x (+ (mat* (mat (9/10 -1/5) (1/5 9/10)) x) (* #(1 0) in)))
+  (dot x #(1 1/2)))
+=> DOC-RESONATOR
 (defugen doc-ducker (in (key :align nil) (time :range (1/1000 1/100) :default 1/200))
   :description \"IN, turned down by KEY, which arrives TIME seconds late.\"
   (* in (- 1 (min 1 (abs (delay-l key time :max 1/100))))))

@@ -535,12 +535,12 @@ members (sent as its index), an array a vector of at most its :max reals
 its parameter's range is sent unchanged, and the synth clamps it unless the
 parameter is :CLAMP NIL (see DEFSYNTH). If the LOAD fails, no node is started
 and nothing more is sent: it signals SYNTHDEF-LOAD-REFUSED if the engine
-rejected the LOAD (STABILITY-CHECK-FAILED, a kind of it, if one of the synthdef's
-stability checks failed at the server's sample rate), else the timeout (FUTURE-TIMEOUT) or connection error
-(ENGINE-GONE, ...). Either way no loaded version is recorded for the synthdef
-on SERVER, so the next PLAY sends the LOAD again: a node started by PLAY never
-runs a version the client has not successfully loaded on that server. Signals
-an error when no server is running.
+rejected the LOAD (STABILITY-CHECK-FAILED, a kind of it, if one of the
+synthdef's stability checks failed at the server's sample rate), else the
+timeout (FUTURE-TIMEOUT) or connection error (ENGINE-GONE, ...). Either way no
+loaded version is recorded for the synthdef on SERVER, so the next PLAY sends
+the LOAD again: a node started by PLAY never runs a version the client has not
+successfully loaded on that server. Signals an error when no server is running.
 
 SEED, an (unsigned-byte 64), is the node's random seed, used as it is;
 with NIL (the default) the engine derives it from the global seed (see
@@ -1732,8 +1732,22 @@ expands; so is an array parameter's name. An array is taken only by LET
 and LET* bindings, (aref a i) (I an integer literal or integer value,
 clamped to [0, length - 1]; 0 for an empty array), (length a) (an i64),
 (channels a) (a flat signal of its maximum's channels, 0 past the current
-length) and ugen inputs declared :type (array :max n); anywhere else it
-is a compile error.
+length), LOOP's ACROSS, ugen inputs declared :type (array :max n) and, when it
+is a vector, the operators below; anywhere else it is a compile error.
+
+Vectors and matrices: (vec a b ...) is a vector of 2 to 8 one-channel values,
+the same thing as an array of that constant length, and (mat (a b) (c d)) a
+matrix of 1 to 8 rows and columns, given row by row. + - * / work element by
+element on operands of one shape, or with one-channel numbers. (aref v i) and
+(mref m i j), I and J literals from 0, take an element; (identity-mat n), N a
+literal, is the N by N identity matrix; (dot u v) is the sum of the products of
+two vectors; (mat* a b) multiplies the matrix A by a matrix or a vector;
+(transpose m) swaps rows and columns; (solve m v) is the vector X for which
+(mat* m x) is V, by Gaussian elimination with partial pivoting. Sums run left to
+right, row by row. A singular matrix gives infinite or NaN elements. Shapes that
+do not agree are a compile error, and so is a matrix anywhere but in a LET
+binding and these operators. The elements have one type, by the rules of LIST;
+SOLVE computes in f64.
 
 The definition is compiled to the graph IR when the DEFSYNTH form is
 evaluated (anything else in the body is a SYNTH-COMPILE-ERROR then);
@@ -1771,6 +1785,18 @@ Examples:
 (handler-case (defsynth doc-beats () (out 0 (node-elapsed :beats)))
   (synth-compile-error (c) (synth-compile-error-message c)))
 => "The unit :BEATS of NODE-ELAPSED arrives with plan 5 (clocks); for now it is :SECONDS or :SAMPLES."
+(defsynth doc-mix-matrix ((angle 3/10))
+  (out 0 (let* ((c (cos angle)) (s (sin angle))
+                (rotation (mat (c (- s)) (s c))))
+           (channels (mat* rotation (vec (saw 220) (saw 331)))))))
+(synthdef-num-outputs 'doc-mix-matrix)
+=> 2
+(defsynth doc-solve ((r 2))
+  (out 0 (let ((x (solve (mat (r 1) (1 3)) (vec 5 10)))) (dot x #(1/10 1/10)))))
+=> DOC-SOLVE
+(handler-case (defsynth doc-shapes ((x 1)) (out 0 (dot (vec x 1) #(1 2 3))))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "DOT takes two vectors of one length, not a vector of 2 and a vector of 3."
 (defsynth doc-string-step ()
   (load-check (< (/ 340 (sample-rate)) 1/100) "~A m is too long a step" (/ 340 (sample-rate)))
   (out 0 (/ 340 (sample-rate))))
@@ -1910,7 +1936,9 @@ variable is converted). A state array, (var #(init ...)) (with
 element, read as an array of their current values (AREF, LENGTH,
 CHANNELS) and set an element at a time with (setf (aref var i) expr), I
 clamped to the array's indices like AREF's; a literal I sets one element,
-any other sets the element it selects. SETF of state is also allowed in
+any other sets the element it selects. (setf var vector) sets the whole array
+from a vector (see DEFSYNTH) or another array of its length, every element of
+which is computed before any is set. SETF of state is also allowed in
 the forms of a LOOP's DO (docs/spec.md, Arrays and loops). A stability check,
 (load-check test message argument ...) (see DEFSYNTH), goes before the last form,
 after STATE. It may read the ugen's inputs; then each call must give those only
@@ -2035,6 +2063,12 @@ Examples:
     (setf pos (mod (+ pos 1) 4))
     y))
 => DOC-DELAY4
+(defugen doc-resonator (in)
+  :description "A two-variable linear system: x becomes A x + B in; the output is C x."
+  (state (x #(0 0)))
+  (setf x (+ (mat* (mat (9/10 -1/5) (1/5 9/10)) x) (* #(1 0) in)))
+  (dot x #(1 1/2)))
+=> DOC-RESONATOR
 (defugen doc-ducker (in (key :align nil) (time :range (1/1000 1/100) :default 1/200))
   :description "IN, turned down by KEY, which arrives TIME seconds late."
   (* in (- 1 (min 1 (abs (delay-l key time :max 1/100))))))

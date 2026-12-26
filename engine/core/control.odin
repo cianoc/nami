@@ -478,6 +478,8 @@ control_load_entries :: proc(c: ^Control, rid: u64, cmd: Cmd_Load_Synthdef) {
 				check_entry = i
 				check_message = reason
 			} else {
+				// The client finds these lines by their start, "\n  entry N (path " (FAILED-CHECK-MESSAGE,
+				// lisp/src/nodes.lisp): change both together.
 				fmt.sbprintf(
 					&problems, "\n  entry %d (path %q, descriptor %q, name %q): %s",
 					i, e.path, e.descriptor, e.display_name, reason,

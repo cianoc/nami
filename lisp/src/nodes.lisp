@@ -694,8 +694,9 @@ it signals STABILITY-CHECK-FAILED."
     (when entries
       (setf entries (nreverse entries)
             loaded (nreverse loaded))   ; the synthdef of each entry
-      ;; Forget the old bindings first: if the load fails, the engine's
-      ;; bindings are unknown, and the next PLAY loads again.
+      ;; Forget the old bindings first, so that after a failed load the next
+      ;; PLAY loads again. A refused LOAD binds nothing, but after a timeout or a
+      ;; lost connection the engine's bindings are unknown.
       (dolist (e entries) (remhash (third e) (server-def-hashes server)))
       (let ((failure (and *load-failure-hook* (some *load-failure-hook* (mapcar #'third entries)))))
         (case failure
@@ -965,12 +966,12 @@ members (sent as its index), an array a vector of at most its :max reals
 its parameter's range is sent unchanged, and the synth clamps it unless the
 parameter is :CLAMP NIL (see DEFSYNTH). If the LOAD fails, no node is started
 and nothing more is sent: it signals SYNTHDEF-LOAD-REFUSED if the engine
-rejected the LOAD (STABILITY-CHECK-FAILED, a kind of it, if one of the synthdef's
-stability checks failed at the server's sample rate), else the timeout (FUTURE-TIMEOUT) or connection error
-(ENGINE-GONE, ...). Either way no loaded version is recorded for the synthdef
-on SERVER, so the next PLAY sends the LOAD again: a node started by PLAY never
-runs a version the client has not successfully loaded on that server. Signals
-an error when no server is running.
+rejected the LOAD (STABILITY-CHECK-FAILED, a kind of it, if one of the
+synthdef's stability checks failed at the server's sample rate), else the
+timeout (FUTURE-TIMEOUT) or connection error (ENGINE-GONE, ...). Either way no
+loaded version is recorded for the synthdef on SERVER, so the next PLAY sends
+the LOAD again: a node started by PLAY never runs a version the client has not
+successfully loaded on that server. Signals an error when no server is running.
 
 SEED, an (unsigned-byte 64), is the node's random seed, used as it is;
 with NIL (the default) the engine derives it from the global seed (see

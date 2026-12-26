@@ -1818,6 +1818,36 @@ SRC/stretch ops exist."
     (is equal '((:r 0 1 nil nil) (:r 1 2 nil nil) (:r 2 3 (0) nil) (:r 2 3 (1) nil)) (ref-view model :region))
     (is equal (ref-view model :region) (sound-view code :region))))
 
+;; Frames 3 to 5 of :R become a sliver, at frame 1 of what's left of it. A cut there leaves it at
+;; the end of one part and the start of the other. The two parts, one a copy, meet again at
+;; frame 1, on different channels, and are mixed. The lower channel's sliver plays first, so it's
+;; the one that stays.
+(define-test lower-channel-plays-first-at-a-mix-tests
+  :parent nami-sound/tests
+  (flet ((check (expected &rest merges)
+           (let* ((s (add-region (silent-sound 10) :r (fr 0) (fr 8)))
+                  (m (ref-add (ref-new 10) :region :r 0 8))
+                  (version (version-from-recipe
+                            `(:edit-region s nil nil nil
+                              ((:scale-region (0) (3 5 1)) (:trim (1) (0 7)) (:scale (2) (2)) (:trim (0) (8 9))
+                               (:trim (3) (0 1)) (:trim (3) (1 2)) (:overlay (4 6) (0))
+                               ,@merges (:join (8 9) ()) (:blend (10) ())))
+                            (make-version 's s m))))
+             (is equal expected
+                 (loop for (nil start end nil cells) in (ref-runs (version-model version) :region)
+                       collect (list start end (cell-cov-lo (first cells))
+                                     (cell-cov-hi (first (last cells))))))
+             (is equal expected
+                 (loop for r in (sound-regions (version-sound version))
+                       for spans = (nami-sound::region-spans r)
+                       collect (list (region-start r) (region-end r) (fourth (first spans))
+                                     (fifth (first (last spans)))))))))
+    ;; Rows are (START END FROM TO): that part of :R as it was, from FROM to TO, plays there.
+    ;; Channel 1 has the part before the cut, and channel 0 the one after it.
+    (check '((0 1 0 3) (1 2 3 8)) '(:merge (4 5) ()) '(:merge (7 4) ()))
+    ;; The other way round.
+    (check '((0 1 0 5) (1 2 5 8)) '(:merge (5 4) ()) '(:merge (4 7) ()))))
+
 (define-test merged-slivers-keep-their-place-tests
   :parent nami-sound/tests
   ;; A sliver that a mix makes of two is listed where the earlier one was, whichever channel

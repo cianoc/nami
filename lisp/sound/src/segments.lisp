@@ -839,8 +839,10 @@ orders slivers by where they were placed, and heard parts by their run: by its s
 or in a settled version by its place in the list. LISTED-AS is for a sliver that a mix
 gave a copy of its own although the lowest channel's copy has one like it: that copy. For
 the listing it still counts as that copy's, not its own, so which slivers a mix takes for
-one another doesn't change the order in which regions are listed."
-  start length dir cov-start cov-end stretch object origins origin side seq listed-as)
+one another doesn't change the order in which regions are listed.
+ORDER says which of a channel's slivers at one frame plays first: (CHANNEL . NUMBER), with the
+channel a mix took it from, or 0, and then the order in which a step placed them."
+  start length dir cov-start cov-end stretch object origins origin side seq listed-as order)
 
 (defstruct lane
   "The parts of one COPY of the annotation ID on a channel. PARTS is a vector in
@@ -1098,6 +1100,14 @@ start, or FROM if that's later, slivers first, and then by SEQ and by the lanes'
           ((/= (part-seq part) (part-seq other)) (< (part-seq part) (part-seq other)))
           (t (< (lane-place lane) (lane-place other-lane))))))
 
+(defun %plays-before-p (sliver other)
+  "True if SLIVER plays before OTHER on one channel."
+  (destructuring-bind ((channel . number) (other-channel . other-number))
+      (list (or (part-order sliver) '(0 . 0)) (or (part-order other) '(0 . 0)))
+    (cond ((/= (part-start sliver) (part-start other)) (< (part-start sliver) (part-start other)))
+          ((/= channel other-channel) (< channel other-channel))
+          (t (< number other-number)))))
+
 (defstruct placing
   "A copy that a step is placing. For each output channel, FEEDS has the list of FEEDs
 for it, last first, and LANES its new lane. LISTED-P: something of it has been placed."
@@ -1243,12 +1253,20 @@ segment adds channels together. A segment may bring at most one source lane of a
 output channel: everything after this relies on a lane's parts being in playing order."
   (multiple-value-bind (by-segment placings) (%list-feeds map channels kind layout-of namer)
     (loop for placing being the hash-values of placings do (%share-new-lanes placing kind))
-    (let ((listed '()) (slivers 0) (place 0))
+    (let ((listed '()) (slivers 0) (order 0) (place 0))
       (dolist (feeds by-segment)
         (let* ((seg (feed-seg (first feeds))) (backward (%backward-p seg))
+               (placed (mapcan #'%place-feed feeds))
                (last-lane nil) (last-part nil)) ; what the last sliver was made of
+          (loop for (nil nil . new)
+                  in (%in-order (remove-if #'%heard-p placed :key #'third)
+                                (lambda (a b)
+                                  (when backward (rotatef a b))
+                                  (%plays-before-p (second a) (second b))))
+                do (incf order)
+                   (dolist (sliver new) (setf (part-order sliver) (cons 0 order))))
           (loop for (feed part . new)
-                  in (%in-order (mapcan #'%place-feed feeds)
+                  in (%in-order placed
                                 (lambda (a b)
                                   (when backward (rotatef a b))
                                   (%listed-before-p (second a) (feed-lane (first a))
@@ -1427,6 +1445,10 @@ as a version lists it, that's a region written without a list of channels."
              (null (%annotation-channels (part-object (first (third first)))))
              (loop for other in others always (%one-thing-p first other))))))
 
+(defun %lowest-in (source channels)
+  "The lowest of CHANNELS that's in the list SOURCE, or of all if that's NIL, for silence."
+  (reduce #'min (if source (intersection channels source) channels)))
+
 (defun %members-for (source members channels)
   "Those of MEMBERS, a group as in %SAME-ON-CHANNELS, that an output with SOURCE has, the
 one it takes first. SOURCE is a lane, or the list of channels that are added together: none
@@ -1436,7 +1458,7 @@ lowest channel of SOURCE decides. Of runs, it's the lowest channel that has the 
            (if (%heard-p (first (third member)))
                (loop for other in members
                      when (%one-thing-p member other) minimize (first (first other)))
-               (reduce #'min (intersection (first member) source)))))
+               (%lowest-in source (first member)))))
     (cond ((lane-p source) (remove source members :key #'second :test-not #'eq))
           (source (sort (loop for member in members
                               when (intersection (first member) source) collect member)
@@ -1488,34 +1510,36 @@ For MIX-P, see %PUT-TOGETHER."
                                                                                   channels)
                                                                    when members
                                                                      collect (cons group members))
-                                                             (lane-p source) mix-p))
+                                                             source mix-p))
                                                       made)))))
                           (dolist (lane (rest lanes)) (push lane (aref new i)))))))
          (%share-equal-lists (map-into new #'nreverse new)))))))
 
-(defun %put-together (groups one-lane-p mix-p)
-  "The lanes that GROUPS of what was one copy make. Each is (GROUP . MEMBERS), with those of
-its members to use, and gives its copy's lane the parts of the first of them. With
-ONE-LANE-P they're all of one lane, and keep its order. With MIX-P, a sliver is listed
-where the first of its members was, and LISTED-AS counts."
+(defun %put-together (groups source mix-p)
+  "The lanes that GROUPS of what was one copy make for an output with SOURCE, as in
+%MEMBERS-FOR. Each is (GROUP . MEMBERS), with those of its members to use, and gives its
+copy's lane the parts of the first of them. If SOURCE is a lane, they're all of it and keep
+its order. If not, slivers of a lower channel play first. With MIX-P, a sliver is listed where
+the first of its members was, and LISTED-AS counts."
   (let ((new '()))
-    (loop for (group . members) in (if one-lane-p
+    (loop for (group . members) in (if (lane-p source)
                                        (sort groups #'< :key (lambda (entry) (fourth (second entry))))
                                        groups)
-          for (nil lane parts) = (first members)
+          for (channels lane parts) = (first members)
           for number = (group-number group)
           for copy = (group-copy group)
           for to = (or (find copy new :key #'lane-copy)
                        (first (push (make-lane :id (lane-id lane) :copy copy :place number) new)))
           do (setf (lane-place to) (min number (lane-place to)))
-             (when (and mix-p (not (%heard-p (first parts)))
-                        (or (group-listed-as group) (rest members)))
+             (unless (or (lane-p source) (%heard-p (first parts)))
                (let ((sliver (copy-part (first parts))))
-                 (setf (part-seq sliver) (loop for (nil nil (sliver)) in members
-                                               minimize (part-seq sliver))
-                       (part-listed-as sliver) (or (group-listed-as group)
-                                                   (part-listed-as sliver))
-                       parts (list sliver))))
+                 (setf (part-order sliver) (cons (%lowest-in source channels) (cdr (part-order sliver)))
+                       parts (list sliver))
+                 (when mix-p
+                   (setf (part-seq sliver) (loop for (nil nil (sliver)) in members
+                                                 minimize (part-seq sliver))
+                         (part-listed-as sliver) (or (group-listed-as group)
+                                                     (part-listed-as sliver))))))
              (dolist (part parts) (push part (lane-parts to))))
     (dolist (lane new (sort new #'< :key #'lane-place))
       (setf (lane-parts lane)
@@ -1556,9 +1580,8 @@ the side that comes first in the output. Each channel and each cut is decided fo
              (dolist (lane lanes)
                (loop for part across (lane-parts lane)
                      when (and (not (%heard-p part)) (part-side part))
-                       do (push (cons part lane) slivers)))
-             (loop for (part) in (%in-order slivers (lambda (a b)
-                                                      (%listed-before-p (car a) (cdr a) (car b) (cdr b))))
+                       do (push part slivers)))
+             (loop for part in (%in-order slivers #'%plays-before-p)
                    for side = (part-side part)
                    do (if (every (lambda (other) (%same-side-p side other)) (gethash (part-origin part) kept))
                           (pushnew side (gethash (part-origin part) kept) :test #'equal)

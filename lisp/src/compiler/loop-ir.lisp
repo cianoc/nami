@@ -72,21 +72,22 @@ loop (LOOP-OUTER-READS); a :loop-final node reads its loop."
        '())
       (:chan (list (first operands)))
       ((:out :param-range :param-default) (rest operands))
-      ((:loop-reduce :loop-collect :loop-do) (loop-outer-reads node))
+      ((:loop-reduce :loop-collect :loop-do :loop-newton) (loop-outer-reads node))
       (:loop-final (list (second operands)))
       (t (node-operand-ids op operands)))))
 
 ;;; Runtime loops (loops.lisp). A runtime loop is a :loop node L, the
 ;;; iteration index, its body (the nodes that read L, directly or through
 ;;; other nodes of the body, and the state of ugens called with them) and one
-;;; node R that runs it: a :loop-reduce, :loop-collect or :loop-do node, which
-;;; lists what the body reads from outside the loop after its own operands.
+;;; node R that runs it: a :loop-reduce, :loop-collect or :loop-do node, or a
+;;; SOLVE-NEWTON's :loop-newton (newton.lisp), which lists what the body reads
+;;; from outside the loop after its own operands.
 ;;; The body's nodes are the loop's members: no phase computes them on their
 ;;; own; R computes them, all of them, on each iteration (emit.lisp).
 
 (defun loop-run-op-p (op)
   "True for the ops of the node that runs a runtime loop."
-  (member op '(:loop-reduce :loop-collect :loop-do)))
+  (member op '(:loop-reduce :loop-collect :loop-do :loop-newton)))
 
 (defun loop-value-op-p (op)
   "True for the ops that read a runtime loop's result outside it."
@@ -98,7 +99,7 @@ node) runs."
   (destructuring-bind (op &rest operands) (rest node)
     (ecase op
       (:loop-reduce (second operands))
-      ((:loop-collect :loop-do) (first operands)))))
+      ((:loop-collect :loop-do :loop-newton) (first operands)))))
 
 (defun loop-outer-reads (node)
   "The ids that the body of the runtime loop NODE runs reads from outside it."
@@ -106,7 +107,44 @@ node) runs."
     (ecase op
       (:loop-reduce (nthcdr 4 operands))
       (:loop-collect (nthcdr 3 operands))
-      (:loop-do (rest operands)))))
+      (:loop-do (rest operands))
+      (:loop-newton (nthcdr (+ 3 (* 2 (third operands))) operands)))))
+
+(defun newton-carries (node)
+  "The :loop-carry nodes of the :loop-newton NODE, the elements of its x."
+  (subseq node 5 (+ 5 (fifth node))))
+
+(defun newton-steps (node)
+  "The ids of the steps of the :loop-newton NODE, one per element of its x."
+  (let ((n (fifth node)))
+    (subseq node (+ 5 n) (+ 5 n n))))
+
+(defun loop-lane (nodes members l width-of ids lane)
+  "What channel LANE of the nodes IDS is computed from: (values body outer),
+BODY the channels of loop L's members, ((id channel) ...) in IR order, each a
+node that computes something (not :pack and :chan, which are followed) or a
+:loop-carry, and OUTER the ids read from outside the loop. NODES are the nodes
+and MEMBERS their loops (IR-LOOP-MEMBERS), by id; (FUNCALL WIDTH-OF id) is a
+node's width."
+  (let ((seen (make-hash-table :test 'equal))
+        (body '())
+        (outer '()))
+    (labels ((visit (id k)
+               (let ((key (list id (if (= (funcall width-of id) 1) 0 k))))
+                 (unless (gethash key seen)
+                   (setf (gethash key seen) t)
+                   (destructuring-bind (op &rest operands) (rest (aref nodes id))
+                     (cond ((not (eql (aref members id) l)) (pushnew id outer))
+                           ((eq op :pack) (visit (nth (second key) operands) 0))
+                           ((eq op :chan) (visit (first operands) (second operands)))
+                           (t (push key body)
+                              (if (eq op :loop-carry)
+                                  (visit (second operands) k)
+                                  (dolist (o (node-operand-ids op operands)) (visit o k))))))))))
+      (dolist (id ids) (visit id lane)))
+    (values (sort body (lambda (a b) (or (< (first a) (first b))
+                                         (and (= (first a) (first b)) (< (second a) (second b))))))
+            outer)))
 
 (defun ir-loop-members (ir)
   "By id, the :loop node whose body each node of IR (a list or vector of
@@ -538,9 +576,9 @@ a list that is never read), the others in IR order."
     (and (eq (second node) :rng-seed) node)))
 
 (defun result-less-p (lir id)
-  "True when node ID is a COLLECT or DO loop: it has no value of its own to
-keep (COLLECT's are in LOOP-FIELDS)."
-  (member (second (loop-ir-node lir id)) '(:loop-collect :loop-do)))
+  "True when node ID is a COLLECT or DO loop, or a SOLVE-NEWTON: it has no value
+of its own to keep (COLLECT's are in LOOP-FIELDS, the others' in their carries)."
+  (member (second (loop-ir-node lir id)) '(:loop-collect :loop-do :loop-newton)))
 
 (defun loop-ir-loop-runs (lir)
   "The nodes that run runtime loops, in UPDATE or SEGMENT, in IR order."

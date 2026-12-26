@@ -397,7 +397,8 @@ seconds at most, in the order the reference computes them (delays.lisp)."
 ;;; the scalar one bit for bit; nothing folded gives 0. COLLECT stores into
 ;;; s.nR_arr and its count into s.nR_len. A loop with carried state (DO)
 ;;; runs scalar, one iteration at a time. The count is clamped here, always,
-;;; so no iteration reads past the arrays.
+;;; so no iteration reads past the arrays. A SOLVE-NEWTON's loop is written by
+;;; NEWTON-LINES instead.
 
 (defun loop-simd-p (lir r)
   "True when the runtime loop that R runs is emitted with SIMD across
@@ -428,7 +429,7 @@ ELEMENT, as the expression ops compute it."
 (defun loop-value-expression (lir id k)
   "The Odin expression of channel K of the node ID that reads a runtime
 loop's result: COLLECT's element (0 at or past its length), its length,
-or a DO's carried variable after the loop."
+or, after the loop, a DO's carried variable or an element of a SOLVE-NEWTON's x."
   (destructuring-bind (op &rest operands) (rest (loop-ir-node lir id))
     (ecase op
       (:loop-elt (format nil "(s.n~D_arr[~D] if ~D < s.n~D_len else 0)"
@@ -436,11 +437,63 @@ or a DO's carried variable after the loop."
       (:loop-len (format nil "s.n~D_len" (first operands)))
       (:loop-final (channel-base lir (first operands) k)))))
 
+(defun newton-lines (lir r ref)
+  "The lines of the SOLVE-NEWTON that node R runs (newton.lisp), REF as for
+LOOP-LINES. Each channel in turn, x's elements being the carries' locals:
+
+  <x> := <x0>
+  for nR_j := 0; nR_j < max; nR_j += 1 {
+    <what the steps are computed from, on this channel>
+    nR_s<e> := <step>                          one per element of x
+    if !(abs(nR_s0) <= <the largest f64> && ...) {break}
+    <x> = <x> - nR_s<e>
+    if abs(nR_s0) < <tolerance> && ... {break}
+  }"
+  (let* ((node (loop-ir-node lir r))
+         (l (loop-run-loop node))
+         (carries (newton-carries node))
+         (steps (newton-steps node))
+         (name (format nil "n~D" r))
+         (lines '()))
+    (labels ((line (indent control &rest args)
+               (push (format nil "~A~?" (make-string indent :initial-element #\Tab) control args) lines))
+             (value (id k)
+               (multiple-value-bind (id k) (resolve-channel lir id k)
+                 (if (loop-ir-member-p lir id l) (channel-base lir id k) (funcall ref id k))))
+             (every-step (control &rest args)
+               (format nil "~{~A~^ && ~}"
+                       (loop for e below (length steps)
+                             collect (format nil "abs(~A_s~D) ~?" name e control args)))))
+      (dotimes (lane (loop-ir-width lir (first carries)))
+        (dolist (c carries)
+          (line 0 "~A := ~A" (channel-base lir c lane) (funcall ref (fourth (loop-ir-node lir c)) lane)))
+        (line 0 "for ~A_j := 0; ~A_j < ~D; ~A_j += 1 {" name name (loop-ir-loop-max lir l) name)
+        (loop for (id k) in (loop-lane (loop-ir-nodes lir) (loop-ir-members lir) l
+                                       (lambda (id) (loop-ir-width lir id)) steps lane)
+              for (op . operands) = (rest (loop-ir-node lir id))
+              unless (eq op :loop-carry)
+                do (line 1 "~A := ~A" (channel-base lir id k)
+                         (typed-expression lir id (mapcar (lambda (o) (value o k)) (node-operand-ids op operands)))))
+        (loop for step in steps
+              for e from 0
+              do (line 1 "~A_s~D := ~A" name e (value step lane)))
+        ;; False for a NaN too.
+        (line 1 "if !(~A) {break}" (every-step "<= ~A" (odin-f64 most-positive-double-float)))
+        (loop for c in carries
+              for x = (channel-base lir c lane)
+              for e from 0
+              do (line 1 "~A = ~A - ~A_s~D" x x name e))
+        (line 1 "if ~A {break}" (every-step "< ~A" (funcall ref (fourth node) lane)))
+        (line 0 "}")))
+    (nreverse lines)))
+
 (defun loop-lines (lir r ref assign)
   "The lines of the runtime loop that node R runs (see above). (FUNCALL REF
 id k) is channel K of a node outside the loop, as the phase reads it;
 (FUNCALL ASSIGN k expression) the line storing channel K of a reduction's
 result."
+  (when (eq (second (loop-ir-node lir r)) :loop-newton)
+    (return-from loop-lines (newton-lines lir r ref)))
   (let* ((node (loop-ir-node lir r))
          (op (second node))
          (l (loop-run-loop node))

@@ -618,3 +618,415 @@ parts of its message.")
         (check-message (handler-case (progn (eval `(nami:defugen lw-bad ((x :expand nil)) ,body)) nil)
                          (nami:synth-compile-error (c) (nami:synth-compile-error-message c)))
                        body '("a "))))))
+
+;;; SOLVE-NEWTON (lisp/src/compiler/newton.lisp; docs/spec.md, "solve-newton";
+;;; plan 3b4 Task 6)
+
+(defun non-finite-p (x)
+  (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x)))
+
+(defun ref-newton (step x &key (max-iterations 8) (tolerance 1d-9))
+  "Newton's method from X, a list: (FUNCALL STEP x), a list, is the step at x. It
+stops after a step all of whose elements are below TOLERANCE, or before one with
+an infinite or NaN element."
+  (loop repeat max-iterations
+        for s = (funcall step x)
+        until (some #'non-finite-p s)
+        do (setf x (mapcar #'- x s))
+        until (every (lambda (e) (< (abs e) tolerance)) s))
+  x)
+
+(defun run-newton (form inputs frames &rest options &key (simd t) &allow-other-keys)
+  "The channels of FORM, in which U0, U1, ... are INPUTS."
+  (declare (ignore simd))
+  (nami::define-synthdef 'newton-run '()
+    `((out 0 (let ,(loop for nil in inputs for k from 0
+                         collect `(,(intern (format nil "U~D" k) '#:nami-engine/measure-tests) (%input ,k)))
+               ,form)))
+    :internal t)
+  (apply #'am:run-synthdef 'newton-run :frames frames :inputs inputs options))
+
+(defun check-newton (form inputs reference what)
+  "Checks the one channel of FORM (RUN-NEWTON) against REFERENCE, a function of the
+inputs' values at a sample, with SIMD and without."
+  (let ((want (with-ieee-arithmetic
+                (apply #'map '(vector double-float) (lambda (&rest us) (+ 0d0 (apply reference us))) inputs))))
+    (dolist (simd '(t nil))
+      (check-bit-equal (first (run-newton form inputs (length want) :simd simd)) want
+                       (format nil "~A, ~:[scalar~;SIMD~]" what simd)))))
+
+(defun newton-sine (amplitude frequency frames)
+  (let ((out (make-array frames :element-type 'double-float)))
+    (dotimes (n frames out)
+      (setf (aref out n) (* amplitude (sin (+ (/ (* 2 pi frequency n) 48000d0) 0.3d0)))))))
+
+;;; The diode clipper: v - u + 2 r Is sinh(v / vt) = 0, r = 2200, Is = 2.52e-9,
+;;; vt = 0.04568.
+
+(defparameter *diode*
+  '(lambda (v)
+    (let* ((a (/ v 0.04568d0)) (e (exp a)) (g (exp (- a))))
+      (+ (- v u0) (* 2 2200 2.52d-9 (/ (- e g) 2)))))
+  "The clipper's function, U0 its input.")
+
+(defun ref-diode-step (u)
+  "The step of *DIODE*, its derivative by the rules in their order."
+  (let ((k (* (* 2d0 2200d0) 2.52d-9)) (vt 0.04568d0))
+    (lambda (x)
+      (let* ((v (first x)) (a (/ v vt)) (e (exp a)) (g (exp (- a)))
+             (da (/ 1d0 vt))
+             (f (+ (- v u) (* k (/ (- e g) 2d0))))
+             (df (+ 1d0 (* k (/ (- (* e da) (* g (- da))) 2d0)))))
+        (list (/ f df))))))
+
+(defparameter *diode-start*
+  '(let ((q (/ (abs u0) (* 2 2200 2.52d-9))))
+    (* (select (< u0 0) -1 1) (min (abs u0) (* 0.04568d0 (log (+ q (sqrt (+ (* q q) 1))))))))
+  "The smaller of |u| and vt asinh(|u| / (2 r Is)), with u's sign.")
+
+(define-test newton-diode
+  ;; From 0 it doesn't converge in 8 iterations at every sample above about 1 V:
+  ;; this is about the bits, not the solution.
+  (at::with-scratch-synthdef-cache (cache)
+    (dolist (amplitude '(0.1d0 1d0 3d0 10d0))
+      (let ((inputs (list (newton-sine amplitude 997.3d0 2000))))
+        (check-newton `(solve-newton ,*diode* 0) inputs
+                      (lambda (u) (first (ref-newton (ref-diode-step u) '(0d0))))
+                      (format nil "~A V" amplitude))
+        ;; Other options than the defaults.
+        (check-newton `(solve-newton ,*diode* (* u0 1/8) :max-iterations 3 :tolerance 1/100) inputs
+                      (lambda (u) (first (ref-newton (ref-diode-step u) (list (* u 0.125d0))
+                                                     :max-iterations 3 :tolerance 1d-2)))
+                      (format nil "~A V, 3 iterations" amplitude))))))
+
+(define-test newton-converged
+  (at::with-scratch-synthdef-cache (cache)
+    (dolist (amplitude '(0.1d0 1d0 10d0 100d0 1000d0))
+      (dolist (frequency '(103.7d0 997.3d0 8999.1d0))
+        (let ((inputs (list (newton-sine amplitude frequency 2000))))
+          (flet ((run (iterations)
+                   (first (run-newton `(solve-newton ,*diode* ,*diode-start* :max-iterations ,iterations)
+                                      inputs 2000))))
+            (check-bit-equal (run 8) (run 64) (format nil "~A V, ~A Hz" amplitude frequency))))))))
+
+(defmacro newton-rule (form f df)
+  "(form reference): FORM of X and P, and a function of (x p) giving its value F and
+derivative DF, written by the rules."
+  `(list ',form (lambda (x p) (declare (ignorable x p)) (values ,f ,df))))
+
+(defun newton-rules ()
+  (list
+   (newton-rule (+ x p) (+ x p) 1d0)
+   (newton-rule (+ (* p x) (* x x)) (+ (* p x) (* x x)) (+ p (+ x x)))
+   (newton-rule (- (* p x) (exp x)) (- (* p x) (exp x)) (- p (exp x)))
+   (newton-rule (- p x) (- p x) (- 1d0))
+   (newton-rule (- (exp x)) (- (exp x)) (- (exp x)))
+   (newton-rule (* (sin x) (exp x)) (* (sin x) (exp x)) (+ (* (cos x) (exp x)) (* (sin x) (exp x))))
+   (newton-rule (/ x p) (/ x p) (/ 1d0 p))
+   (newton-rule (/ p x) (/ p x) (/ (- (/ p x)) x))
+   (newton-rule (/ (sin x) (+ 2 (* p x))) (/ (sin x) (+ 2d0 (* p x)))
+                (/ (- (cos x) (* (/ (sin x) (+ 2d0 (* p x))) p)) (+ 2d0 (* p x))))
+   (newton-rule (sqrt (+ 2 (* p x))) (sqrt (+ 2d0 (* p x))) (/ p (* 2d0 (sqrt (+ 2d0 (* p x))))))
+   (newton-rule (exp (* p x)) (exp (* p x)) (* (exp (* p x)) p))
+   (newton-rule (log (+ 2 (* p x))) (log (+ 2d0 (* p x))) (/ p (+ 2d0 (* p x))))
+   (newton-rule (sin (* p x)) (sin (* p x)) (* (cos (* p x)) p))
+   (newton-rule (cos (* p x)) (cos (* p x)) (- (* (sin (* p x)) p)))
+   (newton-rule (tan (* p x)) (tan (* p x)) (* (+ 1d0 (* (tan (* p x)) (tan (* p x)))) p))
+   (newton-rule (abs (* p x)) (abs (* p x)) (if (>= (* p x) 0) p (- p)))
+   (newton-rule (min (* p x) (exp x)) (min (* p x) (exp x)) (if (< (* p x) (exp x)) p (exp x)))
+   (newton-rule (max (* p x) (sin x)) (max (* p x) (sin x)) (if (> (* p x) (sin x)) p (cos x)))
+   (newton-rule (+ x (max (* p x) 0)) (+ x (max (* p x) 0d0)) (+ 1d0 (if (> (* p x) 0) p 0d0)))
+   (newton-rule (select (> x p) (* 3 x) (exp x)) (if (> x p) (* 3d0 x) (exp x)) (if (> x p) 3d0 (exp x)))
+   (newton-rule (+ (* p x) (floor (* 3 x))) (+ (* p x) (ffloor (* 3d0 x))) p)
+   (newton-rule (+ (* p x) (< x p) (>= x 0)) (+ (+ (* p x) (if (< x p) 1d0 0d0)) (if (>= x 0) 1d0 0d0)) p)
+   ;; Through a value of several channels, LET, a loop and the choosing forms.
+   (newton-rule (mix (* (list x p) (list p x))) (+ (* x p) (* p x)) (+ p p))
+   (newton-rule (loop for i below 3 sum (* (+ i 1) (sin x)))
+                (+ (+ (* 1d0 (sin x)) (* 2d0 (sin x))) (* 3d0 (sin x)))
+                (+ (+ (* 1d0 (cos x)) (* 2d0 (cos x))) (* 3d0 (cos x))))
+   (newton-rule (let ((y (* p x))) (if (= 1 1) (chan (list 1 (exp y)) 1) y)) (exp (* p x)) (* (exp (* p x)) p))))
+
+(define-test newton-derivative
+  (at::with-scratch-synthdef-cache (cache)
+    ;; One step from x, so the result is x - f / f'.
+    (let ((inputs (list (am:white-noise 1000 :seed 60) (am:white-noise 1000 :seed 61))))
+      (loop for (form reference) in (newton-rules)
+            do (check-newton `(solve-newton (lambda (x) ,(subst 'u1 'p form)) u0 :max-iterations 1) inputs
+                             (lambda (x p)
+                               (let ((s (multiple-value-bind (f df) (funcall reference x p) (/ f df))))
+                                 (if (non-finite-p s) x (- x s))))
+                             form)))
+    ;; :DERIVATIVE, the same expression as the compiler's.
+    (let ((inputs (list (newton-sine 3d0 997.3d0 2000))))
+      (loop for got in (run-newton `(solve-newton ,*diode* 0
+                                      :derivative (lambda (w)
+                                                    (let* ((a (/ w 0.04568d0)) (da (/ 1 0.04568d0)))
+                                                      (+ 1 (* (* 2 2200 2.52d-9)
+                                                              (/ (- (* (exp a) da) (* (exp (- a)) (- da))) 2))))))
+                                   inputs 2000)
+            do (check-bit-equal got (first (run-newton `(solve-newton ,*diode* 0) inputs 2000))
+                                "the diode's :derivative")))
+    ;; It replaces the compiler's: the chord method, and a function with none.
+    (let ((inputs (list (am:white-noise 500 :seed 62))))
+      (check-newton '(solve-newton (lambda (x) (- (* x x) 2 (* 1/8 u0))) 1 :derivative (lambda (x) 3)) inputs
+                    (lambda (u)
+                      (first (ref-newton (lambda (x) (list (/ (- (- (* (first x) (first x)) 2d0) (* 0.125d0 u)) 3d0)))
+                                         '(1d0))))
+                    "a constant derivative")
+      (check-newton '(solve-newton (lambda (x) (- (f64 (i32 (* 8 x))) (* 8 u0))) 0 :derivative (lambda (x) 8)) inputs
+                    (lambda (u)
+                      (first (ref-newton (lambda (x) (list (/ (- (ftruncate (* 8d0 (first x))) (* 8d0 u)) 8d0)))
+                                         '(0d0))))
+                    "integers with :derivative"))))
+
+(defparameter *circle*
+  '(lambda (v) (let ((x (aref v 0)) (y (aref v 1))) (vec (- (+ (* x x) (* y y)) 4 u0) (- (* x y) 1))))
+  "x^2 + y^2 = 4 + u, x y = 1.")
+
+(defun ref-circle-step (u)
+  (lambda (v)
+    (destructuring-bind (x y) v
+      (ref-solve (list (list (+ x x) (+ y y)) (list y x))
+                 (list (- (- (+ (* x x) (* y y)) 4d0) u) (- (* x y) 1d0))))))
+
+(define-test newton-vector
+  (at::with-scratch-synthdef-cache (cache)
+    ;; The root of x^2 + y^2 = 4, x y = 1 near (2, 0.6).
+    (loop for got in (run-newton `(channels (solve-newton ,*circle* (vec 2 0.6d0)))
+                                 (list (coerce #(0d0) '(simple-array double-float (*)))) 1)
+          for want in (list (/ (+ (sqrt 6d0) (sqrt 2d0)) 2d0) (/ (- (sqrt 6d0) (sqrt 2d0)) 2d0))
+          do (true (<= (abs (- (aref got 0) want)) 1d-12) "~S, not ~S" (aref got 0) want))
+    ;; The same steps as the reference, from starts all over the plane: on x = y
+    ;; and x = -y the matrix is singular. Every element must be below the
+    ;; tolerance to stop.
+    (let ((inputs (list (am:white-noise 2000 :seed 63)
+                        (map '(simple-array double-float (*)) (lambda (x) (/ (ffloor (* 8 x)) 2d0))
+                             (am:white-noise 2000 :seed 64))
+                        (map '(simple-array double-float (*)) (lambda (x) (/ (ffloor (* 8 x)) 2d0))
+                             (am:white-noise 2000 :seed 65)))))
+      (dolist (k '(0 1))
+        (check-newton `(aref (solve-newton ,*circle* (vec u1 u2) :max-iterations 5 :tolerance 1/100) ,k) inputs
+                      (lambda (u x y) (nth k (ref-newton (ref-circle-step u) (list x y)
+                                                         :max-iterations 5 :tolerance 1d-2)))
+                      (format nil "element ~D" k))
+        (check-newton `(aref (solve-newton ,*circle* (vec u1 u2) :max-iterations 5 :tolerance 1/100
+                                           :derivative (lambda (v)
+                                                         (let ((x (aref v 0)) (y (aref v 1)))
+                                                           (mat ((+ x x) (+ y y)) (y x)))))
+                             ,k)
+                      inputs
+                      (lambda (u x y) (nth k (ref-newton (ref-circle-step u) (list x y)
+                                                         :max-iterations 5 :tolerance 1d-2)))
+                      (format nil "element ~D, :derivative" k))))))
+
+(define-test newton-bad-step
+  ;; exp(a x) = b from x = 1. In channel 1, a is 0 (f' = 0: the step is infinite,
+  ;; and NaN where b is 1), then 1000 (exp overflows: the step is NaN). It stops
+  ;; where it is; the other channels don't notice.
+  (at::with-scratch-synthdef-cache (cache)
+    (flet ((samples (function) (let ((out (make-array 300 :element-type 'double-float)))
+                                 (dotimes (n 300 out) (setf (aref out n) (funcall function n)))))
+           (form (channels)
+             `(solve-newton (lambda (x) (- (exp (* (list ,@(loop for k in channels collect (nth k '(u0 u1 u2)))) x))
+                                           (list ,@(loop for k in channels collect (nth k '(u3 u4 u5))))))
+                            1)))
+      (let* ((noise (loop for k below 4 collect (am:white-noise 300 :seed (+ 70 k))))
+             (inputs (list (samples (lambda (n) (+ 1.5d0 (aref (first noise) n))))
+                           (samples (lambda (n) (cond ((< n 100) 0d0) ((< n 200) 1000d0) (t 1d0))))
+                           (samples (lambda (n) (+ 1.5d0 (aref (second noise) n))))
+                           (samples (lambda (n) (+ 1.5d0 (aref (third noise) n))))
+                           (samples (lambda (n) (if (evenp n) 1d0 2d0)))
+                           (samples (lambda (n) (+ 1.5d0 (aref (fourth noise) n)))))))
+        (dolist (simd '(t nil))
+          (destructuring-bind (a bad b) (run-newton (form '(0 1 2)) inputs 300 :simd simd)
+            (false (some #'non-finite-p bad))
+            (true (every (lambda (x) (= x 1d0)) (subseq bad 0 200)) "not left at its start")
+            (true (< (abs (- (aref bad 201) (log 2d0))) 1d-9) "not solved once its function is well behaved")
+            (destructuring-bind (a2 b2) (run-newton (form '(0 2)) inputs 300 :simd simd)
+              (check-bit-equal a a2 "the channel before")
+              (check-bit-equal b b2 "the channel after")))))
+      ;; A vector stops as a whole: one element's step is infinite.
+      (let ((inputs (list (samples (lambda (n) (if (< n 5) 0d0 1d0))))))
+        (loop for got in (run-newton '(channels (solve-newton
+                                                 (lambda (v) (vec (- (aref v 0) 3) (- (* u0 (aref v 1)) 2)))
+                                                 #(1 1)))
+                                     inputs 10)
+              for want in '(3d0 2d0)
+              do (is equal (append (make-list 5 :initial-element 1d0) (make-list 5 :initial-element want))
+                     (coerce got 'list)))))))
+
+(define-test newton-simd
+  ;; Each channel stops by itself: three channels are three runs of one, for
+  ;; which the number of iterations differs, called directly, in a ugen that
+  ;; holds its last solution, and for a vector in a ugen.
+  (at::with-scratch-synthdef-cache (cache)
+    (at::with-scratch-ugens (newton-held newton-circle newton-gate)
+      (eval `(nami:defugen newton-held (u0)
+              (state (last 0))
+              (setf last (solve-newton ,*diode* last))
+              last))
+      (eval `(nami:defugen newton-circle (u0) (dot (solve-newton ,*circle* #(2 0.6d0)) #(1 10))))
+      ;; Only the tolerance and only the start follow the input.
+      (eval '(nami:defugen newton-gate (u0 (start :default 1))
+              (solve-newton (lambda (x) (- (* x x) 2)) start :tolerance (abs u0))))
+      (let ((inputs (list (newton-sine 0.1d0 997.3d0 1000) (newton-sine 10d0 331.7d0 1000)
+                          (newton-sine 1d0 5003.9d0 1000))))
+        (dolist (form `((solve-newton ,*diode* 0)
+                        (solve-newton ,*diode* (* 1/2 u0) :max-iterations 20)
+                        (newton-held u0)
+                        (newton-circle u0)
+                        (newton-gate u0)
+                        (newton-gate 1/8 (+ 2 u0))
+                        (+ (newton-held (saw u0)) (newton-held u0))))
+          (dolist (simd '(t nil))
+            (let ((wide (run-newton (subst '(list u0 u1 u2) 'u0 form) inputs 1000 :simd simd)))
+              (is = 3 (length wide) "~S has ~D channels" form (length wide))
+              (loop for got in wide
+                    for input in inputs
+                    for k from 0
+                    do (check-bit-equal got (first (run-newton form (list input) 1000 :simd simd))
+                                        (format nil "~S, channel ~D, ~:[scalar~;SIMD~]" form k simd))))))
+        ;; The state holds what the reference holds.
+        (let ((last 0d0))
+          (check-newton '(newton-held u0) (list (third inputs))
+                        (lambda (u) (setf last (first (ref-newton (ref-diode-step u) (list last)))))
+                        "held"))))))
+
+(define-test newton-places
+  ;; Where it can be, and what its function may use.
+  (at::with-scratch-synthdef-cache (cache)
+    (at::with-scratch-ugens (np-shape np-root np-wide np-choose)
+      (eval '(nami:defugen np-shape (x) (+ (* x x) (loop for i below 2 sum (* i x)))))
+      (eval '(nami:defugen np-root (a (start :default 1)) (solve-newton (lambda (x) (- (np-shape x) a)) start)))
+      (eval '(nami:defugen np-wide ((a :expand nil))
+              (mix (solve-newton (lambda (x) (- (* x x) a)) (if (= (length a) 1) 1 (list 1 2 3))))))
+      (eval '(nami:defugen np-choose ((a :expand nil))
+              (let ((x (solve-newton (lambda (x) (- (* x x) 4)) (ecase (length a) (2 1) (3 #(1 -1))))))
+                (if (= (length a) 2) x 0))))
+      (loop for (form . want) in
+            '(;; Computed once per event, and in the ugen of a call.
+              ((solve-newton (lambda (x) (- (* x x) c)) 1) 2)
+              ((np-root 6) 2)
+              ((np-root (list 6 (* c 3))) 2 3)
+              ((np-wide (list c 9 16)) 9)
+              ((np-choose (list 1 2)) 2)
+              ;; The start's and the function's channels.
+              ((solve-newton (lambda (x) (- (* x x) c)) (list 1 -1)) 2 -2)
+              ((solve-newton (lambda (x) (- (* x x) (list c 9))) 1) 2 3)
+              ((solve-newton (lambda (x) (- (* x x) (list c 9))) (list 1 -1 -1)) 2 -3 -2)
+              ;; Used in f: state and random numbers from outside it, the time, another
+              ;; solution, one that doesn't use x, a loop that doesn't.
+              ((let ((z (z1 c)) (n (* 0 (white-noise)))) (solve-newton (lambda (x) (+ (- x z) n)) 1)) 0)
+              ((solve-newton (lambda (x) (- x (sample-time) 3)) 0) 3)
+              ((let ((y (solve-newton (lambda (x) (- (* x x) c)) 1))) (solve-newton (lambda (x) (- (* x y) 6)) 1)) 3)
+              ((solve-newton (lambda (x) (- x (solve-newton (lambda (y) (- (* y y) c)) 1))) 1) 2)
+              ((solve-newton (lambda (x) (- x (loop for i below (i64 c) :max 8 sum i))) 0) 6)
+              ;; In loops: one per iteration of a constant count, or one for all.
+              ((loop for i below 3 sum (solve-newton (lambda (x) (- (* 2 x) i)) 0)) 3/2)
+              ((loop for i below (i64 c) :max 8 sum (solve-newton (lambda (x) (- (* 2 x) c)) 0)) 8)
+              ((fb (y) (solve-newton (lambda (x) (- (* 2 x) y c)) 0)) 2)
+              ;; Several forms, of which the last counts; integers beside x.
+              ((solve-newton (lambda (x) 1 (- x (i32 c) (select (> (i32 c) 3) 1 0))) 0) 5)
+              ((solve-newton (lambda (x) (- (* 2 x) c)) (i32 c)) 2)
+              ;; It stops after a step below the tolerance, not after one equal to it: the
+              ;; steps are 1/2 and 1/4.
+              ((solve-newton (lambda (x) x) 1 :derivative (lambda (x) 2) :tolerance 1/2) 1/4)
+              ;; A vector as a vector.
+              ((dot #(1 10) (solve-newton (lambda (v) (- (* 2 v) (vec c 6))) (vec 0 0))) 32)
+              ((channels (solve-newton (lambda (v) (- (mat* (mat (2 0) (0 4)) v) (vec c 8))) #(0 0))) 2 2))
+            do (let ((got (output-values form :params '((c 4d0)))))
+                 (is = (length want) (length got) "~S has ~D channels" form (length got))
+                 (loop for g in got
+                       for w in want
+                       do (true (< (abs (- g w)) 1d-9) "~S: ~S, not ~S" form g w))))))
+  ;; Its range is unbounded, whatever its function's.
+  (nami::define-synthdef 'newton-ranged '((c :range (1 2))) '((out 0 c)))
+  (is equal '(:newton (solve-newton (lambda (x) (- (* x x) c)) 1))
+      (nth-value 2 (nami:synthdef-value-range 'newton-ranged '(solve-newton (lambda (x) (- (* x x) c)) 1))))
+  (finish (nami::define-synthdef 'newton-ranged '()
+            '((out 0 (delay-n (saw 220) (solve-newton (lambda (x) (- (* 9 x) 1)) 1) :max 1/2))))))
+
+(define-test newton-errors
+  (at::with-scratch-ugens (ne-state ne-wide ne-loop ne-solve ne-bad)
+    (eval '(nami:defugen ne-state (x) (state (s 0)) (setf s (+ s x)) s))
+    (eval '(nami:defugen ne-wide ((a :expand nil)) (z1 (mix a)))) ; compiled for each width, at the call
+    (eval '(nami:defugen ne-loop (x n) (loop for i below (i64 n) :max 4 sum (* i x))))
+    (eval '(nami:defugen ne-solve (a) (solve-newton (lambda (x) (- (* x x) a)) 1)))
+    (loop for (form . parts) in
+          '(;; No memory in f, nor in the derivative, though the same value outside is no error.
+            ((solve-newton (lambda (x) (- x (z1 c))) 0) "SOLVE-NEWTON" "no memory" "Z1")
+            ((let ((z (z1 c))) (solve-newton (lambda (x) (- (+ x z) (z1 c))) 0)) "SOLVE-NEWTON" "no memory" "Z1")
+            ((solve-newton (lambda (x) (z1 x)) 0) "no memory" "Z1")
+            ((solve-newton (lambda (x) (fb (y) (+ x (* 1/2 y)))) 0) "no memory" "FB")
+            ((solve-newton (lambda (x) (local-feedback (y :delay 9) (+ x y))) 0) "no memory" "LOCAL-FEEDBACK")
+            ((solve-newton (lambda (x) (- x (delay-n c 1/10 :max 1))) 0) "no memory" "DELAY-N")
+            ((solve-newton (lambda (x) (ne-state x)) 0) "no memory" "NE-STATE")
+            ((let ((z (ne-state c))) (solve-newton (lambda (x) (- (+ x z) (ne-state c))) 0)) "no memory" "NE-STATE")
+            ((solve-newton (lambda (x) (ne-wide (list x 1 2 3))) 0) "no memory" "but NE-WIDE does")
+            ((solve-newton (lambda (x) (- x (sin-osc 220))) 0) "no memory" "SIN-OSC")
+            ((solve-newton (lambda (x) (- x (white-noise))) 0) "no memory" "WHITE-NOISE")
+            ((solve-newton (lambda (x) (- x 1)) 0 :derivative (lambda (x) (z1 x))) "no memory" "Z1")
+            ;; Integer operations on x, by name.
+            ((solve-newton (lambda (x) (- (i32 x) c)) 0) "SOLVE-NEWTON" "I32" ":DERIVATIVE")
+            ((solve-newton (lambda (x) (- x (logand (i64 x) 3))) 0) "I64" ":DERIVATIVE")
+            ((solve-newton (lambda (x) (select (> (u8 x) 3) x 1)) 0) "U8" ":DERIVATIVE")
+            ;; The options.
+            ((solve-newton (lambda (x) x) 0 :max-iterations 0) ":MAX-ITERATIONS" "1 to 64" "0")
+            ((solve-newton (lambda (x) x) 0 :max-iterations 65) ":MAX-ITERATIONS" "1 to 64" "65")
+            ((solve-newton (lambda (x) x) 0 :max-iterations 5/2) ":MAX-ITERATIONS" "1 to 64" "5/2")
+            ((solve-newton (lambda (x) x) 0 :max-iterations c) ":MAX-ITERATIONS" "1 to 64" "C")
+            ((solve-newton (lambda (x) x) 0 :tolerance (list 1 2)) ":TOLERANCE" "one channel")
+            ((solve-newton (lambda (x) x) 0 :tolerance) "SOLVE-NEWTON")
+            ((solve-newton (lambda (x) x) 0 :steps 3) ":STEPS")
+            ((solve-newton (lambda (x) x) 0 :tolerance 1 :tolerance 1) ":TOLERANCE" "twice")
+            ((solve-newton (lambda (x) x)) "SOLVE-NEWTON" "start")
+            ;; The function.
+            ((solve-newton c 0) "SOLVE-NEWTON" "(LAMBDA (x)")
+            ((solve-newton (lambda (x y) x) 0) "(LAMBDA (x)")
+            ((solve-newton (lambda (x)) 0) "(LAMBDA (x)")
+            ((solve-newton (lambda (1) 2) 0) "(LAMBDA (x)")
+            ((solve-newton (lambda (x) x) 0 :derivative 1) ":DERIVATIVE" "(LAMBDA (x)")
+            ;; Shapes.
+            ((solve-newton (lambda (v) (vec 1 2 (aref v 0))) #(1 2)) "a vector of 2" "a vector of 3")
+            ((solve-newton (lambda (v) (aref v 0)) #(1 2)) "a vector of 2" "a number")
+            ((solve-newton (lambda (x) (vec x 1)) 0) "a number" "a vector of 2")
+            ((solve-newton (lambda (x) (list x (list 1 2))) 0) "nested")
+            ((solve-newton (lambda (x) x) (list 1 (list 2 3))) "nested")
+            ((solve-newton (lambda (x) x) (mat (1 2))) "a 1 x 2 matrix")
+            ((solve-newton (lambda (x) x) xs) "XS" "array")
+            ((solve-newton (lambda (v) v) #(1 2) :derivative (lambda (v) v)) ":DERIVATIVE" "a 2 x 2 matrix"
+             "a vector of 2")
+            ((solve-newton (lambda (x) x) 0 :derivative (lambda (x) (mat (x)))) ":DERIVATIVE" "a number"
+             "a 1 x 1 matrix")
+            ;; A derivative that is 0 whatever x is.
+            ((solve-newton (lambda (x) (- c 1)) 0) "SOLVE-NEWTON" "derivative" "0")
+            ((solve-newton (lambda (x) (floor x)) 0) "SOLVE-NEWTON" "derivative" "0")
+            ((solve-newton (lambda (x) (* 0 x)) 0) "SOLVE-NEWTON" "derivative" "0")
+            ((solve-newton (lambda (x) x) 0 :derivative (lambda (x) 0)) "SOLVE-NEWTON" "derivative" "0")
+            ((solve-newton (lambda (v) (vec (aref v 0) (* 2 (aref v 0)))) #(1 2)) "SOLVE-NEWTON" "derivative"
+             "element 1 of X")
+            ((solve-newton (lambda (v) (vec (dot v v) c)) #(1 2)) "SOLVE-NEWTON" "derivative" "element 1 of the function")
+            ;; Each channel is solved on its own.
+            ((solve-newton (lambda (x) (- (mix x) c)) (list 1 2)) "SOLVE-NEWTON" "channel" "vector")
+            ((solve-newton (lambda (x) (- (list (chan x 1) (chan x 0)) c)) (list 1 2)) "channel" "vector")
+            ;; In a runtime loop's body, a runtime loop on x, one in another's function.
+            ((loop for i below (i64 c) :max 4 sum (solve-newton (lambda (x) (- x i)) 0)) "SOLVE-NEWTON" "runtime LOOP")
+            ((loop for i below (i64 c) :max 4 sum (solve-newton (lambda (x) (- x c)) i)) "SOLVE-NEWTON" "runtime LOOP")
+            ((loop for i below (i64 c) :max 4 sum (ne-solve i)) "SOLVE-NEWTON" "runtime LOOP")
+            ((solve-newton (lambda (x) (loop for i below (i64 c) :max 4 sum (* i x))) 0) "SOLVE-NEWTON" "runtime LOOP")
+            ((solve-newton (lambda (x) (loop for i below (i64 x) :max 4 sum i)) 0) "SOLVE-NEWTON" "runtime LOOP")
+            ((solve-newton (lambda (x) (ne-loop x c)) 0) "runtime LOOP whose count or body")
+            ((solve-newton (lambda (x) (ne-loop c x)) 0) "runtime LOOP whose count or body")
+            ((solve-newton (lambda (x) (- x (solve-newton (lambda (y) (- y x)) 0))) 0) "inside the function of another")
+            ((solve-newton (lambda (x) (- x (ne-solve x))) 0) "inside the function of another")
+            ;; An unbounded result.
+            ((delay-n c (solve-newton (lambda (x) (- x 1)) 0)) "maximum" ":MAX" "SOLVE-NEWTON"))
+          do (check-message (compile-message '((c 1d0) (xs :type (array :max 4))) `((out 0 ,form))) form parts))
+    (loop for (body . parts) in
+          '((((state (s 0)) (solve-newton (lambda (x) (setf s x) (- x 1)) 0)) "no memory" "SETF")
+            (((solve-newton (lambda (x) (- a 1)) 0)) "derivative" "0"))
+          do (check-message (handler-case (progn (eval `(nami:defugen ne-bad (a) ,@body)) nil)
+                              (nami:synth-compile-error (c) (nami:synth-compile-error-message c)))
+                            body parts)))
+  (dolist (name '(solve-newton loop-newton))
+    (fail (nami::register-ugen name '() '(1d0)) 'error)))

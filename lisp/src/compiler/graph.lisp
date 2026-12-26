@@ -221,6 +221,8 @@ Examples:
 (defvar *value-dropped* nil)            ; true while compiling a form whose value nothing uses (COMPILE-FORMS)
 (defvar *array-allowed* nil)            ; true while compiling a form whose value may be an array, :MATRIX
                                         ; when it may be a matrix too (COMPILE-VALUE)
+(defvar *newton-function* nil)          ; true while compiling the function or the derivative of a
+                                        ; SOLVE-NEWTON, which have no memory (newton.lisp)
 (defvar *setf-log* nil)                 ; NIL, or a cons whose car collects the state bindings SETF sets
 
 (declaim (ftype function node-element node-operand-ids typed-flat-call unify-operands
@@ -229,6 +231,7 @@ Examples:
                 compile-integer-form chosen-value-advice) ; types.lisp
          (ftype function matrix-value-p matrix-error elementwise-op linalg-operator-p
                 compile-linalg-form compile-operand) ; linalg.lisp
+         (ftype function compile-solve-newton memory-error) ; newton.lisp
          (ftype function state-array-p state-array-value constant-or-init-p) ; defugen.lisp
          (ftype function width-decides-p known-p known-as-signal-error conditional-form-p chosen-form
                 compile-conditional compile-let-value) ; conditions.lisp
@@ -355,7 +358,7 @@ operand id; NIL for :out, :param-range and :load-check."
     (:arg (second operands))
     ((:out :param-range :param-default :load-check) nil)
     ;; Loops (loops.lisp).
-    ((:loop :loop-collect :loop-do :loop-elt :loop-len :param-at :array-at) 1)
+    ((:loop :loop-collect :loop-do :loop-newton :loop-elt :loop-len :param-at :array-at) 1)
     (:loop-reduce (funcall width-of (third operands)))
     (:loop-carry (third operands))
     ((:loop-next :loop-final) (funcall width-of (first operands)))
@@ -815,6 +818,9 @@ used, or none when DROPPED."
             (args (cdr form))
             (name (symbol-name op)))
        (cond
+         ((and *newton-function*
+               (member name '("Z1" "FB" "LOCAL-FEEDBACK" "SETF" "%DELAY-LINE" "%RANDOM-BITS") :test #'string=))
+          (memory-error form name))
          ((or (string= name "+") (string= name "*"))
           (when (null args)
             (compile-error form "~A needs at least one argument." name))
@@ -860,6 +866,8 @@ used, or none when DROPPED."
             (list-value graph (array-value-elements array) :form form)))
          ((linalg-operator-p name)
           (compile-linalg-form graph form name args))
+         ((string= name "SOLVE-NEWTON")
+          (compile-solve-newton graph form))
          ((string= name "SETF")
           (let ((value (compile-setf graph form statement)))
             ;; Nothing uses the array that a whole state array is set to.

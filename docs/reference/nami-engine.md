@@ -718,7 +718,8 @@ value of the node lies within them and none is NaN; in a body that uses
 plist naming why it is not: (:param name) for a parameter with no range,
 (:input k), (:state ugen) for a ugen's state, (:feedback form),
 (:division form) for a division by a range holding 0, (:function f form)
-for sqrt, log or tan outside their bounded domain, or (:overflow form).
+for sqrt, log or tan outside their bounded domain, (:overflow form), or
+(:newton form) for the value of a SOLVE-NEWTON.
 FORM is the source form that made the node.
 
 Examples:
@@ -1752,6 +1753,28 @@ look ordinary. Shapes that do not agree are a compile error, and so is a matrix
 anywhere but in a LET binding and these operators. The elements have one type,
 by the rules of LIST; SOLVE computes in f64.
 
+Equations: (solve-newton (lambda (x) form ...) x0) finds the X for which the
+last form is 0, by Newton's method from X0, a number (each channel on its own) or
+a vector (the form then gives a vector of its length). Options:
+:MAX-ITERATIONS, a literal from 1 to 64 (default 8); :TOLERANCE, a one-channel
+value (default 1d-9); and :DERIVATIVE, (lambda (x) form ...), which replaces the
+derivative that the compiler works out: a number, or for a vector the matrix whose
+element I J is the derivative of the form's element I by X's element J. One
+iteration computes the form, its derivative and the step, the form divided by the
+derivative (SOLVE for a vector). If an element of the step is infinite or NaN it
+stops, and X stays as it was; otherwise it subtracts the step from X, and stops if
+every element of the step is below the tolerance. The value is the last X, in f64,
+converged or not: nothing tells the two apart, so choose X0 near the answer. Where
+the derivative is close to 0, or its matrix close to singular, a step can be huge.
+So if X0 is the last answer, kept in a state variable, clamp it, as in (max -10
+(min 10 last)): from a huge start the form can overflow at every later sample, and
+the answer then never comes back. The function may use any value from outside it,
+but has no memory: Z1, FB, LOCAL-FEEDBACK, SETF, delays, random numbers and ugens
+with any of these in it are compile errors. So are an integer operation on X
+without :DERIVATIVE, a derivative that is 0 whatever X is, and a SOLVE-NEWTON in
+the body of a runtime LOOP or in the function of another, when it depends on that
+one's variable. Its range is unbounded: a delay time made from it needs :MAX.
+
 The definition is compiled to the graph IR when the DEFSYNTH form is
 evaluated (anything else in the body is a SYNTH-COMPILE-ERROR then);
 BUILD-SYNTHDEF turns it into a library. Single-float literals are converted
@@ -1800,6 +1823,22 @@ Examples:
 (handler-case (defsynth doc-shapes ((x 1)) (out 0 (dot (vec x 1) #(1 2 3))))
   (synth-compile-error (c) (synth-compile-error-message c)))
 => "DOT takes two vectors of one length, not a vector of 2 and a vector of 3."
+(defsynth doc-clipper ((drive 4))
+  (out 0 (let ((u (* drive (sin-osc 220))))
+           (solve-newton (lambda (v) (+ (- v u) (* 1/100 (- (exp (* 4 v)) (exp (* -4 v))))))
+                         (max -1 (min 1 u))))))
+=> DOC-CLIPPER
+(defsynth doc-newton-vector ((r 2))
+  (out 0 (channels (solve-newton (lambda (v)
+                                   (let ((x (aref v 0)) (y (aref v 1)))
+                                     (vec (- (+ (* x x) (* y y)) (* r r)) (- (* x y) 1))))
+                                 (vec r 1/2)))))
+(synthdef-num-outputs 'doc-newton-vector)
+=> 2
+(handler-case (defsynth doc-newton-memory ((x 1))
+                (out 0 (solve-newton (lambda (v) (- v (z1 x))) 0)))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "The function of SOLVE-NEWTON has no memory (state, delays, feedback, random numbers), but Z1 does: compute it outside the function, and use its value there."
 (defsynth doc-string-step ()
   (load-check (< (/ 340 (sample-rate)) 1/100) "~A m is too long a step" (/ 340 (sample-rate)))
   (out 0 (/ 340 (sample-rate))))

@@ -25,6 +25,7 @@
 ;;;;   (:function f form)       sqrt, log or tan outside the domain where they
 ;;;;                            are bounded (F is :sqrt, :log or :tan)
 ;;;;   (:overflow form)         arithmetic on bounded values that can overflow
+;;;;   (:newton form)           a SOLVE-NEWTON, which may not have converged
 ;;;;
 ;;;; FORM is the source form that created the node, or the IR node when none
 ;;;; was recorded. An operation on an unbounded operand is unbounded with the
@@ -115,7 +116,8 @@ value of the node lies within them and none is NaN; in a body that uses
 plist naming why it is not: (:param name) for a parameter with no range,
 (:input k), (:state ugen) for a ugen's state, (:feedback form),
 (:division form) for a division by a range holding 0, (:function f form)
-for sqrt, log or tan outside their bounded domain, or (:overflow form).
+for sqrt, log or tan outside their bounded domain, (:overflow form), or
+(:newton form) for the value of a SOLVE-NEWTON.
 FORM is the source form that made the node.
 
 Examples:
@@ -556,13 +558,17 @@ IR-RANGES) and the GRAPH-RANGE-NOTES NOTES (or NIL)."
                  (:loop (make-range 0d0 (integer-up (max 0 (1- (second operands))))))
                  (:loop-reduce (loop-reduce-range id (first operands) (r (third operands))
                                                   (loop-max (second operands))))
-                 ((:loop-collect :loop-do) (point-range 0d0))
+                 ((:loop-collect :loop-do :loop-newton) (point-range 0d0))
                  (:loop-elt (let ((run (node (first operands))))
                               (hull id (list (r (fourth run)) (point-range 0d0)))))
                  (:loop-len (make-range 0d0 (integer-up (loop-max (third (node (first operands)))))))
                  ((:loop-carry :loop-final)
                   (let ((element (element id)))
-                    (unbounded (list :feedback (form-of id))
+                    (unbounded (list (if (and (eq op :loop-final)
+                                              (eq (second (node (second operands))) :loop-newton))
+                                         :newton
+                                         :feedback)
+                                     (form-of id))
                                (if (eq element :f64) -inf+ (integer-down (element-min element)))
                                (if (eq element :f64) +inf+ (integer-up (element-max element)))
                                (eq element :f64))))

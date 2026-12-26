@@ -98,6 +98,8 @@ operands: all of them, but the element of :convert, the bit count of
     (:loop-collect (append (remove nil (subseq operands 0 3)) (nthcdr 3 operands)))
     (:loop-elt (list (first operands)))
     (:loop-carry (list (first operands) (second operands)))
+    ;; SOLVE-NEWTON (newton.lisp): the number of elements is a literal.
+    (:loop-newton (list* (first operands) (second operands) (nthcdr 3 operands)))
     ;; Delay lines (delays.lisp): the kind and maximum are literals.
     (:delay (list (second operands) (third operands)))
     ;; local-feedback's variable (delays.lisp): its width and delay are literals.
@@ -128,7 +130,7 @@ INIT's type; an fb form's variable, without init, is :f64."
       ((:loop :loop-len) :i64)
       (:loop-reduce (of (third operands)))
       ((:loop-collect :loop-carry) (of (second operands)))
-      (:loop-do :f64)
+      ((:loop-do :loop-newton) :f64)
       ((:loop-elt :loop-next :loop-final) (of (first operands)))
       (:param-at :f64)
       (:array-at (of (second operands)))

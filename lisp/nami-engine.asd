@@ -35,6 +35,7 @@
                (:file "compiler/ranges")
                (:file "compiler/loop-ir")
                (:file "compiler/loops")
+               (:file "compiler/newton")
                (:file "compiler/emit")
                (:file "compiler/graphviz")
                (:file "compiler/build")

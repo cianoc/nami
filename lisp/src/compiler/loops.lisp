@@ -67,6 +67,8 @@
 ;;;;                                iteration, then the value (:loop-next carry
 ;;;;                                value) stores), and (id :loop-final carry
 ;;;;                                run) after it
+;;;;   (id :loop-newton ...)        runs loop L for a SOLVE-NEWTON, whose x is
+;;;;                                its carries (newton.lisp)
 ;;;;   (id :param-at param index)   element INDEX (clamped) of the array
 ;;;;                                parameter whose :param node is PARAM
 ;;;;   (id :array-at index e0 ...)  element INDEX (clamped) of the elements E
@@ -354,6 +356,7 @@ no maximum, as a phrase."
     (:function (format nil "it depends on ~(~A~) outside its bounded domain, in ~S"
                        (second source) (third source)))
     (:overflow (format nil "it can overflow, in ~S" (second source)))
+    (:newton (format nil "it depends on a solution, which can be any number, of ~S" (second source)))
     (t (format nil "~S" source))))
 
 (defun loop-maximum (graph form spec clauses)
@@ -552,6 +555,11 @@ comment)."
                            CHAN." what))
     v))
 
+(defun loop-in-newton-error (form)
+  "The compile error that a runtime loop depends on the x of a SOLVE-NEWTON."
+  (compile-error form "A runtime LOOP whose count or body depends on the variable of a SOLVE-NEWTON's ~
+                       function is not supported; give the loop a constant count."))
+
 (defun runtime-loop-outer (graph form l &rest values)
   "What the runtime loop L reads from outside it: what its body reads, and
 those of VALUES (its term and WHEN test, or NIL) that do not depend on its
@@ -560,9 +568,18 @@ runtime loop's body."
   (let ((nodes (graph-nodes graph)))
     (multiple-value-bind (members conflict) (ir-loop-members nodes)
       (when conflict
-        (compile-error form "A runtime LOOP inside another runtime LOOP's body (its count or its ~
-                             body depends on the outer loop's iterations) is not supported; give ~
-                             the inner loop a constant count."))
+        (cond (*newton-function*
+               (loop-in-newton-error form))
+              ((loop for node across nodes
+                       thereis (and (eq (second node) :loop-newton)
+                                    (some (lambda (id) (eql (aref members id) l)) (node-inputs node))))
+               (compile-error form "A SOLVE-NEWTON inside a runtime LOOP's body (its start or its function ~
+                                    depends on the loop's iterations) is not supported; give the loop a ~
+                                    constant count."))
+              (t
+               (compile-error form "A runtime LOOP inside another runtime LOOP's body (its count or its ~
+                                    body depends on the outer loop's iterations) is not supported; give ~
+                                    the inner loop a constant count."))))
       (sort (remove-duplicates
              (append (loop-body-outer-reads members l nodes)
                      (remove-if (lambda (v) (or (null v) (eql (aref members v) l))) values)))

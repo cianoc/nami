@@ -105,7 +105,8 @@
 ;;;; (%random-bits) form, graph.lisp): then every call is inlined, and a
 ;;;; multichannel call once per channel, each with streams of its own.
 
-(declaim (ftype function propagate-change))  ; propagate.lisp
+(declaim (ftype function propagate-change)  ; propagate.lisp
+         (ftype function feedback-op-p newton-carries)) ; loop-ir.lisp
 
 (defstruct (state-binding (:constructor make-state-binding (name var value)))
   (name nil :read-only t)               ; the variable's symbol
@@ -152,6 +153,11 @@ template of UGEN-METADATA and of a ugen's fingerprint."
   "True when TEMPLATE draws random numbers: it has an :rng-seed node."
   (and (find :rng-seed (template-nodes template) :key #'second) t))
 
+(defun template-memory-p (template)
+  "True when TEMPLATE has state, a delay, feedback or random numbers."
+  (some (lambda (node) (or (feedback-op-p (second node)) (eq (second node) :rng-seed)))
+        (template-nodes template)))
+
 (defun ugen-random-p (ugen &optional (literals (ugen-base-literals ugen)))
   "True when UGEN draws random numbers, itself or through a ugen it calls, for
 LITERALS, the values of its literal inputs, at the widths of its definition or
@@ -164,8 +170,8 @@ there)."
 
 (defun template-dependence (nodes expands)
   "By id, whether each of NODES depends on an input that expands (EXPANDS,
-per input): through its operands, and, for a state or fb variable, through
-the value stored into it."
+per input): through its operands, and, for a state or fb variable or the x of a
+SOLVE-NEWTON, through the value stored into it."
   (let ((dependent (make-array (length nodes) :initial-element nil))
         (changed t))
     (flet ((mark (id)
@@ -183,7 +189,11 @@ the value stored into it."
                            (t (some (lambda (o) (aref dependent o)) (node-operand-ids op operands))))
                      (mark id))
                    (when (and (member op '(:fb :lfb :loop-next)) (aref dependent (second operands)))
-                     (mark (first operands)))))))
+                     (mark (first operands)))
+                   ;; The elements of a SOLVE-NEWTON's x stop together, so what
+                   ;; any part of it depends on, all of them do.
+                   (when (and (eq op :loop-newton) (aref dependent id))
+                     (mapc #'mark (newton-carries node)))))))
     dependent))
 
 (defun constant-or-init-p (graph id &key inputs)
@@ -202,7 +212,7 @@ once."
                                ((:const :sample-rate) t)
                                (:arg inputs)
                                ((:param :param-elt :param-len :input :fb-var :z1 :fb
-                                 :loop :loop-reduce :loop-collect :loop-do :loop-elt :loop-len
+                                 :loop :loop-reduce :loop-collect :loop-do :loop-newton :loop-elt :loop-len
                                  :loop-carry :loop-next :loop-final :param-at :delay :lfb-var :lfb
                                  :rng-seed :sample-time :node-elapsed)
                                 nil)
@@ -421,6 +431,7 @@ template is not usable)."
          (*let-literals* '())
          (*internal-ops* nil)
          (*statement* nil)
+         (*newton-function* nil)
          (*inlining* (cons name *inlining*))
          (*ugens-used* '())
          (*ugens-called* '())
@@ -588,6 +599,9 @@ calls."
                                                            (mapcar #'m (nthcdr 3 operands)))
                                            :intern nil))
                   ((:loop-do :loop-next :loop-final) (add-node graph op (mapcar #'m operands) :intern nil))
+                  (:loop-newton (destructuring-bind (l tolerance n &rest ids) operands
+                                  (add-node graph op (list* (m l) (m tolerance) n (mapcar #'m ids))
+                                            :intern nil)))
                   (:loop-elt (add-node graph op (list (m (first operands)) (second operands))))
                   (:loop-carry (add-node graph op (list (m (first operands)) (m (second operands))
                                                         (if (and width (aref dependent id))
@@ -715,6 +729,8 @@ share this one."
                (if (string= (synth-compile-error-kind e) "ugen")
                    (compile-error form "~A" (princ-to-string e))
                    (error e))))))
+    (when (and *newton-function* (template-memory-p template))
+      (memory-error form (symbol-name (ugen-name ugen))))
     (dolist (name (cons (symbol-name (ugen-name ugen)) (template-ugens template)))
       (pushnew name *ugens-used* :test #'string=))
     (mapc #'note-held-default (template-held-defaults template))
@@ -1014,7 +1030,9 @@ the :MAX of a delay ugen's call (COMPILE-DELAY-CALL)."
                          (let ((key (list* :call name (append (and delay-max (list :max delay-max))
                                                               (and literals (list :literals literals))
                                                               flat))))
-                           (or (gethash key (graph-table graph))
+                           ;; (Not in a SOLVE-NEWTON's function, where the
+                           ;; same call outside doesn't excuse one with memory.)
+                           (or (and (not *newton-function*) (gethash key (graph-table graph)))
                                (multiple-value-bind (value random)
                                    (inline-ugen graph ugen form flat :delay-max delay-max
                                                                      :literals literals)

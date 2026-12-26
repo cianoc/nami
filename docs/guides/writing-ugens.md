@@ -551,6 +551,21 @@ On an Apple M-series Mac it is about 6 ns. The number depends on the
 machine and its load, so compare costs with each other rather than with a
 fixed figure, as the next section does.
 
+On two or more channels a ugen like this one is computed in SIMD lanes. That
+isn't always faster: at 2 to 4 channels, code of your own that is mostly
+division, such as a bitcrusher on integers, can be slower than without SIMD.
+`measure:simd-gain` measures it both ways, `:width` channels wide; the `:ratio`
+in its result is above 1 where SIMD is faster:
+
+```lisp no-run
+(measure:simd-gain '(my-lowpass :freq 1000) :width 2)
+```
+
+Where SIMD loses, turn it off: `(build-synthdef 'my-synth :simd nil)` builds a
+synth without it, and `play` uses that build when `*simd*` is bound to `nil`
+around the call, as in `(let ((*simd* nil)) (play 'my-synth))`. The output is the
+same, bit for bit, so only the cost changes.
+
 ## A cascade of stages: a state array and a loop
 
 Putting one-pole stages in series steepens the slope by 6 dB/octave per

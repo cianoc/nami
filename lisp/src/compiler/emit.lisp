@@ -83,12 +83,13 @@
 ;;;;
 ;;;; Integer types (types.lisp): a node of an integer type is a local, field
 ;;;; or vector of that type (i32, #simd[4]i32 as i32x4, ...); the header then
-;;;; holds the helpers EMIT-INTEGER-HELPERS writes (division, remainders,
-;;;; shifts, conversion from f64, opaque_<type>). In vectors, + - * and the
-;;;; bitwise operations on operands of the node's type are vector
-;;;; operations; every other integer operation, and every conversion, is the
-;;;; scalar code's on each lane. An all-f64 synthdef emits the code it did
-;;;; before.
+;;;; holds those helpers EMIT-INTEGER-HELPERS writes that the code calls
+;;;; (division, remainders, shifts, conversion from f64, opaque_<type>). In
+;;;; vectors, an integer operation or conversion is a vector operation or a
+;;;; vector helper (VECTOR-INTEGER-EXPRESSION-CODE) with the scalar code's
+;;;; result in every lane; only 64-bit division and remainders, and shifts by
+;;;; a computed amount, are the scalar code's on each lane. An all-f64
+;;;; synthdef emits the code it did before.
 ;;;;
 ;;;; In LOAD the copies, and the parameter defaults written into the image,
 ;;;; also go through opaque(), a volatile read, so that LLVM cannot fold an
@@ -169,9 +170,9 @@ or an operand is an integer (types.lisp)."
       ;; 0 - a wraps: -MIN is MIN.
       (:neg (format nil "(0 - ~A)" a))
       (:abs (if (element-signed-p element) (format nil "(~A if ~A >= 0 else 0 - ~A)" a a a) a))
-      (:/ (format nil "div_~A(~A, ~A)" ty a b))
-      (:mod (format nil "mod_~A(~A, ~A)" ty a b))
-      (:rem (format nil "rem_~A(~A, ~A)" ty a b))
+      (:/ (integer-helper-call "div" element nil a b))
+      (:mod (integer-helper-call "mod" element nil a b))
+      (:rem (integer-helper-call "rem" element nil a b))
       (:min (format nil "(~A if ~A < ~A else ~A)" a a b b))
       (:max (format nil "(~A if ~A > ~A else ~A)" a a b b))
       ((:< :<= :> :>= := :/= :if) (expression-code op args))
@@ -182,10 +183,10 @@ or an operand is an integer (types.lisp)."
       ;; The count as an i64; an unsigned one first clamped to 64, so that
       ;; it stays positive.
       (:ash (let ((count (second elements)))
-              (format nil "ash_~A(~A, ~A)" ty a
-                      (if (element-signed-p count)
-                          (format nil "i64_t(~A)" b)
-                          (format nil "i64_t(min(~A, ~A))" b (odin-integer 64 count))))))
+              (integer-helper-call "ash" element nil a
+                                   (if (element-signed-p count)
+                                       (format nil "i64_t(~A)" b)
+                                       (format nil "i64_t(min(~A, ~A))" b (odin-integer 64 count))))))
       (:wrap-bits
        (let ((n (second operands))
              (bits (element-bits element)))
@@ -195,7 +196,7 @@ or an operand is an integer (types.lisp)."
                (t (format nil "(~A & ~A)" a (odin-integer (1- (ash 1 n)) element))))))
       (:convert
        (let ((from (first elements)))
-         (cond ((eq from :f64) (format nil "cvt_~A(~A)" ty a))
+         (cond ((eq from :f64) (integer-helper-call "cvt" element nil a))
                ((eq element :f64) (format nil "f64(~A)" a))
                ;; Signed to unsigned: through opaque_<type>, so that LLVM
                ;; sees no sign extension under the unsigned value. This
@@ -210,31 +211,85 @@ or an operand is an integer (types.lisp)."
                ;; Still needed? After an Odin (so LLVM) upgrade, delete
                ;; this clause, so the conversion is the plain <type>_t(a)
                ;; below without opaque_<type>'s volatile load, and run the
-               ;; test int-signed-to-unsigned (lisp/tests/types-tests.lisp)
-               ;; on Linux. If it passes, the workaround can go; see
-               ;; "Upgrading Odin" in the README.
+               ;; test int-signed-to-unsigned-lanes
+               ;; (lisp/tests/types-tests.lisp) on Linux. If it passes,
+               ;; the workaround can go; see "Upgrading Odin" in the README.
                ((and (element-signed-p from) (not (element-signed-p element)))
-                (format nil "opaque_~A(~A_t(~A))" ty ty a))
+                (integer-helper-call "opaque" element nil (format nil "~A_t(~A)" ty a)))
                ;; Through the alias <type>_t: the input locals i8, i16,
                ;; ... of SEGMENT would shadow the type's own name.
                (t (format nil "~A_t(~A)" ty a))))))))
+
+(defun vector-integer-expression-code (op operands args element elements lanes shift)
+  "INTEGER-EXPRESSION-CODE on vectors of LANES (2 or 4) lanes, or NIL when the
+operation has no vector code: 64-bit /, mod and rem, and ash unless SHIFT, its
+count when that is a literal, is given."
+  (destructuring-bind (a &optional b c) args
+    (let ((type (vector-type element lanes))
+          (bits (element-bits element))
+          (signed (element-signed-p element)))
+      (labels ((choose (test yes no)
+                 (format nil "intrinsics.simd_select(~A, ~A, ~A)" test yes no))
+               (compare (cmp x y)
+                 (format nil "intrinsics.simd_lanes_~A(~A, ~A)" cmp x y))
+               (shifted (direction x n)
+                 ;; By N, from 0 to the width less 1. Right is arithmetic for a
+                 ;; signed type, logical for an unsigned one, as Odin's >>.
+                 (format nil "intrinsics.simd_~A(~A, (#simd[~D]u~D)(~D))" direction x lanes bits n))
+               (constant (n)
+                 (format nil "~A(~D)" type n)))
+        (ecase op
+          ((:+ :- :* :logand :logior :logxor :lognot)
+           (integer-expression-code op operands args element elements))
+          (:neg (format nil "(~A - ~A)" (constant 0) a))
+          (:abs (if signed
+                    (choose (compare "ge" a (constant 0)) a (format nil "~A - ~A" (constant 0) a))
+                    a))
+          (:min (choose (compare "lt" a b) a b))
+          (:max (choose (compare "gt" a b) a b))
+          ;; The lanes compared are integers, the 1 or 0 is f64.
+          ((:< :<= :> :>= := :/=) (vector-expression-code op args lanes))
+          (:if (choose (compare "ne" a (format nil "~A(0)" (vector-type (first elements) lanes))) b c))
+          ((:/ :mod :rem)
+           (when (<= bits 32)
+             (integer-helper-call (ecase op (:/ "div") (:mod "mod") (:rem "rem")) element lanes a b)))
+          (:ash
+           (cond ((null shift) nil)
+                 ((>= shift bits) (constant 0))
+                 ((>= shift 0) (shifted "shl" a shift))
+                 ((> shift (- bits)) (shifted "shr" a (- shift)))
+                 (signed (shifted "shr" a (1- bits)))
+                 (t (constant 0))))
+          (:wrap-bits
+           (let ((n (second operands)))
+             (cond ((>= n bits) a)
+                   (signed (shifted "shr" (shifted "shl" a (- bits n)) (- bits n)))
+                   (t (format nil "(~A & ~A)" a (constant (1- (ash 1 n))))))))
+          ;; Signed to unsigned needs no opaque_<type> here: LLVM 20's bug is
+          ;; in turning scalar code into vectors.
+          (:convert (if (eq (first elements) :f64)
+                        (integer-helper-call "cvt" element lanes a)
+                        (format nil "(cast(~A)~A)" type a))))))))
 
 (defun typed-expression (lir id args &key lanes)
   "The Odin expression of the computed node ID of LIR over the operand
 expressions ARGS (one per NODE-OPERAND-IDS): f64, or vectors of LANES lanes
 when LANES. An f64 node of f64 operands is NODE-EXPRESSION's. An integer
-node is, on vectors, the vector operation for + - * logand logior logxor
-lognot on operands of its type, and otherwise its scalar expression on each
-lane (simd_extract), so every lane is exactly the scalar code's."
+node is, on vectors, VECTOR-INTEGER-EXPRESSION-CODE's, or, where that has
+none, its scalar expression on each lane (simd_extract); every lane is
+exactly the scalar code's."
   (destructuring-bind (op &rest operands) (rest (loop-ir-node lir id))
     (let ((element (loop-ir-element lir id))
           (elements (mapcar (lambda (o) (loop-ir-element lir o)) (node-operand-ids op operands))))
       (cond ((and (eq element :f64) (every (lambda (e) (eq e :f64)) elements))
              (node-expression op args :lanes lanes))
-            ((or (not lanes)
-                 (and (member op '(:+ :- :* :logand :logior :logxor :lognot))
-                      (every (lambda (e) (eq e element)) elements)))
+            ((not lanes)
              (integer-expression-code op operands args element elements))
+            ((vector-integer-expression-code
+              op operands args element elements lanes
+              (when (eq op :ash)
+                (let ((count (loop-ir-node lir (second operands))))
+                  (when (eq (second count) :const) (third count))))))
             (t
              (format nil "~A{~{~A~^, ~}}" (vector-type element lanes)
                      (loop for lane below lanes
@@ -741,12 +796,12 @@ lanes in runtime loops run SIMD across iterations (LOOP-SIMD-P)."
   (loop for (e) in *element-types*
         when (some (lambda (l) (member e l)) lists) collect e))
 
-(defun emit-header (stream libm-functions &optional vector-libm-functions integer-elements)
+(defun emit-header (stream libm-functions &optional vector-libm-functions integer-elements integer-helpers)
   "The package clause, the import and the libm declarations of LIBM-FUNCTIONS
 (names, as LIBM-FUNCTIONS-USED gives them), the vector versions of
 VECTOR-LIBM-FUNCTIONS (((name lanes) ...), as VECTOR-LIBM-FUNCTIONS gives
-them), and the types and helpers of the integer types INTEGER-ELEMENTS
-(EMIT-INTEGER-HELPERS; none for an all-f64 library)."
+them), and the types of the integer types INTEGER-ELEMENTS and the helpers
+INTEGER-HELPERS (EMIT-INTEGER-HELPERS; none for an all-f64 library)."
   (format stream "// Generated by the Nami Lisp compiler ~A. Do not edit.~%" *compiler-version*)
   (format stream "package synth~%~%")
   (format stream "import \"engine:abi\"~%import \"base:intrinsics\"~%~%")
@@ -781,7 +836,7 @@ them), and the types and helpers of the integer types INTEGER-ELEMENTS
               (lane-type lanes) lanes (if (string= op "min") "|" "&") lanes)
       (format stream "	return intrinsics.simd_select(intrinsics.simd_lanes_~A(a, b), a, intrinsics.simd_select(intrinsics.simd_lanes_~A(b, a), b, ties))~%}~%~%"
               (if (string= op "min") "lt" "gt") (if (string= op "min") "lt" "gt"))))
-  (emit-integer-helpers stream integer-elements)
+  (emit-integer-helpers stream integer-elements integer-helpers)
   (when libm-functions
     (format stream "foreign import libm \"system:m\"~%~%")
     (format stream "@(default_calling_convention = \"c\")~%foreign libm {~%")
@@ -925,10 +980,15 @@ of node ID outside the region."
   "Writes the Odin source of a library holding synthdef NAME (a string),
 whose LOOP-IR is LOWER-TO-LOOP-IR's, to STREAM. HASH is the 64-digit hex
 content hash."
-  (emit-header stream (libm-functions-used (loop-ir-ir loop-ir)) (vector-libm-functions loop-ir)
-               (loop-ir-integer-elements loop-ir))
-  (let ((descriptor (emit-synthdef-body stream :name name :loop-ir loop-ir :num-outputs num-outputs
-                                               :hash hash :block-size block-size)))
+  ;; The body first: the header holds the integer helpers it calls.
+  (let* ((*integer-helpers* '())
+         (descriptor nil)
+         (body (with-output-to-string (s)
+                 (setf descriptor (emit-synthdef-body s :name name :loop-ir loop-ir :num-outputs num-outputs
+                                                        :hash hash :block-size block-size)))))
+    (emit-header stream (libm-functions-used (loop-ir-ir loop-ir)) (vector-libm-functions loop-ir)
+                 (loop-ir-integer-elements loop-ir) *integer-helpers*)
+    (write-string body stream)
     (emit-descriptor-table stream (list descriptor))))
 
 (defun param-state-ref (node)
@@ -1016,7 +1076,8 @@ library."
                    (let ((element (loop-ir-element lir i)))
                      (cond ((not opaque) (out "	n~D := $c~D~%" i i))
                            ((eq element :f64) (out "	n~D := opaque($c~D)~%" i i))
-                           (t (out "	n~D := opaque_~A($c~D)~%" i (element-odin-type element) i)))))))
+                           (t (out "	n~D := ~A~%" i
+                                   (integer-helper-call "opaque" element nil (format nil "~Ac~D" prefix i)))))))))
              (emit-step (step ref indent)
                ;; A LOAD or UPDATE step: its lines on every channel, with
                ;; operands (FUNCALL REF id channel).

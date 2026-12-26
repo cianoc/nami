@@ -89,7 +89,7 @@ Odin brings a new LLVM, also check whether this workaround is still needed:
 - **LLVM 20's SLP vectoriser** (seen on Linux with LLVM 20.1.8) drops the sign
   extension when SIMD code converts a signed integer to a wider unsigned type,
   so -1 converted to u64 gives 255. The compiler works around it by passing
-  every signed-to-unsigned conversion through a volatile load (`opaque_<type>`;
+  every scalar signed-to-unsigned conversion through a volatile load (`opaque_<type>`;
   the comment in `lisp/src/compiler/emit.lisp` explains). To check, delete that
   clause in `emit.lisp` so the conversion has no volatile load, then run the
   conversion test on Linux, from the repository root after `make`:
@@ -97,7 +97,7 @@ Odin brings a new LLVM, also check whether this workaround is still needed:
       sbcl --non-interactive \
         --eval '(asdf:load-asd (merge-pathnames "lisp/nami-engine.asd" (uiop:getcwd)))' \
         --eval '(asdf:load-system "nami-engine/measure-tests")' \
-        --eval '(uiop:quit (if (eq :passed (parachute:status (parachute:test (quote nami-engine/measure-tests::int-signed-to-unsigned)))) 0 1))'
+        --eval '(uiop:quit (if (eq :passed (parachute:status (parachute:test (quote nami-engine/measure-tests::int-signed-to-unsigned-lanes)))) 0 1))'
 
   If it passes, the LLVM bug is fixed and the clause can go; otherwise restore
   it.

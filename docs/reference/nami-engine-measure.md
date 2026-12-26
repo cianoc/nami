@@ -902,9 +902,10 @@ SEED, an (unsigned-byte 64) (default 0; anything else is a TYPE-ERROR), is
 the node's random seed, as PLAY's :SEED: random call K of the synthdef
 draws the numbers of (WHITE-NOISE n :SEED (+ SEED K)).
 
-SAMPLE-TIME, an integer from 0 to 2^63 - 1 (default 0), is the engine's sample
-counter at the first frame, what (SAMPLE-TIME) reads there; START-OFFSET counts
-from it, so :SAMPLE-TIME 1000 :START-OFFSET 1/4 starts the node at sample 1000.25.
+SAMPLE-TIME, an integer from 0 to 2^62 (default 0; anything else is a
+TYPE-ERROR), is the engine's sample counter at the first frame, what
+(SAMPLE-TIME) reads there; START-OFFSET counts from it, so :SAMPLE-TIME 1000
+:START-OFFSET 1/4 starts the node at sample 1000.25.
 
 FTZ (default T) runs the synthdef with flush-to-zero, as the engine does
 (arm64 FPCR.FZ; x86-64 FTZ and DAZ): subnormal results and inputs are zero. The
@@ -1047,15 +1048,10 @@ Examples:
 
 `(inst)`
 
-Test-only: true when INST's state bytes equal its synthdef's initial
-state image (compiler-built synthdefs keep it at the start of Shared).
-Signals HARNESS-ERROR, naming the synthdef, when it has delay lines (a delay,
-or local feedback through a line, read from the IR of the registered
-synthdef whose hash the library names): their samples follow the state,
-outside the image, so the comparison would be wrong. A library built before
-its synthdef was redefined is not recognised, as its hash is no longer a
-registered synthdef's: with delay lines, the result is then wrong, or a
-HARNESS-ERROR that does not name the synthdef. Plan 3b4 covers delay lines.
+Test-only: true when INST's state is its synthdef's initial state: its
+bytes equal the initial state image (compiler-built synthdefs keep it at the
+start of Shared), and every sample of its delay lines, which follow the state
+and are not in the image, is 0.
 
 Examples:
 

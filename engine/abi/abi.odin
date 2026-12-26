@@ -1,4 +1,4 @@
-// Synthdef ABI v5, shared by the engine and every synthdef library.
+// Synthdef ABI v6, shared by the engine and every synthdef library.
 // Natural alignment, no #packed. The structs passed one at a time (Synth_Desc,
 // Load_Env, Start_Args, Process_Ctx, Engine_Services) start with their size
 // and are only ever appended to. The arrays of Param_Desc and Port_Desc have
@@ -6,7 +6,7 @@
 // either struct bumps the version, and the loader refuses any other version.
 package abi
 
-SYNTH_ABI_VERSION :: 5 // 2: reset takes shared; 3: Param_Desc gains kind and max_length; 4: EVENT_PARAM's payload is count, pad, values; 5: Start_Args gains seed
+SYNTH_ABI_VERSION :: 6 // 2: reset takes shared; 3: Param_Desc gains kind and max_length; 4: EVENT_PARAM's payload is count, pad, values; 5: Start_Args gains seed; 6: Synth_Desc gains image_size, Load_Env the failed check
 
 // CPU feature bits for Synth_Desc.cpu_features.
 CPU_NEON  :: u64(1) << 0
@@ -67,10 +67,23 @@ Param_Desc :: struct {
 	max_length:    int, // PARAM_ARRAY: the most elements it holds; 0 for the other kinds
 }
 
+// The most arguments a stability check's message takes.
+MAX_CHECK_ARGS :: 8
+
+// What `load` is given, a fresh copy for each synthdef. The fields after
+// block_size (v6, plan 3b4) are `load`'s to write: a synthdef whose stability
+// check fails sets `failed` and describes the first failure, and the loader
+// refuses that synthdef. check_control is the message, static in the library:
+// ~A stands for the next of the num_check_args values in check_args, ~~ for a
+// tilde.
 Load_Env :: struct {
-	struct_size: u32,
-	sample_rate: f64,
-	block_size:  int,
+	struct_size:    u32,
+	sample_rate:    f64,
+	block_size:     int,
+	failed:         b32,
+	check_control:  cstring,
+	num_check_args: int,
+	check_args:     [MAX_CHECK_ARGS]f64,
 }
 
 // The start arguments: `count` parameters, parameter i being index
@@ -106,11 +119,12 @@ Synth_Desc :: struct {
 	in_ports, out_ports: [^]Port_Desc, // how those channels map onto buses
 	latency:       int, // samples
 	shared_size:   proc "c" (sample_rate: f64) -> int, // read-only data built once per synthdef
-	load:          proc "c" (shared: rawptr, env: ^Load_Env), // once per synthdef
+	load:          proc "c" (shared: rawptr, env: ^Load_Env), // once per synthdef; reports a failed stability check in env
 	prepare:       proc "c" (state: rawptr, shared: rawptr), // per instance, ignores arguments
 	start:         proc "c" (state: rawptr, shared: rawptr, args: ^Start_Args), // per instance, uses arguments; bounded
 	process:       proc "c" (state: rawptr, shared: rawptr, ctx: ^Process_Ctx),
 	reset:         proc "c" (state: rawptr, shared: rawptr), // for pooled reuse: restores the initial state
+	image_size:    int, // bytes of the initial state image: the state without its delay lines
 }
 
 Port_Desc :: struct { // a run of consecutive channels read from or written to one bus

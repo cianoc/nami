@@ -1,6 +1,6 @@
 (in-package #:nami)
 
-;;;; Loop IR -> Odin source for one synthdef library (synthdef ABI v5, see
+;;;; Loop IR -> Odin source for one synthdef library (synthdef ABI v6, see
 ;;;; engine/abi/abi.odin). Every exported proc is "c" and every helper
 ;;;; "contextless": nothing touches Odin's context or allocates.
 ;;;;
@@ -1064,6 +1064,7 @@ library."
       (out "	start         = $start,~%")
       (out "	process       = $process,~%")
       (out "	reset         = $reset,~%")
+      (out "	image_size    = size_of($State),~%") ; without the delay lines, which follow the State
       (out "}~%~%")
       ;; Lifecycle
       (cond

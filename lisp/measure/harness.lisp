@@ -763,6 +763,11 @@ and the wall time of the call."
            (check-status status "run grouped: ah_run_grouped")))))
     (values out-vectors group-ns elapsed)))
 
+(defun check-sample-time (sample-time)
+  "Signals a TYPE-ERROR unless SAMPLE-TIME is one ah_set_time takes: up to 2^62,
+so that no render reaches 2^63, where the engine's counter would wrap."
+  (check-type sample-time (integer 0 #.(expt 2 62)) "an integer from 0 to 2^62"))
+
 (defun start-synthdef-instance (inst &key args (start-offset 0) (seed 0) (sample-time 0))
   "Runs `start` on INST with ARGS, START-OFFSET, SEED and SAMPLE-TIME, as
 RUN-SYNTHDEF's, and returns INST. SAMPLE-TIME is the engine's sample counter at
@@ -787,7 +792,7 @@ Examples:
     (close-synthdef-library lib)))
 => ((#(1000.0d0 1001.0d0)) (#(1002.0d0 1003.0d0)))"
   (check-type seed (unsigned-byte 64))
-  (check-type sample-time (and unsigned-byte (signed-byte 64)))
+  (check-sample-time sample-time)
   (multiple-value-bind (arg-list offset frac)
       (parse-start-args (synthdef-instance-info inst) args start-offset "start-synthdef-instance")
     (%start-instance inst arg-list offset frac seed sample-time))
@@ -835,29 +840,11 @@ Examples:
   (check-status (ah-call "ah_reset" :pointer (live-instance-pointer inst) :int32) "ah_reset")
   inst)
 
-(defun delay-lines-synthdef (name block-size)
-  "The registered synthdef (a symbol) that has delay lines, a delay (:DELAY)
-or local feedback through a line (:LFB-VAR) in its IR, and whose hash at
-BLOCK-SIZE is NAME (the name a compiler-built library gives it), or NIL.
-A line's samples follow the state, outside the initial state image."
-  (loop for symbol being the hash-keys of nami::*synthdefs*
-        when (and (symbolp symbol)
-                  (some (lambda (node) (member (second node) '(:delay :lfb-var)))
-                        (nami:synthdef-ir symbol))
-                  ;; A synthdef whose hash cannot be computed built no library.
-                  (equal (ignore-errors (nami:synthdef-hash symbol block-size)) name))
-          return symbol))
-
 (defun state-equals-image-p (inst)
-  "Test-only: true when INST's state bytes equal its synthdef's initial
-state image (compiler-built synthdefs keep it at the start of Shared).
-Signals HARNESS-ERROR, naming the synthdef, when it has delay lines (a delay,
-or local feedback through a line, read from the IR of the registered
-synthdef whose hash the library names): their samples follow the state,
-outside the image, so the comparison would be wrong. A library built before
-its synthdef was redefined is not recognised, as its hash is no longer a
-registered synthdef's: with delay lines, the result is then wrong, or a
-HARNESS-ERROR that does not name the synthdef. Plan 3b4 covers delay lines.
+  "Test-only: true when INST's state is its synthdef's initial state: its
+bytes equal the initial state image (compiler-built synthdefs keep it at the
+start of Shared), and every sample of its delay lines, which follow the state
+and are not in the image, is 0.
 
 Examples:
 (nami:defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
@@ -869,16 +856,8 @@ Examples:
                     (state-equals-image-p inst))
     (close-synthdef-library lib)))
 => NIL"
-  (let* ((pointer (live-instance-pointer inst))
-         (lib (synthdef-instance-lib inst))
-         (symbol (delay-lines-synthdef (synthdef-info-name (synthdef-instance-info inst))
-                                       (library-block-size lib))))
-    (when symbol
-      (harness-error "state-equals-image-p: synthdef ~(~S~) has delay lines, which lie outside ~
-                      the initial state image; comparing them is not supported until plan 3b4."
-                     symbol))
-    (= 1 (check-status (ah-call "ah_state_equals_image" :pointer pointer :int32)
-                       "ah_state_equals_image"))))
+  (= 1 (check-status (ah-call "ah_state_equals_image" :pointer (live-instance-pointer inst) :int32)
+                     "ah_state_equals_image")))
 
 (defvar *sample-rate* 48000
   "The sample rate measurements of ugens run at unless given :SAMPLE-RATE,
@@ -934,9 +913,10 @@ SEED, an (unsigned-byte 64) (default 0; anything else is a TYPE-ERROR), is
 the node's random seed, as PLAY's :SEED: random call K of the synthdef
 draws the numbers of (WHITE-NOISE n :SEED (+ SEED K)).
 
-SAMPLE-TIME, an integer from 0 to 2^63 - 1 (default 0), is the engine's sample
-counter at the first frame, what (SAMPLE-TIME) reads there; START-OFFSET counts
-from it, so :SAMPLE-TIME 1000 :START-OFFSET 1/4 starts the node at sample 1000.25.
+SAMPLE-TIME, an integer from 0 to 2^62 (default 0; anything else is a
+TYPE-ERROR), is the engine's sample counter at the first frame, what
+(SAMPLE-TIME) reads there; START-OFFSET counts from it, so :SAMPLE-TIME 1000
+:START-OFFSET 1/4 starts the node at sample 1000.25.
 
 FTZ (default T) runs the synthdef with flush-to-zero, as the engine does
 (arm64 FPCR.FZ; x86-64 FTZ and DAZ): subnormal results and inputs are zero. The
@@ -961,7 +941,7 @@ Examples:
 => (#(1000.0d0 1001.0d0 1002.0d0) #(0.0d0 0.75d0 1.75d0))"
   (declare (ignore def frames inputs args events start-offset ftz))
   (check-type seed (unsigned-byte 64))
-  (check-type sample-time (and unsigned-byte (signed-byte 64)))
+  (check-sample-time sample-time)
   (if (typep lib 'harness-library)
       (progn
         (when simd-p

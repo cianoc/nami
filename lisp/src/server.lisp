@@ -91,9 +91,10 @@ Examples (engine):
 (setf (documentation 'engine-error-kind 'function)
       "Returns the kind of the ENGINE-ERROR C, a keyword: :BAD-MESSAGE,
 :PROTOCOL-VERSION, :LOAD-FAILED, :UNKNOWN-SYNTHDEF, :UNKNOWN-NODE,
-:BAD-PARAM, :NOT-OFFLINE, :IO-ERROR, :INVALID-ARGUMENT or :ARRAY-POOL-FULL
+:BAD-PARAM, :NOT-OFFLINE, :IO-ERROR, :INVALID-ARGUMENT, :ARRAY-POOL-FULL
 (a SET-PARAM whose array values do not fit in the engine's array pool; see
-BOOT's :ARRAY-POOL).
+BOOT's :ARRAY-POOL) or :LOAD-CHECK-FAILED (a synthdef's stability check failed
+when it was loaded; ENGINE-ERROR-NODE-ID is then the index of its LOAD entry).
 
 Examples:
 (engine-error-kind (make-condition 'engine-error :kind :bad-param))

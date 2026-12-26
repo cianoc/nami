@@ -13,13 +13,14 @@ package harness
 // failure; ah_open and ah_new return nil on failure. After any failure the
 // message is in ah_last_error (per thread).
 //
-//   ah_open(path, sample_rate, block_size) -> lib  loads the library: shared_size and load of every descriptor
+//   ah_open(path, sample_rate, block_size) -> lib  loads the library: shared_size and load of every descriptor;
+//                                               fails if a synthdef's stability check does ("<name>: <message>")
 //   ah_block_size(lib) -> i32                   the Load_Env.block_size the library was loaded with
 //   ah_close(lib)                               safe on nil; free every instance first
 //   ah_num_defs(lib) -> i32
 //   ah_def_info(lib, i, out: ^Def_Info) -> i32  pointers in Def_Info live as long as lib
 //   ah_new(lib, def) -> inst                    aligned zeroed state, then prepare
-//   ah_set_time(inst, sample_time) -> i32       the instance's sample counter at its first frame (default 0); before ah_start only
+//   ah_set_time(inst, sample_time) -> i32       the instance's sample counter at its first frame (0, the default, to 2^62); before ah_start only
 //   ah_start(inst, start_offset, start_frac, nargs, idx, counts, vals, seed) -> i32
 //   ah_set_ftz(inst, enabled) -> i32            flush-to-zero (default) or forced off during this instance's ah_start and ah_run
 //   ah_ftz_enabled() -> i32                     1 if the calling thread flushes subnormals now
@@ -28,7 +29,7 @@ package harness
 //   ah_run_grouped(inst, frames, block_size, group_blocks, inputs, outputs, group_ns) -> i32  no events; one time per group of blocks
 //   ah_free(inst)                               safe on nil
 //   ah_reset(inst) -> i32                       test-only: `reset`, then the instance can be started again
-//   ah_state_equals_image(inst) -> i32          test-only: 1 if the state bytes equal the image, else 0
+//   ah_state_equals_image(inst) -> i32          test-only: 1 if the state equals the image and its delay lines are 0, else 0
 //   ah_last_error() -> cstring                  "" if none; valid until the next failing call on this thread
 //   ah_now_ns() -> u64                          CLOCK_MONOTONIC
 //   ah_fft_real(n, x, re, im) -> i32            dsp.fft_real; re and im hold n/2+1 bins
@@ -74,10 +75,12 @@ package harness
 // 0, no held events. Then ah_start runs `start` again; `prepare` is not rerun.
 //
 // The initial state image. Compiler-built synthdefs keep it as the first field
-// of Shared, at offset 0: ah_state_equals_image compares the instance's
-// state_size bytes with the first state_size bytes of the synthdef's shared
-// data, and fails (AH_ERR_ARG) when shared_size is smaller than state_size.
-// Not meaningful for other synthdefs.
+// of Shared, at offset 0: ah_state_equals_image compares the first image_size
+// bytes (Synth_Desc.image_size) of the instance's state with those of the
+// synthdef's shared data, and requires every state byte after them, which are
+// the delay lines', to be 0. It fails (AH_ERR_ARG) when image_size is negative
+// or larger than state_size or shared_size. Not meaningful for synthdefs that
+// keep no image there.
 //
 // Every export that sets up a context frees its temporary allocator on return
 // (load_library and set_error format with it).
@@ -116,7 +119,7 @@ Def_Info :: struct {
 Lib :: struct {
 	defs:        [dynamic]^core.Loaded_Def,
 	sample_rate: f64,
-	env:         abi.Load_Env, // as given to every descriptor's load
+	env:         abi.Load_Env, // every descriptor's load is given a copy
 }
 
 Held_Event :: struct {
@@ -185,12 +188,17 @@ ah_open :: proc "c" (path: cstring, sample_rate: f64, block_size: i32) -> rawptr
 		sample_rate = sample_rate,
 		block_size  = int(block_size),
 	}
-	err, msg := core.load_library(string(path), &lib.env, &lib.defs)
+	failed: [dynamic]core.Failed_Check
+	defer core.delete_failed_checks(&failed)
+	err, msg := core.load_library(string(path), &lib.env, &lib.defs, &failed)
 	defer delete(msg)
-	if err != .None {
-		set_error(AH_ERR_ARG, "%s", msg)
-		delete(lib.defs)
-		free(lib)
+	if err != .None || len(failed) > 0 {
+		if err != .None {
+			set_error(AH_ERR_ARG, "%s", msg)
+		} else {
+			set_error(AH_ERR_ARG, "%s: %s", failed[0].name, failed[0].message)
+		}
+		close_lib(lib) // with the defs whose checks held
 		return nil
 	}
 	return lib
@@ -209,6 +217,11 @@ ah_close :: proc "c" (lib: rawptr) {
 	defer free_all(context.temp_allocator)
 	l := (^Lib)(lib)
 	if l == nil {return}
+	close_lib(l)
+}
+
+@(private)
+close_lib :: proc(l: ^Lib) {
 	for d in l.defs {core.unload_def(d)}
 	delete(l.defs)
 	free(l)
@@ -316,15 +329,17 @@ ah_state_equals_image :: proc "c" (inst: rawptr) -> i32 {
 	d := n.def.desc
 	state_size := d.state_size(n.lib.sample_rate)
 	shared_size := d.shared_size(n.lib.sample_rate)
-	if shared_size < state_size {
+	image_size := d.image_size
+	if image_size < 0 || image_size > state_size || image_size > shared_size {
 		return set_error(
 			AH_ERR_ARG,
-			"ah_state_equals_image: shared_size %d is smaller than state_size %d: no image at the start of shared",
-			shared_size, state_size,
+			"ah_state_equals_image: image_size %d is not within state_size %d and shared_size %d",
+			image_size, state_size, shared_size,
 		)
 	}
-	if state_size == 0 {return 1}
-	return 1 if mem.compare_ptrs(n.state, n.def.shared, state_size) == 0 else 0
+	if image_size > 0 && mem.compare_ptrs(n.state, n.def.shared, image_size) != 0 {return 0}
+	lines := rawptr(uintptr(n.state) + uintptr(image_size)) // the delay lines follow the state
+	return 1 if mem.check_zero_ptr(lines, state_size - image_size) else 0
 }
 
 // Sets the mode of this instance's ah_start and ah_run: flush-to-zero on
@@ -372,9 +387,13 @@ count_problem :: proc(d: ^abi.Synth_Desc, index: u16, count: int) -> string {
 	return ""
 }
 
+// The largest sample time ah_set_time takes, 2^62: no render that ends in this
+// lifetime reaches the counter's limit, 2^63 - 1, from there.
+MAX_SAMPLE_TIME :: i64(1) << 62
+
 // Sets the instance's sample counter, so its first frame is engine sample
-// `sample_time` (not negative). An error once the instance is started; ah_reset
-// puts the counter back at 0.
+// `sample_time` (0 to MAX_SAMPLE_TIME). An error once the instance is started;
+// ah_reset puts the counter back at 0.
 @(export)
 ah_set_time :: proc "c" (inst: rawptr, sample_time: i64) -> i32 {
 	context = runtime.default_context()
@@ -383,6 +402,7 @@ ah_set_time :: proc "c" (inst: rawptr, sample_time: i64) -> i32 {
 	if n == nil {return set_error(AH_ERR_ARG, "ah_set_time: instance is null")}
 	if n.started {return set_error(AH_ERR_STATE, "ah_set_time: the instance was already started")}
 	if sample_time < 0 {return set_error(AH_ERR_ARG, "ah_set_time: negative sample time %d", sample_time)}
+	if sample_time > MAX_SAMPLE_TIME {return set_error(AH_ERR_ARG, "ah_set_time: sample time %d is above 2^62", sample_time)}
 	n.time = sample_time
 	return 0
 }
@@ -417,7 +437,7 @@ ah_start :: proc "c" (inst: rawptr, start_offset: i32, start_frac: f64, nargs: i
 	// As engine_make_node: floor(frac) carried into the time, frac kept f64.
 	n.start_time, n.start_frac = core.split_frac(n.time + i64(start_offset), start_frac)
 	if n.start_time < n.time {
-		return set_error(AH_ERR_ARG, "ah_start: start %d + %v is before 0", start_offset, start_frac)
+		return set_error(AH_ERR_ARG, "ah_start: start offset %d + %v is before the instance's first frame", start_offset, start_frac)
 	}
 	args := abi.Start_Args {
 		struct_size = size_of(abi.Start_Args),

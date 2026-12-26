@@ -2758,12 +2758,11 @@ output."
       (am:start-synthdef-instance inst :args '(:cutoff 2000d0))
       (false (am:state-equals-image-p inst) "a changed cutoff left the image as it was"))))
 
-(define-test state-equals-image-refuses-delay-lines
-  ;; 3b2 Task 4 (S9): a synthdef with delay lines (a delay, or local
-  ;; feedback through a line) keeps them after the state, outside the image,
-  ;; so STATE-EQUALS-IMAGE-P refuses it with a HARNESS-ERROR naming the
-  ;; synthdef and plan 3b4, rather than answering wrongly. One without
-  ;; lines still compares.
+;;; STATE-EQUALS-IMAGE-P compares Synth_Desc.image_size bytes, the state
+;;; without its delay lines, with the image; every sample of a line (they
+;;; follow the state) must be 0.
+
+(define-test state-equals-image-delay-lines
   (at::with-scratch-synthdef-cache (cache)
     (unwind-protect
          (progn
@@ -2773,33 +2772,61 @@ output."
                                   '((out 0 (local-feedback (y :delay 5) (+ (%input 0) (* 0.5d0 y)))))
                                   :internal t)
            (nami::define-synthdef 'sei-plain '((g 1d0)) '((out 0 (z1 (* g (%input 0))))) :internal t)
-           (dolist (name '(sei-delay sei-lfb))
-             (let ((lib (am:open-synthdef-library (nami:build-synthdef name :block-size 64)
-                                                  :block-size 64)))
-               (unwind-protect
-                    (am:with-synthdef-instance (inst lib)
-                      (am:start-synthdef-instance inst)
-                      (let ((c (handler-case (progn (am:state-equals-image-p inst) nil)
-                                 (am:harness-error (e) e))))
-                        (true c "~S: no harness-error" name)
-                        (when c
-                          (let ((m (princ-to-string c)))
-                            (true (and (search (string-downcase (symbol-name name)) m)
-                                       (search "delay lines" m) (search "3b4" m))
-                                  "~A" m)))))
-                 (am:close-synthdef-library lib))))
-           (let ((lib (am:open-synthdef-library (nami:build-synthdef 'sei-plain :block-size 64)
-                                                :block-size 64)))
+           (let ((noise (am:white-noise 1000 :seed 3)))
+             (dolist (name '(sei-delay sei-lfb sei-plain))
+               (let ((lib (am:open-synthdef-library (nami:build-synthdef name :block-size 64)
+                                                    :block-size 64)))
+                 (unwind-protect
+                      (am:with-synthdef-instance (inst lib)
+                        (true (am:state-equals-image-p inst) "~S: prepare is not the image" name)
+                        (am:start-synthdef-instance inst)
+                        (true (am:state-equals-image-p inst) "~S: start changed the state" name)
+                        (am:render-synthdef-instance inst :frames 1000 :inputs (list noise))
+                        (false (am:state-equals-image-p inst) "~S: rendering left the state at the image" name)
+                        (am:reset-synthdef-instance inst)
+                        (true (am:state-equals-image-p inst) "~S: reset did not restore the image" name))
+                   (am:close-synthdef-library lib)))))
+           ;; Only the line differs: after as many samples as the line holds its
+           ;; position is back at 0 (so silence leaves the state at the image),
+           ;; and an impulse is still in it.
+           (let ((lib (am:open-synthdef-library (nami:build-synthdef 'sei-delay :block-size 64)
+                                                :block-size 64))
+                 (len (nami::delay-line-length :n 1d-3 48000)))
              (unwind-protect
-                  (am:with-synthdef-instance (inst lib)
-                    (am:start-synthdef-instance inst)
-                    (true (am:state-equals-image-p inst) "start changed the state")
-                    (am:render-synthdef-instance inst :frames 64 :inputs (list (make-array 64 :element-type 'double-float :initial-element 1d0)))
-                    (false (am:state-equals-image-p inst) "rendering left the state at the image")
-                    (am:reset-synthdef-instance inst)
-                    (true (am:state-equals-image-p inst) "reset did not restore the image"))
+                  (loop for (input same) in (list (list (make-array len :element-type 'double-float
+                                                                        :initial-element 0d0)
+                                                        t)
+                                                  (list (am:impulse len) nil)
+                                                  ;; The line's last sample.
+                                                  (list (am:impulse len :at (1- len)) nil))
+                        do (am:with-synthdef-instance (inst lib)
+                             (am:start-synthdef-instance inst)
+                             (am:render-synthdef-instance inst :frames len :inputs (list input))
+                             (is eq same (am:state-equals-image-p inst))
+                             (am:reset-synthdef-instance inst)
+                             (true (am:state-equals-image-p inst) "reset did not clear the line")))
                (am:close-synthdef-library lib))))
       (dolist (name '(sei-delay sei-lfb sei-plain)) (remhash name nami::*synthdefs*)))))
+
+(define-test sample-time-limit
+  ;; :SAMPLE-TIME stops at 2^62: near 2^63 the counter could wrap in a render.
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (let ((top (expt 2 62)))
+           (nami::define-synthdef 'time-limit '() '((out 0 (f64 (- (sample-time) 4611686018427387904)))) :internal t)
+           (is equalp (list (vector 0d0 1d0 2d0)) (am:run-synthdef 'time-limit :frames 3 :sample-time top))
+           (let ((lib (am:open-synthdef-library (nami:build-synthdef 'time-limit :block-size 64)
+                                                :block-size 64)))
+             (unwind-protect
+                  (dolist (bad (list (1+ top) (1- (expt 2 63)) -1))
+                    (fail (am:run-synthdef lib :frames 3 :sample-time bad) 'type-error)
+                    (am:with-synthdef-instance (inst lib)
+                      (fail (am:start-synthdef-instance inst :sample-time bad) 'type-error)))
+               (am:close-synthdef-library lib)))
+           (let ((message (handler-case (am:run-synthdef 'time-limit :frames 3 :sample-time (1+ top))
+                            (type-error (c) (princ-to-string c)))))
+             (true (and (search "SAMPLE-TIME" message) (search "2^62" message)) "~A" message)))
+      (remhash 'time-limit nami::*synthdefs*))))
 
 (define-test start-args-equal-defaults
   (with-test-tone-library (lib 64)

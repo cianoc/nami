@@ -1,7 +1,9 @@
 package core
 
 import "core:fmt"
+import "core:math"
 import "core:mem"
+import "core:strings"
 import "core:sys/info"
 import "core:sys/posix"
 import "engine:abi"
@@ -38,6 +40,51 @@ Loaded_Def :: struct {
 	lib:      rawptr, // ^Loaded_Lib
 	shared:   rawptr, // desc.shared_size(sample_rate) bytes, 64-aligned, zeroed; nil when the size is 0
 	refcount: int, // kept by the owner (Control: one per display name bound to it, one per node); 0 after loading
+}
+
+// A synthdef refused because its stability check failed when it was loaded.
+// Both strings are owned by whoever owns the list (delete_failed_checks).
+Failed_Check :: struct {
+	name:    string, // the descriptor's name
+	message: string,
+}
+
+delete_failed_checks :: proc(failed: ^[dynamic]Failed_Check) {
+	for f in failed {
+		delete(f.name)
+		delete(f.message)
+	}
+	delete(failed^)
+}
+
+// A stability check's message: in `control`, ~A becomes the next of `args` and
+// ~~ a tilde. Anything else is copied, a ~A without an argument included (the
+// compiler emits neither). A whole number below 1e15 prints as an integer, any
+// other as %.6g, and NaN and infinity as NaN, +Inf and -Inf.
+format_check_message :: proc(control: cstring, args: []f64, allocator := context.allocator) -> string {
+	text := string(control)
+	b := strings.builder_make(allocator)
+	next := 0
+	for i := 0; i < len(text); i += 1 {
+		directive := text[i + 1] if text[i] == '~' && i + 1 < len(text) else 0
+		switch {
+		case directive == '~':
+			strings.write_byte(&b, '~')
+			i += 1
+		case directive == 'A' && next < len(args):
+			x := args[next]
+			next += 1
+			i += 1
+			if abs(x) < 1e15 && x == math.trunc(x) {
+				fmt.sbprintf(&b, "%d", i64(x))
+			} else {
+				fmt.sbprintf(&b, "%.6g", x)
+			}
+		case:
+			strings.write_byte(&b, text[i])
+		}
+	}
+	return strings.to_string(b)
 }
 
 // The key a def is registered under: its descriptor name (the hex content hash).
@@ -169,13 +216,18 @@ param_desc_problem :: proc(d: ^abi.Synth_Desc) -> string {
 // the def from `known` is appended. The others are loaded (shared data allocated,
 // `load` called) into one new Loaded_Lib, with refcount 0. When every descriptor
 // is known the library is closed again and nothing new is created.
-// All-or-nothing: on any error nothing is appended, no `load` has been called, and the
+// A def whose stability check fails (its `load` sets Load_Env.failed) is freed and
+// appended to `failed` instead of `out`, which is no error: the library's other defs
+// load as usual, and a library with no def left is closed. Each `load` is given its
+// own copy of `env`, which is not written.
+// All-or-nothing on an error: nothing is appended, no `load` has been called, and the
 // library is closed. The returned message names the file (and the synthdef for descriptor
 // errors) and is allocated with context.allocator; the caller owns it. On success it is "".
 load_library :: proc(
 	path: string,
 	env: ^abi.Load_Env,
 	out: ^[dynamic]^Loaded_Def,
+	failed: ^[dynamic]Failed_Check,
 	known: map[string]^Loaded_Def = nil,
 ) -> (Load_Error, string) {
 	// Darwin defaults to RTLD_GLOBAL; keep each synthdef library's symbols private.
@@ -213,7 +265,7 @@ load_library :: proc(
 		}
 	}
 
-	lib: ^Loaded_Lib
+	lib: ^Loaded_Lib // its refcount: the defs of this library in out
 	for i in 0 ..< count {
 		d := descs[i]
 		if old, found := known[string(d.name)]; found {
@@ -230,12 +282,26 @@ load_library :: proc(
 		if size := d.shared_size(env.sample_rate); size > 0 {
 			def.shared, _ = mem.alloc(size, SHARED_ALIGN) // zeroed
 		}
-		d.load(def.shared, env)
+		def_env := env^ // a copy each, so one def's failure is not found in the next's
+		d.load(def.shared, &def_env)
+		if def_env.failed {
+			// Copied while the library, which holds both texts, is open.
+			num_args := clamp(def_env.num_check_args, 0, len(def_env.check_args))
+			append(failed, Failed_Check{
+				name    = strings.clone(string(d.name)),
+				message = format_check_message(def_env.check_control, def_env.check_args[:num_args]),
+			})
+			free(def.shared)
+			free(def)
+			continue
+		}
 		lib.refcount += 1
 		append(out, def)
 	}
-	if lib == nil {
-		posix.dlclose(handle) // every synthdef was loaded already: this open only read the descriptors
+	if lib == nil || lib.refcount == 0 {
+		// Every synthdef was loaded already, or failed its check: nothing uses this open.
+		free(lib)
+		posix.dlclose(handle)
 	}
 	return .None, ""
 }

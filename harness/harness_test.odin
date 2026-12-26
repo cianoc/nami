@@ -128,9 +128,40 @@ test_harness_set_time :: proc(t: ^testing.T) {
 	testing.expect_value(t, ah_reset(inst), 0)
 	testing.expect_value(t, ah_set_time(inst, 5), 0)
 	// A start before the counter is refused, as one before 0 is.
-	testing.expect(t, ah_start(inst, 0, -0.5, 0, nil, nil, nil, 0) < 0)
+	before_first :: proc(t: ^testing.T, inst: rawptr, loc := #caller_location) {
+		testing.expect_value(t, ah_start(inst, 0, -0.5, 0, nil, nil, nil, 0), AH_ERR_ARG, loc = loc)
+		testing.expect_value(t, string(ah_last_error()), "ah_start: start offset 0 + -0.5 is before the instance's first frame", loc = loc)
+	}
+	before_first(t, inst)
 	testing.expect_value(t, ah_start(inst, 10, 0, 0, nil, nil, nil, 0), 0)
 	run(t, inst, raw_data(outs[:]), 5)
+	testing.expect_value(t, ah_reset(inst), 0)
+	before_first(t, inst)
+	// The largest time still renders; above it the counter could wrap.
+	for bad in ([2]i64{MAX_SAMPLE_TIME + 1, max(i64)}) {
+		testing.expect_value(t, ah_set_time(inst, bad), AH_ERR_ARG)
+		testing.expect_value(t, string(ah_last_error()), fmt.tprintf("ah_set_time: sample time %d is above 2^62", bad))
+	}
+	testing.expect_value(t, MAX_SAMPLE_TIME, i64(1) << 62)
+	testing.expect_value(t, ah_set_time(inst, MAX_SAMPLE_TIME), 0)
+	testing.expect_value(t, ah_start(inst, 10, 0, 0, nil, nil, nil, 0), 0)
+	run(t, inst, raw_data(outs[:]), MAX_SAMPLE_TIME)
+}
+
+// A library with a def whose stability check fails doesn't open: the error is
+// the def's name and the check's message.
+@(test)
+test_harness_load_check :: proc(t: ^testing.T) {
+	// Not from the temporary allocator: ah_open frees it.
+	path := fmt.caprintf("build/fixtures/failing_check.%s", core.dylib_ext())
+	defer delete(path)
+	testing.expect(t, ah_open(path, 22050, 64) == nil)
+	testing.expect_value(t, string(ah_last_error()), "failing_check: unstable at 22050 Hz (needs 40000, ~)")
+	lib := ah_open(path, 48000, 64)
+	testing.expectf(t, lib != nil, "ah_open: %s", ah_last_error())
+	if lib == nil {return}
+	defer ah_close(lib)
+	testing.expect_value(t, ah_num_defs(lib), 2)
 }
 
 @(test)
@@ -398,6 +429,45 @@ test_state_equals_image_masks_traps :: proc(t: ^testing.T) {
 	testing.expect(t, masked[0], "state_size ran with the caller's traps on")
 	testing.expect(t, masked[1], "shared_size ran with the caller's traps on")
 	testing.expect_value(t, after, before)
+}
+
+// The image is image_size bytes; every state byte after them must be 0. An
+// image larger than the state or the shared data is refused. (The descriptor
+// is replaced on the loaded copy.)
+@(test)
+test_state_equals_image_size :: proc(t: ^testing.T) {
+	lib := ah_open(fixture_path(), 48000, 64)
+	if !testing.expectf(t, lib != nil, "ah_open: %s", ah_last_error()) {return}
+	defer ah_close(lib)
+	inst := ah_new(lib, 0)
+	if !testing.expect(t, inst != nil) {return}
+	defer ah_free(inst)
+	n := (^Instance)(inst)
+	saved_desc, saved_state, saved_shared := n.def.desc, n.state, n.def.shared
+	defer n.def.desc, n.state, n.def.shared = saved_desc, saved_state, saved_shared
+	desc := saved_desc^
+	desc.state_size = proc "c" (sample_rate: f64) -> int {return 48}
+	desc.shared_size = proc "c" (sample_rate: f64) -> int {return 32}
+	desc.image_size = 24
+	n.def.desc = &desc
+	state: [48]u8
+	shared: [32]u8
+	for i in 0 ..< 32 {shared[i] = u8(i + 1)}
+	copy(state[:24], shared[:24])
+	n.state, n.def.shared = &state, &shared
+
+	testing.expect_value(t, ah_state_equals_image(inst), 1)
+	for i in 0 ..< len(state) {
+		state[i] ~= 0x80
+		testing.expectf(t, ah_state_equals_image(inst) == 0, "state byte %d changed, and it still equals the image", i)
+		state[i] ~= 0x80
+	}
+	for bad in ([3]int{-1, 33, 49}) { // negative; past shared; past both
+		desc.image_size = bad
+		testing.expect_value(t, ah_state_equals_image(inst), AH_ERR_ARG)
+	}
+	desc.shared_size = proc "c" (sample_rate: f64) -> int {return 64}
+	testing.expect_value(t, ah_state_equals_image(inst), AH_ERR_ARG) // 49: past the state only
 }
 
 // ah_start passes its seed to `start` as Start_Args.seed (synth ABI v5): the

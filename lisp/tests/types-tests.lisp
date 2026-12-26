@@ -1091,15 +1091,26 @@ returns their names."
      (let ((*print-readably* nil))
        (prin1-to-string (list :ir ir :ugens fingerprints))))))
 
+(defun source-before-image-size (name)
+  "Synthdef NAME's emitted source without the line of its descriptor that synth
+ABI v6 added (plan 3b4 Task 3), Synth_Desc.image_size, which must be there once.
+The pinned digests, recorded before it, are of this: nothing else changed."
+  (let* ((source (at::emitted-source name))
+         (line (format nil "	image_size    = size_of(State),~%"))
+         (at (search line source)))
+    (unless (and at (null (search line source :start2 (1+ at))))
+      (error "The emitted code should have this once:~%~A" line))
+    (concatenate 'string (subseq source 0 at) (subseq source (+ at (length line))))))
+
 (defun f64-pin (name)
   "(name ir-digest source-digest-simd source-digest-scalar): SHA-256 of the
 printed IR and ugen fingerprints of synthdef NAME, as the hash input prints
-them, and of its emitted source with *COMPILER-VERSION* \"0.17.0\", with and
-without SIMD."
+them, and of its emitted source (SOURCE-BEFORE-IMAGE-SIZE) with
+*COMPILER-VERSION* \"0.17.0\", with and without SIMD."
   (flet ((source (simd)
            (let ((nami:*compiler-version* "0.17.0")
                  (nami:*simd* simd))
-             (nami::sha-256-hex (at::emitted-source name)))))
+             (nami::sha-256-hex (source-before-image-size name)))))
     (list (symbol-name name)
           (f64-ir-digest (nami:synthdef-ir name)
                          (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name)))
@@ -1253,7 +1264,7 @@ ugens' names, with the old names."
                                     (fingerprints-before-lf-names
                                      (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name))))
                      (loop for nami:*simd* in '(t nil)
-                           collect (nami::sha-256-hex (before-lf-names (at::emitted-source name))))))
+                           collect (nami::sha-256-hex (before-lf-names (source-before-image-size name))))))
             "~A" name)))))
 
 (defparameter *f64-pins-before-arrays*
@@ -1329,7 +1340,7 @@ parameter event mapped back to their form before EVENT_PARAM gained a count."
                            (source-before-arrays
                             (source-before-rate-ranges
                              name (source-before-clamping
-                                   (before-lf-names (at::emitted-source name)))))))))
+                                   (before-lf-names (source-before-image-size name)))))))))
                  (is string= want-simd (old t) "~A (SIMD)" want-name)
                  (is string= want-scalar (old nil) "~A (scalar)" want-name))))))
 
@@ -1573,7 +1584,7 @@ no CLAMP_PARAM."
         (let ((want (assoc (before-lf-names (symbol-name name)) *f64-pins-before-clamping* :test #'string=))
               (today (nami:synthdef-ir name)))
           (flet ((sources ()
-                   (loop for nami:*simd* in '(t nil) collect (at::emitted-source name))))
+                   (loop for nami:*simd* in '(t nil) collect (source-before-image-size name))))
             (let ((today-sources (sources)))
               ;; No parameter of a pinned synthdef is clamped.
               (false (find :param-range today :key #'second))

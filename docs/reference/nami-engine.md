@@ -173,7 +173,7 @@ Decodes one reply message (a vector of octets) into a plist:
 
 KIND is one of :BAD-MESSAGE :PROTOCOL-VERSION :LOAD-FAILED :UNKNOWN-SYNTHDEF
 :UNKNOWN-NODE :BAD-PARAM :NOT-OFFLINE :IO-ERROR :INVALID-ARGUMENT
-:ARRAY-POOL-FULL. Signals MALFORMED-MESSAGE.
+:ARRAY-POOL-FULL :LOAD-CHECK-FAILED. Signals MALFORMED-MESSAGE.
 
 Examples:
 
@@ -2146,9 +2146,10 @@ Examples:
 
 Returns the kind of the ENGINE-ERROR C, a keyword: :BAD-MESSAGE,
 :PROTOCOL-VERSION, :LOAD-FAILED, :UNKNOWN-SYNTHDEF, :UNKNOWN-NODE,
-:BAD-PARAM, :NOT-OFFLINE, :IO-ERROR, :INVALID-ARGUMENT or :ARRAY-POOL-FULL
+:BAD-PARAM, :NOT-OFFLINE, :IO-ERROR, :INVALID-ARGUMENT, :ARRAY-POOL-FULL
 (a SET-PARAM whose array values do not fit in the engine's array pool; see
-BOOT's :ARRAY-POOL).
+BOOT's :ARRAY-POOL) or :LOAD-CHECK-FAILED (a synthdef's stability check failed
+when it was loaded; ENGINE-ERROR-NODE-ID is then the index of its LOAD entry).
 
 Examples:
 
@@ -2897,13 +2898,14 @@ HELLO, and the engine refuses a client whose version differs from its own
 (an ENGINE-ERROR of kind :PROTOCOL-VERSION naming both). Version 6 (array
 parameters) gave each parameter of NEW_NODE and SET_PARAM a count of
 values; version 7 (random seeds) added SET_SEED and an optional seed to
-NEW_NODE.
+NEW_NODE; version 8 (stability checks) added the error kind
+:LOAD-CHECK-FAILED.
 
 Examples:
 
 ```lisp
 +protocol-version+
-=> 7
+=> 8
 ```
 
 ## Conditions

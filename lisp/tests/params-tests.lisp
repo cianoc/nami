@@ -283,7 +283,7 @@ library (found by the descriptor's name, the hash)."
                        for desc = (cffi:mem-aref table :pointer i)
                        ;; The offsets the callers use (engine/abi/abi.odin) are
                        ;; for this ABI version.
-                       do (assert (= 5 nami::+synth-abi-version+ (cffi:mem-ref desc :uint32 4)) ()
+                       do (assert (= 6 nami::+synth-abi-version+ (cffi:mem-ref desc :uint32 4)) ()
                                   "Synth_Desc ABI version ~D: update the callers' offsets."
                                   (cffi:mem-ref desc :uint32 4))
                        when (string= hash (cffi:foreign-string-to-lisp (cffi:mem-ref desc :pointer 8)))

@@ -148,7 +148,7 @@ Sizes never depend on runtime arguments: a parameter that bounds a size uses its
 - Push notifications when anything grows, and especially when the RT thread had to refuse something (pool exhausted, spawn refused).
 - An optional periodic stats stream for dashboards and meters.
 
-**Errors.** Every error is structured: kind, node ID, synthdef name and version, source location of the Lisp form, and a suggested fix. Over the wire it resolves the request's future as a Lisp condition, or arrives as a notification. The engine's error kinds (`engine-error-kind`) are `:bad-message`, `:protocol-version`, `:load-failed`, `:unknown-synthdef`, `:unknown-node`, `:bad-param`, `:not-offline`, `:io-error`, `:invalid-argument` and `:array-pool-full` (wire codes 1 to 10, protocol v7).
+**Errors.** Every error is structured: kind, node ID, synthdef name and version, source location of the Lisp form, and a suggested fix. Over the wire it resolves the request's future as a Lisp condition, or arrives as a notification. The engine's error kinds (`engine-error-kind`) are `:bad-message`, `:protocol-version`, `:load-failed`, `:unknown-synthdef`, `:unknown-node`, `:bad-param`, `:not-offline`, `:io-error`, `:invalid-argument`, `:array-pool-full` and `:load-check-failed` (wire codes 1 to 11, protocol v8). `load-check-failed` (11): a synthdef's stability check failed; the node field holds the index of the failing LOAD entry.
 
 **Spec note:** synth memory has no budget yet. If the engine cannot allocate a new synth's memory it refuses the synth with `:bad-message`, naming the synth and the bytes requested. The `:out-of-memory` error kind and the memory budget come in plan 3c.
 
@@ -321,7 +321,7 @@ Synthdefs are C-ABI shared libraries that never allocate; the engine owns every 
 **Synthdef ABI**
 
 ```odin
-SYNTH_ABI_VERSION :: 5
+SYNTH_ABI_VERSION :: 6
 
 Synth_Desc :: struct {
     struct_size:   u32,                 // size_of(Synth_Desc) when built; fields are only ever appended
@@ -337,11 +337,12 @@ Synth_Desc :: struct {
     in_ports, out_ports: [^]Port_Desc,           // how those channels map onto buses
     latency:       int,                          // samples, computed by the compiler
     shared_size: proc "c" (sample_rate: f64) -> int,                 // read-only data built once per synthdef
-    load:    proc "c" (shared: rawptr, env: ^Load_Env),                // once per synthdef: tables, initial state image
+    load:    proc "c" (shared: rawptr, env: ^Load_Env),                // once per synthdef: tables, initial state image; reports a failed stability check in env
     prepare: proc "c" (state: rawptr, shared: rawptr),                 // per instance, ignores arguments (usually copies the image)
     start:   proc "c" (state: rawptr, shared: rawptr, args: ^Start_Args), // per instance, uses arguments; bounded
     process: proc "c" (state: rawptr, shared: rawptr, ctx: ^Process_Ctx),
     reset:   proc "c" (state: rawptr, shared: rawptr),                 // for pooled reuse: restores the initial state image
+    image_size:    int,                          // bytes of the initial state image: the state without its delay lines
 }
 
 Port_Desc :: struct {     // a run of consecutive channels read from or written to one bus
@@ -421,7 +422,7 @@ Engine_Services :: struct {
 
 - Built with `-default-to-nil-allocator -no-crt -no-thread-local` and linked with -z now. The engine opens libraries with RTLD\_NOW on the control thread, so every symbol is resolved there and the RT thread never enters the dynamic loader or waits on its lock; it then touches every code page, so a new synthdef's first block doesn't page-fault; exported procs are `"c"`/contextless and never touch Odin's `context`.
 
-  **Versioning.** Synth_Desc, Process_Ctx, Load_Env, Start_Args and Engine_Services start with their size and are only appended to. Arrays of Param_Desc and Port_Desc have no size: their layout is fixed by SYNTH_ABI_VERSION, so the loader refuses a library built for any other version, and the client rebuilds it by hash. Newer optional features are found through `get_extension`. The engine refuses a library built for another ABI version or needing CPU features the machine lacks, with an error naming the synthdef, instead of crashing. Appending `counts` to Start_Args needed no new SYNTH_ABI_VERSION: Start_Args starts with its size, so a synthdef reads `counts` only when `struct_size` covers it and otherwise takes one value per parameter, and the engine always passes the whole struct. Version 4 changed EVENT_PARAM's payload to `count, pad, values` (a parameter event's value used to follow the header directly), so a library built for version 3 is refused and rebuilt. Version 5 appended `seed` to Start_Args; the version changed so that a library built before it, whose random ugens would ignore the seed, is refused and rebuilt. Events have a fixed header and a type registry, so new event kinds don't change the struct and readers skip types they don't know; the MIDI payload is a MIDI 2.0 UMP packet. The client protocol is versioned the same way: client and engine exchange protocol versions and capability lists when connecting, so older clients keep working.
+  **Versioning.** Synth_Desc, Process_Ctx, Load_Env, Start_Args and Engine_Services start with their size and are only appended to. Arrays of Param_Desc and Port_Desc have no size: their layout is fixed by SYNTH_ABI_VERSION, so the loader refuses a library built for any other version, and the client rebuilds it by hash. Newer optional features are found through `get_extension`. The engine refuses a library built for another ABI version or needing CPU features the machine lacks, with an error naming the synthdef, instead of crashing. Appending `counts` to Start_Args needed no new SYNTH_ABI_VERSION: Start_Args starts with its size, so a synthdef reads `counts` only when `struct_size` covers it and otherwise takes one value per parameter, and the engine always passes the whole struct. Version 4 changed EVENT_PARAM's payload to `count, pad, values` (a parameter event's value used to follow the header directly), so a library built for version 3 is refused and rebuilt. Version 5 appended `seed` to Start_Args; the version changed so that a library built before it, whose random ugens would ignore the seed, is refused and rebuilt. Version 6 appended `image_size` to Synth_Desc and the failed stability check to Load_Env. Events have a fixed header and a type registry, so new event kinds don't change the struct and readers skip types they don't know; the MIDI payload is a MIDI 2.0 UMP packet. The client protocol is versioned the same way: client and engine exchange protocol versions and capability lists when connecting, so older clients keep working.
 
   **Spec note:** native ugens and Faust libraries cannot be rebuilt by hash, so whether they load across ABI versions is decided in plan 8b.
 - Synthdefs reach the outside world only through `Engine_Services`, and hold no global state. A synth never addresses buses itself: it reads its inputs and writes its outputs, and the engine copies them from and sums them into buses as its ports declare. This is what lets the engine know the bus graph (for ordering checks and delay compensation). This keeps plugin export possible.

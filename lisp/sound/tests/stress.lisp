@@ -10,8 +10,8 @@
 ;;;;
 ;;;; To compare two versions of the code, log the same SEED with both. The chains don't
 ;;;; depend on the code, so the logs hold the same versions line by line. A log also has
-;;;; what the model can't judge: the order of annotations, copies, names, metadata and
-;;;; segment maps.
+;;;; what the model can't judge: the order of annotations, copies, names, metadata, segment
+;;;; maps, and regions on the silent outputs of a remix.
 
 (defparameter *processes* 7)
 (defparameter *seeds* 14 "How many seeds, from the one given on, a MODEL or LOG run uses.")
@@ -196,6 +196,279 @@ so on, among cuts and reversals."
           (visit-pair visit name s m lost warnings
                       (ecase exactness ((t) nil) (:sets-16 16) ((nil) :unknown))))))))
 
+;;; Silent outputs
+;;;
+;;; On an output that a remix leaves silent, the model has no region. The code keeps those
+;;; that have no list of channels. So on such a channel, and on any that later has some of it,
+;;; the model doesn't judge regions. COMPARE does: they have to stay as the old code has them.
+;;;
+;;; A mix that adds channels also looks at the others, to tell which copies of a region need a
+;;; name of their own. So after one of a sound with silent channels, the model judges no
+;;; regions on any channel.
+
+(defvar *silent-channels* nil
+  "NIL, or in SILENT-CHAIN a table from each model to two lists of its channels: those that are
+silent outputs, or have something of one in them, and those whose regions the model can't
+judge.")
+
+(defun silent-channels (m)
+  (and *silent-channels* (first (gethash m *silent-channels*))))
+
+(defun unjudged-channels (m)
+  (and *silent-channels* (second (gethash m *silent-channels*))))
+
+(defun note-channels (m silent unjudged)
+  "Returns M, after noting its silent and unjudged channels."
+  (flet ((in-order (channels) (sort (remove-duplicates channels) #'<)))
+    (setf (gethash m *silent-channels*) (list (in-order silent) (in-order unjudged)))
+    m))
+
+(defun note-as (m sources &optional (follow #'identity))
+  "Returns M, after noting for it what the models SOURCES have, put together. FOLLOW gets each
+source's list of silent or of unjudged channels, and returns those of M."
+  (flet ((channels (of) (loop for source in sources append (funcall follow (funcall of source)))))
+    (note-channels m (channels #'silent-channels) (channels #'unjudged-channels))))
+
+(defun silent-chain-sound (op sounds arguments)
+  "Applies the edit OP to SOUNDS: one of PIECE-SOUND's, or :REMIX with a list of the source
+channels for each output, or :REGION with a name, start, end and list of channels."
+  (let ((x (first sounds)))
+    (case op
+      (:remix (remix x (loop for row in arguments
+                             collect (loop for c below (sound-channels x)
+                                           collect (cond ((not (member c row)) 0) ((rest row) 0.3d0) (t 1))))))
+      (:region (destructuring-bind (name a b channels) arguments
+                 (add-region x name (fr a) (fr b) :channels channels)))
+      (:edit-region (destructuring-bind (a b only steps) arguments
+                      (declare (ignore only))
+                      (apply-to-region x (when a (span a b))
+                                       (lambda (sub) (run-steps sub steps #'silent-chain-sound (when a x)))
+                                       :crossfade 0)))
+      (t (piece-sound op sounds arguments)))))
+
+(defun remixed-model (x rows)
+  "The model X after a remix to ROWS, a list of the source channels for each output."
+  (let ((new (ref-arrange (ref-frames x) (length rows)
+                          (list (list :model (if (some #'rest rows) (ref-separate-channels x '(:region)) x)
+                                      :kinds '(:region) :route (lambda (c) (nth c rows)))
+                                ;; The others are the whole sound's, so any channel has them all.
+                                (list :model x :kinds '(:label :loop :mark) :route (constantly '(0)))))))
+    (note-as new (list x)
+             (lambda (channels)
+               (loop for row in rows
+                     for c from 0
+                     when (or (null row) (intersection row channels)) collect c)))
+    (when (and (some #'rest rows) (silent-channels x))
+      (note-channels new (silent-channels new) (ref-all-channels new)))
+    new))
+
+(defun silent-chain-model (op models arguments)
+  "The same as SILENT-CHAIN-SOUND for MODELS. Notes the channels of what it returns."
+  (let ((x (first models)))
+    (case op
+      (:remix (remixed-model x arguments))
+      (:region (destructuring-bind (name a b channels) arguments
+                 (note-as (ref-add x :region name a b :channels channels) models)))
+      (:edit-region
+       (destructuring-bind (a b only steps) arguments
+         (declare (ignore only))
+         (if a
+             (let ((middle (run-steps (note-as (ref-slice x a b) models) steps #'silent-chain-model x)))
+               (note-as (ref-replace x a b middle) (list x middle)))
+             (run-steps x steps #'silent-chain-model))))
+      (:split (note-as (piece-model op models arguments) models
+                       (lambda (channels) (when (member (first arguments) channels) (list 0)))))
+      (:merge (flet ((channels (of)
+                       (loop for m in models
+                             for first = 0 then (+ first count)
+                             for count = (ref-channels m)
+                             append (loop for c in (funcall of m) collect (+ first c)))))
+                (note-channels (piece-model op models arguments)
+                               (channels #'silent-channels) (channels #'unjudged-channels))))
+      (t (note-as (piece-model op models arguments) models)))))
+
+(defun silent-chain-size (op sizes arguments)
+  "The (FRAMES . CHANNELS) of what the edit OP makes of versions with SIZES."
+  (case op
+    (:remix (cons (car (first sizes)) (length arguments)))
+    (:region (first sizes))
+    (:edit-region (destructuring-bind (a b only steps) arguments
+                    (declare (ignore only))
+                    (destructuring-bind (frames . channels) (first sizes)
+                      (let ((new (run-steps (cons (if a (- b a) frames) channels) steps #'silent-chain-size)))
+                        (if a (cons (+ (- frames (- b a)) (car new)) channels) new)))))
+    (t (cons (piece-frames op (mapcar #'car sizes) arguments)
+             (piece-channels op (mapcar #'cdr sizes))))))
+
+(defun apply-silent-chain-edit (op versions arguments)
+  "Like APPLY-PIECE-EDIT, for the edits of SILENT-CHAIN."
+  (let ((used (remove-duplicates versions)) (sounds-made (list :sounds)) (models-made (list :models))
+        (made nil))
+    (multiple-value-bind (s warnings)
+        (collecting-warnings (let ((*made* sounds-made))
+                               (silent-chain-sound op (mapcar #'version-sound versions) arguments)))
+      (multiple-value-bind (m lost)
+          (ref-edit (mapcar #'version-model used)
+                    (lambda (&rest models)
+                      (loop for m in models
+                            for version in used
+                            do (note-as m (list (version-model version))))
+                      (let ((*made* models-made))
+                        (setf made (silent-chain-model op (loop for version in versions
+                                                                collect (nth (position version used) models))
+                                                       arguments))))
+                    :by-name (eq op :edit-region))
+        (note-as m (list made))
+        (let ((inside (versions-inside op versions arguments s (rest sounds-made) (rest models-made))))
+          (loop for (what nil model) in inside
+                do (destructuring-bind (made . parent)
+                       (if (consp what)
+                           (nth (second what) (reverse (rest models-made)))
+                           (second models-made))
+                     (note-as model (list (cond ((and (consp what) (eq :made (first what))) made)
+                                                ;; Undo gets back to what the step was applied to, or
+                                                ;; the edit, if it was to a part.
+                                                ((or (consp what) (whole-sound-function-p op arguments)) parent)
+                                                (t (version-model (first versions))))))))
+          (values (make-version 'made s m inside) lost warnings))))))
+
+(defun judged-regions (version)
+  "Returns (VALUES EXPECTED GOT), what the model and the sound of VERSION have as regions on
+each channel that the model judges: (CHANNEL NAME START END TEXT FRAMES) for each, as in
+SPAN-FRAMES."
+  (let* ((s (version-sound version)) (m (version-model version))
+         (judged (set-difference (ref-all-channels m) (unjudged-channels m))))
+    (values
+     (sort-rows (loop for c in judged
+                      append (loop for (ann nil start end nil cells) in (ref-channel-runs m c :region)
+                                   collect (list c (ann-name ann) start end (ann-text ann) (cell-frames cells)))))
+     (sort-rows (loop for r in (sound-regions s)
+                      for start = (region-start r) and end = (region-end r)
+                      append (loop for c in (or (region-channels r) (ref-all-channels m))
+                                   when (member c judged)
+                                     collect (list c (region-name r) start end (region-text r)
+                                                   (span-frames (nami-sound::region-spans r)
+                                                                (- end start)))))))))
+
+(defun silent-chain-mismatches (version lost warnings)
+  "VERSION-MISMATCHES, with regions compared channel by channel and only where the model
+judges them, and without exactness, which a mix loses."
+  (append
+   (remove-if (lambda (key) (or (member key '(:exactness :region))
+                                (and (consp key) (eq :region (second key)))))
+              (version-mismatches (make-version nil (version-sound version) (version-model version)
+                                                (version-inside version))
+                                  lost warnings)
+              :key #'first)
+   (loop for (what sound model) in (cons (list nil (version-sound version) (version-model version))
+                                         (version-inside version))
+         for (expected got) = (loop for rows in (multiple-value-list
+                                                 (judged-regions (make-version what sound model)))
+                                    collect (mapcar (lambda (row) (subseq row 0 5)) rows))
+         unless (equal expected got)
+           collect (list (if what (list what :region) :region) :expected expected :got got))))
+
+(defun random-channel-list (channels rng)
+  "Some of CHANNELS channels in order, at least one and maybe all."
+  (let ((left (loop for c below channels collect c)))
+    (loop repeat (random channels rng)
+          do (setf left (remove (nth (random (length left) rng) left) left)))
+    left))
+
+(defun random-silent-step (sizes rng)
+  "An edit as RANDOM-PIECE-EDIT returns, or NIL. A third of them are remixes, in which a third
+of the outputs are silent."
+  (let* ((count (length sizes))
+         (x (if (zerop (random 3 rng)) (random count rng) (1- count))))
+    (destructuring-bind (n . channels) (nth x sizes)
+      (let* ((a (random n rng)) (b (+ a 1 (random (- n a) rng))))
+        (flet ((edit (op sources &rest arguments) (list op sources arguments))
+               (any (test)              ; another version, or this one, whose size passes TEST
+                 (let ((those (loop for size in sizes for k from 0 when (funcall test size) collect k)))
+                   (nth (random (length those) rng) those))))
+          (case (random 18 rng)
+            ((0 1 2 3 4 5)
+             (list :remix (list x)
+                   (loop repeat (1+ (random 4 rng))
+                         collect (case (random 3 rng)
+                                   (0 '())
+                                   (1 (list (random channels rng)))
+                                   (t (random-channel-list channels rng))))))
+            ((6 7 8) (let ((y (any (lambda (size) (= channels (cdr size))))))
+                       (when (<= (+ n (car (nth y sizes))) 32) (edit :join (list x y)))))
+            ((9 10) (let ((y (any (lambda (size) (= n (car size))))))
+                      (when (<= (+ channels (cdr (nth y sizes))) 4) (edit :merge (list x y)))))
+            (11 (edit :split (list x) (random channels rng)))
+            (12 (edit :trim (list x) a b))
+            (13 (edit :reverse (list x)))
+            (14 (edit :scale (list x) (1+ (random 8 rng))))
+            (15 (edit :scale-region (list x) a b (1+ (random 3 rng))))
+            (16 (edit :region (list x) :new a b
+                      (when (plusp (random 3 rng)) (random-channel-list channels rng))))
+            (t (let ((y (any (lambda (size) (= channels (cdr size))))))
+                 (edit :overlay (list x y) (random (1+ n) rng))))))))))
+
+(defun random-silent-steps (size rng)
+  "Two or more steps for a region function that gets a piece of SIZE, by RANDOM-SILENT-STEP.
+In a third of the cases, each channel is first scaled by itself and all merged again."
+  (let ((sizes (list size)) (steps '()))
+    (flet ((add (step)
+             (destructuring-bind (op sources arguments) step
+               (setf steps (append steps (list step))
+                     sizes (append sizes (list (silent-chain-size op (loop for k in sources collect (nth k sizes))
+                                                                  arguments)))))
+             (1- (length sizes))))
+      (when (and (> (cdr size) 1) (zerop (random 3 rng)))
+        (let ((frames (1+ (random 8 rng))))
+          (add (list :merge (loop for c below (cdr size)
+                                  collect (add (list :scale (list (add (list :split '(0) (list c))))
+                                                     (list frames))))
+                     '()))))
+      (loop repeat (+ 2 (random 5 rng))
+            do (let ((step (random-silent-step sizes rng))) (when step (add step)))))
+    (or steps (list (list :reverse '(0) '())))))
+
+(defun random-silent-edit (sizes rng)
+  "An edit as RANDOM-SILENT-STEP returns, or in half of the cases a region function of
+RANDOM-SILENT-STEPS, mostly on the whole sound."
+  (if (zerop (random 2 rng))
+      (random-silent-step sizes rng)
+      (let* ((x (random (length sizes) rng)) (size (nth x sizes)) (n (car size))
+             (a (random n rng)) (b (+ a 1 (random (- n a) rng)))
+             (part-p (zerop (random 4 rng)))
+             (steps (random-silent-steps (if part-p (cons (- b a) (cdr size)) size) rng)))
+        ;; What replaces a part has as many channels as the sound.
+        (when (or (not part-p)
+                  (= (cdr size) (cdr (run-steps (cons (- b a) (cdr size)) steps #'silent-chain-size))))
+          (list :edit-region (list x) (if part-p (list a b nil steps) (list nil nil nil steps)))))))
+
+(defun silent-chain (rng visit)
+  "A chain of 4 to 10 edits by RANDOM-SILENT-EDIT, on a sound of 3 to 10 frames and up to 4
+channels, with regions with and without a list of channels."
+  (let* ((*silent-channels* (make-hash-table :test #'eq))
+         (channels (1+ (random 4 rng))) (n (+ 3 (random 8 rng))) (versions '()))
+    (multiple-value-bind (s m) (random-small-pair n channels rng)
+      (loop for name in '(:some :others)
+            for only = (random-channel-list channels rng)
+            for start = (random n rng)
+            for end = (+ start 1 (random (- n start) rng))
+            do (setf s (add-region s name (fr start) (fr end) :channels only)
+                     m (ref-add m :region name start end :channels only)))
+      (note-channels m '() '())
+      (setf versions (list (make-version 's s m)))
+      (funcall visit nil (first versions) '() (silent-chain-mismatches (first versions) '() '()))
+      (loop repeat (+ 4 (random 7 rng))
+            for edit = (random-silent-edit (loop for version in versions
+                                                 for m = (version-model version)
+                                                 collect (cons (ref-frames m) (ref-channels m)))
+                                           rng)
+            when edit
+              do (destructuring-bind (op sources arguments) edit
+                   (multiple-value-bind (new lost warnings)
+                       (apply-silent-chain-edit op (loop for k in sources collect (nth k versions)) arguments)
+                     (funcall visit edit new warnings (silent-chain-mismatches new lost warnings))
+                     (setf versions (append versions (list new)))))))))
+
 (defun chain-rng (seed trial)
   "A random state of its own for each chain, so that none depends on how another went."
   (sb-ext:seed-random-state (coerce (list seed trial) '(vector (unsigned-byte 32)))))
@@ -265,6 +538,9 @@ a mismatch; this keeps those of the first edit that went wrong in each chain."
           (make-generator "mixes-in-functions"
                           200 (lambda (trials seed) (run-chains #'mix-chain trials seed))
                           100 #'mix-chain)
+          (make-generator "silent-outputs"
+                          400 (lambda (trials seed) (run-chains #'silent-chain trials seed))
+                          150 #'silent-chain)
           (make-generator "loop-pieces"
                           3000 (lambda (trials seed) (run-chains #'loop-chain trials seed))
                           300 #'loop-chain)
@@ -443,13 +719,13 @@ REVERSED-P KEPT-P CHANNEL-MAP FOLLOW) for each segment of each layer."
 
 (defun version-log-line (version warnings names)
   "Everything about the sound of VERSION that an edit derives, and the WARNINGS, in the
-order the code has them. NAMES is the chain's."
+order the code has them. NAMES is the chain's. For SILENT-CHAIN also the silent channels."
   (let ((s (version-sound version)))
     (flet ((id (kind number start end) (name-of names kind number start end))
            (copy (kind number start end) (if (eql 0 number) 0 (name-of names kind number start end))))
       (tabbed
        (loop for (field value)
-               on (list
+               on (list*
                    :size (list (sound-frames s) (sound-channels s) (sound-rate s) (sound-format s))
                    :exact (nami-sound::sound-exact-pcm-bits s)
                    :dither-none (nami-sound::sound-dither-none-bits s)
@@ -488,7 +764,8 @@ order the code has them. NAMES is the chain's."
                    :public-loops (getf (sound-metadata s) :loops)
                    :metadata (sorted-plist (uiop:remove-plist-key :loops (sound-metadata s)))
                    :warnings warnings
-                   :map (map-rows (nami-sound::sound-segment-map s)))
+                   :map (map-rows (nami-sound::sound-segment-map s))
+                   (when *silent-channels* (list :silent (silent-channels (version-model version)))))
              by #'cddr
              collect (format nil "~(~A~) ~A" field (printed value)))))))
 
@@ -542,12 +819,14 @@ parts than in the model. VERSION-MISMATCHES sees only where they are."
              (when (< start end)        ; a point has no spans
                (list (list name start end channels text (span-frames spans (- end start)))))))
       (loop for (kind expected got)
-              in (list (list :region-spans
-                             (model-rows :region)
-                             (loop for r in (sound-regions s)
-                                   append (row (region-name r) (region-start r) (region-end r)
-                                               (region-channels r) (region-text r)
-                                               (nami-sound::region-spans r))))
+              in (list (if *silent-channels*
+                           (list* :region-spans (multiple-value-list (judged-regions version)))
+                           (list :region-spans
+                                 (model-rows :region)
+                                 (loop for r in (sound-regions s)
+                                       append (row (region-name r) (region-start r) (region-end r)
+                                                   (region-channels r) (region-text r)
+                                                   (nami-sound::region-spans r)))))
                        (list :label-spans
                              (model-rows :label)
                              (loop for l in (sound-labels s)
@@ -688,7 +967,10 @@ and none ended with an error."
 ;;;
 ;;; What the old code got wrong may change, if the new code gets it right. That's settled for
 ;;; each field of a line: one can differ only if the old code's verdict has a kind of mismatch
-;;; that shows in such a change, and the new code's has none. All other fields have to be equal.
+;;; that shows in such a change, and the new code's has none. All other fields have to be equal,
+;;; but for two rules about regions. Copies of one region, those with one ID, may change places
+;;; with each other. And on a silent output, where the model judges nothing, the new code must
+;;; have the regions that the old code has.
 
 (defparameter *field-kinds*
   '(("size" :frames) ("exact" :exactness) ("regions" :region :region-spans)
@@ -728,13 +1010,51 @@ NEW of one version differ."
         unless (string= old-field new-field)
           collect (list (field-name old-field) old-field new-field)))
 
+(defun field-value (field)
+  (let ((*read-eval* nil)) (read-from-string field t nil :start (1+ (position #\Space field)))))
+
+(defun regions-on-silent-channels (line)
+  "What LINE, from SILENT-CHAIN, has as regions on each silent channel: (CHANNEL NAME START END
+TEXT ID SPANS) for each, sorted. NIL for a line of any other chain."
+  (flet ((value (name)
+           (let ((field (find name (butlast (nthcdr 3 (fields line))) :key #'field-name :test #'string=)))
+             (when field (field-value field)))))
+    (let ((silent (value "silent")))
+      (when silent
+        (sort-rows (loop for (name start end channels text id nil spans) in (value "regions")
+                         append (loop for c in silent
+                                      when (or (null channels) (member c channels))
+                                        collect (list c name start end text id spans))))))))
+
+(defun copies-swapped-p (old new)
+  "True if the rows of regions OLD and NEW differ only in that copies of one region changed
+places. Copies that are alike in all else show it by their names. A name says where the copy was
+first met in the log, so another one may be new, but no two copies can have become one."
+  (flet ((column (n rows) (mapcar (lambda (row) (nth n row)) rows)))
+    (let ((ids (column 5 old)) (was (column 6 old)) (is (column 6 new)))
+      (and (equal ids (column 5 new))
+           (or (equal (sort-rows old) (sort-rows new))
+               (and (equal (mapcar (lambda (row) (append (subseq row 0 6) (nthcdr 7 row))) old)
+                           (mapcar (lambda (row) (append (subseq row 0 6) (nthcdr 7 row))) new))
+                    (let ((pairs (remove-duplicates (mapcar #'list ids was is) :test #'equal)))
+                      (flet ((different (key) (remove-duplicates pairs :key key :test #'equal)))
+                        (and (= (length pairs)
+                                (length (different (lambda (pair) (list (first pair) (second pair)))))
+                                (length (different (lambda (pair) (list (first pair) (third pair))))))
+                             (loop for (id before after) in pairs
+                                   thereis (and (not (eql before after))
+                                                (find-if (lambda (pair)
+                                                           (and (eql id (first pair)) (eql before (third pair))))
+                                                         pairs))))))))))))
+
 (defun field-change (name old new)
   "Compares the field called NAME in two lines. Returns in a few words what changes from OLD
 to NEW, the kinds of mismatches that such a change can fix, and those that the new code can't
-have after it. The model says nothing about the order of annotations, or which of them are
-copies, only which loop is which; and a wrong loop name excuses no change but one of names."
-  (flet ((rows (field)
-           (let ((*read-eval* nil)) (read-from-string field t nil :start (1+ (length name)))))
+have after it. The first of these is T if the change is allowed whatever the model says: where
+copies of one region changed places. The model says nothing about the order of annotations, or
+which of them are copies, only which loop is which; and a wrong loop name excuses no change
+but one of names."
+  (flet ((rows (field) (field-value field))
          (without-names (row)           ; :N5.2-7 and so on, and the 0 of an original
            (remove-if (lambda (x) (or (eql x 0) (and (keywordp x) (find #\. (symbol-name x))))) row)))
     (let* ((kinds (rest (assoc name *field-kinds* :test #'string=)))
@@ -744,6 +1064,8 @@ copies, only which loop is which; and a wrong loop name excuses no change but on
            (new-content (mapcar #'without-names new-rows)))
       (cond ((not (and rows-p (equal (sort-rows old-content) (sort-rows new-content))))
              (values name (remove :loop-name kinds) kinds))
+            ((and (string= name "regions") (copies-swapped-p old-rows new-rows))
+             (values "places of copies of one region" t '()))
             ((and (equal old-content new-content)
                   (not (equal (sort-rows old-rows) (sort-rows new-rows))))
              (let ((names (intersection kinds '(:loop-name))))
@@ -751,24 +1073,31 @@ copies, only which loop is which; and a wrong loop name excuses no change but on
             (t (values (format nil "order of ~A" name) '() '()))))))
 
 (defun fixed-kinds (old new)
-  "The kinds of mismatches that the line OLD has and NEW hasn't, if that accounts for all that
-differs between the two. If not, NIL, and why not."
+  "The kinds of mismatches that the line OLD has and NEW hasn't, and :PLACES if copies of one
+region changed places, if that accounts for all that differs between the two. If not, NIL, and
+why not."
   (let ((old-kinds (line-kinds old)) (new-kinds (line-kinds new)))
     (flet ((no (why) (return-from fixed-kinds (values nil why))))
       (when (or (line-error-p old) (line-error-p new)) (no "an error"))
       (unless (equal (line-version old) (line-version new)) (no "another version"))
+      (unless (equal (regions-on-silent-channels old) (regions-on-silent-channels new))
+        (no "regions on a silent output"))
       (let ((more (set-difference new-kinds old-kinds))
-            (fixed (remove-if (lambda (kind) (member kind new-kinds)) old-kinds)))
+            (fixed (remove-if (lambda (kind) (member kind new-kinds)) old-kinds))
+            (places '()))
         (when more (no (format nil "new mismatches ~A" (printed more))))
         (let ((unexplained
                 (loop for (name old-field new-field) in (differing-fields old new)
                       for (change fixable excluded)
                         = (multiple-value-list (field-change name old-field new-field))
-                      unless (and (intersection fixable fixed) (not (intersection excluded new-kinds)))
-                        collect change)))
+                      if (eq fixable t)
+                        do (setf places '(:places))
+                      else unless (and (intersection fixable fixed)
+                                       (not (intersection excluded new-kinds)))
+                             collect change)))
           (when unexplained (no (format nil "~{~A~^, ~}" unexplained))))
         ;; A verdict on what is the same can change after an earlier line did.
-        (if fixed fixed (no "the verdict"))))))
+        (or (append fixed places) (no "the verdict"))))))
 
 (defun chain-reader (stream)
   "Returns a function that gives the lines of the next chain in STREAM, or NIL at the end."
@@ -821,12 +1150,12 @@ the edits in OLD-LINES, the chain, that led to them."
           do (format t "  ~8:D  ~A~%" count key))))
 
 (defun stress-compare (old-path new-path &key (show 5))
-  "Compares two logs of the same seeds from two versions of the code. Returns true if they
-have the same versions, no errors, and differ only where the old code is wrong by the model
-and the new code right. Prints the first line that breaks this in each of the first SHOW
-chains with any, and counts by kind."
+  "Compares two logs of the same seeds from two versions of the code. Returns true if they have
+the same versions, no errors, and differ only where the old code is wrong by the model and
+the new code right, or where copies of one region changed places. Prints the first line that
+breaks this in each of the first SHOW chains with any, and counts by kind."
   (let ((lines 0) (differing 0) (old-wrong 0) (new-wrong 0) (errors 0) (chains 0)
-        (bad 0) (bad-chains '()) (expected 0) (other-code-p nil)
+        (places 0) (only-places 0) (bad 0) (bad-chains '()) (expected 0) (other-code-p nil)
         (accepted (make-hash-table :test #'equal)) (rejected (make-hash-table :test #'equal)))
     (flet ((bad (old new why chain)
              (incf bad)
@@ -866,15 +1195,19 @@ chains with any, and counts by kind."
                               (incf differing)
                               (multiple-value-bind (kinds why)
                                   (if (and old new) (fixed-kinds old new) (values nil "missing from a log"))
-                                (if kinds
-                                    (dolist (kind kinds) (incf (gethash (printed kind) accepted 0)))
-                                    (bad old new why (if old old-lines new-lines))))))))))
+                                (cond ((null kinds) (bad old new why (if old old-lines new-lines)))
+                                      ((equal kinds '(:places)) (incf only-places)))
+                                (when (member :places kinds) (incf places))
+                                (dolist (kind (remove :places kinds))
+                                  (incf (gethash (printed kind) accepted 0))))))))))
     (when (> (length bad-chains) show)
       (format t "~&~%... and ~:D more chains.~%" (- (length bad-chains) show)))
     (format t "~&~%~:D versions. By the model, the old code is wrong in ~:D and the new code in ~:D.~%"
             lines old-wrong new-wrong)
     (format t "~:D differ: in ~:D the new code is right where the old code is wrong, in ~:D not.~%"
-            differing (- differing bad) bad)
+            differing (- differing bad only-places) (+ bad only-places))
+    (format t "Copies of one region changed places in ~:D, in ~:D of them with nothing else.~%"
+            places only-places)
     (print-counts "What the new code gets right (a version can have several):" accepted)
     (print-counts "What else differs:" rejected)
     (unless other-code-p

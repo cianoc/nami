@@ -268,7 +268,10 @@ of regions that aren't LISTED and are one thing on every channel, not scaled for
 copy of it, as REF-SEPARATE-CHANNELS makes them.
 The spec tracks each overlapping copy made by a mix separately, and else a region goes on while
 its source moves on. Only channels that are added together overlap. So a run or a sliver that is
-on none of these keeps its copy: passing its channel on alone doesn't end the region."
+on none of these keeps its copy: passing its channel on alone doesn't end the region.
+One that is on a mixed channel gets the new copy on every output, also on one that has its
+channel alone. There the region should go on by that rule, but the code ends it too, so this
+hides that. If such an output kept the old copy, a later mix would take the two for different."
   (let ((mixed (loop for row in rows when (rest row) append row))
         (kept (make-hash-table :test #'eq))) ; the cells that keep their copy
     (loop for (nil nil nil channels cells) in (ref-runs m :region)
@@ -402,9 +405,18 @@ SPAN-FRAMES."
                                                    (span-frames (nami-sound::region-spans r)
                                                                 (- end start)))))))))
 
+(defvar *judged-channels* nil
+  "NIL, or (JUDGED . ALL): on how many channels of the versions of SILENT-CHAIN the model judged
+regions, and how many channels they had.")
+
 (defun silent-chain-mismatches (version lost warnings)
   "VERSION-MISMATCHES, with regions compared channel by channel and only where the model
-judges them, and without exactness, which a mix loses."
+judges them, and without exactness, which a mix loses. So whether one region or several are on
+some channels isn't judged here, only what is on each."
+  (when *judged-channels*
+    (let* ((m (version-model version)) (all (ref-channels m)))
+      (incf (car *judged-channels*) (- all (length (silent-channels m))))
+      (incf (cdr *judged-channels*) all)))
   (append
    (remove-if (lambda (key) (or (member key '(:exactness :region))
                                 (and (consp key) (eq :region (second key)))))
@@ -670,12 +682,13 @@ files are deleted in any case."
 ;;; Against the model
 
 (defun write-mismatches (seed out)
-  "Writes (GENERATOR SEED CHAINS MISMATCHES) to OUT for each generator."
+  "Writes (GENERATOR SEED CHAINS MISMATCHES JUDGED-CHANNELS) to OUT for each generator."
   (dolist (g *generators*)
-    (let ((chains (generator-model-chains g)))
+    (let ((chains (generator-model-chains g)) (*judged-channels* (cons 0 0)))
       (format out "~A~%"
               (printed (handler-case
-                           (list (generator-name g) seed chains (funcall (generator-run g) chains seed))
+                           (list (generator-name g) seed chains (funcall (generator-run g) chains seed)
+                                 *judged-channels*)
                          ;; An error in one chain ends those of its generator for this seed, so
                          ;; none of them count.
                          (error (c)
@@ -691,7 +704,8 @@ files are deleted in any case."
 
 (defun stress-model (seed)
   "Prints the first mismatches of each chain that has any, then how many chains of each
-generator do. Returns true if none does, and all chains were made."
+generator do. Returns true if none does, all chains were made, and regions were judged on some
+channels of those with silent outputs."
   (let ((rows '()) (complete t))
     (run-in-processes "model" seed
       (lambda (path)
@@ -713,6 +727,11 @@ generator do. Returns true if none does, and all chains were made."
       (dolist (g *generators*)
         (total (generator-name g) (remove (generator-name g) rows :key #'first :test-not #'string=)
                (* *seeds* (generator-model-chains g))))
+      (let ((judged (loop for row in rows sum (or (car (fifth row)) 0)))
+            (channels (loop for row in rows sum (or (cdr (fifth row)) 0))))
+        (format t "  In silent-outputs, regions were judged on ~:D of ~:D channels: not on a silent output, ~
+                   or on a channel with some of one in it.~%" judged channels)
+        (when (zerop judged) (setf complete nil)))
       (let ((wrong (total "all" rows (* *seeds* (reduce #'+ *generators* :key #'generator-model-chains)))))
         (and complete (zerop wrong))))))
 
@@ -1176,25 +1195,50 @@ why not."
     ("mixes-in-functions seed 20261226 trial 91" :copy-names))
   "The chains in which regions may differ from the old code's though the model doesn't ask for
 it, each with the one way in which they may. The plan of S1c says why. A chain that isn't here
-is an error, however much it looks like these.")
+is an error, however much it looks like these. The audio must be identical, but a log has none:
+that's checked by hand before a chain is added.")
 
 (defun copies-renamed-p (old new)
   "True if the rows of regions OLD and NEW are the same, in the same order, but for the names of
-copies, and each name in one stands for one name in the other. The log names a copy by where it
-was first met, so a copy gets another name if an earlier version had it in another place."
+copies, and each name in one stands for one name in the other, 0, for an original, only for 0.
+The log names a copy by where it was first met, so a copy gets another name if an earlier
+version had it in another place."
   (flet ((but-name (row) (append (subseq row 0 6) (nthcdr 7 row)))
          (name (row) (list (nth 5 row) (nth 6 row)))) ; with the region's id
     (and (equal (mapcar #'but-name old) (mapcar #'but-name new))
          (let ((pairs (remove-duplicates (mapcar (lambda (a b) (list (name a) (name b))) old new)
                                          :test #'equal)))
            (flet ((names (key) (remove-duplicates (mapcar key pairs) :test #'equal)))
-             (= (length pairs) (length (names #'first)) (length (names #'second))))))))
+             (and (= (length pairs) (length (names #'first)) (length (names #'second)))
+                  (loop for ((nil a) (nil b)) in pairs always (eq (eql a 0) (eql b 0)))))))))
+
+(defun rows-on (line channels)
+  "The regions of LINE that are on any of CHANNELS, in the order of the list, each with those of
+CHANNELS that it's on."
+  (loop for (name start end limited . others) in (line-value "regions" line)
+        for on = (if limited (intersection channels limited) channels)
+        when on collect (list* name start end (sort (copy-list on) #'<) others)))
+
+(defun listed-less-p (old new)
+  "True if the rows of regions NEW are those of OLD in the same order, but for some that OLD has
+more than once, with other channels or as another copy."
+  (flet ((content (rows)
+           (loop for (name start end nil text id nil spans) in rows
+                 collect (list name start end text id spans)))
+         (once (rows) (remove-duplicates rows :test #'equal :from-end t)))
+    (let ((was (content old)) (is (content new)))
+      (and (< (length is) (length was))
+           (equal (once was) (once is))
+           (loop for row in (once is)
+                 always (<= (count row is :test #'equal) (count row was :test #'equal)))))))
 
 (defun known-difference (old new)
   "The kind in *KNOWN-DIFFERENCES* for the chain of the lines OLD and NEW, if that's all that
 differs between them, or NIL:
-  :SILENT-COVERAGE   the regions on silent channels, and nothing on any other;
-  :LISTED-ONCE       a region that the old code lists more than once, with all else alike; or
+  :SILENT-COVERAGE   the regions on silent channels, and on the others only the names that the
+                     log gives to copies;
+  :LISTED-ONCE       a region that the old code lists more than once, and the new code less often,
+                     on the same channels; or
   :COPY-NAMES        the names that the log gives to copies."
   (let ((kind (second (assoc (line-chain old) *known-differences* :test #'string=))))
     (when (and kind
@@ -1202,18 +1246,15 @@ differs between them, or NIL:
                (equal '("regions") (mapcar #'first (differing-fields old new)))
                (subsetp (line-kinds new) (line-kinds old)))
       (let* ((channels (loop for c below (second (line-value "size" old)) collect c))
-             (heard (set-difference channels (line-value "silent" old))))
-        (flet ((alike-p (channels &optional (key #'identity))
-                 (equal (funcall key (regions-by-channel old channels))
-                        (funcall key (regions-by-channel new channels)))))
+             (heard (set-difference channels (line-value "silent" old)))
+             (old-rows (line-value "regions" old)) (new-rows (line-value "regions" new)))
+        (flet ((on-channels (line)
+                 (remove-duplicates (regions-by-channel line channels) :test #'equal)))
           (when (ecase kind
-                  (:silent-coverage (alike-p heard))
-                  (:listed-once (and (alike-p channels (lambda (rows)
-                                                         (remove-duplicates rows :test #'equal)))
-                                     (< (length (regions-by-channel new channels))
-                                        (length (regions-by-channel old channels)))))
-                  (:copy-names (copies-renamed-p (line-value "regions" old)
-                                                 (line-value "regions" new))))
+                  (:silent-coverage (copies-renamed-p (rows-on old heard) (rows-on new heard)))
+                  (:listed-once (and (listed-less-p old-rows new-rows)
+                                     (equal (on-channels old) (on-channels new))))
+                  (:copy-names (copies-renamed-p old-rows new-rows)))
             kind))))))
 
 (defun chain-reader (stream)

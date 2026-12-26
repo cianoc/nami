@@ -135,7 +135,7 @@ The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand
 
 **Order (Q10).** `compare` accepts a change of places only between copies with one region id, and counts such lines separately.
 
-**Known differences from the old code (accepted by Cian, 2026-12-26).** `compare` accepts them only in the chains listed in `*known-differences*` in `stress.lisp`, and only if the line differs in just the way described. A chain that isn't listed is rejected, however much it looks like these: check it against the three descriptions and report it to Cian. "Step" is the first one that differs.
+**Known differences from the old code (accepted by Cian, 2026-12-26).** `compare` accepts them only in the chains listed in `*known-differences*` in `stress.lisp`, and only if the line differs in just the way described. A chain that isn't listed is rejected, however much it looks like these. If it fits a description exactly and its audio is identical, add it here and to the list, and report how many were added. Stop and tell Cian if one doesn't fit, or if a kind becomes clearly more common than the rates given here. "Step" is the first one that differs.
 
 1. **Regions on a silent output inside a region function** (`:silent-coverage`). A region there covers another part of the original, or is divided into copies differently. Audio is the same, and so are the regions on every channel that isn't silent; both were checked in each of these chains.
 
@@ -153,19 +153,26 @@ The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand
 
    The last four are the 4 of 16,000 (seeds 1000–1039, 400 chains each). A log has only trials 0–149 of a seed, so `compare` never meets those marked "no".
 
-2. **A region listed once on channels that also have a silent stretch** (`:listed-once`). The old code lists it twice there with the same start, end and coverage: `silent-outputs`, seed 777005, trial 37, step 2.
+   Two effects go further, and are accepted too as long as audio is identical (`rv.lisp` in the ledger's folder shows both):
+   - *A region can be missing* on a silent output inside a region function where the old code keeps it, in about 14 of 120,000 random chains.
+   - *A silent version can bring a region to channels that aren't silent.* A region that is now listed once, on every channel, stays on a silent output at top level, where the old code listed it per channel and dropped it. Laid over an audible sound, that version brings the region along. In 60,000 random chains, 1 differed on audible channels.
 
-3. **Two different regions that start at the same frame change places in the list.** Start, end, channels and coverage are right. Both are from `fz7.lisp` in the ledger's folder, a random test outside the stress run, in mode `fn` with 6 steps: seed 12, trial 5958, and seed 21, trial 5317. So `compare` lists none and rejects every such line.
+2. **A region listed once on channels that also have a silent stretch** (`:listed-once`). The old code lists it more than once there, with the same start, end and coverage. All are from `silent-outputs`:
+   - In `compare`: 777005/37, 1029/130, 1031/44, 1038/30, 41002/21, 41011/31, 41011/85, 52003/47 (seed/trial).
+   - Beyond a log's trials: 1001/200, 1007/272, 1029/335, 1033/305, 1039/349.
 
-**Found since, not accepted yet (2026-12-26; Cian decides before the push).** `compare` rejects those it meets.
+   8 of the 16,000 chains above are of this kind.
 
-- *Fits description 2:* `silent-outputs` 1029/130, 1031/44, 1038/30, and on fresh seeds 41002/21, 41011/31, 41011/85, 52003/47. Beyond a log's trials: 1001/200, 1007/272, 1029/335, 1033/305, 1039/349.
-- *Nearly description 2:* `silent-outputs` 1010/256. The old code lists `:some` once on channel 3 and once on channel 0, the new code once on both.
-- *Fits description 3:* `silent-outputs` 1038/161; `fz7.lisp`, `fn` 60/1379.
-- *Only a copy's name in the log:* `mixes-in-functions` 20261226/91, step 5. The other 17 lines of that chain are accepted as copies of one region changing places.
-- *Swaps reach `use-first`.* It takes the first of several that start together. Two different regions with one name can swap, so it can pick the other one, with another length (`samename2.lisp`). Copies of one region do so more often: in 180,000 chains of `fz7.lisp` (`fn`), 11 with another length and 3 with other channels.
-- *More than description 1 says* (`rv.lisp`): a region can be missing on a silent output inside a region function, about 14 in 120,000 random chains of the reviewer's. Because a region is now listed once, on every channel, where the old code listed it per channel, silence keeps it at top level too. Laid over an audible sound, that version then brings the region along: 1 in 60,000 chains differed on audible channels.
-- *A mismatch with the model, the same in the old code:* `silent-outputs` 70609/386. A remix adds channels 0 and 1 for one output and passes channel 2 on alone. The model's step in `stress.lisp` names the copies on channel 2 anew too, so a region that goes on there is split at the edge of the edit; the code keeps it whole. If only added channels are renamed in that step, this chain agrees, and so do 16,000 others.
+3. **Two different regions that start at the same frame, or copies of one region, change places in the list.** Start, end, channels and coverage are right.
+   - *Different regions:* `fz7.lisp` in the ledger's folder, a random test outside the stress run, in mode `fn` with 6 steps: 12/5958, 21/5317 and 60/1379. And `silent-outputs` 1038/161, at a trial that a log doesn't reach. So `compare` lists none and rejects every such line.
+   - *Copies of one region:* `compare` accepts these in any chain, and counts them.
+   - *This reaches `use-first`*, which takes the first of the regions that start together, and promises no more than the earliest start. It can pick another region of the same name, or another copy of the region, with another length or other channels. That's accepted for both. In 180,000 chains of `fz7.lisp` (`fn`), two different regions changed places in 1, and copies of one region did so in a way that `use-first` shows in 14: 11 with another length and 3 with other channels. There is no tie rule in this plan.
+
+4. **Only the name that the log gives a copy** (`:copy-names`): `mixes-in-functions` 20261226/91, step 5. The log names a copy by where it was first met. The old code has that region too long at step 1, which is one of its known mistakes, so the name differs from then on.
+
+**Open, and doesn't block the push:** `silent-outputs` 1010/256, step 6. It nearly fits description 2: the old code lists `:some` once on channel 3 and once on channel 0, the new code and the model once on both.
+
+**A mismatch with the model that was the stress run's own:** `silent-outputs` 70609/386, where the old and the new code agree. The model's step for a remix gave a separate copy to every region on more than one channel. By the spec, only overlapping copies made by a mix are tracked separately, and else a region goes on while its source moves on. So only regions on channels that are added together get one.
 
 **What the old code gets wrong in the stress run** (seed 1, 98,700 chains): 27 chains, and 2,148 of the 605,194 versions in the log. Scratch patches found the causes:
 - 24 loop chains, all for Task 5, step 4: the loop named after the wrong part. One of them, `channels-in-functions-2-deep` 7/203, turned up once merges were real; it was only tried with the patches for names and for the k-th sliver together.

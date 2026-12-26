@@ -13,10 +13,10 @@
 ;;;; matrix whose element i j is the derivative of f's element i by x's element j.
 ;;;;
 ;;;; One iteration computes f, its derivative f' and the step f / f' (for a vector,
-;;;; SOLVE-ELEMENTS of the matrix and f). When an element of the step is infinite
-;;;; or NaN the channel stops, with x as it was. Otherwise x becomes x - step, and
-;;;; the channel stops if every element of the step is below TOLERANCE in absolute
-;;;; value. The value is the last x, converged or not.
+;;;; SOLVE-ELEMENTS of the matrix and f). When an element of x - step is infinite or
+;;;; NaN, as it is after any step that is, the channel stops, with x as it was.
+;;;; Otherwise x becomes x - step, and the channel stops if every element of the
+;;;; step is below TOLERANCE in absolute value. The value is the last x, converged or not.
 ;;;;
 ;;;; A start held in state must be clamped: a step can be huge but finite, and with
 ;;;; EXP in f every later sample then overflows, so x sticks at a finite, wrong

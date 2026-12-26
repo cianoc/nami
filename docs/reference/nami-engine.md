@@ -1761,9 +1761,9 @@ value (default 1d-9); and :DERIVATIVE, (lambda (x) form ...), which replaces the
 derivative that the compiler works out: a number, or for a vector the matrix whose
 element I J is the derivative of the form's element I by X's element J. One
 iteration computes the form, its derivative and the step, the form divided by the
-derivative (SOLVE for a vector). If an element of the step is infinite or NaN it
-stops, and X stays as it was; otherwise it subtracts the step from X, and stops if
-every element of the step is below the tolerance. The value is the last X, in f64,
+derivative (SOLVE for a vector). If the step would make an element of X infinite
+or NaN it stops, and X stays as it was; otherwise it subtracts the step from X, and
+stops if every element of the step is below the tolerance. The value is the last X, in f64,
 converged or not: nothing tells the two apart, so choose X0 near the answer. Where
 the derivative is close to 0, or its matrix close to singular, a step can be huge.
 So if X0 is the last answer, kept in a state variable, clamp it, as in (max -10

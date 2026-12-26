@@ -627,12 +627,13 @@ parts of its message.")
 
 (defun ref-newton (step x &key (max-iterations 8) (tolerance 1d-9))
   "Newton's method from X, a list: (FUNCALL STEP x), a list, is the step at x. It
-stops after a step all of whose elements are below TOLERANCE, or before one with
-an infinite or NaN element."
+stops after a step all of whose elements are below TOLERANCE, or before one that
+would make an element of x infinite or NaN."
   (loop repeat max-iterations
         for s = (funcall step x)
-        until (some #'non-finite-p s)
-        do (setf x (mapcar #'- x s))
+        for next = (mapcar #'- x s)
+        until (some #'non-finite-p next)
+        do (setf x next)
         until (every (lambda (e) (< (abs e) tolerance)) s))
   x)
 
@@ -863,6 +864,65 @@ derivative DF, written by the rules."
               for want in '(3d0 2d0)
               do (is equal (append (make-list 5 :initial-element 1d0) (make-list 5 :initial-element want))
                      (coerce got 'list)))))))
+
+(defun ref-line-step (a)
+  "The step of a x = 10 and, for a second element, y = 3."
+  (lambda (v) (cons (/ (- (* a (first v)) 10d0) a) (mapcar (lambda (y) (- y 3d0)) (rest v)))))
+
+(define-test newton-step-overflow
+  ;; a x = 10 with a = 5e-308, from x = 1e308: x and the step, -1e308, are finite,
+  ;; but x - step isn't. x stays, and the channels beside it don't notice.
+  (let ((step (with-ieee-arithmetic (first (funcall (ref-line-step 5d-308) '(1d308))))))
+    (false (non-finite-p step))
+    (true (non-finite-p (with-ieee-arithmetic (- 1d308 step)))))
+  (at::with-scratch-synthdef-cache (cache)
+    (at::with-scratch-ugens (nso-number nso-first nso-second nso-held)
+      (eval '(nami:defugen nso-number (a start) (solve-newton (lambda (x) (- (* a x) 10)) start)))
+      ;; It stops the other element too, whose step is ordinary.
+      (loop for (name k) in '((nso-first 0) (nso-second 1))
+            do (eval `(nami:defugen ,name (a start)
+                        (aref (solve-newton (lambda (v) (vec (- (* a (aref v 0)) 10) (- (aref v 1) 3))) (vec start 1))
+                              ,k))))
+      (eval '(nami:defugen nso-held (a)
+              (state (last 0))
+              (setf last (solve-newton (lambda (x) (- (* a x) 10)) last))
+              last))
+      (labels ((samples (function)
+                 (let ((out (make-array 300 :element-type 'double-float)))
+                   (dotimes (n 300 out) (setf (aref out n) (funcall function n)))))
+               (check (form middle-a middle-start value reference)
+                 ;; VALUE is the middle channel's at samples 100 to 199, where it overflows.
+                 (let ((as (list (am:white-noise 300 :seed 80) (samples middle-a) (am:white-noise 300 :seed 81)))
+                       (starts (list (am:white-noise 300 :seed 82) (samples middle-start)
+                                     (am:white-noise 300 :seed 83))))
+                   (dolist (simd '(t nil))
+                     (let ((got (run-newton form (append as starts) 300 :simd simd)))
+                       (is = 3 (length got))
+                       (true (every (lambda (x) (= x value)) (subseq (second got) 100 200)) "~S moved" form)
+                       (loop for g in got
+                             for a in as
+                             for start in starts
+                             for k from 0
+                             do (check-bit-equal g (with-ieee-arithmetic
+                                                     (map '(vector double-float) (funcall reference) a start))
+                                                 (format nil "~S, channel ~D, ~:[scalar~;SIMD~]" form k simd))))))))
+        (flet ((small-a (n) (if (<= 100 n 199) 5d-308 2d0))
+               (large-start (n) (if (<= 100 n 199) 1d308 1d0)))
+          (check '(nso-number (list u0 u1 u2) (list u3 u4 u5)) #'small-a #'large-start 1d308
+                 (lambda () (lambda (a x) (first (ref-newton (ref-line-step a) (list x))))))
+          (check '(nso-first (list u0 u1 u2) (list u3 u4 u5)) #'small-a #'large-start 1d308
+                 (lambda () (lambda (a x) (first (ref-newton (ref-line-step a) (list x 1d0))))))
+          (check '(nso-second (list u0 u1 u2) (list u3 u4 u5)) #'small-a #'large-start 1d0
+                 (lambda () (lambda (a x) (second (ref-newton (ref-line-step a) (list x 1d0)))))))
+        ;; Held: x reaches 1e308 at sample 99, stays there, and comes back after 199.
+        (check '(nso-held (list u0 u1 u2))
+               (lambda (n) (cond ((< n 99) 2d0) ((= n 99) 1d-307) ((< n 200) 5d-308) (t 2d0)))
+               (constantly 0d0) (/ 10d0 1d-307)
+               (lambda ()
+                 (let ((last 0d0))
+                   (lambda (a start)
+                     (declare (ignore start))
+                     (setf last (first (ref-newton (ref-line-step a) (list last))))))))))))
 
 (define-test newton-simd
   ;; Each channel stops by itself: three channels are three runs of one, for

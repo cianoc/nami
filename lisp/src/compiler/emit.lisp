@@ -445,8 +445,9 @@ LOOP-LINES. Each channel in turn, x's elements being the carries' locals:
   for nR_j := 0; nR_j < max; nR_j += 1 {
     <what the steps are computed from, on this channel>
     nR_s<e> := <step>                          one per element of x
-    if !(abs(nR_s0) <= <the largest f64> && ...) {break}
-    <x> = <x> - nR_s<e>
+    nR_x<e> := <x> - nR_s<e>
+    if !(abs(nR_x0) <= <the largest f64> && ...) {break}
+    <x> = nR_x<e>
     if abs(nR_s0) < <tolerance> && ... {break}
   }"
   (let* ((node (loop-ir-node lir r))
@@ -460,10 +461,10 @@ LOOP-LINES. Each channel in turn, x's elements being the carries' locals:
              (value (id k)
                (multiple-value-bind (id k) (resolve-channel lir id k)
                  (if (loop-ir-member-p lir id l) (channel-base lir id k) (funcall ref id k))))
-             (every-step (control &rest args)
+             (every-element (letter control &rest args)
                (format nil "~{~A~^ && ~}"
                        (loop for e below (length steps)
-                             collect (format nil "abs(~A_s~D) ~?" name e control args)))))
+                             collect (format nil "abs(~A_~A~D) ~?" name letter e control args)))))
       (dotimes (lane (loop-ir-width lir (first carries)))
         (dolist (c carries)
           (line 0 "~A := ~A" (channel-base lir c lane) (funcall ref (fourth (loop-ir-node lir c)) lane)))
@@ -477,13 +478,15 @@ LOOP-LINES. Each channel in turn, x's elements being the carries' locals:
         (loop for step in steps
               for e from 0
               do (line 1 "~A_s~D := ~A" name e (value step lane)))
-        ;; False for a NaN too.
-        (line 1 "if !(~A) {break}" (every-step "<= ~A" (odin-f64 most-positive-double-float)))
         (loop for c in carries
-              for x = (channel-base lir c lane)
               for e from 0
-              do (line 1 "~A = ~A - ~A_s~D" x x name e))
-        (line 1 "if ~A {break}" (every-step "< ~A" (funcall ref (fourth node) lane)))
+              do (line 1 "~A_x~D := ~A - ~A_s~D" name e (channel-base lir c lane) name e))
+        ;; False for a NaN too; so is it after a step that is infinite or NaN.
+        (line 1 "if !(~A) {break}" (every-element "x" "<= ~A" (odin-f64 most-positive-double-float)))
+        (loop for c in carries
+              for e from 0
+              do (line 1 "~A = ~A_x~D" (channel-base lir c lane) name e))
+        (line 1 "if ~A {break}" (every-element "s" "< ~A" (funcall ref (fourth node) lane)))
         (line 0 "}")))
     (nreverse lines)))
 

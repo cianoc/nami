@@ -158,6 +158,9 @@ Hann-windowed DFT grid search + parabolic refinement (shares zero code with STFT
                (when (> no-db no-max-db) (setf no-max-db no-db)))
       (format t "~&; Review measure (phase-locking per-partial): id max=~,4F dB, none max=~,4F dB~%"
               id-max-db no-max-db)
+      (true (<= id-max-db 0.01d0)
+            "Identity phase locking worst per-partial error ~,4F dB exceeded 0.01 dB"
+            id-max-db)
       (true (< id-max-db no-max-db)
             "Identity phase locking worst per-partial error (~,4F dB) should be smaller than :NONE (~,4F dB)"
             id-max-db no-max-db))))
@@ -487,8 +490,8 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
              (snr-no (%snr-db (cdr spec) v-no)))
         (format t "~&; B1 measure (1.0x ~A): identity=~,1F dB, none=~,1F dB~%"
                 (car spec) snr-id snr-no)
-        (true (> snr-id 100.0d0) "1.0x ~A identity SNR ~,1F dB unexpectedly low" (car spec) snr-id)
-        (true (> snr-no 100.0d0) "1.0x ~A none SNR ~,1F dB unexpectedly low" (car spec) snr-no)))
+        (true (>= snr-id 250.0d0) "1.0x ~A identity SNR ~,1F dB < 250 dB" (car spec) snr-id)
+        (true (>= snr-no 250.0d0) "1.0x ~A none SNR ~,1F dB < 250 dB" (car spec) snr-no)))
 
     ;; Glide pitch accuracy at 0.5x and 2.0x (measured at midpoint where target = 660 Hz)
     (let ((s-gl (make-sound-from-arrays gl :sample-rate sr :format :f64)))
@@ -497,9 +500,12 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                (mid-center (floor (length v) 2))
                (sub (subseq v (- mid-center 1024) (+ mid-center 1024)))
                (f-meas (%estimate-offbin-freq sub sr 660.0d0))
-               (cents (* 1200.0d0 (log (/ f-meas 660.0d0) 2.0d0))))
+               (cents (* 1200.0d0 (log (/ f-meas 660.0d0) 2.0d0)))
+               (lim (if (< ratio 1.0d0) 8.0d0 5.0d0)))
           (format t "~&; B1 measure (glide ~,1Fx mid 660Hz): meas=~,2F Hz (~,2F cents)~%"
-                  ratio f-meas cents))))
+                  ratio f-meas cents)
+          (true (<= (abs cents) lim) "Glide ~,1Fx pitch error ~,2F cents exceeded ~,1F cents"
+                ratio cents lim))))
 
     ;; Fast amplitude step (catches missing magnitude tracking/interpolation)
     (let* ((step-arr (make-array 24000 :element-type 'double-float :initial-element 0.0d0)))
@@ -599,9 +605,17 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                 (when (> pre-db worst-pre-db) (setf worst-pre-db pre-db))))))
         (format t "~&; B2 measure (burst ~,1Fx): single=~D/10 max-hits=~D timing=[~,2F, ~,2F] ms pre-echo=~,1F dB~%"
                 ratio single-ok max-hits min-err-ms max-err-ms worst-pre-db)
-        (when (<= ratio 2.0d0)
+        (let ((tlim (cond ((<= ratio 1.5d0) 2.0d0)
+                          ((<= ratio 2.0d0) 2.5d0)
+                          (t 5.0d0))))
           (is = 10 single-ok "Expected 10/10 single hits at ~,1Fx, got ~D/10 (max ~D)"
-              ratio single-ok max-hits))))
+              ratio single-ok max-hits)
+          (true (<= (max (abs min-err-ms) (abs max-err-ms)) tlim)
+                "Burst ~,1Fx timing [~,2F, ~,2F] ms exceeded +/-~,1F ms"
+                ratio min-err-ms max-err-ms tlim)
+          (true (<= worst-pre-db -60.0d0)
+                "Burst ~,1Fx pre-echo ~,1F dB exceeded -60 dB"
+                ratio worst-pre-db))))
 
     ;; 2. Single-sample click at 10 positions at 0.5x -> 10/10 single hits
     (let ((click-ok 0))
@@ -634,7 +648,7 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
            (scaled-loud (map '(simple-array double-float (*)) (lambda (x) (* 1.0d-4 x)) v-loud))
            (snr (%snr-db scaled-loud v-quiet)))
       (format t "~&; B2 measure (-80 dB scale invariance 1.5x): SNR=~,1F dB~%" snr)
-      (true (> snr 100.0d0)))
+      (true (>= snr 250.0d0)))
 
     ;; 5. Dense hits: 40 ms roll (1920 samples apart) and 120 BPM 16th hi-hat (125 ms = 6000 samples)
     (dolist (spec (list (list :roll-40ms 1920 12 48000)
@@ -661,7 +675,8 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                                  (when (> err-ms max-terr) (setf max-terr err-ms)))))
                     (format t "~&; B2 dense (~A ~,1Fx): hits=~D/~D max-timing-err=~,2F ms max-local-stretch=~,2Fx~%"
                             name ratio cnt count max-terr max-gap-ratio)
-                    (is = count cnt)))))))))))
+                    (is = count cnt)
+                    (true (<= max-terr 2.0d0))))))))))))
 
 (define-test pv-b2-sticky-reset-shared-peak-tests
   :parent nami-sound/engine-tests
@@ -716,6 +731,8 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                     hcnt mv mr ph-err ph-err-no tail-ph post-err)
             (is = 1 hcnt)
             (true (< ph-err ph-err-no))
+            (true (<= ph-err 0.35d0))
+            (true (<= tail-ph 0.50d0))
             (true (<= post-err 0.02d0))))))))
 
 (define-test pv-dc-skirt-and-off-quarter-hop-tests
@@ -744,7 +761,8 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
         (format t "~&; Review measure (DC+997Hz 2x): dc-mean=~,6F (err=~,2E, none=~,2E), 30Hz-wobble=~,2E (none=~,2E)~%"
                 dc-mean dc-err dc-err-no wobble-30 wobble-no)
         (true (< dc-err dc-err-no))
-        (true (< wobble-30 (* 10.0d0 wobble-no))))))
+        (true (<= dc-err 2.0d-4))
+        (true (<= wobble-30 1.0d-5)))))
 
   ;; 2. Off-N/4 hop (hop = 512 = N/2 at N = 1024 Hann, where D varies 0.5..1.0):
   ;;    kills wrong-vocoder-denominator mutants!
@@ -766,7 +784,8 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
          (ripple (/ (- rmax rmin) (max 1.0d-9 rmax))))
     (format t "~&; Review measure (hop N/2=512 at N=1024): 1.0x SNR=~,1F dB, 1.5x env-ripple=~,4F~%"
             snr1 ripple)
-    (true (> snr1 100.0d0))))
+    (true (>= snr1 250.0d0))
+    (true (<= ripple 0.07d0))))
 
 (define-test pv-stereo-one-channel-hit-and-panned-tests
   :parent nami-sound/engine-tests
@@ -842,7 +861,7 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
       (format t "~&; Review measure (panned 0L/100R 1.5x): R-freq=~,2F Hz (~,4F cents) mag=~,4F~%"
               f-r cents-r m-r)
       (true (<= cents-r 0.01d0))
-      (true (plusp m-r)))
+      (true (>= m-r 0.59d0)))
 
     ;; Unlinked detuned stereo (1000 Hz L, 1008 Hz R at 2x): both channels stay exact
     (let* ((l1 (let ((a (make-array n :element-type 'double-float)))

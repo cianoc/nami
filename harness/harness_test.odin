@@ -138,6 +138,16 @@ test_harness_fft_and_window :: proc(t: ^testing.T) {
 	testing.expect_value(t, ah_fft_real(N, raw_data(x[:]), raw_data(re[:]), raw_data(im[:])), 0)
 	for k in 0 ..= N / 2 {testing.expect_value(t, re[k], 1.0)}
 	testing.expect(t, ah_fft_real(12, raw_data(x[:]), raw_data(re[:]), raw_data(im[:])) < 0)
+	// Back from that spectrum: the impulse, exactly.
+	y: [N]f64
+	testing.expect_value(t, ah_ifft_real(N, raw_data(re[:]), raw_data(im[:]), raw_data(y[:])), 0)
+	for v, i in y {testing.expect_value(t, v, x[i])}
+	for n in ([]i64{-2, 0, 1, 12, 1 << 25}) {
+		testing.expectf(t, ah_ifft_real(n, raw_data(re[:]), raw_data(im[:]), raw_data(y[:])) < 0, "n = %d accepted", n)
+	}
+	testing.expect(t, ah_ifft_real(N, nil, raw_data(im[:]), raw_data(y[:])) < 0)
+	testing.expect(t, ah_ifft_real(N, raw_data(re[:]), nil, raw_data(y[:])) < 0)
+	testing.expect(t, ah_ifft_real(N, raw_data(re[:]), raw_data(im[:]), nil) < 0)
 	w: [N]f64
 	testing.expect_value(t, ah_window_fill(1, 0, N, raw_data(w[:])), 0)
 	testing.expect_value(t, w[0], 0.0)

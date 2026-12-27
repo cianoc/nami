@@ -75,6 +75,7 @@ fft_real :: proc "contextless" (n: int, x: []f64, re: []f64, im: []f64, work: []
 }
 
 // Inverse of fft_real, scaled by 1/n. re, im: n/2+1 bins; x: n samples; work: 2n scratch.
+// im[0] and im[n/2] are ignored: a real signal's spectrum is real there.
 ifft_real :: proc "contextless" (n: int, re: []f64, im: []f64, x: []f64, work: []f64) -> bool {
 	if !valid_n(n) || len(x) < n || len(re) < n / 2 + 1 || len(im) < n / 2 + 1 || len(work) < 2 * n {
 		return false
@@ -85,6 +86,7 @@ ifft_real :: proc "contextless" (n: int, re: []f64, im: []f64, x: []f64, work: [
 	for k in 0 ..< m {
 		ar, ai := re[k], im[k]
 		br, bi := re[m - k], -im[m - k] // conj(X[m-k]) = X[k+m]
+		if k == 0 {ai, bi = 0, 0}
 		er, ei := 0.5 * (ar + br), 0.5 * (ai + bi)
 		dr, di := 0.5 * (ar - br), 0.5 * (ai - bi)
 		a := 2 * math.PI * f64(k) / f64(n)

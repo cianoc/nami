@@ -60,7 +60,7 @@ Examples:
   "Export name -> foreign pointer, for the loaded harness library.")
 
 (defparameter +harness-exports+
-  '("ah_open" "ah_block_size" "ah_close" "ah_num_defs" "ah_def_info" "ah_new" "ah_start" "ah_run"
+  '("ah_open" "ah_block_size" "ah_close" "ah_num_defs" "ah_def_info" "ah_new" "ah_start" "ah_run" "ah_ifft_real"
     "ah_set_ftz" "ah_ftz_enabled" "ah_free" "ah_last_error" "ah_now_ns" "ah_fft_real" "ah_window_fill"
     "ah_set_time" "ah_reset" "ah_state_equals_image" "ah_run_timed" "ah_run_grouped"))
 
@@ -983,11 +983,28 @@ Examples:
 
 ;;; Analysis
 
-(defun fft-real (vector)
-  "The unnormalised forward FFT of the real VECTOR (length a power of two,
+(defun output-array (array n who name)
+  "ARRAY, when it is a (simple-array double-float (N)), or a new one when it is
+NIL. Anything else signals HARNESS-ERROR: the foreign code writes N doubles to it."
+  (cond ((null array) (make-array n :element-type 'double-float :initial-element 0d0))
+        ((not (typep array '(simple-array double-float (*))))
+         (harness-error "~A: the output array ~A is a ~S, not a (simple-array double-float (~D))."
+                        who name (type-of array) n))
+        ((/= (length array) n)
+         (harness-error "~A: the output array ~A has length ~D, not ~D." who name (length array) n))
+        (t array)))
+
+(defun fft-real (vector &optional re im)
+  "The unnormalised forward FFT of the real VECTOR (length n a power of two,
 2 to 2^24), by the engine's own FFT: (values re im), each a
 (simple-array double-float (n/2+1)). VECTOR may hold any reals, which are
 converted to double-float.
+
+RE and IM, given together, are the arrays to write the result to and return,
+two different (simple-array double-float (n/2+1)), so that many frames can be
+transformed without new arrays; without them the arrays are new. Any other type
+or length signals HARNESS-ERROR. A VECTOR that is not itself a (simple-array
+double-float (*)) is still converted to a new one. IFFT-REAL is the inverse.
 
 Examples:
 (fft-real (coerce '(1d0 0d0 0d0 0d0) '(simple-array double-float (*))))
@@ -995,19 +1012,66 @@ Examples:
 (fft-real #(1 0 0 0))
 => #(1.0d0 1.0d0 1.0d0)
 (nth-value 1 (fft-real (bin-sine 4 1)))
-=> #(0.0d0 -2.0d0 0.0d0)"
+=> #(0.0d0 -2.0d0 0.0d0)
+(let ((re (make-array 3 :element-type 'double-float))
+      (im (make-array 3 :element-type 'double-float)))
+  (fft-real #(1 0 0 0) re im)
+  re)
+=> #(1.0d0 1.0d0 1.0d0)"
   (let* ((x (double-vector vector "fft-real"))
          (n (length x))
-         (re (make-array (1+ (floor n 2)) :element-type 'double-float :initial-element 0d0))
-         (im (make-array (1+ (floor n 2)) :element-type 'double-float :initial-element 0d0)))
+         (bins (1+ (floor n 2))))
     (unless (and (>= n 2) (zerop (logand n (1- n))))
       (harness-error "fft-real: length ~D is not a power of two of at least 2." n))
-    (cffi:with-pointer-to-vector-data (px x)
+    (when (if re (or (null im) (eq re im)) im)
+      (harness-error "fft-real: give two different output arrays, RE and IM, or neither."))
+    (let ((re (output-array re bins "fft-real" "RE"))
+          (im (output-array im bins "fft-real" "IM")))
+      (cffi:with-pointer-to-vector-data (px x)
+        (cffi:with-pointer-to-vector-data (pre re)
+          (cffi:with-pointer-to-vector-data (pim im)
+            (check-status (ah-call "ah_fft_real" :int64 n :pointer px :pointer pre :pointer pim :int32)
+                          "fft-real"))))
+      (values re im))))
+
+(defun ifft-real (re im &optional x)
+  "The inverse of FFT-REAL, scaled by 1/n, by the engine's own FFT: the n real
+samples, a (simple-array double-float (n)), whose spectrum is RE + j IM. RE and
+IM hold bins 0 to n/2, so each has length n/2+1, where n is a power of two, 2 to
+2^24. They may hold any reals, which are converted to double-float, and are not
+changed. What IM holds at bins 0 and n/2 is ignored, as a real signal's spectrum
+is real there.
+
+X, when given, is the array to write the samples to and return, a (simple-array
+double-float (n)), so that many frames can be transformed without new arrays;
+without it the array is new. Any other type or length signals HARNESS-ERROR. An
+RE or IM that is not itself a (simple-array double-float (*)) is still converted
+to a new one.
+
+Examples:
+(ifft-real #(1 1 1) #(0 0 0))
+=> #(1.0d0 0.0d0 0.0d0 0.0d0)
+(ifft-real #(4 0 0) #(0 0 0))
+=> #(1.0d0 1.0d0 1.0d0 1.0d0)
+(let ((x (make-array 4 :element-type 'double-float)))
+  (ifft-real #(0 0 4) #(0 0 0) x)
+  x)
+=> #(1.0d0 -1.0d0 1.0d0 -1.0d0)"
+  (let* ((re (double-vector re "ifft-real"))
+         (im (double-vector im "ifft-real"))
+         (bins (length re))
+         (n (* 2 (1- bins))))
+    (unless (= bins (length im))
+      (harness-error "ifft-real: RE has ~D bins and IM ~D." bins (length im)))
+    (unless (and (>= n 2) (zerop (logand n (1- n))))
+      (harness-error "ifft-real: ~D bins are not n/2+1 for n a power of two of at least 2." bins))
+    (let ((x (output-array x n "ifft-real" "X")))
       (cffi:with-pointer-to-vector-data (pre re)
         (cffi:with-pointer-to-vector-data (pim im)
-          (check-status (ah-call "ah_fft_real" :int64 n :pointer px :pointer pre :pointer pim :int32)
-                        "fft-real"))))
-    (values re im)))
+          (cffi:with-pointer-to-vector-data (px x)
+            (check-status (ah-call "ah_ifft_real" :int64 n :pointer pre :pointer pim :pointer px :int32)
+                          "ifft-real"))))
+      x)))
 
 (defparameter +window-kinds+
   `((:rect 0) (:hann 1) (:blackman-harris 2) (:bartlett 3) (:hamming 4)

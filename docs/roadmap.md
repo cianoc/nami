@@ -33,6 +33,10 @@ Every feature in `docs/spec.md` is assigned to a plan below, or listed under "La
 | 10 | Plugin hosting | CLAP, then VST3 |
 | 11 | Windows and release | WASAPI, then ASIO; MMCSS for workers; the release image per platform bundling the engine, client library and Odin toolchain |
 
+## Light steps between plans
+
+- **Right after 3b4 merges, before 3c: build the harness with `-o:speed`** (Light). It is built without an optimisation level today, so a real FFT of 2048 samples takes about 120 µs instead of 22 µs. Check that every result stays bit-identical to the unoptimised build's, and that the tests' error bounds and the harness's argument checks still hold.
+
 ## Later (not planned yet)
 
 The spec marks these as later or far future, or as open risks with no design yet:

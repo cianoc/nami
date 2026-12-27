@@ -1034,8 +1034,8 @@ Examples:
 samples, a (simple-array double-float (n)), whose spectrum is RE + j IM. RE and
 IM hold bins 0 to n/2, so each has length n/2+1, where n is a power of two, 2 to
 2^24. They may hold any reals, which are converted to double-float, and are not
-changed. A real signal's IM is 0 at bins 0 and n/2: set them to 0 after changing
-a spectrum, as another value there is not ignored but spoils the samples.
+changed. What IM holds at bins 0 and n/2 is ignored, as a real signal's spectrum
+is real there.
 
 X, when given, is the array to write the samples to and return, a (simple-array
 double-float (n)), so that many frames can be transformed without new arrays;

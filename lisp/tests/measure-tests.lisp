@@ -197,7 +197,8 @@
         (true (< (abs (- mag 512d0)) 1d-9) "magnitude at bin 10 is ~A" mag)))))
 
 ;;; FFT-REAL and IFFT-REAL with output arrays, and the inverse. What is exact
-;;; is asserted exactly; the measured errors are printed.
+;;; is asserted exactly; the bounds on the rest are at least five times the
+;;; worst measured.
 
 (defun double-array (n &optional (fill 0d0))
   (make-array n :element-type 'double-float :initial-element fill))
@@ -230,24 +231,41 @@
   (is equalp (am:ifft-real (double-array 3 1d0) (double-array 3))
       (am:ifft-real #(1 1 1) '(0 0 0))))
 
-(define-test ifft-measured-errors
-  ;; Printed, not asserted: the round trip, the difference from the private
-  ;; INVERSE-FFT-REAL, and a sine and cosine between known bins.
+(define-test ifft-errors
+  ;; The round trip, the difference from the private INVERSE-FFT-REAL, and a
+  ;; cosine and a sine from their bins.
   (dolist (n '(2 4 8 64 1024 2048 4096 65536))
     (let ((x (am:white-noise n)))
       (multiple-value-bind (re im) (am:fft-real x)
-        (let ((y (am:ifft-real re im)))
+        (let* ((y (am:ifft-real re im))
+               (round-trip (max-difference x y))
+               (against (max-difference y (am::inverse-fft-real re im n))))
           (is = n (length y))
-          (format t "~&ifft-real n = ~D: round trip ~,2E, against inverse-fft-real ~,2E"
-                  n (max-difference x y)
-                  (max-difference y (am::inverse-fft-real re im n)))))))
+          (true (< round-trip 1d-14) "n = ~D: round trip ~,2E" n round-trip)
+          (true (< against 1d-14) "n = ~D: against inverse-fft-real ~,2E" n against)))))
   (let* ((n 1024) (re (double-array 513)) (im (double-array 513)))
     ;; 1/2 cos(bin 10) - 1/4 sin(bin 37)
     (setf (aref re 10) 256d0 (aref im 37) 128d0)
     (let ((want (double-array n)))
       (dotimes (i n)
         (setf (aref want i) (- (* 1/2 (cos (/ (* 2 pi 10 i) n))) (* 1/4 (sin (/ (* 2 pi 37 i) n))))))
-      (format t "~&ifft-real n = ~D: known spectrum ~,2E~%" n (max-difference want (am:ifft-real re im))))))
+      (let ((err (max-difference want (am:ifft-real re im))))
+        (true (< err 5d-14) "known spectrum ~,2E" err)))))
+
+(define-test ifft-ignores-end-imaginary-parts
+  ;; A real signal's spectrum is real at bins 0 and n/2: whatever IM holds
+  ;; there changes no bit of the result, which stays INVERSE-FFT-REAL's.
+  (dolist (n '(2 2048))
+    (multiple-value-bind (re im) (am:fft-real (am:white-noise n))
+      (setf (aref im 0) 0d0 (aref im (/ n 2)) 0d0)
+      (let ((want (am:ifft-real re im)))
+        (loop for (first last) in '((3d0 0d0) (0d0 -5d0) (3d0 -5d0))
+              do (setf (aref im 0) first (aref im (/ n 2)) last)
+                 (let* ((y (am:ifft-real re im))
+                        (err (max-difference y (am::inverse-fft-real re im n))))
+                   (is equalp want y)
+                   (true (< err 1d-14) "n = ~D, ends ~A and ~A: against inverse-fft-real ~,2E"
+                         n first last err)))))))
 
 (define-test fft-output-arrays
   ;; The arrays given are the ones returned, hold what a call without them

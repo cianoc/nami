@@ -1473,10 +1473,7 @@ SRC/stretch ops exist."
                                  (merge-channels
                                   (mapcar (lambda (c) (test-scale-sound c target))
                                           (split-channels cur))))))
-                 (let* ((tr (first (nami-sound::sound-loop-tracks (nami-sound::%raw cur))))
-                        (ivs (gethash tr (nami-sound::pending-loops-origin-intervals
-                                          nami-sound::*pending-loops*))))
-                   (push (length ivs) counts)))))))
+                 (push (first (nami-sound::%loop-origin-counts cur)) counts))))))
       (is equal '((2 6)) (loop-spans out))
       (is equal '() warnings)
       (is = 18 (length counts))
@@ -1650,11 +1647,17 @@ SRC/stretch ops exist."
 (define-test snapshot-in-an-edit-keeps-slivers-tests
   :parent nami-sound/tests
   ;; A step that leaves the audio unchanged passes on what the edit hasn't settled yet.
-  ;; 4 frames, a label or region [0, 3). A region function scales [2, 4) to 1 frame, so that
-  ;; the annotation's last frame gets none, cuts there, joins the two pieces and scales up.
+  ;; 4 frames, a label, region or loop [0, 3). A region function scales [2, 4) to 1 frame, so
+  ;; that the annotation's last frame gets none, cuts there, joins the two pieces and scales up.
   (loop
-    for (s spans) in (list (list (add-label (silent-sound 4) :l (fr 0) :end (fr 3)) #'label-spans)
-                           (list (add-region (silent-sound 4) :l (fr 0) (fr 3)) #'region-spans))
+    with pieces = '((nil ((:l 0 4) (:l 6 7)) ()) (t ((:l 2 7)) ()))
+    for (s spans expected)
+      in (list (list (add-label (silent-sound 4) :l (fr 0) :end (fr 3)) #'label-spans pieces)
+               (list (add-region (silent-sound 4) :l (fr 0) (fr 3)) #'region-spans pieces)
+               ;; Only whole loops are listed. The trim of S drops its loop, and swapped, the
+               ;; edit does too: there, the loop has no end before that trim is joined on.
+               (list (version-sound (looped-version 4 '((0 3)))) #'loop-spans
+                     '((nil ((0 4)) ((0 3))) (t ((2 7)) ((0 3) (0 3))))))
     do (flet ((edited (swapped-p snapshots)
                 (flet ((kept (name sound) (if (member name snapshots) (snapshot sound name) sound)))
                   (apply-to-region
@@ -1672,13 +1675,14 @@ SRC/stretch ops exist."
                               (:first :second :before :after :joined)))
            ;; The original's last frame goes on from the annotation only if that doesn't have
            ;; the frame already, from the sliver. The side of the cut that comes first has it.
-           (loop for (swapped-p . rows) in '((nil (:l 0 4) (:l 6 7)) (t (:l 2 7)))
+           (loop for (swapped-p rows dropped) in expected
                  do (multiple-value-bind (out warnings)
                         (collecting-warnings
                           (join-sounds (list (edited swapped-p snapshots) (trim s (fr 2) (fr 3)))))
                       (is equal rows (funcall spans out)
                           "~A, swapped ~A, snapshots ~A" spans swapped-p snapshots)
-                      (is equal '() warnings)))))))
+                      (is equal (loop for (start end) in dropped collect (loop-warning start end)) warnings
+                          "~A, swapped ~A, snapshots ~A, warnings" spans swapped-p snapshots)))))))
 
 (define-test labels-keep-their-order-tests
   :parent nami-sound/tests
@@ -2088,6 +2092,655 @@ SRC/stretch ops exist."
     (is equal '((:r 0 8 (0)) (:r 0 8 (1)))
         (region-rows (join-sounds (list (remix (trim three (fr 0) (fr 4)) '((0.5d0 0.5d0 0) (0 0 1)))
                                         (remix (trim three (fr 4) (fr 8)) '((1 0 0) (0 0 1)))))))))
+
+;;; Loops
+;;;
+;;; Chains of edits as recipes (see REFERENCE-MODEL-TESTS), on S. The model has to give the
+;;; expected loops and warnings too.
+
+(defun looped-version (frames loops &optional (channels 1))
+  "S, FRAMES silent frames with file loops LOOPS, a list of (START END)."
+  (let ((m (ref-new frames channels)))
+    (loop for (start end) in loops do (setf m (ref-add m :loop :loop start end)))
+    (make-version 's (silent-sound frames :channels channels
+                                          :metadata (list :loops (loop for (start end) in loops
+                                                                       collect (list :mode :forward :start start
+                                                                                     :end end :count 0))))
+                  m)))
+
+(defun edited-version (recipe original)
+  "Returns (VALUES VERSION LOST WARNINGS) of the last edit of RECIPE. Unlike VERSION-FROM-RECIPE,
+it makes a version that RECIPE has several times only once."
+  (let ((made (make-hash-table :test #'equal)))
+    (labels ((version (recipe)
+               (cond ((eq recipe 's) original)
+                     ((gethash recipe made))
+                     (t (let ((sources (loop for x in (rest recipe)
+                                             while (or (eq x 's) (and (consp x) (keywordp (first x)))) collect x)))
+                          (multiple-value-bind (new lost warnings)
+                              (apply-piece-edit (first recipe) (mapcar #'version sources)
+                                                (nthcdr (1+ (length sources)) recipe))
+                            (values (setf (gethash recipe made) new) lost warnings)))))))
+      (version recipe))))
+
+(defun check-loops (what original recipe loops dropped)
+  "Checks that RECIPE gives LOOPS, and that its last edit warns about those DROPPED."
+  (multiple-value-bind (version lost warnings) (edited-version recipe original)
+    (let ((loops (sort-rows loops))
+          (expected (sort-rows (loop for (start end) in dropped collect (loop-warning start end)))))
+      (is equal loops (ref-view (version-model version) :loop) "~A, the model's loops" what)
+      (is equal loops (sound-view (version-sound version) :loop) "~A, the code's loops" what)
+      (is equal expected (sort-rows (loop for (start end) in lost collect (loop-warning start end)))
+          "~A, dropped by the model" what)
+      (is equal expected (sort-rows warnings) "~A, dropped by the code" what))
+    version))
+
+(define-test alike-loop-slivers-stay-apart-tests
+  :parent nami-sound/tests
+  ;; On the left channel, pieces of the loop follow silence and all get no frame when it's scaled
+  ;; to one. The first and the last are alike. After a merge, a piece is joined on that goes on
+  ;; from one of them. Which of them is last decides whether there's a loop.
+  (flet ((joined (pieces next)
+           `(:join (:merge (:scale (:insert-silence (:join ,@pieces) 0 5) 1) (:trim s 0 1))
+                   (:merge ,next ,next))))
+    (let ((s (looped-version 2 '((0 2))))
+          (whole (joined '((:trim s 0 1) s (:trim s 0 1)) '(:trim s 1 2))))
+      (check-loops "The last piece goes on into the next" s whole '((1 2)) '())
+      (check-loops "That loop cut off" s `(:cut ,whole 1 2) '() '((1 2)))
+      (check-loops "S replaced by that loop" s `(:replace-region (:merge s s) ,whole 0 2) '((1 2)) '()))
+    (check-loops "Only the middle piece would go on" (looped-version 3 '((0 3)))
+                 (joined '((:trim s 0 1) (:trim s 0 2) (:trim s 0 1)) '(:trim s 2 3))
+                 '() '())))
+
+(define-test alike-loop-slivers-in-a-file-tests
+  :parent nami-sound/tests
+  ;; The same with exported operations only, from a file to a file.
+  (let ((in (make-temp-audio-path "slivers-in" "wav")) (out (make-temp-audio-path "slivers-out" "wav")))
+    (unwind-protect
+         (muffling
+           (write-sound (make-sound-from-arrays (list (make-array 96 :initial-element 0.1d0))
+                                                :sample-rate 48000 :format :f64
+                                                :metadata '(:loops ((:mode :forward :start 0 :end 2 :count 0))))
+                        in :format :wav)
+           (flet ((silence (frames) (make-silence (fr frames) :channels 1 :sample-rate 48000)))
+             (let* ((s (read-sound in))
+                    (first-half (trim s (fr 0) (fr 1)))
+                    (second-half (trim s (fr 1) (fr 2)))
+                    (pieces (join-sounds (list (silence 96) first-half (trim s (fr 0) (fr 2)) first-half
+                                               (silence 2))))
+                    (left (resample (trim (resample pieces 4000) (fr 0) (fr 8)) 48000))
+                    (right (join-sounds (list first-half (silence (1- (sound-frames left))))))
+                    (joined (join-sounds (list (merge-channels (list left right))
+                                               (merge-channels (list second-half second-half))))))
+               (is equal '((96 97)) (loop-spans joined))
+               (write-sound joined out :format :wav)
+               (is equal '((96 97)) (loop-spans (read-sound out))))))
+      (dolist (path (list in out)) (when (probe-file path) (delete-file path))))))
+
+(define-test merged-loop-slivers-stay-apart-tests
+  :parent nami-sound/tests
+  ;; These slivers have all of a loop, so they never show in a result, but a version keeps each.
+  (loop for (frames loops recipe expected)
+          in '((8 ((3 4) (6 7))
+                (:merge (:split (:swap (:scale-reversed s 2)) 0)
+                 (:scale (:join (:join (:scale (:scale-reversed (:split s 0) 2) 3)
+                                       (:scale (:scale-reversed (:split s 0) 2) 3))
+                                (:scale-reversed (:scale-reversed (:split s 0) 2) 17)
+                                (:split (:swap (:scale-reversed s 2)) 0))
+                         2))
+                (0 0 0 0 1 1 2 2))
+               (4 ((1 2) (3 4))
+                (:merge (:trim (:trim (:replace-region (:split s 0) (:split s 0) 1 3) 5 6) 0 1)
+                 (:scale (:join (:scale (:replace-region (:split s 0) (:split s 0) 1 3) 4)
+                                (:scale (:replace-region (:split s 0) (:split s 0) 1 3) 4)
+                                (:scale (:replace-region (:split s 0) (:split s 0) 1 3) 4))
+                         1))
+                (0 0 0 0 1 1 1 1 1))
+               (4 ((0 1) (2 4))
+                (:merge (:insert-silence (:split (:join s s) 1) 5 3)
+                 (:scale (:scale (:insert-silence (:split (:join s s) 1) 5 3) 1) 11))
+                (0 0 0 11)))
+        do (let ((version (edited-version recipe (looped-version frames loops 2))))
+             (is equal expected
+                 (loop for cells across (aref (ref-gaps (version-model version)) 0)
+                       for position from 0
+                       append (loop for cell in cells collect position)))
+             (is equal expected
+                 (sort (loop for track in (nami-sound::sound-loop-tracks (version-sound version))
+                             for start = (nami-sound::loop-track-start track)
+                             when (= start (nami-sound::loop-track-end track)) collect start)
+                       #'<)))))
+
+(define-test alike-loop-slivers-on-two-of-three-channels-tests
+  :parent nami-sound/tests
+  ;; Channel 0 has the slivers A S A, channel 2 has A A A, and channel 1 has A as a frame. The
+  ;; first two A's are the same on channels 0 and 2. The third A and the frame are copies of
+  ;; their own, so only channel 0's last A goes on into the frame that's joined on.
+  (let ((s (looped-version 2 '((0 2))))
+        (merged '(:merge (:scale (:insert-silence (:join (:trim s 0 1) s (:trim s 0 1)) 0 5) 1)
+                         (:trim s 0 1)
+                         (:scale (:insert-silence (:join (:trim s 0 1) (:trim s 0 1) (:trim s 0 1)) 0 5) 1)))
+        (next '(:trim s 1 2)))
+    (check-loops "Merged" s merged '() '())
+    (check-loops "Joined" s `(:join ,merged (:merge ,next ,next ,next)) '((1 2)) '())))
+
+(define-test loop-copies-separated-before-hand-off-tests
+  :parent nami-sound/tests
+  ;; A merge on its own makes the channels' copies separate before it hands off slivers, as in a
+  ;; region function.
+  (let ((pieces '(:insert (:join (:scale s 4) (:scale s 4)) s 3)))
+    (check-loops "One frame" (looped-version 1 '((0 1)) 2)
+                 `(:merge (:repeat (:scale (:split ,pieces 0) 1)) (:scale (:split ,pieces 1) 2))
+                 '((0 1) (1 2)) '()))
+  (let ((reversed '(:reverse (:edit-region s 11 14 (0)
+                              ((:split (0) (1)) (:insert (1 1) (2)) (:split (0) (0))
+                               (:edit-region (3) (0 3 nil ((:scale (0) (8)) (:scale (1) (4)) (:join (2 0) nil))))
+                               (:reverse (4) nil) (:scale (5) (6)) (:merge (2 6) nil) (:scale (7) (3)))))))
+    (check-loops "A chain found by the stress run" (looped-version 16 '((5 7) (9 15)) 2)
+                 `(:merge
+                   (:scale (:split (:scale-region-reversed ,reversed 5 13 13) 0) 4)
+                   (:scale (:edit-region (:split ,reversed 1) 2 3 nil
+                            ((:split (0) (0)) (:join (1 1) nil) (:split (0) (0))
+                             (:edit-region (3) (0 1 nil
+                                                ((:scale (0) (19)) (:scale (1) (2)) (:join (2 0) nil)
+                                                 (:split (2) (0)) (:join (4 4) nil) (:scale (5) (21))
+                                                 (:split (5) (0)) (:reverse-region (7) (0 2))
+                                                 (:scale-reversed (8) (12)) (:scale (9) (21))
+                                                 (:merge (6 10) nil) (:split (11) (0)))))
+                             (:trim (4) (15 20)) (:scale (5) (2)) (:merge (2 6) nil) (:split (7) (0))))
+                           4))
+                 '((2 3)) '((0 2)))))
+
+(define-test merge-keeps-a-loops-name-on-its-copy-tests
+  :parent nami-sound/tests
+  ;; Copies of a loop that start together, were split off equally often and were on one channel
+  ;; before a merge. The one that had the loop's name there keeps it.
+  (check-loops "Copies [0, 1), which has the name, and [0, 8)" (looped-version 4 '((2 4)) 2)
+               '(:replace-region
+                 (:edit-region (:join s s) nil nil nil
+                  ((:split (0) (0))
+                   (:edit-region (0) (2 5 nil ((:scale (0) (1)) (:join (0 1) ()) (:scale-reversed (2) (17)))))
+                   (:edit-region (2) (nil nil nil ((:repeat (0) ()) (:trim (1) (24 28)) (:scale (2) (44))
+                                                   (:merge (1 3) ()) (:split (4) (0)))))
+                   (:scale (3) (8))
+                   (:merge (1 4) ())))
+                 s 1 1)
+               '((0 1) (3 5) (6 7) (6 8) (8 9) (10 11) (10 12)) '((0 8)))
+  (let ((edited '(:edit-region s nil nil nil
+                  ((:split (0) (1))
+                   (:edit-region (1) (8 10 nil ((:scale (0) (2)) (:reverse (0) nil) (:join (2 2) nil))))
+                   (:split (0) (1))
+                   (:edit-region (3) (nil nil nil
+                                      ((:join (0 0) nil) (:split (1) (0)) (:join (2 2) nil)
+                                       (:scale-reversed (3) (13)) (:split (1) (0)) (:trim (5) (0 13))
+                                       (:merge (4 6) nil) (:split (7) (0)))))
+                   (:merge (2 4) nil)))))
+    (check-loops "A chain found by the stress run" (looped-version 11 '((0 11)) 2)
+                 `(:replace-region (:join s (:scale ,edited 2)) ,edited 9 13)
+                 '((9 12) (9 20) (12 16) (16 19) (19 22)) '())))
+
+(define-test merge-with-a-lower-channel-moves-no-name-tests
+  :parent nami-sound/tests
+  ;; One channel has two copies of S's loop, [0, 2) and [0, 4), and the second has the name. The
+  ;; last step merges it with a lower channel that has half of the loop, which leaves both with
+  ;; equal standing. The lower channel has neither whole, so the other one decides: [0, 4) came
+  ;; first there, and keeps the name. Putting S in place of everything loses [0, 2), before that
+  ;; merge and after. The model is wrong here after the merge, so this checks only the code.
+  (let ((s (looped-version 4 '((0 4)) 2))
+        (steps '((:split (0) (0)) (:scale (1) (2)) (:insert-silence (2) (2 2))
+                 (:trim (1) (0 2)) (:insert-silence (4) (2 2))
+                 (:merge (1 3) ()) (:split (6) (0))
+                 (:merge (5 7) ()))))
+    (loop for (what . count) in '(("Before the last merge" . 6) ("After it" . 8))
+          for version = (edited-version `(:edit-region s nil nil nil ,(subseq steps 0 count)) s)
+          do (is equal '((0 2) (0 4)) (sound-view (version-sound version) :loop) "~A, the loops" what)
+             (is equal (list (loop-warning 0 2))
+                 (nth-value 2 (apply-piece-edit :replace-region (list version s) '(0 4)))
+                 "~A, the loop dropped when S replaces it all" what))))
+
+(define-test merge-that-splits-a-copy-off-again-moves-its-name-tests
+  :parent nami-sound/tests
+  ;; One channel has two copies of S's loop, [0, 6) and [0, 4), split off once each, and the first
+  ;; has the name. The last step merges it with a lower channel that has only the end of [0, 6).
+  ;; So that copy is split off once more. The two don't have equal standing then, and [0, 4), split
+  ;; off less often, gets the name.
+  (let ((s (looped-version 4 '((0 4)) 2))
+        (steps '((:split (0) (0)) (:insert-silence (1) (0 6)) (:trim (2) (0 6)) (:scale (1) (6))
+                 (:overlay (3 4) (0)) (:overlay (5 1) (0))
+                 (:trim (6) (4 6)) (:insert-silence (7) (2 4)))))
+    (loop for (what last lost) in '(("Merged with itself" (:merge (6 6) ()) (0 4))
+                                    ("Merged with the lower channel" (:merge (8 6) ()) (0 6)))
+          for version = (edited-version `(:edit-region s nil nil nil (,@steps ,last)) s)
+          do (is equal '((0 4) (0 6)) (sound-view (version-sound version) :loop) "~A, the loops" what)
+             (is equal (list (apply #'loop-warning lost))
+                 (nth-value 2 (apply-piece-edit :replace-region (list version s) '(0 6)))
+                 "~A, the loop dropped when S replaces it all" what))))
+
+(define-test merge-of-two-holders-keeps-the-lower-channel-s-name-tests
+  :parent nami-sound/tests
+  ;; Two channels have whole copies of S's loop that start together. In the lower one [0, 2) has the
+  ;; name, as it's the only whole one there, and in the other one [0, 4) has it. After the merge
+  ;; both have equal standing, so the lower channel decides, and [0, 2) keeps the name.
+  (let ((s (looped-version 4 '((0 4)) 2))
+        (steps '((:split (0) (0)) (:scale (1) (2)) (:insert-silence (2) (2 2))
+                 (:trim (1) (0 2)) (:insert-silence (4) (2 2))
+                 (:merge (1 3) ()) (:split (6) (0))
+                 (:trim (7) (0 2)) (:insert-silence (8) (2 2)))))
+    (loop for (what last loops . lost) in '(("The lower channel" (:merge (9 9) ()) ((0 2)))
+                                            ("The other channel" (:merge (7 7) ()) ((0 2) (0 4)) (0 2))
+                                            ("Merged" (:merge (9 7) ()) ((0 2) (0 4)) (0 4)))
+          for version = (edited-version `(:edit-region s nil nil nil (,@steps ,last)) s)
+          do (is equal loops (sound-view (version-sound version) :loop) "~A, the loops" what)
+             (is equal (mapcar (lambda (loop) (apply #'loop-warning loop)) lost)
+                 (nth-value 2 (apply-piece-edit :replace-region (list version s) '(0 4)))
+                 "~A, the loops dropped when S replaces it all" what))))
+
+(define-test merge-goes-by-the-lowest-channel-with-a-whole-copy-tests
+  :parent nami-sound/tests
+  ;; Channel 0 has only the ends of the copies [0, 4) and [0, 3) of S's loop. Channel 1 has [0, 3)
+  ;; and [0, 2) whole, and channel 2 all three. The merge splits [0, 3) off twice, and the others
+  ;; once. Channel 1 is the lowest that has one of these two whole, so [0, 2) gets the name, though
+  ;; [0, 3) had it on that channel before, and [0, 4) on channel 2.
+  (let ((s (looped-version 4 '((0 4)) 3))
+        (steps '((:split (0) (0)) (:scale (1) (3)) (:insert-silence (2) (3 1))
+                 (:scale (1) (2)) (:insert-silence (4) (2 2))
+                 (:overlay (1 3) (0)) (:overlay (6 5) (0))
+                 (:trim (7) (2 4)) (:insert-silence (8) (0 2))
+                 (:trim (7) (0 3)) (:insert-silence (10) (3 1)))))
+    (loop for (what last loops . lost)
+            in '(("Channel 1 before" (:merge (11 11 11) ()) ((0 2) (0 3)) (0 2))
+                 ("Channel 2 before" (:merge (7 7 7) ()) ((0 2) (0 3) (0 4)) (0 2) (0 3))
+                 ("Merged" (:merge (9 11 7) ()) ((0 2) (0 3) (0 4)) (0 3) (0 4)))
+          for version = (edited-version `(:edit-region s nil nil nil (,@steps ,last)) s)
+          do (is equal loops (sound-view (version-sound version) :loop) "~A, the loops" what)
+             (is equal (sort-rows (mapcar (lambda (loop) (apply #'loop-warning loop)) lost))
+                 (sort-rows (nth-value 2 (apply-piece-edit :replace-region (list version s) '(0 4))))
+                 "~A, the loops dropped when S replaces it all" what))))
+
+(define-test merge-keeps-the-order-of-loop-copies-tests
+  :parent nami-sound/tests
+  ;; One channel has two copies of S's loop, [0, 4) and [0, 6). Merged with itself, or with a
+  ;; lower channel that has only part of them, the one that came first there, and so had the name,
+  ;; keeps it. Putting S in place of everything loses the other copy, [0, 4). The model is wrong
+  ;; after some of these merges, so this checks only the code.
+  (let ((s (looped-version 4 '((0 4)) 2)))
+    (flet ((check (what steps lower channel)
+             (dolist (first (list channel lower))
+               (let ((version (edited-version
+                               `(:edit-region s nil nil nil (,@steps (:merge (,first ,channel) ())))
+                               s)))
+                 (is equal (list (loop-warning 0 4))
+                     (nth-value 2 (apply-piece-edit :replace-region (list version s) '(0 6)))
+                     "~A, merged with step ~D" what first)))))
+      ;; The lower channel has the end of [0, 6), so on the higher one that's split off again. Both
+      ;; copies have then been split off twice, but before the merge it was once for [0, 6).
+      (check "Mixed in twice and once"
+             '((:split (0) (0)) (:insert-silence (1) (0 6)) (:trim (2) (0 6)) (:scale (1) (6))
+               (:overlay (3 1) (0)) (:overlay (3 5) (0)) (:overlay (6 4) (0))
+               (:trim (7) (4 6)) (:insert-silence (8) (2 4)))
+             9 7)
+      ;; Both are mixed in once, [0, 6) first, and the lower channel has the start of both.
+      (check "Mixed in once each"
+             '((:split (0) (0)) (:insert-silence (1) (0 6)) (:trim (2) (0 6)) (:scale (1) (6))
+               (:insert-silence (1) (0 2)) (:overlay (3 4) (0)) (:overlay (6 5) (0)) (:reverse (7) ())
+               (:trim (8) (0 2)) (:insert-silence (9) (2 4)))
+             10 8))))
+
+(define-test loop-copies-of-unequal-standing-tests
+  :parent nami-sound/tests
+  ;; Two copies of S's loop start at frame 0: [0, 2), mixed in twice, and after that [0, 4),
+  ;; mixed in once. The one split off less often keeps the name, so S replaces it.
+  (let ((mixed-in '(:overlay (:trim (:insert-silence s 0 4) 0 4) s 0)))
+    (check-loops "Mixed in twice and once" (looped-version 4 '((0 4)))
+                 `(:replace-region (:overlay (:overlay (:trim (:insert-silence s 0 4) 0 4) (:scale ,mixed-in 2) 0)
+                                             s 0)
+                                   s 0 4)
+                 '((0 4)) '((0 2)))))
+
+(define-test each-frame-keeps-its-loops-name-tests
+  :parent nami-sound/tests
+  ;; W is S twice, with loops of their own: the first is S's, so if a loop named after it is
+  ;; replaced by S, it isn't lost.
+  (flet ((replaced (loop end) `(:replace-region ,loop s 0 ,end)))
+    (let* ((s (looped-version 4 '((0 4))))
+           (w '(:repeat s))
+           ;; Three frames of a loop, the first from W's second loop, the others from its first.
+           (part `(:join (:trim ,w 5 6) (:trim ,w 2 4))))
+      (check-loops "The end of a cut-off part, reversed" s
+                   (replaced `(:join (:reverse (:trim ,part 1 3)) (:reverse (:trim ,w 4 6))) 4)
+                   '((0 4)) '())
+      (check-loops "A part scaled and reversed is named after its first frame in the source" s
+                   (replaced `(:join (:scale-reversed ,part 6) (:scale-reversed (:trim ,w 4 5) 2)) 8)
+                   '((0 4)) '((0 8))))
+    ;; A sliver, the start of W's second loop, goes to the rest of the first.
+    (let* ((s (looped-version 6 '((0 6))))
+           (w '(:repeat s))
+           (loop `(:join (:scale (:insert-silence (:trim ,w 6 7) 0 2) 1) (:trim ,w 1 6))))
+      (check-loops "A part that took on a sliver before it is named after that" s
+                   (replaced loop 6) '((0 6)) '((1 6)))
+      ;; This part, frames 2 to 5 of the loop, isn't whole, and just its first frame has the name.
+      (let ((part `(:join (:scale (:insert-silence (:trim ,w 8 9) 0 2) 1) (:trim ,w 3 6))))
+        (check-loops "In a cut-off part that's only the first frame" s
+                     (replaced `(:join (:reverse (:trim ,part 1 4)) (:reverse (:trim ,w 0 2))) 5)
+                     '((0 6)) '())))))
+
+(define-test step-that-changes-nothing-keeps-lost-loops-tests
+  :parent nami-sound/tests
+  ;; S twice has loops [0, 2) and [2, 4). Frames 1 and 2 joined to themselves have the start of
+  ;; the second before the end of the first, but each frame is still of its own loop.
+  (loop for (name . steps) in '(("no extra step" (:join (0 0) ()) (:trim (1) (2 3)))
+                                ("a trim that keeps everything"
+                                 (:join (0 0) ()) (:trim (1) (0 4)) (:trim (2) (2 3))))
+        do (check-loops name (looped-version 2 '((0 2)))
+                        `(:edit-region (:repeat s) 1 3 nil ,steps) '((0 2)) '((2 4)))))
+
+(define-test loops-keep-their-order-tests
+  :parent nami-sound/tests
+  ;; The order in which SOUND-METADATA lists loops that start together, which is also a file's:
+  ;; as they were placed. Here the longer one was placed first, on the lower channel. The merge
+  ;; with S, where the other comes first, makes copies of both.
+  (let ((version (edited-version
+                  '(:edit-region s nil nil nil
+                    ((:trim (0) (2 4))
+                     (:trim (0) (0 1)) (:insert-silence (2) (1 1)) (:merge (1 3) ()) (:split (4) (0))
+                     (:insert-silence (5) (0 6)) (:insert-silence (0) (4 4)) (:merge (7 6) ())
+                     (:split (8) (0))))
+                  (looped-version 4 '((0 1) (2 4))))))
+    (is equal '((0 1) (2 4) (6 8) (6 7)) (loop-spans (version-sound version)))
+    (is equal '((0 1) (2 4) (6 7) (6 8)) (ref-view (version-model version) :loop)))
+  ;; Two copies that start together, and the same twice as long on the other channel. A mix
+  ;; numbers its copies in the order of that list.
+  (let ((version (edited-version
+                  '(:edit-region s nil nil nil
+                    ((:split (0) (0)) (:scale (1) (2)) (:overlay (1 2) (0)) (:scale (3) (8))
+                     (:insert-silence (3) (4 4)) (:merge (5 4) ()) (:overlay (6 6) (1))))
+                  (looped-version 4 '((0 4)) 2))))
+    (is equal '((0 4) (0 2) (0 8) (0 4) (1 5) (1 3) (1 9) (1 5)) (loop-spans (version-sound version)))
+    (is equal '((0 2) (0 4) (0 4) (0 8) (1 3) (1 5) (1 5) (1 9)) (ref-view (version-model version) :loop))))
+
+(define-test loops-that-start-together-are-listed-by-copy-tests
+  :parent nami-sound/tests
+  ;; Copies of S's loop, half as long and mixed in after it, end where it ends. Once reversed they
+  ;; all start together, and the original is still first in the list, though the copies are placed
+  ;; first. The model sorts its loops by where they end, so this checks only the code.
+  (let* ((s (version-sound (looped-version 4 '((0 4)))))
+         (short (test-scale-sound s 2)))
+    (flet ((reversed (copies)
+             (let ((mix s))
+               (dotimes (i copies (reverse-sound mix))
+                 (setf mix (overlay mix short :at (fr 2)))))))
+      (is equal '((0 4) (0 2)) (loop-spans (reversed 1)))
+      (is equal (list (loop-warning 0 4) (loop-warning 0 2))
+          (nth-value 1 (collecting-warnings (trim (reversed 1) (fr 1) (fr 4)))))
+      ;; A WAV file has room for the first 16 loops in the list.
+      (let ((path (make-temp-audio-path "seventeen-loops" "wav")))
+        (unwind-protect
+             (muffling
+               (write-sound (reversed 16) path :format :wav)
+               (is equal (cons '(0 4) (loop repeat 15 collect '(0 2))) (loop-spans (read-sound path))))
+          (when (probe-file path) (delete-file path))))))
+  ;; Two loops, mixed in again and reversed, still have their order after a split and a merge.
+  (let ((s (version-sound (looped-version 7 '((0 4) (0 7)) 2))))
+    (is equal '((0 7) (3 10) (3 7) (6 10))
+        (loop-spans (merge-channels (split-channels (reverse-sound (overlay s s :at (fr 3)))))))))
+
+(define-test untouched-steps-list-loops-by-start-tests
+  :parent nami-sound/tests
+  ;; A file can list its loops in any order, and an operation that changes no timing keeps that.
+  ;; A step inside a region function lists them by start, also if it's one of those operations.
+  (flet ((looped (frames loops)
+           (make-sound-from-arrays (list (make-array frames :initial-element 0.1d0))
+                                   :sample-rate 1000 :format :f64 :metadata (list :loops loops)))
+         (spans (start end) (list :mode :forward :start start :end end :count 0)))
+    (let ((s (add-label (add-mark (add-region (looped 6 (list (spans 3 5) (spans 0 2)))
+                                              :r (fr 1) (fr 2))
+                                  :m (fr 1))
+                        :l (fr 1)))
+          (edited '()))
+      (loop for (name step)
+              in (list (list "GAIN" (lambda (x) (gain x 0.5)))
+                       (list "FADE-IN" (lambda (x) (fade-in x (fr 2))))
+                       (list "NORMALIZE-PEAK" #'normalize-peak)
+                       (list "DITHER" #'dither-tpdf)
+                       (list "TRIM" (lambda (x) (trim x (fr 0) (fr 6))))
+                       (list "SNAPSHOT" (lambda (x) (snapshot x :here)))
+                       (list "ADD-REGION" (lambda (x) (add-region x :new (fr 2) (fr 4))))
+                       (list "REMOVE-REGION" (lambda (x) (remove-region x :r)))
+                       (list "ADD-MARK" (lambda (x) (add-mark x :new (fr 2))))
+                       (list "REMOVE-MARK" (lambda (x) (remove-mark x :m)))
+                       (list "ADD-LABEL" (lambda (x) (add-label x :new (fr 2))))
+                       (list "REMOVE-LABEL" (lambda (x) (remove-label x :l))))
+            do (is equal '((3 5) (0 2)) (loop-spans (funcall step s)) "~A" name)
+               (is equal '((0 2) (3 5))
+                   (loop-spans (apply-to-region s nil (lambda (x) (first (push (funcall step x) edited)))
+                                                :crossfade 0))
+                   "~A in a region function" name))
+      ;; Those versions are the same once the edit is over.
+      (dolist (version edited) (is equal '((0 2) (3 5)) (loop-spans version))))
+    ;; An entry of no length isn't a loop, and only what makes a loop is kept.
+    (let ((s (looped 6 (list (append (spans 3 5) '(:extra 1)) (spans 2 2) (spans 0 2)))))
+      (is equal (getf (sound-metadata s) :loops) (getf (sound-metadata (gain s 0.5)) :loops))
+      (is equal (list (spans 0 2) (spans 3 5))
+          (getf (sound-metadata (apply-to-region s nil (lambda (x) (gain x 0.5)) :crossfade 0)) :loops)))
+    ;; A WAV file has room for 16 loops.
+    (let ((s (looped 50 (cons (spans 40 41) (loop for i below 16 collect (spans i (1+ i))))))
+          (path (make-temp-audio-path "seventeen-loops-in-a-function" "wav")))
+      (unwind-protect
+           (muffling
+             (write-sound (apply-to-region s nil (lambda (x) (gain x 0.5)) :crossfade 0) path :format :wav)
+             (is equal (loop for i below 16 collect (list i (1+ i))) (loop-spans (read-sound path))))
+        (when (probe-file path) (delete-file path))))))
+
+(define-test lost-loops-are-reported-in-order-tests
+  :parent nami-sound/tests
+  ;; A region function that uses another sound, E, loses all of its loops in the last step. They
+  ;; are reported by where they started before that step, and then as they had been placed.
+  (flet ((lost (frames loops last-step)
+           (let ((p (silent-sound 4))
+                 (e (silent-sound frames :metadata (list :loops (loop for (start end) in loops
+                                                                       collect (list :mode :forward :count 0
+                                                                                     :start start :end end))))))
+             (nth-value 1 (collecting-warnings
+                            (apply-to-region p nil
+                                             (lambda (x) (join-sounds (list x (funcall last-step e))))
+                                             :crossfade 0))))))
+    ;; Once reversed, both start at 1, and [7, 8) was placed first.
+    (is equal (list (loop-warning 7 8) (loop-warning 6 8))
+        (lost 8 '((6 8) (7 8))
+              (lambda (e) (trim (reverse-sound e :region (span 1 8) :crossfade 0) (fr 6) (fr 8)))))
+    ;; A step that changes no timing leaves them as E lists them.
+    (is equal (list (loop-warning 7 8) (loop-warning 4 8) (loop-warning 2 7))
+        (lost 8 '((7 8) (4 8) (2 7)) (lambda (e) (trim (gain e 0.5) (fr 0) (fr 1)))))
+    ;; E is inserted into itself reversed, which cuts the loops of that in two. What is left of
+    ;; [1, 4) there starts before what is left of [1, 3), but only the whole ones count.
+    (is equal (list (loop-warning 1 3) (loop-warning 1 4))
+        (lost 4 '((1 3) (1 4)) (lambda (e) (trim (insert (reverse-sound e) e (fr 2)) (fr 7) (fr 8)))))))
+
+(define-test reversed-loops-keep-their-frames-loops-tests
+  :parent nami-sound/tests
+  ;; S twice; the start of the second loop and the end of the first, joined and reversed. Then
+  ;; the first two frames are the first loop's, and with its own start they make it whole.
+  (check-loops "Reversed once" (looped-version 4 '((0 4)))
+               '(:edit-region (:repeat s) nil nil nil
+                 ((:trim (0) (4 6)) (:trim (0) (2 4)) (:join (1 2) ()) (:reverse (3) ()) (:trim (4) (0 2))
+                  (:trim (0) (0 2)) (:reverse (6) ()) (:join (5 7) ())))
+               '((0 4)) '((4 8))))
+
+(define-test merged-loops-are-united-frame-by-frame-tests
+  :parent nami-sound/tests
+  ;; S twice. Both channels of a merge play all of a loop, made of frames of the two loops, and
+  ;; divided into parts differently: on one, the first frame has been scaled to 2 and back to 1.
+  (let ((s (looped-version 4 '((0 4)))))
+    (check-loops "Only the first two frames are also the second loop's" s
+                 '(:edit-region (:repeat s) nil nil nil
+                   ((:trim (0) (4 6)) (:trim (0) (2 4)) (:join (1 2) ())
+                    (:trim (0) (0 1)) (:scale (4) (2)) (:scale (5) (1)) (:trim (0) (1 4)) (:join (6 7) ())
+                    (:merge (3 8) ()) (:split (9) (0))
+                    (:trim (10) (2 4)) (:trim (0) (0 2)) (:join (12 11) ())))
+                 '((0 4)) '((4 8)))
+    (check-loops "The last three frames are also the first loop's" s
+                 '(:edit-region (:repeat s) nil nil nil
+                   ((:trim (0) (4 8))
+                    (:trim (0) (4 5)) (:scale (2) (2)) (:scale (3) (1)) (:trim (0) (1 4)) (:join (4 5) ())
+                    (:merge (1 6) ()) (:split (7) (0))
+                    (:trim (8) (1 4)) (:trim (0) (4 5)) (:join (10 9) ())))
+                 '((0 4)) '())))
+
+(define-test reversed-loop-slivers-keep-their-side-tests
+  :parent nami-sound/tests
+  ;; The loop's last frame gets none in a scaling, and a cut goes through it there. Both the step
+  ;; before the cut and what's after the same cut in its reversal are on the loop's side of it,
+  ;; so each keeps the sliver, and is whole.
+  (check-loops "Before the cut, forward and backward" (looped-version 4 '((0 3)))
+               '(:edit-region s nil nil nil
+                 ((:scale-region (0) (2 4 1)) (:trim (1) (0 2)) (:reverse (1) ()) (:trim (3) (1 3))
+                  (:join (2 4) ())))
+               '((0 2) (2 4)) '()))
+
+;;; A file can have loops that go on past the end of its sound, and nothing checks the regions and
+;;; labels given to a new sound. A step that moves nothing leaves them as they are, inside a region
+;;; function too.
+
+(defun six-frames (&rest arguments)
+  (apply #'make-sound-from-arrays (list (make-array 6 :initial-element 0.1d0))
+         :sample-rate 1000 :format :f64 arguments))
+
+(defun check-kept-past-the-end (sound rows expected)
+  "Checks that GAIN on all of SOUND, alone and in a region function, leaves ROWS of it, a function
+that lists starts and ends, as EXPECTED, without a warning."
+  (loop for (where edit)
+          in (list (list "Alone" (lambda (x) (gain x 0.5)))
+                   (list "In a region function"
+                         (lambda (x) (apply-to-region x nil (lambda (y) (gain y 0.5)) :crossfade 0))))
+        do (multiple-value-bind (edited warnings) (collecting-warnings (funcall edit sound))
+             (is equal expected (sort-rows (funcall rows edited)) where)
+             (is equal '() warnings "~A, warnings" where))))
+
+(define-test untouched-steps-keep-a-loop-past-the-end-tests
+  :parent nami-sound/tests
+  (let ((path (make-temp-audio-path "loop-past-the-end" "wav")))
+    (unwind-protect
+         (progn
+           (write-sound (six-frames :metadata '(:loops ((:mode :forward :start 0 :end 3 :count 0)
+                                                        (:mode :forward :start 2 :end 9 :count 0))))
+                        path :format :wav)
+           (check-kept-past-the-end (read-sound path) #'loop-spans '((0 3) (2 9))))
+      (when (probe-file path) (delete-file path)))))
+
+(define-test untouched-steps-keep-a-region-past-the-end-tests
+  :parent nami-sound/tests
+  (check-kept-past-the-end
+   (six-frames :regions (list (make-region :r 2 9)))
+   (lambda (x) (mapcar (lambda (r) (list (region-start r) (region-end r))) (sound-regions x)))
+   '((2 9))))
+
+(define-test untouched-steps-keep-a-label-past-the-end-tests
+  :parent nami-sound/tests
+  (check-kept-past-the-end
+   (six-frames :labels (list (make-label :l 2 :end 9)))
+   (lambda (x) (mapcar (lambda (l) (list (label-start l) (label-end l))) (sound-labels x)))
+   '((2 9))))
+
+;;; A region function can use other sounds, which have loops of their own. Such a loop is lost by
+;;; the first step whose own version, as if the edit had stopped there, no longer has it whole. If
+;;; the result hasn't got it either, there's a warning, in the order of those steps, with the
+;;; loop's position in the sound that the step took it from.
+
+(defun looped-frames (frames &optional start end)
+  "A silent sound of FRAMES, with a loop from START to END if they're given."
+  (silent-sound frames :metadata (when start
+                                   `(:loops ((:mode :forward :start ,start :end ,end :count 0))))))
+
+(defun joined-and-shrunk (sound at gap frames)
+  "SOUND twice, apart from GAP silent frames at frame AT of it, played in FRAMES. That cuts into
+the first copy, and closes the gap again."
+  (let* ((parted (insert (join-sounds (list sound sound)) (looped-frames gap) (fr at)))
+         (shrunk (varispeed parted (/ (sound-frames parted) frames) :method :zero-order)))
+    (is = frames (sound-frames shrunk))
+    shrunk))
+
+(define-test loop-that-a-step-puts-back-together-is-not-lost-tests
+  :parent nami-sound/tests
+  ;; E's loop [4, 7) is cut apart at 6, but whole at [0, 1) of the step's own version. So that step
+  ;; doesn't lose it. If the version is joined on, the loop is in the result. If that's cut off
+  ;; again, that step loses it.
+  (let ((p (looped-frames 4)) (e (looped-frames 7 4 7)))
+    (loop for (what use loops . lost)
+            in `(("Not used" ,(lambda (x made) (declare (ignore made)) x) ())
+                 ("Joined on" ,(lambda (x made) (join-sounds (list x made))) ((4 5)))
+                 ("Joined on and cut off"
+                  ,(lambda (x made) (trim (join-sounds (list x made)) (fr 0) (fr 4))) () (4 7)))
+          do (let ((made nil))
+               (multiple-value-bind (result warnings)
+                   (collecting-warnings
+                     (apply-to-region p nil (lambda (x)
+                                              (setf made (joined-and-shrunk e 6 3 2))
+                                              (funcall use x made))
+                                      :crossfade 0))
+                 (is equal '((0 1)) (loop-spans made) "~A, the step's own version" what)
+                 (is equal loops (loop-spans result) "~A, the loops" what)
+                 (is equal (mapcar (lambda (loop) (apply #'loop-warning loop)) lost) warnings
+                     "~A, warnings" what))))))
+
+(define-test loops-of-other-sounds-are-reported-as-steps-lose-them-tests
+  :parent nami-sound/tests
+  ;; The first step puts E's loop together again, so it's lost by the last one, after F's.
+  (let ((p (looped-frames 2)) (e (looped-frames 2 0 2)) (f (looped-frames 3 1 3)))
+    (multiple-value-bind (result warnings)
+        (collecting-warnings
+          (apply-to-region p nil (lambda (x)
+                                   (is equal '((0 1)) (loop-spans (joined-and-shrunk e 1 1 1)))
+                                   (trim f (fr 0) (fr 2))
+                                   (trim e (fr 0) (fr 1))
+                                   x)
+                           :crossfade 0))
+      (is equal '() (loop-spans result))
+      (is equal (list (loop-warning 1 3) (loop-warning 0 2)) warnings))))
+
+(define-test loop-of-another-sound-is-reported-where-a-step-lost-it-tests
+  :parent nami-sound/tests
+  ;; LATER is E one frame later, so its loop [1, 3) is E's [0, 2). The first step doesn't lose it,
+  ;; and the last one takes it from LATER.
+  (let* ((p (looped-frames 2)) (e (looped-frames 2 0 2)) (later (insert e (looped-frames 1) (fr 0))))
+    (is equal '((1 3)) (loop-spans later))
+    (multiple-value-bind (result warnings)
+        (collecting-warnings
+          (apply-to-region p nil (lambda (x)
+                                   (is equal '((0 1)) (loop-spans (joined-and-shrunk e 1 1 1)))
+                                   (trim later (fr 0) (fr 2))
+                                   x)
+                           :crossfade 0))
+      (is equal '() (loop-spans result))
+      (is equal (list (loop-warning 1 3)) warnings))))
+
+(define-test loops-that-one-step-loses-from-two-sounds-are-reported-in-their-order-tests
+  :parent nami-sound/tests
+  ;; W has E's loop twice, whole both times: [0, 2), of two pieces, the second a sliver at 2, and
+  ;; [3, 5). REST starts at that sliver, and FIRST ends at it. REST has the second copy whole, FIRST
+  ;; the first one, and D's loop is whole on REST too. So no step before the last loses a loop. The
+  ;; last cuts D's loop and E's second copy apart. It also takes the sliver from FIRST, as a sliver on
+  ;; both sides of a cut goes to the side that comes first in the output, here REST's first part. So
+  ;; that step loses D's loop and E's from REST, and E's from FIRST.
+  ;; The rules ask for a warning for each, but not for an order within one step. There it's the order
+  ;; of the sources in the step's segment map, REST's loops by where they start before those of FIRST:
+  ;; D's, then E's. That order was read from the code before S1c (8c6b4ce), not seen in what it gives:
+  ;; it warns about E's loop first, as it takes FIRST's for lost before its pieces are put together.
+  (let ((p (looped-frames 2)) (e (looped-frames 7 1 6)) (d (looped-frames 3 0 3)))
+    (multiple-value-bind (result warnings)
+        (collecting-warnings
+          (apply-to-region p nil
+                           (lambda (x)
+                             (declare (ignore x))
+                             (let* ((w (joined-and-shrunk e 5 1 5))
+                                    (first (trim w (fr 0) (fr 2)))
+                                    (rest (overlay (trim w (fr 2) (fr 5)) d)))
+                               (is equal '((0 2) (3 5)) (loop-spans w))
+                               (is equal '((0 2)) (loop-spans first))
+                               (is equal '((0 3) (1 3)) (loop-spans rest))
+                               (insert rest first (fr 2))))
+                           :crossfade 0))
+      (is equal '() (loop-spans result))
+      (is equal (list (loop-warning 0 3) (loop-warning 1 6)) warnings))))
 
 (define-test moving-region-stretches-speed-tests
   :parent nami-sound/tests

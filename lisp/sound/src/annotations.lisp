@@ -267,7 +267,10 @@ Examples:
   "A file loop as edits see it, or a part of one that was cut into: edits keep
 the parts, so that a later one can put them back together. LENGTH is the whole
 loop's length. NAME is the same for one loop in every version of a sound, and
-differs between the loops of one version, copies included."
+differs between the loops of one version, copies included. A cut-off part with frames of
+several loops has NAMES, ((START END NAME) ...) relative to its start, and the first as NAME.
+STANDING is (DEPTH . RANK): how many times COPY has been split off as a separate copy, and
+its place among those that start at one frame and have been split off equally often."
   (id 0 :type integer :read-only t)
   (mode :forward :read-only t)
   (count 0 :read-only t)
@@ -276,7 +279,9 @@ differs between the loops of one version, copies included."
   (end 0 :type (integer 0) :read-only t)
   (copy 0 :type integer :read-only t)
   (spans nil :read-only t)
-  (name (%next-annotation-id) :type integer :read-only t))
+  (name (%next-annotation-id) :type integer :read-only t)
+  (names nil :read-only t)
+  (standing '(0 . 0) :read-only t))
 
 (defun %whole-spans-p (spans orig-length)
   "True if SPANS (in output order) cover [0, ORIG-LENGTH) continuously without

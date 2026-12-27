@@ -1773,15 +1773,12 @@ them, half of the sounds are stereo instead of a quarter."
                                     :metadata '(:loops ((:mode :forward :start 0 :end 4 :count 0)))))
          (original (make-version 's s (ref-add (ref-new 4) :loop :loop 0 4)))
          (twice (apply-piece-edit :repeat (list original) '())))
-    (flet ((check (what loops dropped version lost warnings &key code-differs)
+    (flet ((check (what loops dropped version lost warnings)
              (is equal loops (ref-view (version-model version) :loop) "~A, the model's loops" what)
              (is equal loops (loop-spans (version-sound version)) "~A, the code's loops" what)
              (is equal dropped lost "~A, dropped by the model" what)
              (let ((expected (mapcar (lambda (l) (apply #'loop-warning l)) dropped)))
-               (if code-differs
-                   (skip ("Known mismatch: ~A, dropped by the code" what)
-                     (is equal expected warnings))
-                   (is equal expected warnings "~A, dropped by the code" what)))))
+               (is equal expected warnings "~A, dropped by the code" what))))
       ;; Each of NOTHING takes what the step before it made, number K, and changes nothing.
       (loop for (name . nothing) in '(("no extra step")
                                       ("a trim that keeps everything" (:trim (0 8)))
@@ -1798,9 +1795,7 @@ them, half of the sounds are stereo instead of a quarter."
                    (check name '((0 4)) '((4 8)) edited lost warnings))
                  ;; The first loop put together again from its end and its start, reversed, so
                  ;; its end comes first and names it. It's still the first loop, S's own, so
-                 ;; when S replaces it, it isn't lost. The code, also without the extra step,
-                 ;; takes it for the second loop, whose start the join put before that end, and
-                 ;; warns. The model is right.
+                 ;; when S replaces it, it isn't lost.
                  (let ((k (+ 2 (length nothing))))
                    (multiple-value-bind (reversed lost warnings)
                        (apply-piece-edit :edit-region (list twice)
@@ -1813,7 +1808,7 @@ them, half of the sounds are stereo instead of a quarter."
                      (multiple-value-bind (replaced lost warnings)
                          (apply-piece-edit :replace-region (list reversed original) '(0 4))
                        (check (format nil "~A, reversed and replaced" name)
-                              '((0 4)) '() replaced lost warnings :code-differs t)))))))))
+                              '((0 4)) '() replaced lost warnings)))))))))
 
 ;;; Known mismatches
 ;;;

@@ -1042,8 +1042,9 @@ and none ended with an error."
 ;;; that shows in such a change, and the new code's has none. All other fields have to be equal,
 ;;; but for two rules about regions. Copies of one region, those with one ID, may change places
 ;;; with each other. And on a silent output, where the model judges nothing, the new code must
-;;; have the regions that the old code has. The exceptions are single chains, listed by name in
-;;; *KNOWN-DIFFERENCES*.
+;;; have the regions that the old code has. Copies of a loop that play the same in one place can
+;;; swap names, which the model can't see, if nothing else at all differs between the lines. The
+;;; exceptions are single chains, listed by name in *KNOWN-DIFFERENCES*.
 
 (defparameter *field-kinds*
   '(("size" :frames) ("exact" :exactness) ("regions" :region :region-spans)
@@ -1077,11 +1078,16 @@ and none ended with an error."
 
 (defun differing-fields (old new)
   "(NAME OLD NEW) for each field between the edit and the verdict in which the lines OLD and
-NEW of one version differ."
-  (loop for old-field in (butlast (nthcdr 3 (fields old)))
-        for new-field in (butlast (nthcdr 3 (fields new)))
-        unless (string= old-field new-field)
-          collect (list (field-name old-field) old-field new-field)))
+NEW of one version differ. If only one line has a field in some place, or they have different ones
+there, NAME is \"other fields\", and a missing field is NIL."
+  (let ((old-fields (butlast (nthcdr 3 (fields old)))) (new-fields (butlast (nthcdr 3 (fields new)))))
+    (loop for k below (max (length old-fields) (length new-fields))
+          for old-field = (nth k old-fields)
+          for new-field = (nth k new-fields)
+          for name = (when (and old-field new-field (string= (field-name old-field) (field-name new-field)))
+                       (field-name old-field))
+          unless (equal old-field new-field)
+            collect (list (or name "other fields") old-field new-field))))
 
 (defun field-value (field)
   (let ((*read-eval* nil)) (read-from-string field t nil :start (1+ (position #\Space field)))))
@@ -1197,11 +1203,26 @@ why not."
     ("silent-outputs seed 90105 trial 10" :listed-once)
     ("silent-outputs seed 90111 trial 141" :listed-once :copy-names :silent-coverage)
     ("pieces-in-functions-3-deep seed 90111 trial 46" :places)
-    ("mixes-in-functions seed 20261226 trial 91" :copy-names))
-  "The chains in which regions may differ from the old code's though the model doesn't ask for
-it, each with the ways in which they may, one of which must hold for each line. The plan of S1c
-says why. A chain that isn't here is an error, however much it looks like these. The audio must
-be identical, but a log has none: that's checked by hand before a chain is added.")
+    ("mixes-in-functions seed 7340010 trial 94" :places)
+    ("mixes-in-functions seed 20261226 trial 91" :copy-names)
+    ("silent-outputs seed 314160 trial 134" :silent-coverage)
+    ("silent-outputs seed 314169 trial 21" :silent-coverage)
+    ("silent-outputs seed 7340007 trial 32" :silent-coverage)
+    ("loop-pieces seed 1037 trial 192" :loop-names)
+    ("loop-pieces seed 41000 trial 14" :loop-names)
+    ("loop-pieces seed 52002 trial 178" :loop-names)
+    ("loop-pieces seed 52004 trial 46" :loop-names)
+    ("loop-pieces seed 90110 trial 54" :loop-names)
+    ("loop-pieces seed 777009 trial 101" :loop-names)
+    ("loop-pieces seed 7340001 trial 267" :loop-names)
+    ("pieces-in-functions-2-deep seed 1037 trial 33" :loop-names)
+    ("channels-in-functions-2-deep seed 41004 trial 59" :loop-names)
+    ("channels-in-functions-2-deep seed 83008 trial 39" :loop-names)
+    ("channels-in-functions-2-deep seed 7340014 trial 30" :loop-names))
+  "The chains in which regions or loop names may differ from the old code's though the model
+doesn't ask for it, each with the ways in which they may, one of which must hold for each line.
+The plan of S1c says why. A chain that isn't here is an error, however much it looks like these.
+The audio must be identical, but a log has none: that's checked by hand before a chain is added.")
 
 (defun copies-renamed-p (old new)
   "True if the rows of regions OLD and NEW are the same, in the same order, but for the names of
@@ -1237,6 +1258,25 @@ more than once, with other channels or as another copy."
            (loop for row in (once is)
                  always (<= (count row is :test #'equal) (count row was :test #'equal)))))))
 
+(defun only-loop-names-differ-p (old new)
+  "True if the lines OLD and NEW of one version, neither wrong by the model, are the same but for the
+names of loops. Then the audio is the same too: it's made from the edit, its sources, and their formats
+and segment maps, and nothing that makes it reads a loop."
+  (flet ((but-name (row) (append (subseq row 0 7) (nthcdr 8 row))))
+    (and (equal (line-version old) (line-version new))
+         (equal '("loops") (mapcar #'first (differing-fields old new)))
+         (null (line-kinds old)) (null (line-kinds new))
+         (equal (mapcar #'but-name (line-value "loops" old)) (mapcar #'but-name (line-value "loops" new))))))
+
+(defun loop-names-swapped-p (old new)
+  "True if all that differs between the lines OLD and NEW is that copies of a loop that play the
+same in one place have each other's names."
+  (flet ((named-places (line)
+           (sort-rows (loop for (start end mode count length id nil name spans) in (line-value "loops" line)
+                            collect (list start end mode count length id name spans)))))
+    (and (only-loop-names-differ-p old new)
+         (equal (named-places old) (named-places new)))))
+
 (defun known-difference (old new)
   "The first of the kinds in *KNOWN-DIFFERENCES* for the chain of the lines OLD and NEW that is
 all that differs between them, or NIL:
@@ -1244,9 +1284,12 @@ all that differs between them, or NIL:
                      log gives to copies;
   :LISTED-ONCE       a region that the old code lists more than once, and the new code less often,
                      on the same channels;
-  :PLACES            the order of regions that start at one frame; or
-  :COPY-NAMES        the names that the log gives to copies."
+  :PLACES            the order of regions that start at one frame;
+  :COPY-NAMES        the names that the log gives to copies; or
+  :LOOP-NAMES        which loops have which name."
   (let ((kinds (rest (assoc (line-chain old) *known-differences* :test #'string=))))
+    (when (and (member :loop-names kinds) (only-loop-names-differ-p old new))
+      (return-from known-difference :loop-names))
     (when (and kinds
                (equal (line-version old) (line-version new))
                (equal '("regions") (mapcar #'first (differing-fields old new)))
@@ -1263,7 +1306,8 @@ all that differs between them, or NIL:
                                           (equal (on-channels old) (on-channels new))))
                        (:places (and (equal (sort-rows old-rows) (sort-rows new-rows))
                                      (equal (mapcar #'second old-rows) (mapcar #'second new-rows))))
-                       (:copy-names (copies-renamed-p old-rows new-rows))))
+                       (:copy-names (copies-renamed-p old-rows new-rows))
+                       (:loop-names nil))) ; seen to above
                    kinds))))))
 
 (defun chain-reader (stream)
@@ -1319,11 +1363,12 @@ the edits in OLD-LINES, the chain, that led to them."
 (defun stress-compare (old-path new-path &key (show 5))
   "Compares two logs of the same seeds from two versions of the code. Returns true if they have
 the same versions, no errors, and differ only where the old code is wrong by the model and
-the new code right, where copies of one region changed places, or as *KNOWN-DIFFERENCES* says.
+the new code right, where copies of one region changed places, where copies of a loop swapped
+names, or as *KNOWN-DIFFERENCES* says.
 Prints the first line that breaks this in each of the first SHOW chains with any, and counts by
 kind."
   (let ((lines 0) (differing 0) (old-wrong 0) (new-wrong 0) (errors 0) (chains 0)
-        (places 0) (only-places 0) (known 0) (known-chains '())
+        (places 0) (only-places 0) (swapped 0) (swapped-chains '()) (known 0) (known-chains '())
         (bad 0) (bad-chains '()) (expected 0) (other-code-p nil)
         (accepted (make-hash-table :test #'equal)) (rejected (make-hash-table :test #'equal)))
     (flet ((bad (old new why chain)
@@ -1364,7 +1409,10 @@ kind."
                               (incf differing)
                               (multiple-value-bind (kinds why)
                                   (if (and old new) (fixed-kinds old new) (values nil "missing from a log"))
-                                (cond ((and (null kinds) old new (known-difference old new))
+                                (cond ((and (null kinds) old new (loop-names-swapped-p old new))
+                                       (incf swapped)
+                                       (pushnew (line-chain old) swapped-chains :test #'string=))
+                                      ((and (null kinds) old new (known-difference old new))
                                        (incf known)
                                        (pushnew (line-chain old) known-chains :test #'string=))
                                       ((null kinds) (bad old new why (if old old-lines new-lines)))
@@ -1377,9 +1425,11 @@ kind."
     (format t "~&~%~:D versions. By the model, the old code is wrong in ~:D and the new code in ~:D.~%"
             lines old-wrong new-wrong)
     (format t "~:D differ: in ~:D the new code is right where the old code is wrong, in ~:D not.~%"
-            differing (- differing bad only-places known) (+ bad only-places known))
+            differing (- differing bad only-places swapped known) (+ bad only-places swapped known))
     (format t "Copies of one region changed places in ~:D, in ~:D of them with nothing else.~%"
             places only-places)
+    (format t "Copies of a loop in one place swapped names in ~:D, in ~:D chain~:P, with nothing else.~%"
+            swapped (length swapped-chains))
     (format t "~:D are known differences~@[, in ~{~A~^, ~}~].~%" known (reverse known-chains))
     (print-counts "What the new code gets right (a version can have several):" accepted)
     (print-counts "What else differs:" rejected)

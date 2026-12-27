@@ -1663,8 +1663,10 @@ Time: (sample-time) is the engine's sample counter, an i64;
 (node-elapsed :seconds), is the time since the node's start, and (node-elapsed
 :samples) the same in samples. Both count from the exact, sub-sample start: a
 node started at sample 1000.25 reads 0.75 samples at sample 1001. At its first
-sample, which can lie just before the exact start, it reads 0. The units :beats
-and :bars are a compile error until plan 5.
+sample, which can lie just before the exact start, it reads 0. A node asked to
+start at a time already past starts late, on a whole sample, and counts from
+there, not from the time asked for. The units :beats and :bars are a compile
+error until plan 5.
 
 Stability checks: (load-check test message argument ...) runs once, when the
 synthdef is loaded at the engine's sample rate, and refuses the load if TEST is 0

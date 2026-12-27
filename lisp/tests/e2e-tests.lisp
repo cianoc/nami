@@ -183,6 +183,34 @@ kHz from a node started at sample START, a rational."
                 do (true nil "sample ~D: ~S samples, ~S seconds" i (aref samples i) (aref seconds i))
                    (return))))))
 
+(define-test node-elapsed-after-a-late-start
+  ;; Asked to start at sample 10.25, after the engine has rendered 1024: the node
+  ;; starts late, on a whole sample, and counts from there, not from 10.25.
+  (with-scratch-synthdef-cache (cache)
+    (let ((name (first (define-time-value-synthdefs)))
+          (wav-1 (scratch-wav "elapsed-late-1"))
+          (wav-2 (scratch-wav "elapsed-late-2"))
+          (s (nami:boot :driver :null)))
+      (unwind-protect
+           (progn
+             (is eq t (nami:await (nami:send-command s :render 1024 (namestring wav-1) :f64) :timeout 10))
+             (nami:play name :at (/ 41/4 48000))
+             (is eq t (nami:await (nami:send-command s :render 2048 (namestring wav-2) :f64) :timeout 10))
+             (is = 1 (getf (nami:engine-status s) :late-events))
+             (destructuring-bind (samples seconds) (read-wav wav-2)
+               (let ((second (position 0d0 samples :test #'/=)))
+                 (true second "the node never ran")
+                 (when second
+                   (loop for i from second below (length samples)
+                         for want from 1d0
+                         unless (and (= want (aref samples i)) (= (/ want 48000d0) (aref seconds i)))
+                           do (true nil "sample ~D: ~S samples, ~S seconds; expected ~S samples" i
+                                    (aref samples i) (aref seconds i) want)
+                              (return))))))
+        (nami:quit s)
+        (uiop:delete-file-if-exists wav-1)
+        (uiop:delete-file-if-exists wav-2)))))
+
 (define-test late-notification
   (define-test-tone)
   (with-scratch-synthdef-cache (cache)

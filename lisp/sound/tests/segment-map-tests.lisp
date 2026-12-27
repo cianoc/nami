@@ -2691,6 +2691,22 @@ id, lists them as (0 2)."
     (is equal '((0 7) (3 10) (3 7) (6 10))
         (loop-spans (merge-channels (split-channels (reverse-sound (overlay s s :at (fr 3)))))))))
 
+(define-test removed-points-stay-removed-tests
+  :parent nami-sound/tests
+  ;; A region or label of no length that a step of a region function removes is gone, also for the
+  ;; steps after it. Others of no length stay.
+  (flet ((names (s)
+           (list (mapcar #'region-name (sound-regions s)) (mapcar #'label-name (sound-labels s))))
+         (edited (s fn) (apply-to-region s nil fn :crossfade 0)))
+    (let ((s (silent-sound 4)))
+      (dolist (name '(:p :q))
+        (setf s (add-label (add-region s name (fr 2) (fr 2)) name (fr 2))))
+      (is equal '((:p :q) (:p :q)) (names (edited s (lambda (x) (gain x 0.5)))))
+      (is equal '((:q) (:p :q)) (names (edited s (lambda (x) (remove-region x :p)))))
+      (is equal '((:p :q) (:q)) (names (edited s (lambda (x) (remove-label x :p)))))
+      (is equal '((:q) (:q))
+          (names (edited s (lambda (x) (gain (remove-label (remove-region x :p) :p) 0.5))))))))
+
 (define-test untouched-steps-list-loops-by-start-tests
   :parent nami-sound/tests
   ;; A file can list its loops in any order, and an operation that changes no timing keeps that.

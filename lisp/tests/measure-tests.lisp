@@ -3631,13 +3631,18 @@ channel by channel; returns the SIMD outputs."
 
 (defvar *narrow-simd-caches* 0 "How many WITH-NARROW-SIMD has made in this process.")
 
+(defun narrow-simd-cache (n)
+  "The cache directory of this process's Nth WITH-NARROW-SIMD."
+  (merge-pathnames (format nil "build/test-narrow-simd-~D-~D/" (cffi:foreign-funcall "getpid" :int) n)
+                   (nami:repository-root)))
+
 (defun call-with-narrow-simd (function)
-  (let* ((cache (merge-pathnames (format nil "build/test-narrow-simd-~D-~D/" (cffi:foreign-funcall "getpid" :int)
-                                         (incf *narrow-simd-caches*))
-                                 (nami:repository-root)))
+  (let* ((cache (narrow-simd-cache (incf *narrow-simd-caches*)))
          (nami:*synthdef-cache-directory* cache))
     (assert (null (nami::live-servers)) () "WITH-NARROW-SIMD while a server is running.")
     (assert (not (sb-int:encapsulated-p 'nami::simd-region-p 'narrow-simd)) () "WITH-NARROW-SIMD inside another.")
+    ;; Left by an earlier process that had this one's pid and was killed.
+    (uiop:delete-directory-tree cache :validate t :if-does-not-exist :ignore)
     (unwind-protect
          (progn
            (sb-int:encapsulate 'nami::simd-region-p 'narrow-simd
@@ -3646,7 +3651,8 @@ channel by channel; returns the SIMD outputs."
                                                         (eq nami:*synthdef-cache-directory* cache))
                                                    (list* :width (max 4096 (getf region :width)) region)
                                                    region))))
-           (funcall function))
+           (multiple-value-prog1 (funcall function)
+             (assert (null (nami::live-servers)) () "WITH-NARROW-SIMD left a server running.")))
       (sb-int:unencapsulate 'nami::simd-region-p 'narrow-simd)
       (uiop:delete-directory-tree cache :validate t :if-does-not-exist :ignore))))
 
@@ -3657,7 +3663,7 @@ does. The compiler has no option for this: its rule, SIMD-REGION-P, is wrapped
 meanwhile. The hash doesn't cover it, so BODY has a synthdef cache of its own, deleted
 afterwards, in a directory that no other use has, as a library once opened can stay
 known by its path; and only code for that cache is forced, in any thread. A server
-knows libraries by hash alone, so none may be running."
+knows libraries by hash alone, so none may be running, before or after."
   `(call-with-narrow-simd (lambda () ,@body)))
 
 (defun define-inside-ugen (name width body &optional params)
@@ -3687,10 +3693,26 @@ gone."
        (dolist (name (loop for name being the hash-keys of nami::*ugens* collect name))
          (unless (member name known :test #'string=) (remhash name nami::*ugens*))))))
 
+(defun state-in-vectors-p (segment)
+  (or (search "_prev := f64x" segment) (search "_prev := i32x" segment)))
+
 (defun vector-state-p (name)
-  "True when NAME's :simd t code keeps state in vectors across channels."
-  (let ((text (segment-text name t)))
-    (or (search "_prev := f64x" text) (search "_prev := i32x" text))))
+  "True when NAME's :simd t code, as emitted here and now, keeps state in vectors
+across channels."
+  (state-in-vectors-p (segment-text name t)))
+
+(defun built-vector-state-p (name block-size &optional (simd t))
+  "True when the code of the library that runs NAME for BLOCK-SIZE, built with :simd
+SIMD, maybe in another thread and in a batch, keeps state in vectors across channels:
+what a test that compares the library's output has to ask, not VECTOR-STATE-P."
+  (multiple-value-bind (library hash) (nami:build-synthdef name :block-size block-size :simd simd)
+    (let* ((source (uiop:read-file-string (make-pathname :name "synth" :type "odin" :defaults library)))
+           ;; Its descriptor names its procs, whose prefix is that of its place in the batch.
+           (process "	process       = ")
+           (start (+ (length process)
+                     (search process source :start2 (search (format nil "	name          = ~S," hash) source))))
+           (prefix (subseq source start (search "process," source :start2 start))))
+      (state-in-vectors-p (at::proc-text source (format nil "~Asegment" prefix))))))
 
 (defun scalar-source-p (name)
   "True when NAME's :simd t source is its :simd nil source."
@@ -3723,6 +3745,14 @@ the key of FIND-REGIONS for what BESIDE is."
                 (t (true (scalar-source-p name) "~D inside a channel: not the scalar code" n)
                    (with-narrow-simd
                      (true (vector-state-p name) "~D inside a channel, forced: no vectors" n)))))))
+    ;; 8 wide inside each of 4 channels, 32 in all: the scalar code.
+    (with-inside-ugens
+      (eval '(nami:defugen simd-rule-eight (x) (mix (onepole (* x (list 1 2 3 4 5 6 7 8)) 900))))
+      (define `(simd-rule-eight ,(inputs 4)))
+      (let ((regions (nami:synthdef-regions 'simd-rule)))
+        (true (every (lambda (r) (getf r :inner)) regions) "8 in each of 4 channels: ~S" regions)
+        (is = 8 (reduce #'max regions :key (lambda (r) (getf r :width)))))
+      (true (scalar-source-p 'simd-rule) "8 in each of 4 channels: not the scalar code"))
     ;; Many channels alone: the scalar code, also at a saw's width.
     (dolist (n '(2 4 8 32))
       (define `(lpf ,(inputs n) (+ 900 (* 300 ,(inputs n)))))
@@ -3738,9 +3768,9 @@ the key of FIND-REGIONS for what BESIDE is."
 
 (defun check-simd-exact (cases inputs &key (runs '(())))
   "Checks CASES, ((name width what [region-width]) ...), synthdefs of
-DEFINE-INSIDE-UGEN: that each is one region of its width, or REGION-WIDTH, in
-vectors (if narrower than 32, call it in WITH-NARROW-SIMD), and that its outputs on
-the first of INPUTS are bit-equal with SIMD and without, in blocks of 1 and 64
+DEFINE-INSIDE-UGEN: that each is one region of its width, or REGION-WIDTH, that the
+libraries run are vectors with SIMD (if narrower than 32, call it in WITH-NARROW-SIMD)
+and not without, and that its outputs on the first of INPUTS are bit-equal with SIMD and without, in blocks of 1 and 64
 samples, with each of RUNS, more arguments of RUN-SYNTHDEF."
   (dolist (block-size '(1 64))
     (dolist (simd '(t nil))
@@ -3748,7 +3778,10 @@ samples, with each of RUNS, more arguments of RUN-SYNTHDEF."
         (nami:build-synthdefs (mapcar #'first cases) :block-size block-size :split t))))
   (loop for (name w what region-width) in cases
         do (is equal `((:per-sample ,(or region-width w))) (region-shapes name) "~A, width ~D" what w)
-           (true (vector-state-p name) "~A, width ~D: no vectors" what w)
+           (dolist (block-size '(1 64))
+             (true (built-vector-state-p name block-size) "~A, width ~D, block size ~D: no vectors" what w block-size)
+             (false (built-vector-state-p name block-size nil) "~A, width ~D, block size ~D: vectors without SIMD"
+                    what w block-size))
            (dolist (args runs)
              (flet ((run (block-size simd)
                       (apply #'am:run-synthdef name :frames (length (first inputs)) :inputs (subseq inputs 0 w)

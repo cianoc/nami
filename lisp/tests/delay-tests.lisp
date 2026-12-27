@@ -336,6 +336,37 @@ built library (found by the descriptor's name, the hash)."
           (is = 2 (length (remove-duplicates used :test #'equal)))
           (false (built-in-vectors-p)))))))
 
+(define-test narrow-simd-batches
+  ;; Batches built in threads are forced too, each synthdef of them, and not for another cache.
+  (with-inside-ugens
+    (at::with-scratch-synthdef-cache (cache)
+      (let ((names (loop for w in '(2 3 4 5)
+                         collect (define-inside-ugen (numbered-name 'narrow-simd-batch w) w
+                                   '(delay-l (onepole x 900) 1/100 :max 1/50)))))
+        (flet ((build () (nami:build-synthdefs names :block-size 64 :split t :jobs 2)))
+          (with-narrow-simd
+            (is = 2 (length (remove-duplicates (mapcar #'first (build)) :test #'equal)))
+            (dolist (name names) (true (built-vector-state-p name 64) "~A: no vectors" name))
+            (let ((nami:*synthdef-cache-directory* cache))
+              (build)
+              (dolist (name names) (false (built-vector-state-p name 64) "~A: vectors in the normal cache" name)))))))))
+
+(define-test narrow-simd-refusals
+  ;; No server before or after, and nothing that an earlier process left in its directory.
+  (let ((servers '()) (ran nil)
+        (left (merge-pathnames "left/synth.odin" (narrow-simd-cache (1+ *narrow-simd-caches*)))))
+    (ensure-directories-exist left)
+    (with-open-file (s left :direction :output) (write-line "Left." s))
+    (with-narrow-simd (false (probe-file left)))
+    (sb-int:encapsulate 'nami::live-servers 'narrow-simd-refusals (lambda (f) (declare (ignore f)) servers))
+    (unwind-protect
+         (progn
+           (fail (with-narrow-simd (push :a-server servers)))
+           (false (sb-int:encapsulated-p 'nami::simd-region-p 'narrow-simd))
+           (fail (with-narrow-simd (setf ran t)))
+           (false ran))
+      (sb-int:unencapsulate 'nami::live-servers 'narrow-simd-refusals))))
+
 (define-test simd-region-without-the-three
   ;; Many channels are enough in a region without a delay line, a runtime loop or
   ;; a local-feedback.
@@ -496,8 +527,8 @@ built library (found by the descriptor's name, the hash)."
         (dolist (w '(2 5))
           (let ((name (define-inside-ugen (numbered-name 'feedback-simd-block w) w
                         '(local-feedback (y :block) (+ (onepole x 900) (* 1/2 y))))))
-            (true (vector-state-p name))
             (dolist (block-size '(1 64))
+              (true (built-vector-state-p name block-size) "~A, block size ~D: no vectors" name block-size)
               (check-simd-matches-scalar-at name block-size
                                             (loop for seed from 1 to w collect (noise-input 600 seed))))))))))
 
@@ -526,7 +557,7 @@ built library (found by the descriptor's name, the hash)."
                         (+ (onepole x 900) (* 1/9 (loop for i below n :max 6 sum (/ y (+ 1 (f64 i)))))))))
               do (define-inside-ugen name 3 body '((n 5)))
                  (is equal '((:per-sample 3)) (region-shapes name))
-                 (true (vector-state-p name) "~A: no vectors" name)
+                 (true (built-vector-state-p name 64) "~A: no vectors" name)
                  (let ((outs (check-simd-matches-scalar name name :frames 600 :inputs inputs)))
                    (is = 3 (length outs))
                    (true (every (lambda (c) (find-if-not #'zerop c)) outs) "~A: silent" name)))))))

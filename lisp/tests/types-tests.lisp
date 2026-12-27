@@ -1366,7 +1366,7 @@ exact answer is at most 0; divided by DIVISOR when given."
                    (mapcar (lambda (r) (list (getf r :kind) (getf r :width)))
                            (nami:synthdef-regions 'time-simd)))
                (when vectors
-                 (true (vector-state-p 'time-simd) "width ~D: no vectors" width))
+                 (true (built-vector-state-p 'time-simd 64) "width ~D: no vectors" width))
                (flet ((run (simd)
                         (am:run-synthdef 'time-simd :frames 1000 :simd simd :sample-time 1000001
                                                     :start-offset 181/4

@@ -1343,6 +1343,11 @@ exact answer is at most 0; divided by DIVISOR when given."
                                    (session-seconds)
                                    (f64 (rem (sample-time) (list ,@(loop for c from 3 repeat width
                                                                          collect `(i64 ,c)))))))))
+            ;; The values beside a delay line, which is scalar code.
+            (:per-sample 6 (delay-n (+ (* (list 1 2 3 4 5 6) g (node-elapsed :samples))
+                                       (session-seconds)
+                                       (f64 (logand (sample-time) 7)))
+                                    1/1000 :max 1/500))
             (:vector 2 (+ (sin (* g (list 100 200) (node-elapsed)))
                           (session-seconds)
                           (f64 (logand (sample-time) 7))

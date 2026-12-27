@@ -70,7 +70,10 @@
 ;;;; is packed into a vector, its pad lanes 0; one that does not change
 ;;;; within the loop is packed once before it. Every lane is the scalar
 ;;;; code's operations, in its order, so the result is bit-equal to the
-;;;; :simd nil build's (the contract tests check it).
+;;;; :simd nil build's (the contract tests check it). A delay line in the
+;;;; region is scalar code on each channel, as a narrower node is: its input
+;;;; and time are read from the lanes, and its outputs packed where a vector
+;;;; reads them.
 ;;;;
 ;;;; Every node's value is the local n<id>, except in UPDATE, which reads
 ;;;; parameters as s.p[index] and block values as s.n<id>. A node of width N
@@ -733,19 +736,22 @@ code. One group of 2 lanes for N = 2, of 4 for N = 3 or 4; above, groups of
   "True when :vector regions are emitted vectorised across time."
   (and *simd* *vectorize-across-time* t))
 
-(defun simd-region-p (region)
-  "True when REGION is emitted with SIMD across channels (never a region
-that runs a runtime loop: its loops are SIMD across iterations instead; nor
-one with a delay line, whose lines are scalar code; nor one with a
-local-feedback, which runs in chunks, EMIT-CHUNKED-REGION)."
+(defun simd-region-p (lir region)
+  "True when REGION of LIR is emitted with SIMD across channels. The one place
+that decides it: a rule on what is in a region goes here. Never a region that
+runs a runtime loop, whose loops are SIMD across iterations instead, nor one
+with a local-feedback, which runs in chunks (EMIT-CHUNKED-REGION). A region with
+a delay line is, though the line itself is scalar code (SIMD-NODE-P)."
+  (declare (ignore lir))
   (and *simd* (eq (region-kind region) :per-sample) (>= (getf region :width) 2)
-       (not (getf region :loop)) (not (getf region :delay)) (not (getf region :chunks))))
+       (not (getf region :loop)) (not (getf region :chunks))))
 
 (defun simd-node-p (lir region id)
   "True when node ID of the SIMD region REGION is computed in vectors: it
-has the region's width (an :input or a time value is one channel)."
+has the region's width (an :input or a time value is one channel) and is not a
+delay line, whose channels each read their own place in memory."
   (and (= (loop-ir-width lir id) (getf region :width))
-       (not (eq (second (loop-ir-node lir id)) :input))))
+       (not (member (second (loop-ir-node lir id)) '(:input :delay)))))
 
 
 (defun emit-lines (stream indent lines)
@@ -787,7 +793,7 @@ lanes in runtime loops run SIMD across iterations (LOOP-SIMD-P)."
                    (cond ((and (vectorize-across-time-p) (member (region-kind region) '(:vector :chunked)))
                           (loop for id in (region-nodes region)
                                 when (libm id) collect (list (libm id) 4)))
-                         ((simd-region-p region)
+                         ((simd-region-p lir region)
                           (loop for id in (region-nodes region)
                                 when (and (libm id) (simd-node-p lir region id))
                                   append (loop for (nil nil lanes) in (lane-groups (getf region :width))
@@ -939,10 +945,11 @@ of node ID outside the region."
                                            append (scalar-node-lines lir id k #'sref))))
                     (loop for (c id k) in outputs
                           collect (format nil "o~D[i] = ~A" c (sref id k)))))
-             ;; The state: (load-line . store-lines) per variable.
+             ;; The state: (load-line . store-lines) per variable. A delay
+             ;; line's is its write positions.
              (state
                (loop for id in nodes
-                     when (member (second (loop-ir-node lir id)) '(:z1 :fb-var))
+                     when (member (second (loop-ir-node lir id)) '(:z1 :fb-var :delay))
                        append (if (gethash id simd)
                                   (loop for (start size lanes) in groups
                                         for g from 0
@@ -1543,7 +1550,7 @@ hex content hash. EMIT-LIBRARY writes the rest of a library."
               (cond
                 ((getf region :chunks)
                  (emit-chunked-region region state))
-                ((simd-region-p region)
+                ((simd-region-p lir region)
                  (emit-simd-region stream lir region (region-outputs region) local))
                 ((and (vectorize-across-time-p) (eq (region-kind region) :vector))
                   ;; Prologue, four samples at a time from a multiple of 4, epilogue.

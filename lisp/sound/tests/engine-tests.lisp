@@ -58,7 +58,21 @@
          (st (stat s)))
     (is = 4800 (sound-frames s))
     (is = 2 (sound-channels s))
-    (true (> (getf st :peak) 0.2d0))))
+    (true (> (getf st :peak) 0.2d0)))
+  ;; 4. apply-synth on the second synthdef of a batch built with build-synthdefs
+  (engine:defsynth s1a-batch-first ()
+    (out 0 13/64))
+  (engine:defsynth s1a-batch-second ()
+    (out 0 (list 17/64 -23/64)))
+  (engine:build-synthdefs '(s1a-batch-first s1a-batch-second) :block-size 64)
+  (let* ((s (make-sound-from-arrays (make-array 64 :element-type 'double-float :initial-element 0.0d0)
+                                    :sample-rate 48000 :format :f64))
+         (proc (apply-synth s 's1a-batch-second :block-size 64))
+         (ch (sound-samples proc)))
+    (is = 64 (sound-frames proc))
+    (is = 2 (sound-channels proc))
+    (true (< (abs (- (aref (aref ch 0) 0) 0.265625d0)) 1d-12))
+    (true (< (abs (- (aref (aref ch 1) 0) -0.359375d0)) 1d-12))))
 
 (define-test detect-onsets-measured-accuracy-tests
   :parent nami-sound/engine-tests

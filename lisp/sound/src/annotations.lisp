@@ -6,13 +6,12 @@
 ;;;; edits can follow it (see segments.lisp):
 ;;;;   ID     identifies the annotation, and is kept by every edit.
 ;;;;   COPY   tells apart copies of it that can sound at the same time.
-;;;;   SPANS  lists the pieces of the original annotation it's made of, each
-;;;;          (OFFSET LENGTH DIR COV-START COV-END &optional STRETCH): from frame
-;;;;          OFFSET of this one, LENGTH frames play the original in direction DIR
-;;;;          (1 forward, -1 backward), covering original source interval
-;;;;          [COV-START, COV-END) evenly across those LENGTH frames. STRETCH
-;;;;          distinguishes spans brought to the same rate by a scaling so they
-;;;;          stay separate. NIL means the whole original, unchanged.
+;;;;   SPANS  lists the parts of the original annotation it's made of, each
+;;;;          (OFFSET LENGTH DIR COV-START COV-END): from frame OFFSET of this one,
+;;;;          LENGTH frames play the original in direction DIR (1 forward, -1
+;;;;          backward), covering its frames [COV-START, COV-END) evenly. LENGTH is
+;;;;          0 for the part of a loop that got no frames of its own. NIL means the
+;;;;          whole original, unchanged.
 
 (defvar *annotation-id-lock* (bt2:make-lock :name "nami-sound annotation-id"))
 (defvar *next-annotation-id* 0)
@@ -115,11 +114,16 @@ Examples:
 (region-end (make-region :intro 50 100))
 => 100"
       (documentation 'region-channels 'function)
-      "Returns the channel list of REGION, or NIL for all channels.
+      "Returns the channel list of REGION, or NIL for all channels. COPY puts the channels of its
+result in the order of this list.
 
 Examples:
 (region-channels (make-region :intro 0 10 :channels '(1)))
-=> (1)"
+=> (1)
+(let ((s (make-sound-from-arrays '(#(0.1d0) #(0.2d0) #(0.3d0)) :format :f64)))
+  (map 'list (lambda (channel) (aref channel 0))
+       (sound-samples (copy s (make-region :swapped 0 1 :channels '(2 0))))))
+=> (0.3d0 0.1d0)"
       (documentation 'region-text 'function)
       "Returns the optional descriptive text of REGION, or NIL.
 
@@ -267,7 +271,10 @@ Examples:
   "A file loop as edits see it, or a part of one that was cut into: edits keep
 the parts, so that a later one can put them back together. LENGTH is the whole
 loop's length. NAME is the same for one loop in every version of a sound, and
-differs between the loops of one version, copies included."
+differs between the loops of one version, copies included. A cut-off part with frames of
+several loops has NAMES, ((START END NAME) ...) relative to its start, and the first as NAME.
+STANDING is (DEPTH . RANK): how many times COPY has been split off as a separate copy, and
+its place among those that start at one frame and have been split off equally often."
   (id 0 :type integer :read-only t)
   (mode :forward :read-only t)
   (count 0 :read-only t)
@@ -276,7 +283,9 @@ differs between the loops of one version, copies included."
   (end 0 :type (integer 0) :read-only t)
   (copy 0 :type integer :read-only t)
   (spans nil :read-only t)
-  (name (%next-annotation-id) :type integer :read-only t))
+  (name (%next-annotation-id) :type integer :read-only t)
+  (names nil :read-only t)
+  (standing '(0 . 0) :read-only t))
 
 (defun %whole-spans-p (spans orig-length)
   "True if SPANS (in output order) cover [0, ORIG-LENGTH) continuously without

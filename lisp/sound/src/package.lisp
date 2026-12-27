@@ -194,6 +194,24 @@
    #:peak-overview
    #:detect-onsets
    #:regions-from-onsets
+   ;; Spectral core (spectral-core.lisp)
+   #:spectral
+   #:spectralp
+   #:spectral-rate
+   #:spectral-channels
+   #:spectral-fft-size
+   #:spectral-hop
+   #:spectral-window
+   #:spectral-frame-count
+   #:spectral-bin-count
+   #:spectral-audio-frames
+   #:spectral-duration
+   #:spectral-format
+   #:spectral-parent
+   #:spectral-operation
+   #:spectral-frame
+   #:analyse
+   #:resynthesise
    ;; Stream processes & auditioning (stream.lisp, audition.lisp)
    #:apply-synth
    #:render-sound

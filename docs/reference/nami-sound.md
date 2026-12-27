@@ -69,6 +69,28 @@ Examples:
 => 1
 ```
 
+### analyse
+
+`(sound &key (size 2048) (hop (floor size 4)) (window :hann) (format (sound-format sound)))`
+
+Creates an immutable, lazy SPECTRAL (STFT) analysis of SOUND using FFT size
+SIZE (power of two, default 2048), hop size HOP (default SIZE/4), analysis
+window WINDOW (default :HANN, any window accepted by NAMI-ENGINE/MEASURE:WINDOW),
+and storage FORMAT (:F32 or :F64, defaulting to SOUND's format).
+
+Frames use full-overlap zero-padded boundaries so every sample in [0, FRAMES)
+receives the complete WOLA overlap, including sounds shorter than SIZE. Signals
+SOUND-ERROR if SIZE, HOP, WINDOW, or WOLA overlap is invalid.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0d0 0.5d0 -0.5d0 0.25d0) :format :f64))
+       (sp (analyse s :size 64 :hop 16 :window :hann)))
+  (list (spectral-fft-size sp) (spectral-hop sp) (spectral-bin-count sp)))
+=> (64 16 33)
+```
+
 ### apply-synth
 
 `(sound synthdef &key args (tail 0) region (crossfade *default-crossfade*) (block-size 64) (simd t))`
@@ -1676,6 +1698,28 @@ Examples:
 => (0 24000 NIL)
 ```
 
+### resynthesise
+
+`(spec)`
+
+Rebuilds a lazy SOUND from SPECTRAL object SPEC by symmetric weighted
+overlap-add (WOLA) using the engine's IFFT and windows. Unmodified spectra
+reconstruct the original sound within floating-point precision (including empty
+and short sounds).
+
+Regions, marks, labels, and loops follow SPEC's segment map (in place for
+ANALYSE and in-place transforms; dropped with one loop warning after
+FREEZE-SPECTRUM). PCM exactness is dropped.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.25d0 -0.5d0 0.75d0 -0.25d0) :format :f64))
+       (r (resynthesise (analyse s :size 64 :hop 16 :window :hann))))
+  (< (getf (compare-sounds s r) :max-abs-diff) 1.0d-12))
+=> T
+```
+
 ### reverse-sound
 
 `(sound &key region (crossfade *default-crossfade*))`
@@ -2044,6 +2088,194 @@ Examples:
 
 ```lisp
 (list (soundp (make-sound-from-arrays #(0 1))) (soundp 42))
+=> (T NIL)
+```
+
+### spectral-audio-frames
+
+`(instance)`
+
+Returns the audio length in sample frames that RESYNTHESISE produces for SPECTRAL.
+
+Examples:
+
+```lisp
+(spectral-audio-frames (analyse (make-sound-from-arrays #(0 1 2 3)) :size 64 :hop 16))
+=> 4
+```
+
+### spectral-bin-count
+
+`(instance)`
+
+Returns the number of frequency bins (1 + FFT-SIZE / 2) in each frame of SPECTRAL.
+
+Examples:
+
+```lisp
+(spectral-bin-count (analyse (make-sound-from-arrays #(0 1)) :size 256 :hop 64))
+=> 129
+```
+
+### spectral-channels
+
+`(instance)`
+
+Returns the number of audio channels of SPECTRAL.
+
+Examples:
+
+```lisp
+(spectral-channels (analyse (make-sound-from-arrays (list #(0 1) #(1 0))) :size 64 :hop 16))
+=> 2
+```
+
+### spectral-duration
+
+`(spec)`
+
+Returns the exact duration in seconds (a rational) that RESYNTHESISE produces for SPEC.
+
+Examples:
+
+```lisp
+(spectral-duration (analyse (make-silence (nami:samples 24000) :sample-rate 48000) :size 64 :hop 16))
+=> 1/2
+```
+
+### spectral-fft-size
+
+`(instance)`
+
+Returns the FFT size (power of two) of SPECTRAL.
+
+Examples:
+
+```lisp
+(spectral-fft-size (analyse (make-sound-from-arrays #(0 1)) :size 512 :hop 128))
+=> 512
+```
+
+### spectral-format
+
+`(instance)`
+
+Returns the storage format (:F32 or :F64) of SPECTRAL.
+
+Examples:
+
+```lisp
+(spectral-format (analyse (make-sound-from-arrays #(0 1) :format :f64) :size 64 :hop 16))
+=> :F64
+```
+
+### spectral-frame
+
+`(spec channel frame-index)`
+
+Returns (VALUES MAGNITUDES PHASES) for CHANNEL and STFT FRAME-INDEX of SPEC.
+Each returned array is a fresh (SIMPLE-ARRAY DOUBLE-FLOAT (BIN-COUNT)) with
+strictly real DC and Nyquist phases (0 or pi). Computed frame blocks are cached
+in *AUDIO-CACHE* under *CACHE-BUDGET-MB*.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-sound-from-arrays #(1.0d0 0.0d0 0.0d0 0.0d0) :format :f64))
+       (sp (analyse s :size 64 :hop 16)))
+  (multiple-value-bind (mags phases) (spectral-frame sp 0 0)
+    (list (length mags) (length phases))))
+=> (33 33)
+```
+
+### spectral-frame-count
+
+`(instance)`
+
+Returns the number of STFT frames in SPECTRAL.
+
+Examples:
+
+```lisp
+(spectral-frame-count (analyse (make-sound-from-arrays #(0 1 2 3)) :size 64 :hop 16))
+=> 4
+```
+
+### spectral-hop
+
+`(instance)`
+
+Returns the analysis/synthesis hop size in samples of SPECTRAL.
+
+Examples:
+
+```lisp
+(spectral-hop (analyse (make-sound-from-arrays #(0 1)) :size 512 :hop 128))
+=> 128
+```
+
+### spectral-operation
+
+`(instance)`
+
+Returns the operation descriptor list that produced SPECTRAL.
+
+Examples:
+
+```lisp
+(first (spectral-operation (analyse (make-sound-from-arrays #(0 1)) :size 64 :hop 16)))
+=> :ANALYSE
+```
+
+### spectral-parent
+
+`(instance)`
+
+Returns the parent SPECTRAL object that produced SPECTRAL, or NIL for ANALYSE.
+
+Examples:
+
+```lisp
+(spectral-parent (analyse (make-sound-from-arrays #(0 1)) :size 64 :hop 16))
+=> NIL
+```
+
+### spectral-rate
+
+`(instance)`
+
+Returns the sample rate in Hz of SPECTRAL.
+
+Examples:
+
+```lisp
+(spectral-rate (analyse (make-sound-from-arrays #(0 1) :sample-rate 44100) :size 64 :hop 16))
+=> 44100
+```
+
+### spectral-window
+
+`(instance)`
+
+Returns the window specification of SPECTRAL (keyword or (keyword parameter)).
+
+Examples:
+
+```lisp
+(spectral-window (analyse (make-sound-from-arrays #(0 1)) :size 64 :hop 16 :window :hamming))
+=> :HAMMING
+```
+
+### spectralp
+
+`(object)`
+
+Returns T if OBJECT is a SPECTRAL object, else NIL.
+
+Examples:
+
+```lisp
+(list (spectralp (analyse (make-sound-from-arrays #(0 1)) :size 64 :hop 16)) (spectralp 42))
 => (T NIL)
 ```
 
@@ -2892,6 +3124,21 @@ Examples:
   (prog1 (sound-future-p f)
     (await-sound f)))
 => T
+```
+
+### spectral
+
+An immutable, lazy spectral (STFT) representation of a SOUND.
+Frames are streamed on demand through the engine's FFT/IFFT and windows rather
+than materialising the entire spectrogram in memory.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0d0 0.5d0 -0.5d0 0.25d0) :format :f64))
+       (sp (analyse s :size 64 :hop 16)))
+  (list (spectralp sp) (spectral-fft-size sp) (spectral-bin-count sp)))
+=> (T 64 33)
 ```
 
 ---

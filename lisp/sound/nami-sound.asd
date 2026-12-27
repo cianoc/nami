@@ -33,6 +33,7 @@
                (:file "stretch")
                (:file "envelopes")
                (:file "analysis")
+               (:file "spectral-core")
                (:file "stream")
                (:file "audition"))
   :in-order-to ((test-op (test-op "nami-sound/tests"))))
@@ -62,6 +63,7 @@
                (:file "stretch-tests")
                (:file "s1b-integration-tests")
                (:file "analysis-tests")
+               (:file "spectral-core-segment-tests")
                (:file "audition-tests")
                (:file "doc-tests")
                ;; Last, since it leaves much garbage, and LOUDNESS-TESTS needs most of a 1 GB heap.
@@ -87,7 +89,8 @@ against the reference model, logs of two versions of the code to compare, and ti
   :pathname "tests/"
   :serial t
   :components ((:file "engine-package")
-               (:file "engine-tests"))
+               (:file "engine-tests")
+               (:file "spectral-core-tests"))
   :perform (test-op (o c)
              (let ((report (uiop:symbol-call :parachute :test :nami-sound/engine-tests)))
                (unless (eq (uiop:symbol-call :parachute :status report) :passed)

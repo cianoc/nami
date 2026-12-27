@@ -30,14 +30,14 @@ Approved with changes by Cian on 2026-12-27. **Medium tier** on branch `sound-s2
 
 ## Phase 1: Spectral Core & Phase-Tracking Kernel (Gated by Claude Review)
 
-- [ ] **Task 1 (`M`): Spectral core — `spectral` object, `analyse`, `resynthesise`, `spectral-frame`, WOLA & streaming**
-  - [ ] Merge `upstream/main` into `sound-s2a` once Cian says `ifft-real` is on `main`, and build with `make engine client harness`; verify `nami-engine/measure:ifft-real` signature and `1/n` scaling.
-  - [ ] Write failing unit & integration tests (off-bin multi-tones `437.3 + 1511.7 + 3917.9 Hz`, impulses, noise, DC, stereo, empty `0` and short `1`, `7`, `513`-sample sounds across all 12 engine windows; DC/Nyquist zero-imaginary invariant; laziness, immutability, harness pre-load before `eval-async`, `identity-map` & exactness drop via reference model).
-  - [ ] Measure WOLA error amplification under modified frames across all 12 engine windows and hops; **propose stricter NOLA window/hop limit and measured reconstruction bounds to Cian** before locking them in.
-  - [ ] Implement `lisp/sound/src/spectral-core.lisp`: `spectral` struct + accessors + cumulative `map-kind`, `analyse`, `resynthesise`, `spectral-frame` with 64-frame LRU block cache, symmetric WOLA with full-overlap zero-padded boundaries, reusable scratch buffers, DC/Nyquist cleanup, harness pre-loading, progress & cancellation.
-  - [ ] Mutation checks (corrupt WOLA denominator, remove boundary padding, leak nonzero `im[0]`/`im[N/2]`, set `kept t`); report every test by `file:line` with failing mutation proof.
+- [x] **Task 1 (`M`): Spectral core — `spectral` object, `analyse`, `resynthesise`, `spectral-frame`, WOLA & streaming**
+  - [x] Merge `upstream/main` into `sound-s2a` once Cian says `ifft-real` is on `main`, and build with `make engine client harness`; verify `nami-engine/measure:ifft-real` signature and `1/n` scaling.
+  - [x] Write failing unit & integration tests (off-bin multi-tones `437.3 + 1511.7 + 3917.9 Hz`, impulses, noise, DC, stereo, empty `0` and short `1`, `7`, `513`-sample sounds across all 12 engine windows; DC/Nyquist zero-imaginary invariant; laziness, immutability, harness pre-load before `eval-async`, `identity-map` & exactness drop via reference model).
+  - [x] Measure WOLA error amplification under modified frames across all 12 engine windows and hops; **propose stricter NOLA window/hop limit and measured reconstruction bounds to Cian** before locking them in (`+wola-min-overlap-ratio+ = 0.15d0`, `:f64` max ≤ `1e-14` / rms ≤ `1e-15`, `:f32` max ≤ `1e-7`, fastest-of-5 `T(4s)/T(1s) <= 6.0`, after-run overhead ≤ 256 KB, mid-run growth ≤ 1 MB — approved).
+  - [x] Implement `lisp/sound/src/spectral-core.lisp`: `spectral` struct + accessors + cumulative `map-kind`, `analyse`, `resynthesise`, `spectral-frame` with 64-frame LRU block cache, symmetric WOLA with full-overlap zero-padded boundaries, reusable scratch buffers, DC/Nyquist cleanup, harness pre-loading, progress & cancellation.
+  - [x] Mutation checks (corrupt WOLA denominator, remove boundary padding, relax NOLA floor, leak nonzero `im[0]`/`im[N/2]`, set `kept t`, plus both retained and build-and-drop spectrogram memory faults) & 5-min 48 kHz stereo 2 GB heap run (18.84 s, peak 718.9 MB).
 
-- [ ] **Task 2 (`L`): Phase-tracking kernel & `time-stretch :method :phase-vocoder`**
+- [~] **Task 2 (`L`): Phase-tracking kernel & `time-stretch :method :phase-vocoder`**
   - [ ] Write failing tests:
     - Exact output frame counts (`0.5`, `1.5`, `2.0`, `1.0594631`); independent Goertzel pitch accuracy on off-bin `437.3`, `997.0`, `2741.3 Hz`.
     - `:phase-locking :identity` vs `:none` envelope coherence on a multi-partial signal.

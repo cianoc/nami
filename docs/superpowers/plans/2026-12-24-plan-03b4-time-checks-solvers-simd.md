@@ -83,6 +83,34 @@ From Cian, 2026-12-26, before Task 9:
     - The figure is the median of same-round ratios. The best of several rounds is given as well for any case near a limit. "Slower" means slower than before by more than the noise, in both runs.
     - Runtime loops and local feedback are judged separately, and each at each channel count. SIMD is kept where the median gain over the cases is at least 1.2 times on both platforms and no case is slower. It can be kept at 4 and 8 channels and dropped at 2. If a few single cases are slower, they are listed and Cian decides.
     - The six sources are also timed into a 16-term `sum` loop, at 2, 4 and 8 channels.
+16. After the timings (Cian, 2026-12-27): SIMD stays in regions with a delay line, a runtime loop or local feedback only where the region is wide because of vectors inside one channel, as in `saw` and `pulse`, not because it has many channels. Regions with none of the three stay as they are. One rule for all three parts, in `simd-region-p`. Local feedback at 1 channel is accepted at 1.16 times, since nothing gets slower and an exception would only add code. The gains of `freq-clamp` and `clamp` beside a delay are given up. No new timing is needed: `saw` and `pulse` must emit the code that was timed, and every other timed case the code from before (`c7e6b29`).
+
+    **What was timed** (2026-12-27, 12:39 to 13:02, the Mac quiet, two runs on macOS arm64 and then two in the Linux arm64 VM; median ratios of about 700 rounds a run for delays): SIMD in every such region, `c7e6b29` against `fa96b7d` for delays and against the Task 10 prototype for the rest. "Slower" is beyond the noise in both runs (0.2 to 0.3% for delays).
+
+    | Delays | Cases | Slower, macOS / Linux | Worst (after / before), macOS / Linux |
+    |---|---|---|---|
+    | 1 channel | 5 | 0 / 0 | none |
+    | 2 | 58 | 25 / 26 | 1.12 / 1.15 |
+    | 4 | 60 | 26 / 28 | 1.33 / 1.34 |
+    | 8 | 58 | 20 / 23 | 1.13 / 1.05 |
+
+    | Median gain (before / after), macOS / Linux | Loops | Slower, of all | Local feedback | Slower, of all |
+    |---|---|---|---|---|
+    | 1 channel | 1.40 / 1.26 | 0 / 0 of 2 | 1.16 / 1.16 | 0 / 0 of 2 |
+    | 2 | 0.98 / 0.98 | 36 / 37 of 61 | 0.99 / 0.98 | 17 / 22 of 34 |
+    | 4 | 1.01 / 1.00 | 28 / 30 of 63 | 0.99 / 0.97 | 18 / 21 of 34 |
+    | 8 | 1.01 / 0.99 | 22 / 32 of 63 | 0.99 / 0.98 | 17 / 20 of 34 |
+
+    **The `saw` and `pulse` cases among them,** which the rule keeps; none is slower:
+
+    | Median gain, macOS / Linux | Delays | Loops | Local feedback |
+    |---|---|---|---|
+    | 1 channel | 1.40 / 1.30 | 1.40 / 1.26 | 1.16 / 1.16 |
+    | 2 | 1.43 / 1.32 | 1.35 / 1.24 | 1.34 / 1.29 |
+    | 4 | 1.34 / 1.34 | 1.25 / 1.22 | 1.49 / 1.32 |
+    | 8 | 1.27 / 1.22 | 1.22 / 1.23 | 1.31 / 1.21 |
+
+    Slower were mostly filters with moving inputs, `log-cosh`, and ugens that call log, exp or sine. The two runs agreed within 2.6%, but for one case (`sin-osc` at 2 channels into the comb, Linux: 7.7% apart, slower in both). Not timed: amd64, and synths with more than 8 channels.
 
 Also in force: stop for Cian at each listening check, each measured-number proposal, each spec change beyond S1–S8, and at Task 9's results if SIMD beside delays has to be limited, even by a simple rule, or dropped.
 

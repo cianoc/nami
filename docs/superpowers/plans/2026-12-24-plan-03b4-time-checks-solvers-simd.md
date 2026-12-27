@@ -6,7 +6,7 @@
 
 **Tier:** Full (Opus implementers, a fresh agent per task, per-task reviews where marked, a whole-branch review at the end).
 
-**Status:** approved by Cian 2026-12-24: the 11 tasks, the recommendations of Q1–Q8 with one condition on Q5 (existing ugens must not get slower beside a delay, Task 9), and the spec wording S1–S8. Nothing is implemented yet; start at Task 1.
+**Status:** approved by Cian 2026-12-24: the 11 tasks, the recommendations of Q1–Q8 with one condition on Q5 (existing ugens must not get slower beside a delay, Task 9), and the spec wording S1–S8. Tasks 1–10 are done, and Task 11 but for the whole-branch review and its fixes (ruling 20).
 
 **Where:** branch `plan-03b4-language-types`, in the worktree `.claude/worktrees/plan-03b3` (its name is from the previous plan). The prototypes for Tasks 8 and 9 are in the git-ignored `.superpowers/sdd/2026-12-24-plan-03b4-time-checks-solvers-simd/prototypes/`; its `README.md` says what each one is. They show the approach and are not code to copy in as it is.
 
@@ -162,6 +162,11 @@ From Cian, 2026-12-26, before Task 9:
     | `lpf` into `tanh-exp`, moving | 0.91 / 0.92 | 0.97 / 1.00 | 0.98 / 0.97 |
     | `lpf` into `tanh-fast` | 1.01 / 1.03 | 1.06 / 1.08 | 1.11 / 1.10 |
     | `lpf` into `tanh-fast`, moving | 0.92 / 1.12 | 0.95 / 0.98 | 1.00 / 1.04 |
+
+From Cian, 2026-12-27, at the start of Task 11:
+
+19. A ugen that itself makes 32 or more channels, and has a delay line, a runtime loop or local feedback, also gets SIMD: ruling 17's rule sees a vector at least 32 wide inside the ugen and can't tell channels from anything else there. It is left as it is. Such a ugen was not timed; the output is the same bits either way.
+20. The whole-branch review (Task 11 Step 1) is run by Cian in a fresh session, after the rest of Task 11 is pushed and CI has passed. The pull request stays a draft until its fixes are in.
 
     The two runs agreed within 3%, but for `bpf` at 2 channels on macOS, whose two runs are both given. Not timed: amd64, more than 8 channels, and ugens without state, which on their own are vectorised across time.
 

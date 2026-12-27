@@ -1067,30 +1067,28 @@ only shows with NUMBERED-LOOPS: LOOP-HISTORY then takes a loop for the wrong one
                                               :scale-region-reversed :replace-region)))))))
 
 (defun guest-mismatches (rng)
-  "The loops of the first version of GUEST-CHAIN that aren't as in the model, or NIL. Each has the number
-of the loop in the first sounds that it's named after, or none if it's a copy with a name of its own."
-  (let ((models '()) (in-code (make-hash-table)) (in-model (make-hash-table)) (edits '()))
+  "How the loops of the first version of GUEST-CHAIN that aren't as in the model differ from it, or NIL:
+which parts of loops there are, or, with :LOOP-NAME, which loop one of them is taken for."
+  (let ((models '()) (names (make-names)) (edits '()))
     (flet ((starting-model (s)
              (let ((m (ref-new (sound-frames s) (sound-channels s))))
                (dolist (track (nami-sound::sound-loop-tracks s) m)
                  (setf m (ref-add m :loop :loop (nami-sound::loop-track-start track)
-                                  (nami-sound::loop-track-end track))
-                       (gethash (nami-sound::loop-track-name track) in-code) (hash-table-count in-model))
-                 (loop for (nil name) in (model-loop-parts m)
-                       unless (gethash name in-model)
-                         do (setf (gethash name in-model) (hash-table-count in-model))))))
-           (rows (parts numbers)
-             (sort-rows (loop for (place name) in parts collect (list place (gethash name numbers))))))
+                                  (nami-sound::loop-track-end track))))))
+           (places (parts) (sort-rows (mapcar #'first parts))))
       (guest-chain rng
                    (lambda (edit version warnings mismatches)
                      (declare (ignore warnings mismatches))
                      (when edit (push edit edits))
-                     (let* ((m (if edit (guest-edit-model edit models) (starting-model (first version))))
-                            (expected (rows (model-loop-parts m) in-model))
-                            (got (rows (code-loop-parts (first version)) in-code)))
-                       (unless (equal expected got)
+                     (let* ((s (first version))
+                            (m (if edit (guest-edit-model edit models) (starting-model s)))
+                            (expected (places (model-loop-parts m)))
+                            (got (places (code-loop-parts s)))
+                            (kinds (loop-name-mismatches (make-version edit s m) names)))
+                       (unless (and (equal expected got) (null kinds))
                          (return-from guest-mismatches
-                           (list :chain (reverse edits) :mismatches (list (list :loops :expected expected :got got)))))
+                           (list :chain (reverse edits)
+                                 :mismatches (list (list* :loops :expected expected :got got kinds)))))
                        (setf models (append models (list m))))))
       nil)))
 
@@ -1700,6 +1698,8 @@ why not."
     ("channels-in-functions-2-deep seed 7340014 trial 30" :loop-names)
     ("guests-in-functions seed 5520003 trial 3436" :step-loop-names)
     ("guests-in-functions seed 5520003 trial 3481" :step-loop-names)
+    ("guests-in-functions seed 8820001 trial 657" :step-loop-names)
+    ("guests-in-functions seed 8820007 trial 2509" :step-loop-names)
     ("guests-in-functions seed 5510006 trial 4594" :alike-slivers))
   "The chains in which regions or loop names may differ from the old code's though the model
 doesn't ask for it, each with the ways in which they may, one of which must hold for each line.

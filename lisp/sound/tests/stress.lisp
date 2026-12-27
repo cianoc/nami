@@ -11,7 +11,8 @@
 ;;;; To compare two versions of the code, log the same SEED with both. The chains don't
 ;;;; depend on the code, so the logs hold the same versions line by line. A log also has
 ;;;; what the model can't judge: the order of annotations, copies, names, metadata, segment
-;;;; maps, and regions on the silent outputs of a remix.
+;;;; maps, regions on the silent outputs of a remix, and region functions that use other
+;;;; sounds than the one they edit.
 
 (defparameter *processes* 7)
 (defparameter *seeds* 14 "How many seeds, from the one given on, a MODEL or LOG run uses.")
@@ -534,6 +535,347 @@ channels, with regions with and without a list of channels."
                      (funcall visit edit new warnings (silent-chain-mismatches new lost warnings))
                      (setf versions (append versions (list new)))))))))
 
+;;; Region functions that use other sounds
+;;;
+;;; The model takes every source of an edit for one that it edits, but a region function that
+;;; uses other sounds edits only one. So the model doesn't judge these chains, and only COMPARE
+;;; does: everything a user can see has to stay as the old code has it, in the same order, but for
+;;; some warnings about loops of the other sounds, which JUDGED-WARNINGS judges. The sounds list
+;;; their loops in any order, as files can.
+
+(defparameter *same-steps*
+  `((:gain ,(lambda (x) (gain x 0.5)))
+    (:fade ,(lambda (x) (fade-in x (fr 1))))
+    (:trim ,(lambda (x) (trim x (fr 0) (fr (sound-frames x)))))
+    (:join ,(lambda (x) (join-sounds (list x))))
+    (:remix ,(lambda (x) (remix x (if (= 1 (sound-channels x)) '((1.0d0)) '((1.0d0 0.0d0) (0.0d0 1.0d0))))))
+    (:snapshot ,(lambda (x) (snapshot x :here)))
+    (:add-region ,(lambda (x) (add-region x :new (fr 0) (fr 1))))
+    (:add-mark ,(lambda (x) (add-mark x :new (fr 0))))
+    (:add-label ,(lambda (x) (add-label x :new (fr 0))))
+    (:remove-region ,(lambda (x) (if (sound-regions x) (remove-region x (first (sound-regions x))) x)))
+    (:remove-mark ,(lambda (x) (if (sound-marks x) (remove-mark x (first (sound-marks x))) x)))
+    (:remove-label ,(lambda (x) (if (sound-labels x) (remove-label x (first (sound-labels x))) x))))
+  "Edits that leave every frame where it is.")
+
+(defun run-guest-steps (pool steps apply)
+  "What the last of STEPS makes. The sources of a step are numbers in POOL, which has the part
+that the region function gets, the other sounds, and then what each step made."
+  (dolist (step steps (first (last pool)))
+    (destructuring-bind (op sources arguments) step
+      (setf pool (append pool (list (funcall apply op (loop for k in sources collect (nth k pool))
+                                             arguments)))))))
+
+(defun guest-size (op sizes arguments)
+  "The (FRAMES . CHANNELS) of what the edit OP makes of versions with SIZES."
+  (case op
+    (:same (first sizes))
+    (:function (destructuring-bind (a b steps) arguments
+                 (destructuring-bind ((frames . channels) . others) sizes
+                   (let ((new (run-guest-steps (acons (if a (- b a) frames) channels others)
+                                               steps #'guest-size)))
+                     (if a (cons (+ (- frames (- b a)) (car new)) channels) new)))))
+    (t (cons (piece-frames op (mapcar #'car sizes) arguments)
+             (piece-channels op (mapcar #'cdr sizes))))))
+
+(defvar *guest-versions* '() "All that an edit by GUEST-SOUND made so far, last first.")
+
+(defun guest-sound (op sounds arguments)
+  "Applies the edit OP to SOUNDS: one of PIECE-SOUND's, or :SAME with a name in *SAME-STEPS*, or
+:FUNCTION, a region function on the first of SOUNDS that can use the others too, with its start
+and end, or NIL for the whole sound, and its steps."
+  (let ((made (case op
+                (:same (funcall (second (assoc (first arguments) *same-steps*)) (first sounds)))
+                (:function (destructuring-bind (a b steps) arguments
+                             (apply-to-region (first sounds) (when a (span a b))
+                                              (lambda (x)
+                                                (run-guest-steps (cons x (rest sounds)) steps #'guest-sound))
+                                              :crossfade 0)))
+                (t (piece-sound op sounds arguments)))))
+    (push made *guest-versions*)
+    made))
+
+(defun random-guest-edit (sizes rng depth)
+  "An edit as RANDOM-PIECE-EDIT returns, for GUEST-SOUND, or NIL. Region functions are up to
+DEPTH deep."
+  (flet ((recent () (if (zerop (random 2 rng)) (1- (length sizes)) (random (length sizes) rng)))
+         (size-of-edit (edit sizes)
+           (destructuring-bind (op sources arguments) edit
+             (guest-size op (loop for k in sources collect (nth k sizes)) arguments))))
+    (let ((edit
+            (case (random 10 rng)
+              ((0 1) (list :same (list (recent))
+                           (list (first (nth (random (length *same-steps*) rng) *same-steps*)))))
+              ((2 3) (random-channel-edit sizes rng))
+              ((4 5 6) (random-piece-edit sizes rng))
+              (t (when (plusp depth)
+                   (let ((x (recent)))
+                     (destructuring-bind (n . channels) (nth x sizes)
+                       (let* ((part-p (plusp (random 3 rng)))
+                              (a (random n rng)) (b (+ a 1 (random (- n a) rng)))
+                              (others (loop repeat (random 4 rng) collect (random (length sizes) rng)))
+                              (pool (acons (if part-p (- b a) n) channels
+                                           (loop for k in others collect (nth k sizes))))
+                              (steps '()))
+                         (loop repeat (1+ (random 7 rng))
+                               for step = (random-guest-edit pool rng (1- depth))
+                               do (when step
+                                    (push step steps)
+                                    (setf pool (append pool (list (size-of-edit step pool))))))
+                         ;; What the function returns has as many channels as the sound.
+                         (loop while (and steps (/= channels (cdr (first (last pool)))))
+                               do (pop steps)
+                                  (setf pool (butlast pool)))
+                         (when steps
+                           (list :function (cons x others)
+                                 (list (when part-p a) (when part-p b) (reverse steps))))))))))))
+      (when (and edit (<= 1 (car (size-of-edit edit sizes)) 60)) edit))))
+
+(defun random-loop-list (frames rng)
+  "What :LOOPS of a sound with FRAMES could be: up to 4 loops, or 15 to 20 in one of 8 cases, in
+any order. In a third of the cases most have one start. Some have no length, or an extra key."
+  (let ((loops (loop repeat (if (zerop (random 8 rng)) (+ 15 (random 6 rng)) (random 5 rng))
+                     for a = (random frames rng) for b = (+ a 1 (random (- frames a) rng))
+                     collect (append (list :mode (if (zerop (random 4 rng)) :backward :forward)
+                                           :start a :end (if (zerop (random 12 rng)) a b)
+                                           :count (random 3 rng))
+                                     (when (zerop (random 12 rng)) (list :extra 1))))))
+    (when (and loops (zerop (random 3 rng)))
+      (let ((start (getf (first loops) :start)))
+        (dolist (other (rest loops))
+          (when (< start (getf other :end)) (setf (getf other :start) start)))))
+    loops))
+
+(defun random-guest-start (channels rng)
+  "A sound of 3 to 22 frames with a region, a mark, a label and a RANDOM-LOOP-LIST."
+  (let* ((n (+ 3 (random (if (zerop (random 4 rng)) 20 7) rng))) (loops (random-loop-list n rng)))
+    (add-label (add-mark (add-region (make-sound-from-arrays
+                                      (loop repeat channels collect (make-array n :initial-element 0.1d0))
+                                      :sample-rate 1000 :format :f64
+                                      :metadata (append (when loops (list :loops loops))
+                                                        (list :bwf (list :time-reference 100) :note 1)))
+                                     :r (fr 0) (fr 2))
+                         :m (fr 1))
+               :l (fr 1))))
+
+(defun loops-in-a-file (sound)
+  "The loops that a WAV file has after SOUND was written to it."
+  (let ((path (make-temp-audio-path "stress" "wav")))
+    (unwind-protect (muffling (write-sound sound path :format :wav)
+                              (getf (sound-metadata (read-sound path)) :loops))
+      (when (probe-file path) (delete-file path)))))
+
+;;; What a region function that uses other sounds has to warn about. It loses a loop of another
+;;; sound with the first step whose own version, settled as if the edit had stopped there, no
+;;; longer has it whole.
+
+(defun call-noting-versions (note thunk)
+  "Calls THUNK, and NOTE with each version that an operation makes meanwhile, the sound that was
+edited, and the segment map."
+  (sb-int:encapsulate 'nami-sound::%derive-sound 'note
+                      (lambda (function parent operation map &rest options)
+                        (let ((made (apply function parent operation map options)))
+                          (funcall note made parent map)
+                          made)))
+  (unwind-protect (funcall thunk)
+    (sb-int:unencapsulate 'nami-sound::%derive-sound 'note)))
+
+(defun numbered-loops (sounds)
+  "Returns (VALUES COPIES NAMES): copies of SOUNDS whose whole loops have the numbers from 1 on as
+their counts, and (NAME . NUMBER) for the first one with each name. A loop that's cut off has that
+number of its name with a minus, or 0 if there's none."
+  (let ((names '()) (number 0))
+    (flet ((renumbered (sound function)
+             (let ((copy (copy-structure sound)))
+               (setf (slot-value copy 'nami-sound::loop-tracks)
+                     (loop for track in (nami-sound::sound-loop-tracks sound)
+                           for new = (copy-structure track)
+                           do (setf (slot-value new 'nami-sound::count) (funcall function track))
+                           collect new))
+               copy)))
+      (flet ((number-whole (track)
+               (cond ((nami-sound::%whole-loop-p track)
+                      (incf number)
+                      (unless (assoc (nami-sound::loop-track-name track) names)
+                        (push (cons (nami-sound::loop-track-name track) number) names))
+                      number)
+                     (t 0)))
+             (number-rest (track)
+               (if (nami-sound::%whole-loop-p track)
+                   (nami-sound::loop-track-count track)
+                   (- (or (cdr (assoc (nami-sound::loop-track-name track) names)) 0)))))
+        (let ((copies (loop for sound in sounds collect (renumbered sound #'number-whole))))
+          (values (loop for copy in copies collect (renumbered copy #'number-rest)) names))))))
+
+(defun numbers-in-place (sound)
+  "(NUMBER START END) for each whole loop of a version made of NUMBERED-LOOPS, as listed."
+  (loop for track in (nami-sound::sound-loop-tracks sound)
+        when (nami-sound::%whole-loop-p track)
+          collect (list (nami-sound::loop-track-count track)
+                        (nami-sound::loop-track-start track) (nami-sound::loop-track-end track))))
+
+(defun order-of-placing (rows map rows-of)
+  "ROWS, the NUMBERS-IN-PLACE of a version that MAP makes, in the order in which the step placed the
+loops: by start, and those that start together as the segments play them, layer by layer. A segment
+has them by where they start in its source, then in the source's order, which ROWS-OF gives, and
+backwards if it plays backwards."
+  (flet ((place (row)
+           (destructuring-bind (number start end) row
+             (declare (ignore end))
+             (loop
+               for layer in map and n from 0
+               do (loop
+                    for seg in (sort (copy-list layer) #'< :key #'nami-sound::pos-segment-out-start)
+                    for k from 0
+                    for out = (nami-sound::pos-segment-out-start seg)
+                    for out-end = (nami-sound::pos-segment-out-end seg)
+                    for in = (nami-sound::pos-segment-in-start seg)
+                    for in-end = (nami-sound::pos-segment-in-end seg)
+                    for source = (nami-sound::pos-segment-source seg)
+                    for backwards-p = (nami-sound::%backward-p seg)
+                    when (and source (<= out start) (< start out-end))
+                      do (let* ((there (stable-sort (copy-list (funcall rows-of source)) #'<
+                                                    :key (lambda (row) (max in (second row)))))
+                                (nearest nil) (index nil))
+                           ;; Of several copies in the source, it's the one that comes out here.
+                           (loop for (other from to) in there and i from 0
+                                 for at = (+ out (* (if backwards-p (- in-end to) (- from in))
+                                                    (/ (- out-end out) (max 1 (- in-end in)))))
+                                 when (and (= (abs other) (abs number))
+                                           (or (null nearest) (< (abs (- at start)) nearest)))
+                                   do (setf nearest (abs (- at start)) index i))
+                           (when index
+                             (return-from place (list start n k (if backwards-p (- index) index))))))
+               finally (return (list start (length map) 0 0)))))
+         (before-p (a b)
+           (loop for x in a for y in b
+                 when (/= x y) return (< x y))))
+    (stable-sort (copy-list rows) #'before-p :key #'place)))
+
+(defun loop-history (sounds arguments)
+  "Which whole loops the versions have that the region function with ARGUMENTS makes of SOUNDS, for
+EXPECTED-WARNINGS: (BEFORE STEPS RESULT). BEFORE has for each of SOUNDS, the edited one first, its
+whole loops as (NUMBER START END NAME), as listed. NUMBER is the loop's own, and NAME is the number
+of the first one here with its name: it's the same loop, in another version. STEPS has for each
+version made (SOURCES . NUMBERS): what it's made from, and which whole loops it has. SOURCES are in
+the order of the segment map, after the edited one if that isn't there. NUMBERS are in the
+ORDER-OF-PLACING, or the source's order if the step leaves everything in place, as the code before
+S1c had them. If the first piece of a loop is from one that was cut off before the edit, its number
+is that one's name with a minus, or 0 if it isn't whole in any of SOUNDS. SOURCES and RESULT count
+the versions from 0 on, first those of BEFORE. To see which loop is which, this makes the edit once
+more, with NUMBERED-LOOPS, and reads the counts of each version."
+  (let ((versions '()) (rows '()) (steps '()))
+    (labels ((place (sound) (position sound versions))
+             (rows-of (sound)
+               ;; Silence that a step adds is no version of the edit's, but has no loops either.
+               (if (place sound)
+                   (nth (place sound) rows)
+                   (assert (null (numbers-in-place sound)))))
+             (add (sound its-rows)
+               (setf versions (append versions (list sound)) rows (append rows (list its-rows))))
+             (note (made parent map)
+               (let* ((sources (adjoin parent (nami-sound::%map-sources map)))
+                      (listed (numbers-in-place made))
+                      (its-rows (if (and (nami-sound::%untouched-p parent map (sound-rate made))
+                                         (equal (sort-rows listed) (sort-rows (rows-of parent))))
+                                    (rows-of parent)
+                                    (order-of-placing listed map #'rows-of))))
+                 (mapc #'rows-of sources)
+                 (push (cons (remove nil (mapcar #'place sources)) (mapcar #'first its-rows)) steps)
+                 (add made its-rows))))
+      (let ((distinct (remove-duplicates sounds :from-end t)))
+        (multiple-value-bind (copies names) (numbered-loops distinct)
+          (dolist (copy copies) (add copy (numbers-in-place copy)))
+          (let* ((before (loop for copy in copies
+                               collect (loop for track in (nami-sound::sound-loop-tracks copy)
+                                             for name = (nami-sound::loop-track-name track)
+                                             when (nami-sound::%whole-loop-p track)
+                                               collect (list (nami-sound::loop-track-count track)
+                                                             (nami-sound::loop-track-start track)
+                                                             (nami-sound::loop-track-end track)
+                                                             (cdr (assoc name names))))))
+                 (from (loop for s in sounds collect (nth (position s distinct) copies)))
+                 (result (call-noting-versions
+                          #'note (lambda () (muffling (guest-sound :function from arguments))))))
+            (list before (reverse steps) (place result))))))))
+
+(defun expected-warnings (history)
+  "What an edit with this LOOP-HISTORY has to warn about: (VALUES OWN OTHERS LOST KEPT). OWN are rows
+of BEFORE, the edited sound's loops that the result hasn't got whole, as listed. OTHERS are the rows
+of the loops of other sounds that a step lost and the result hasn't got whole: in the order of the
+steps, for one step in that of its sources, and for one source as LOOP-HISTORY has them. Each has
+the position it had before the edit, in the version of its sound that the step got it from. A loop
+is there once, whichever versions of it were lost. LOST are the names of all that a step lost, and
+KEPT of those in the result. The only value is :UNDECIDED if it depends on a loop with a piece that
+was cut off before the edit: the history doesn't tell which versions of it the others are from."
+  (destructuring-bind (before steps result) history
+    (let* ((rows (apply #'append before))
+           (versions (append (mapcar (lambda (loops) (mapcar #'first loops)) before) (mapcar #'rest steps)))
+           (result (nth result versions))
+           (kept (loop for number in result when (plusp number) collect (fourth (assoc number rows))))
+           (settled kept) (own '()) (others '()) (lost '()))
+      (flet ((undecided () (return-from expected-warnings :undecided)))
+        (dolist (row (first before))
+          (unless (member (fourth row) settled)
+            (push (fourth row) settled)
+            (push row own)))
+        (loop for (sources . numbers) in steps
+              do (dolist (source sources)
+                   (dolist (number (nth source versions))
+                     (cond ((plusp number)
+                            (unless (member number numbers)
+                              (let ((row (assoc number rows)))
+                                (pushnew (fourth row) lost)
+                                (unless (member (fourth row) settled)
+                                  (push (fourth row) settled)
+                                  (push row others)))))
+                           ((and (> (count number (nth source versions)) (count number numbers))
+                                 (not (member (- number) kept)))
+                            (undecided))))))
+        (when (loop for (nil nil nil name) in (append own others) thereis (member (- name) result))
+          (undecided)))
+      (values (reverse own) (reverse others) lost kept))))
+
+(defun loops-by-name (history)
+  "HISTORY with the names of loops for their numbers, in the versions that the steps made."
+  (destructuring-bind (&optional before steps result) history
+    (list before
+          (loop for (sources . numbers) in steps
+                collect (cons sources
+                              (loop for number in numbers
+                                    collect (if (plusp number)
+                                                (fourth (assoc number (apply #'append before)))
+                                                (- number)))))
+          result)))
+
+(defun guest-chain (rng visit)
+  "A chain of 1 to 4 edits by RANDOM-GUEST-EDIT on 2 or 3 sounds. Calls VISIT with a list for each
+version: the sound, those made inside the edit, in a quarter of the cases T, for writing it to a
+file, and for a region function its LOOP-HISTORY."
+  (let ((channels (1+ (random 2 rng))) (sounds '()) (sizes '()))
+    (flet ((note (sound size)
+             (setf sounds (append sounds (list sound)) sizes (append sizes (list size)))))
+      (loop repeat (+ 2 (random 2 rng))
+            for sound = (random-guest-start channels rng)
+            do (funcall visit nil (list sound '() nil '()) '() '())
+               (note sound (cons (sound-frames sound) channels)))
+      (loop with left = (1+ (random 4 rng))
+            repeat 20
+            while (plusp left)
+            for edit = (random-guest-edit sizes rng 2)
+            for file-p = (zerop (random 4 rng))
+            when edit
+              do (destructuring-bind (op sources arguments) edit
+                   (let ((*guest-versions* '()) (from (loop for k in sources collect (nth k sounds))))
+                     (multiple-value-bind (sound warnings)
+                         (collecting-warnings (guest-sound op from arguments))
+                       (funcall visit edit
+                                (list sound (reverse (rest *guest-versions*)) file-p
+                                      (when (eq op :function) (loop-history from arguments)))
+                                warnings '())
+                       (note sound (guest-size op (loop for k in sources collect (nth k sizes)) arguments)))))
+                 (decf left)))))
+
 (defun chain-rng (seed trial)
   "A random state of its own for each chain, so that none depends on how another went."
   (sb-ext:seed-random-state (coerce (list seed trial) '(vector (unsigned-byte 32)))))
@@ -577,12 +919,14 @@ a mismatch; this keeps those of the first edit that went wrong in each chain."
                                         when (equal edits (second (member :chain m)))
                                           collect (last m 5)))))
 
-(defstruct (generator (:constructor make-generator (name model-chains run log-chains chain)))
+(defstruct (generator (:constructor make-generator
+                          (name model-chains run log-chains chain &optional (writer 'write-step))))
   name
-  model-chains ; how many a MODEL run makes for each seed
+  model-chains ; how many a MODEL run makes for each seed, 0 if the model doesn't judge them
   run          ; (TRIALS SEED) -> a plist for each chain with a mismatch, and maybe more values
   log-chains   ; the same two for a LOG run
-  chain)       ; the chain function
+  chain        ; the chain function
+  writer)      ; what writes the lines for a version, called like WRITE-STEP
 
 (defparameter *generators*
   (flet ((pieces (name model-chains log-chains depth)
@@ -619,7 +963,11 @@ a mismatch; this keeps those of the first edit that went wrong in each chain."
                           50 #'scale-heavy-chain)
           (make-generator "real-operations"
                           100 (lambda (trials seed) (run-chains #'real-operation-chain trials seed))
-                          50 #'real-operation-chain))))
+                          50 #'real-operation-chain)
+          (make-generator "guests-in-functions" 0 nil 500 #'guest-chain 'write-guest-step))))
+
+(defun judged-generators ()
+  (remove 0 *generators* :key #'generator-model-chains))
 
 ;;; Several processes
 
@@ -682,8 +1030,9 @@ files are deleted in any case."
 ;;; Against the model
 
 (defun write-mismatches (seed out)
-  "Writes (GENERATOR SEED CHAINS MISMATCHES JUDGED-CHANNELS) to OUT for each generator."
-  (dolist (g *generators*)
+  "Writes (GENERATOR SEED CHAINS MISMATCHES JUDGED-CHANNELS) to OUT for each generator that the
+model judges."
+  (dolist (g (judged-generators))
     (let ((chains (generator-model-chains g)) (*judged-channels* (cons 0 0)))
       (format out "~A~%"
               (printed (handler-case
@@ -724,7 +1073,7 @@ channels of those with silent outputs."
                  (setf complete nil)
                  (format t "  There should be ~:D chains.~%" expected))
                wrong)))
-      (dolist (g *generators*)
+      (dolist (g (judged-generators))
         (total (generator-name g) (remove (generator-name g) rows :key #'first :test-not #'string=)
                (* *seeds* (generator-model-chains g))))
       (let ((judged (loop for row in rows sum (or (car (fifth row)) 0)))
@@ -740,7 +1089,7 @@ channels of those with silent outputs."
 ;;; The first line of a log says which code made it, and how many chains there are. The others
 ;;; have these fields, with tabs between them: the generator, seed, trial and step; the
 ;;; version, :RESULT for what the edit made, or as in VERSIONS-INSIDE; the edit; what
-;;; VERSION-LOG-LINE gives; and the model's verdict.
+;;; VERSION-LOG-LINE gives; and the model's verdict. WRITE-GUEST-STEP writes other fields.
 
 (defstruct names
   "How the annotations, copies and loop names of a chain are written: :N5.2-7 is the one of
@@ -968,6 +1317,49 @@ VERSION-MISMATCHES, SPAN-MISMATCHES and LOOP-NAME-MISMATCHES."
                            when (and (consp key) (equal what (first key))) collect (second key))
                      (loop-names known))))))
 
+(defun write-guest-step (out place edit version warnings mismatches names)
+  "Writes the line for a VERSION of GUEST-CHAIN to OUT. It has what VERSION-LOG-LINE has, but
+not the names of annotations and loops. So the fields for these aren't called REGIONS and LOOPS, for
+which FIELD-CHANGE has rules about names. INSIDE has the same for each version made inside the edit."
+  (declare (ignore mismatches names))
+  (destructuring-bind (sound inside file-p history) version
+    (flet ((derived (s)
+             (list :size (list (sound-frames s) (sound-channels s) (sound-rate s) (sound-format s))
+                   :exact (nami-sound::sound-exact-pcm-bits s)
+                   :dither-none (nami-sound::sound-dither-none-bits s)
+                   :public-loops (getf (sound-metadata s) :loops)
+                   :loop-parts        ; whole loops, and what's left of those that were cut into
+                   (loop for tr in (nami-sound::sound-loop-tracks s)
+                         collect (list (nami-sound::loop-track-start tr) (nami-sound::loop-track-end tr)
+                                       (nami-sound::loop-track-mode tr) (nami-sound::loop-track-count tr)
+                                       (nami-sound::loop-track-length tr)
+                                       (span-rows (nami-sound::loop-track-spans tr))))
+                   :metadata (sorted-plist (uiop:remove-plist-key :loops (sound-metadata s)))
+                   :annotations
+                   (list (loop for r in (sound-regions s)
+                               collect (list (region-name r) (region-start r) (region-end r)
+                                             (region-channels r) (span-rows (nami-sound::region-spans r))))
+                         (loop for l in (sound-labels s)
+                               collect (list (label-name l) (label-start l) (label-end l)
+                                             (span-rows (nami-sound::label-spans l))))
+                         (loop for m in (sound-marks s) collect (list (mark-name m) (mark-position m))))
+                   :map (map-rows (nami-sound::sound-segment-map s)))))
+      (write-line
+       (tabbed (append (list place ":RESULT" (format nil "edit ~A" (printed edit)))
+                       (loop for (field value)
+                               on (append (derived sound)
+                                          (list :file-loops (if file-p (loops-in-a-file sound) :not-written)
+                                                :warnings warnings
+                                                :inside
+                                                (loop for s in inside
+                                                      collect (loop for (nil value) on (derived s) by #'cddr
+                                                                    collect value))
+                                                :history history))
+                             by #'cddr
+                             collect (format nil "~(~A~) ~A" field (printed value)))
+                       (list "not judged by the model")))
+       out))))
+
 (defun write-chain (generator seed trial out)
   "Writes the lines for one chain to OUT."
   (let ((names (make-names)) (step 0))
@@ -975,7 +1367,8 @@ VERSION-MISMATCHES, SPAN-MISMATCHES and LOOP-NAME-MISMATCHES."
       (handler-case
           (funcall (generator-chain generator) (chain-rng seed trial)
                    (lambda (edit version warnings mismatches)
-                     (write-step out (place) edit version warnings mismatches names)
+                     (funcall (generator-writer generator)
+                              out (place) edit version warnings mismatches names)
                      (incf step)))
         ;; There's no version to go on from.
         (error (c)
@@ -1044,6 +1437,8 @@ and none ended with an error."
 ;;; with each other. And on a silent output, where the model judges nothing, the new code must
 ;;; have the regions that the old code has. Copies of a loop that play the same in one place can
 ;;; swap names, which the model can't see, if nothing else at all differs between the lines. The
+;;; warnings of a region function that uses other sounds, which the model doesn't judge, may change
+;;; to what JUDGED-WARNINGS works out from the versions that it made, if nothing else differs. The
 ;;; exceptions are single chains, listed by name in *KNOWN-DIFFERENCES*.
 
 (defparameter *field-kinds*
@@ -1078,16 +1473,28 @@ and none ended with an error."
 
 (defun differing-fields (old new)
   "(NAME OLD NEW) for each field between the edit and the verdict in which the lines OLD and
-NEW of one version differ. If only one line has a field in some place, or they have different ones
-there, NAME is \"other fields\", and a missing field is NIL."
+NEW of one version differ. A LOOP-HISTORY differs only if some version has other loops: a number
+says too which piece of a loop the code takes for the first. If only one line has a field in some
+place, or they have different ones there, NAME is \"other fields\", and a missing field is NIL."
   (let ((old-fields (butlast (nthcdr 3 (fields old)))) (new-fields (butlast (nthcdr 3 (fields new)))))
     (loop for k below (max (length old-fields) (length new-fields))
           for old-field = (nth k old-fields)
           for new-field = (nth k new-fields)
           for name = (when (and old-field new-field (string= (field-name old-field) (field-name new-field)))
                        (field-name old-field))
-          unless (equal old-field new-field)
+          unless (or (equal old-field new-field)
+                     (and (equal "history" name)
+                          (equal (loops-by-name (field-value old-field))
+                                 (loops-by-name (field-value new-field)))))
             collect (list (or name "other fields") old-field new-field))))
+
+(defun same-line-p (old new)
+  "True if the lines OLD and NEW, either of which can be NIL, say the same."
+  (or (equal old new)
+      (and old new
+           (equal (line-version old) (line-version new))
+           (null (differing-fields old new))
+           (equal (last (fields old)) (last (fields new))))))
 
 (defun field-value (field)
   (let ((*read-eval* nil)) (read-from-string field t nil :start (1+ (position #\Space field)))))
@@ -1310,6 +1717,87 @@ all that differs between them, or NIL:
                        (:loop-names nil))) ; seen to above
                    kinds))))))
 
+(defun loop-warnings (rows)
+  "The warnings about loops that are ROWS of a LOOP-HISTORY."
+  (loop for (nil start end) in rows collect (loop-warning start end)))
+
+(defun loops-warned-about (messages others expected unlost)
+  "Which loops the MESSAGES of the old code, all about loops of other sounds, are about: a name for
+each, or :UNDECIDED. OTHERS are the rows of those loops. A message that's among those for the rows
+EXPECTED is about the same loop. The rest are about the other loops of EXPECTED, in versions that
+have them where the message says, or else about loops that have their names in UNLOST."
+  (let ((left (copy-list expected)) (names (make-list (length messages) :initial-element nil)))
+    (flet ((find-loops (possible)
+             (loop for message in messages
+                   for cell on names
+                   unless (first cell)
+                     do (setf (first cell) (funcall possible message)))))
+      (find-loops (lambda (message)
+                    (let ((row (find message left :key (lambda (row) (first (loop-warnings (list row))))
+                                                  :test #'string=)))
+                      (when row
+                        (setf left (remove row left))
+                        (fourth row)))))
+      (flet ((names-there (message)
+               (loop for row in others
+                     when (string= message (first (loop-warnings (list row)))) collect (fourth row))))
+        (find-loops (lambda (message)
+                      (let ((row (find-if (lambda (row) (member (fourth row) (names-there message))) left)))
+                        (when row
+                          (setf left (remove row left))
+                          (fourth row)))))
+        (find-loops (lambda (message)
+                      (let ((name (find-if (lambda (name) (member name unlost)) (names-there message))))
+                        (when name
+                          (setf unlost (remove name unlost))
+                          name)))))
+      (if (or left (member nil names)) :undecided names))))
+
+(defun judged-warnings (old new)
+  "How the warnings of the lines OLD and NEW of one region function that uses other sounds differ,
+if that's all that does and the new ones are right: a list of :MISSING, :ORDER and :POSITION.
+If not, NIL, and why the new ones aren't right if only warnings differ. The old code judged what a
+step loses before it put the pieces of its version back together. So it warned about loops that no
+step lost, or too early, or about another version of a loop.
+Right is what EXPECTED-WARNINGS works out from the LOOP-HISTORY. Both lines have to agree in that by
+name, and to give the same there: two versions of a loop have one name but not one position, so if NEW
+took a loop from the wrong one, its history and its warning would be wrong together.
+Both have to have all warnings about the edited sound, first and alike. Each of the others in OLD
+has to be about another sound's loop that NEW warns about too, or that no step lost and the result
+hasn't got."
+  (flet ((no (why) (return-from judged-warnings (values nil why))))
+    (unless (and (equal (line-version old) (line-version new))
+                 (not (line-error-p old)) (not (line-error-p new))
+                 (equal '("warnings") (mapcar #'first (differing-fields old new)))
+                 (equal (first (last (fields old))) (first (last (fields new)))))
+      (no nil))
+    (let ((old-history (line-value "history" old)) (history (line-value "history" new))
+          (was (line-value "warnings" old)) (is (line-value "warnings" new)))
+      (unless (and old-history history) (no "warnings of another edit than a region function"))
+      (unless (equal (multiple-value-list (expected-warnings old-history))
+                     (multiple-value-list (expected-warnings history)))
+        (no "warnings about another version of a loop"))
+      (multiple-value-bind (own others lost kept) (expected-warnings history)
+        (when (eq own :undecided) (no "warnings about a loop that can't be told"))
+        (unless (equal is (loop-warnings (append own others))) (no "wrong warnings"))
+        (let* ((count (length own)) (names (mapcar #'fourth others))
+               (edited (mapcar #'fourth (first (first history))))
+               (rows (remove-if (lambda (row) (member (fourth row) edited))
+                                (apply #'append (rest (first history)))))
+               (unlost (set-difference (remove-duplicates (mapcar #'fourth rows)) (append lost kept))))
+          (unless (and (<= count (length was)) (equal (subseq was 0 count) (subseq is 0 count)))
+            (no "warnings about the edited sound"))
+          (let* ((old-messages (nthcdr count was)) (messages (nthcdr count is))
+                 (old-names (loops-warned-about old-messages rows others unlost)))
+            (when (eq old-names :undecided) (no "warnings that the old code hasn't, or about other loops"))
+            (or (append (when (set-difference old-names names) '(:missing))
+                        (unless (equal names (remove-if-not (lambda (name) (member name names)) old-names))
+                          '(:order))
+                        (unless (subsetp (mapcar #'list names messages) (mapcar #'list old-names old-messages)
+                                         :test #'equal)
+                          '(:position)))
+                (no "warnings"))))))))
+
 (defun chain-reader (stream)
   "Returns a function that gives the lines of the next chain in STREAM, or NIL at the end."
   (let ((next (read-line stream nil)))
@@ -1364,11 +1852,12 @@ the edits in OLD-LINES, the chain, that led to them."
   "Compares two logs of the same seeds from two versions of the code. Returns true if they have
 the same versions, no errors, and differ only where the old code is wrong by the model and
 the new code right, where copies of one region changed places, where copies of a loop swapped
-names, or as *KNOWN-DIFFERENCES* says.
+names, where JUDGED-WARNINGS finds the new warnings right, or as *KNOWN-DIFFERENCES* says.
 Prints the first line that breaks this in each of the first SHOW chains with any, and counts by
 kind."
   (let ((lines 0) (differing 0) (old-wrong 0) (new-wrong 0) (errors 0) (chains 0)
         (places 0) (only-places 0) (swapped 0) (swapped-chains '()) (known 0) (known-chains '())
+        (judged 0) (judged-chains '()) (judged-kinds (make-hash-table :test #'equal))
         (bad 0) (bad-chains '()) (expected 0) (other-code-p nil)
         (accepted (make-hash-table :test #'equal)) (rejected (make-hash-table :test #'equal)))
     (flet ((bad (old new why chain)
@@ -1405,31 +1894,43 @@ kind."
                          do (incf lines)
                             (when (and old (line-kinds old)) (incf old-wrong))
                             (when (and new (line-kinds new)) (incf new-wrong))
-                            (unless (equal old new)
+                            (unless (same-line-p old new)
                               (incf differing)
                               (multiple-value-bind (kinds why)
                                   (if (and old new) (fixed-kinds old new) (values nil "missing from a log"))
-                                (cond ((and (null kinds) old new (loop-names-swapped-p old new))
-                                       (incf swapped)
-                                       (pushnew (line-chain old) swapped-chains :test #'string=))
-                                      ((and (null kinds) old new (known-difference old new))
-                                       (incf known)
-                                       (pushnew (line-chain old) known-chains :test #'string=))
-                                      ((null kinds) (bad old new why (if old old-lines new-lines)))
-                                      ((equal kinds '(:places)) (incf only-places)))
-                                (when (member :places kinds) (incf places))
-                                (dolist (kind (remove :places kinds))
-                                  (incf (gethash (printed kind) accepted 0))))))))))
+                                (multiple-value-bind (warning-kinds wrong)
+                                    (when (and (null kinds) old new) (judged-warnings old new))
+                                  (cond ((and (null kinds) old new (loop-names-swapped-p old new))
+                                         (incf swapped)
+                                         (pushnew (line-chain old) swapped-chains :test #'string=))
+                                        ((and (null kinds) old new (known-difference old new))
+                                         (incf known)
+                                         (pushnew (line-chain old) known-chains :test #'string=))
+                                        (warning-kinds
+                                         (incf judged)
+                                         (pushnew (line-chain old) judged-chains :test #'string=)
+                                         (dolist (kind warning-kinds)
+                                           (incf (gethash (string-downcase kind) judged-kinds 0))))
+                                        ((null kinds) (bad old new (or wrong why) (if old old-lines new-lines)))
+                                        ((equal kinds '(:places)) (incf only-places)))
+                                  (when (member :places kinds) (incf places))
+                                  (dolist (kind (remove :places kinds))
+                                    (incf (gethash (printed kind) accepted 0)))))))))))
     (when (> (length bad-chains) show)
       (format t "~&~%... and ~:D more chains.~%" (- (length bad-chains) show)))
     (format t "~&~%~:D versions. By the model, the old code is wrong in ~:D and the new code in ~:D.~%"
             lines old-wrong new-wrong)
     (format t "~:D differ: in ~:D the new code is right where the old code is wrong, in ~:D not.~%"
-            differing (- differing bad only-places swapped known) (+ bad only-places swapped known))
+            differing (- differing bad only-places swapped known judged)
+            (+ bad only-places swapped known judged))
     (format t "Copies of one region changed places in ~:D, in ~:D of them with nothing else.~%"
             places only-places)
     (format t "Copies of a loop in one place swapped names in ~:D, in ~:D chain~:P, with nothing else.~%"
             swapped (length swapped-chains))
+    (format t "In ~:D, in ~:D chain~:P, only warnings about loops of other sounds differ, ~
+               and the new ones are right.~%"
+            judged (length judged-chains))
+    (print-counts "How the old warnings differ from those (a version can have several):" judged-kinds)
     (format t "~:D are known differences~@[, in ~{~A~^, ~}~].~%" known (reverse known-chains))
     (print-counts "What the new code gets right (a version can have several):" accepted)
     (print-counts "What else differs:" rejected)

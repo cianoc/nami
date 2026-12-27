@@ -3518,9 +3518,17 @@ BODY keeps, WIDTH wide, is inside one channel. Returns NAME."
     name))
 
 (defmacro with-inside-ugens (&body body)
-  "BODY, after which the ugens that it defines are gone."
+  "BODY, with the ugen INSIDE-MOD, after which it and the ugens that BODY defines are
+gone."
   `(let ((known (loop for name being the hash-keys of nami::*ugens* collect name)))
-     (unwind-protect (progn ,@body)
+     (unwind-protect
+          (progn
+            ;; An i32 state with mod and /, both of negative numbers too.
+            (eval '(nami:defugen inside-mod (x)
+                    (state (h 0 :type i32))
+                    (setf h (mod (+ (* 3 h) (i32 (* x 32767))) -1009))
+                    (/ (f64 (/ h 7)) 145)))
+            ,@body)
        (dolist (name (loop for name being the hash-keys of nami::*ugens* collect name))
          (unless (member name known :test #'string=) (remhash name nami::*ugens*))))))
 
@@ -3562,17 +3570,25 @@ of KEY, the key of FIND-REGIONS for what BESIDE is."
       (is equal `((:per-sample ,n)) (region-shapes 'simd-rule))
       (true (scalar-source-p 'simd-rule) "lpf at ~D: not the scalar code" n))))
 
+(defun saw-and-pulse-cases (base beside &optional params)
+  "Cases for CHECK-SIMD-EXACT, their names from BASE: a saw and a pulse, V in BESIDE."
+  (loop for (what value) in '(("saw" (saw (+ 400 (* 100 x)))) ("pulse" (pulse (+ 400 (* 100 x)) 1/3)))
+        for i from 0
+        collect (list (define-inside-ugen (numbered-name base i) 1 `(let ((v ,value)) ,beside) params)
+                      1 what 32)))
+
 (defun check-simd-exact (cases inputs &key (runs '(())))
-  "Checks CASES, ((name width what) ...), synthdefs of DEFINE-INSIDE-UGEN: that each
-is one region of its width, in vectors, and that its outputs on the first of INPUTS
+  "Checks CASES, ((name width what [region-width]) ...), synthdefs of
+DEFINE-INSIDE-UGEN: that each is one region of its width, or REGION-WIDTH, in
+vectors, and that its outputs on the first of INPUTS
 are bit-equal with SIMD and without, in blocks of 1 and 64 samples, with each
 of RUNS, more arguments of RUN-SYNTHDEF."
   (dolist (block-size '(1 64))
     (dolist (simd '(t nil))
       (let ((nami:*simd* simd))
         (nami:build-synthdefs (mapcar #'first cases) :block-size block-size :split t))))
-  (loop for (name w what) in cases
-        do (is equal `((:per-sample ,w)) (region-shapes name) "~A, width ~D" what w)
+  (loop for (name w what region-width) in cases
+        do (is equal `((:per-sample ,(or region-width w))) (region-shapes name) "~A, width ~D" what w)
            (true (vector-state-p name) "~A, width ~D: no vectors" what w)
            (dolist (args runs)
              (flet ((run (block-size simd)

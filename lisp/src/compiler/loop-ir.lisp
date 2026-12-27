@@ -274,9 +274,10 @@ member of a runtime loop's body (computed by the node that runs the loop)."
 ;;;
 ;;; A node of width N is N scalar computations, one per channel, except in
 ;;; a :per-sample region of width N >= 2, where EMIT-SYNTHDEF-BODY packs the
-;;; channels into SIMD lanes (when *SIMD*). Channel k of node ID is named
-;;; n<id> when the node is width 1, else n<id>c<k>; its state is that name,
-;;; _, prev.
+;;; channels into SIMD lanes (when *SIMD* and SIMD-REGION-P, which decides
+;;; for regions with a delay, a runtime loop or a local-feedback). Channel k
+;;; of node ID is named n<id> when the node is width 1, else n<id>c<k>; its
+;;; state is that name, _, prev.
 ;;;
 ;;; It also holds the layout of the state and of Shared, as Odin field names
 ;;; (each of its node's element type, LOOP-IR-FIELD-ELEMENT; the parameters

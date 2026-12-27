@@ -1261,7 +1261,8 @@ Examples:
 `(name block-size)`
 
 The content hash of synthdef NAME built for BLOCK-SIZE: lowercase hex
-SHA-256 of its graph IR, the fingerprint (version, inputs and body) of every
+SHA-256 of its graph IR, which of its state is a vector inside one channel (as
+that of saw and pulse is), the fingerprint (version, inputs and body) of every
 ugen it inlines, *COMPILER-VERSION*,
 *VECTORIZE-ACROSS-TIME*, *SIMD* (the :simd build option), the ABI version, the Odin
 version, the flags file, the block size and the target. The name is not

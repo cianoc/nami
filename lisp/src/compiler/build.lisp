@@ -465,22 +465,27 @@ environment ENV. Not the synthdef's name: identical bodies
 under different names share one library. Printed with standard syntax but
 not readably, so a base-string (as FORMAT makes) and a character string with
 the same characters print alike, and a NaN or infinity in the IR prints
-instead of signalling PRINT-NOT-READABLE."
-  (let ((synthdef (find-synthdef name)))
+instead of signalling PRINT-NOT-READABLE. The state that is a vector inside one
+channel (GRAPH-INNER) isn't in the IR and decides what is SIMD (SIMD-REGION-P), so
+its node ids are covered too, where there are any."
+  (let* ((synthdef (find-synthdef name))
+         (inner (getf (%synthdef-range-notes synthdef) :inner))
+         (inner (and inner (sort (loop for id being the hash-keys of inner collect id) #'<))))
     (with-standard-io-syntax
       (let ((*print-readably* nil))
         (prin1-to-string
-         (list :ir (%synthdef-ir synthdef)
-               :ugens (%synthdef-ugen-fingerprints synthdef)
-               :compiler *compiler-version*
-               ;; With :simd nil nothing is vectorised, whatever *VECTORIZE-ACROSS-TIME*.
-               :vectorize (and *simd* *vectorize-across-time* t)
-               :simd (and *simd* t)
-               :abi +synth-abi-version+
-               :odin (build-environment-odin-version env)
-               :flags (build-environment-flags-text env)
-               :block-size block-size
-               :target (target-string)))))))
+         (list* :ir (%synthdef-ir synthdef)
+                :ugens (%synthdef-ugen-fingerprints synthdef)
+                :compiler *compiler-version*
+                ;; With :simd nil nothing is vectorised, whatever *VECTORIZE-ACROSS-TIME*.
+                :vectorize (and *simd* *vectorize-across-time* t)
+                :simd (and *simd* t)
+                :abi +synth-abi-version+
+                :odin (build-environment-odin-version env)
+                :flags (build-environment-flags-text env)
+                :block-size block-size
+                :target (target-string)
+                (and inner (list :inner inner))))))))
 
 (defvar *default-checks* (make-hash-table :test 'equal :synchronized t)
   "By hash, the synthdefs hashed in this Lisp, ((name . DEFAULT-CHECKs) ...): what
@@ -516,7 +521,8 @@ ENV; notes its DEFAULT-CHECKs under it (*DEFAULT-CHECKS*)."
 
 (defun synthdef-hash (name block-size)
   "The content hash of synthdef NAME built for BLOCK-SIZE: lowercase hex
-SHA-256 of its graph IR, the fingerprint (version, inputs and body) of every
+SHA-256 of its graph IR, which of its state is a vector inside one channel (as
+that of saw and pulse is), the fingerprint (version, inputs and body) of every
 ugen it inlines, *COMPILER-VERSION*,
 *VECTORIZE-ACROSS-TIME*, *SIMD* (the :simd build option), the ABI version, the Odin
 version, the flags file, the block size and the target. The name is not

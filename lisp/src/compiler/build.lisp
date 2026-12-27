@@ -785,7 +785,7 @@ holds no user-chosen name. HASH, if given, is the synthdef's hash under ENV
        (with-output-to-string (s)
          (with-standard-io-syntax
            (emit-synthdef s :name hash
-                            :loop-ir (lower-to-loop-ir (%synthdef-ir synthdef))
+                            :loop-ir (synthdef-loop-ir synthdef)
                             :num-outputs (%synthdef-num-outputs synthdef)
                             :hash hash
                             :block-size block-size)
@@ -818,7 +818,7 @@ ENV is the build environment snapshot to hash and build with."
   (check-type block-size (integer 1))
   (let* ((synthdefs (mapcar #'find-synthdef names))
          (flags-text (build-environment-flags-text env))
-         (loop-irs (mapcar (lambda (d) (lower-to-loop-ir (%synthdef-ir d))) synthdefs))
+         (loop-irs (mapcar #'synthdef-loop-ir synthdefs))
          (hashes (mapcar (lambda (d) (compute-synthdef-hash d block-size env)) synthdefs))
          (key (sha-256-hex (format nil "~{~A~}" hashes)))
          (library (if path

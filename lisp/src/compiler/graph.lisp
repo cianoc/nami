@@ -384,20 +384,25 @@ operand id; NIL for :out, :param-range and :load-check."
   (elements (make-array 16 :adjustable t :fill-pointer 0))  ; by id (NODE-ELEMENT)
   (table (make-hash-table :test 'equal))
   (params '())                          ; ((symbol . value) ...)
-  ;; For range analysis (ranges.lisp); none of it changes the IR.
+  ;; For range analysis (ranges.lisp) and, INNER, for the choice of SIMD
+  ;; (SIMD-REGION-P); none of it changes the IR.
   (forms (make-hash-table))             ; id -> the form that first created the node
   (declared (make-hash-table))          ; id -> (lo hi arg-ids): the output of a call of a
                                         ; ugen with an :output-range, on those arguments
   (owners (make-hash-table))            ; :fb-var id -> the symbol of the ugen whose state it is
+  (inner (make-hash-table))             ; :fb-var id -> T: a vector inside one channel, as wide
+                                        ; in every call (TEMPLATE-INNER)
   (random-calls 0)                      ; random calls numbered so far (COMPILE-RANDOM-BITS)
   ;; While checking a ugen's body at its definition: the ids of the nodes that
   ;; stand for what a conditional chooses in a call (STAND-IN-P).
   (stand-ins '()))
 
 (defun graph-range-notes (graph)
-  "What range analysis needs to know about GRAPH beyond its IR: a plist
-(:forms :declared :owners) of its tables (see the GRAPH structure)."
-  (list :forms (graph-forms graph) :declared (graph-declared graph) :owners (graph-owners graph)))
+  "What range analysis and LOWER-TO-LOOP-IR need to know about GRAPH beyond its
+IR: a plist (:forms :declared :owners :inner) of its tables (see the GRAPH
+structure)."
+  (list :forms (graph-forms graph) :declared (graph-declared graph) :owners (graph-owners graph)
+        :inner (graph-inner graph)))
 
 (defun note-stand-in (graph id)
   (push id (graph-stand-ins graph)))
@@ -564,6 +569,7 @@ elements of a nested value summed left to right, expanding."
               (graph-forms new) (copy-table (graph-forms graph) (make-hash-table))
               (graph-declared new) (copy-table (graph-declared graph) (make-hash-table))
               (graph-owners new) (copy-table (graph-owners graph) (make-hash-table))
+              (graph-inner new) (copy-table (graph-inner graph) (make-hash-table))
               (graph-random-calls new) (graph-random-calls graph)
               (graph-stand-ins new) (graph-stand-ins graph))
         new))))

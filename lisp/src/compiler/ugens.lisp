@@ -14,7 +14,7 @@
 ;;;; functions SBCL's TAN, SIN, ... call for a double, so references can match
 ;;;; bit for bit.
 
-(defparameter *compiler-version* "0.38.0"
+(defparameter *compiler-version* "0.39.0"
   "The version of the defsynth compiler, a string; part of every synthdef
 hash, so a new compiler rebuilds every synthdef.
 
@@ -41,6 +41,9 @@ computed and the source emitted, in the same thread. True (the default):
 a :per-sample region of width N >= 2 computes its values and state in
 #simd[W]f64 lanes (SIMD across channels; see EMIT-SYNTHDEF-BODY), and
 :vector regions are vectorised across time when *VECTORIZE-ACROSS-TIME*.
+A region with a delay line, a runtime loop or a local-feedback is computed in
+lanes only when it is wide because of a vector inside one channel, as SAW's
+is, not because of its many channels (see SYNTHDEF-REGIONS).
 NIL: no SIMD at all; every channel is scalar code. Part of the synthdef
 hash.
 
@@ -192,8 +195,11 @@ Examples:
   (held-defaults '() :read-only t)      ; *HELD-DEFAULTS* of its body and the ugens it inlines
   (checks '() :read-only t)             ; (id . form): its :load-check nodes and the LOAD-CHECK
                                         ; form of each, its own or an inlined ugen's
-  (declared '() :read-only t))          ; (id lo hi arg-ids): the outputs of calls in it of ugens
+  (declared '() :read-only t)           ; (id lo hi arg-ids): the outputs of calls in it of ugens
                                         ; with an :output-range, for range analysis (ranges.lisp)
+  (inner '() :read-only t))             ; ids of its state variables wider than one channel whose
+                                        ; width is a ugen's own, not that of a value given to it:
+                                        ; for the choice of SIMD (SIMD-REGION-P)
 
 (defvar *ugens* (make-hash-table :test 'equal :synchronized t)
   "Ugens by symbol name. Operators in a body are matched by symbol name, so

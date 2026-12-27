@@ -566,6 +566,11 @@ synth without it, and `play` uses that build when `*simd*` is bound to `nil`
 around the call, as in `(let ((*simd* nil)) (play 'my-synth))`. The output is the
 same, bit for bit, so only the cost changes.
 
+Next to a delay line, a runtime loop or a `local-feedback`, having many channels
+isn't enough: what is computed together with one of these uses SIMD lanes only when
+it is wide because of a vector inside one channel, such as the 32 samples that
+`saw` keeps for each of its channels.
+
 ## A cascade of stages: a state array and a loop
 
 Putting one-pole stages in series steepens the slope by 6 dB/octave per

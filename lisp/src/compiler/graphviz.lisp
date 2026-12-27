@@ -72,7 +72,7 @@ Examples:
         (and (search \":PARAM 0 \\\\\\\"amp\\\\\\\"\" dot) t)
         (and (search \" -> \" dot) t)))
 => (0 T T)"
-  (let* ((lir (lower-to-loop-ir (synthdef-ir name)))
+  (let* ((lir (synthdef-loop-ir name))
          (live (live-nodes (loop-ir-ir lir)))
          (nodes (remove-if-not (lambda (n) (aref live (first n))) (loop-ir-ir lir)))
          (in-region (make-hash-table)))

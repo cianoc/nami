@@ -301,7 +301,7 @@ left, ((((2pi + sr/2) + f) + lpf1) + lpf2)."
   (with-output-to-string (s)
     (with-standard-io-syntax
       (nami::emit-synthdef s :name (string-downcase (symbol-name name))
-                           :loop-ir (nami::lower-to-loop-ir (nami:synthdef-ir name))
+                           :loop-ir (nami::synthdef-loop-ir name)
                            :num-outputs (nami:synthdef-num-outputs name)
                            :hash (make-string 64 :initial-element #\0) :block-size 64))))
 

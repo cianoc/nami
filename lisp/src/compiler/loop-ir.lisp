@@ -454,8 +454,9 @@ channel of each :lfb-var node SEGMENT computes, in IR order: ((base id d)
   "Shared's fields after the image and sample_rate, in order."
   (loop for id in (loop-ir-shared-values lir) append (node-channel-bases lir id)))
 
-(defun lower-to-loop-ir (ir)
-  "The loop IR of the graph IR IR:
+(defun lower-to-loop-ir (ir &optional notes)
+  "The loop IR of the graph IR IR, NOTES being GRAPH-RANGE-NOTES of its graph
+(FIND-REGIONS reads :inner; without it no region has that key):
 
 LOAD: the init nodes, in IR order: computed once, into Shared. Then the
 stability checks (CHECKS), in IR order, which is the order of the source.
@@ -521,7 +522,7 @@ a list that is never read), the others in IR order."
                                                       append (node-inputs node))
                                               (loop-ir-segment-reads lir))))
                       #'<))
-          (setf (loop-ir-regions lir) (find-regions lir))
+          (setf (loop-ir-regions lir) (find-regions lir (getf notes :inner)))
           ;; The layout.
           (setf (loop-ir-node-state-fields lir)
                 (loop for id in (loop-ir-segment lir) append (node-state-fields lir id))
@@ -638,11 +639,14 @@ that start at a value: (field init k length), every element."
 ;;; kind: it runs in chunks (one sample at a time within them when
 ;;; :per-sample).
 
-(defun find-regions (lir)
+(defun find-regions (lir &optional inner)
   "The regions of the loop IR LIR, ordered by their first node: each a plist
 (:kind k :nodes (id ...) :width w), nodes in IR order, w the widest node's
 width, then :loop t when the region runs a runtime loop, :delay t when it
-has a delay line, and :chunks t when it has a local-feedback line."
+has a delay line, :chunks t when it has a local-feedback line, and :inner t
+when it is as wide as a state variable that is a vector inside one channel, one of
+the table INNER (GRAPH-INNER). Any of the first three makes a :per-sample region
+SIMD across channels only with the last (SIMD-REGION-P)."
   (let* ((segment (loop-ir-segment lir))
          (parent (make-hash-table)))
     (labels ((root (id)
@@ -673,21 +677,31 @@ has a delay line, and :chunks t when it has a local-feedback line."
                                   (let ((op (second (loop-ir-node lir id))))
                                     (and (feedback-op-p op) (not (member op '(:lfb-var :lfb))))))
                                 nodes)
-              ;; A runtime loop makes its region per-sample, without SIMD
-              ;; across channels: :loop t.
+              for width = (reduce #'max nodes :key (lambda (id) (loop-ir-width lir id)))
+              ;; A runtime loop makes its region per-sample.
               collect (list* :kind (cond ((or loops state) :per-sample)
                                          (chunks :chunked)
                                          (t :vector))
                              :nodes nodes
-                             :width (reduce #'max nodes :key (lambda (id) (loop-ir-width lir id)))
+                             :width width
                              (append (and loops (list :loop t))
                                      ;; Its lines are scalar code, channel by channel.
                                      (and delays (list :delay t))
                                      ;; It runs in chunks (emit.lisp).
-                                     (and chunks (list :chunks t)))))))))
+                                     (and chunks (list :chunks t))
+                                     (and inner
+                                          (some (lambda (id)
+                                                  (and (gethash id inner) (= (loop-ir-width lir id) width)))
+                                                nodes)
+                                          (list :inner t)))))))))
 
 (defun region-kind (region) (getf region :kind))
 (defun region-nodes (region) (getf region :nodes))
+
+(defun synthdef-loop-ir (name)
+  "The loop IR of synthdef NAME (a symbol, or a synthdef)."
+  (let ((synthdef (find-synthdef name)))
+    (lower-to-loop-ir (%synthdef-ir synthdef) (%synthdef-range-notes synthdef))))
 
 (defun synthdef-regions (name)
   "The regions of synthdef NAME: a list of (:kind k :nodes (id ...) :width
@@ -698,8 +712,11 @@ when its only state is that of local-feedback forms, else :vector; W is its
 widest node's width. Each region is emitted as one fused loop; a :vector
 region is vectorised across time (see *VECTORIZE-ACROSS-TIME*), a :chunked
 one too, in chunks of at most the local-feedback's delay, and a :per-sample
-region of width 2 or more across its channels (see *SIMD*). A region with
-a local-feedback has :CHUNKS T beside the others.
+region of width 2 or more across its channels (see *SIMD*). A region with a
+delay line has :DELAY T beside the others, one with a runtime loop :LOOP T and one
+with a local-feedback :CHUNKS T: these are computed across their channels only
+when they also have :INNER T, that is, when W is the width of a vector that a ugen
+keeps inside one channel, as SAW does, rather than the number of channels.
 
 Examples:
 (defsynth doc-pair ((freq 220)) (out 0 (list (lf-saw freq) (z1 (lf-saw freq)))))
@@ -713,4 +730,4 @@ Examples:
 (mapcar (lambda (region) (list (getf region :kind) (getf region :chunks)))
         (synthdef-regions 'doc-ringing))
 => ((:CHUNKED T))"
-  (loop-ir-regions (lower-to-loop-ir (synthdef-ir name))))
+  (loop-ir-regions (synthdef-loop-ir name)))

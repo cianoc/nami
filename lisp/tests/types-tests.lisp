@@ -1333,45 +1333,52 @@ exact answer is at most 0; divided by DIVISOR when given."
   ;; samples at a time, and in a local-feedback's chunks. The start and the
   ;; events are off the multiples of 4.
   (at::with-scratch-synthdef-cache (cache)
-    (loop for (kind width body) in
-          `(,@(loop for width in '(2 3 4 5)
-                    collect `(:per-sample ,width
-                              (fb (y)
-                                (+ (* 1/2 y)
-                                   (* (list ,@(loop for c from 1 to width collect c))
-                                      g (node-elapsed :samples))
-                                   (session-seconds)
-                                   (f64 (rem (sample-time) (list ,@(loop for c from 3 repeat width
-                                                                         collect `(i64 ,c)))))))))
-            ;; The values beside a delay line, which is scalar code.
-            (:per-sample 6 (delay-n (+ (* (list 1 2 3 4 5 6) g (node-elapsed :samples))
-                                       (session-seconds)
-                                       (f64 (logand (sample-time) 7)))
-                                    1/1000 :max 1/500))
-            (:vector 2 (+ (sin (* g (list 100 200) (node-elapsed)))
-                          (session-seconds)
-                          (f64 (logand (sample-time) 7))
-                          (node-elapsed :samples)))
-            (:chunked 2 (local-feedback (y :delay 37)
-                          (+ (* 1/2 y) (* (list 1 g) (node-elapsed)) (session-seconds)
-                             (f64 (logand (sample-time) 7))))))
-          do (nami::define-synthdef 'time-simd '((g 1/2)) `((out 0 ,body)))
-             (is equal (list (list kind width))
-                 (mapcar (lambda (r) (list (getf r :kind) (getf r :width)))
-                         (nami:synthdef-regions 'time-simd)))
-             (flet ((run (simd)
-                      (am:run-synthdef 'time-simd :frames 1000 :simd simd :sample-time 1000001
-                                                  :start-offset 181/4
-                                                  :events '((99 :g 3/4) (514 :g 1/3)))))
-               (let ((simd (run t))
-                     (scalar (run nil)))
-                 (is = width (length simd))
-                 (loop for a in simd
-                       for b in scalar
-                       for c from 0
-                       do (true (/= 0 (aref b 999)))
-                          (check-bit-equal a b (format nil "~(~A~), width ~D, channel ~D"
-                                                       kind width c))))))))
+    (at::with-scratch-ugens (time-simd-delayed)
+      (eval '(nami:defugen time-simd-delayed (g)
+              (delay-n (fb (y)
+                         (+ (* 1/2 y) (* (list 1 2 3 4 5 6) g (node-elapsed :samples))
+                            (session-seconds)
+                            (f64 (logand (sample-time) 7))))
+                       1/1000 :max 1/500)))
+      (loop for (kind width body vectors) in
+            `(,@(loop for width in '(2 3 4 5)
+                      collect `(:per-sample ,width
+                                (fb (y)
+                                  (+ (* 1/2 y)
+                                     (* (list ,@(loop for c from 1 to width collect c))
+                                        g (node-elapsed :samples))
+                                     (session-seconds)
+                                     (f64 (rem (sample-time) (list ,@(loop for c from 3 repeat width
+                                                                           collect `(i64 ,c)))))))))
+              ;; The values beside a delay line, which is scalar code, and a vector
+              ;; inside one channel, which makes the rest of the region SIMD.
+              (:per-sample 6 (time-simd-delayed g) :simd)
+              (:vector 2 (+ (sin (* g (list 100 200) (node-elapsed)))
+                            (session-seconds)
+                            (f64 (logand (sample-time) 7))
+                            (node-elapsed :samples)))
+              (:chunked 2 (local-feedback (y :delay 37)
+                            (+ (* 1/2 y) (* (list 1 g) (node-elapsed)) (session-seconds)
+                               (f64 (logand (sample-time) 7))))))
+            do (nami::define-synthdef 'time-simd '((g 1/2)) `((out 0 ,body)))
+               (is equal (list (list kind width))
+                   (mapcar (lambda (r) (list (getf r :kind) (getf r :width)))
+                           (nami:synthdef-regions 'time-simd)))
+               (when vectors
+                 (true (vector-state-p 'time-simd) "width ~D: no vectors" width))
+               (flet ((run (simd)
+                        (am:run-synthdef 'time-simd :frames 1000 :simd simd :sample-time 1000001
+                                                    :start-offset 181/4
+                                                    :events '((99 :g 3/4) (514 :g 1/3)))))
+                 (let ((simd (run t))
+                       (scalar (run nil)))
+                   (is = width (length simd))
+                   (loop for a in simd
+                         for b in scalar
+                         for c from 0
+                         do (true (/= 0 (aref b 999)))
+                            (check-bit-equal a b (format nil "~(~A~), width ~D, channel ~D"
+                                                         kind width c)))))))))
 
 (define-test time-values-in-ugens-and-loops
   (at::with-scratch-synthdef-cache (cache)

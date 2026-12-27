@@ -52,7 +52,8 @@
 ;;;; :per-sample one. A region with a local-feedback (delays.lisp) runs in
 ;;;; chunks of at most d samples (EMIT-CHUNKED-REGION): a :chunked one four
 ;;;; samples at a time within a chunk, then a scalar tail; any other one
-;;;; sample by sample. Its lines follow the State with the delay lines.
+;;;; sample by sample, across its channels when it is a SIMD region (below).
+;;;; Its lines follow the State with the delay lines.
 ;;;;
 ;;;; A :per-sample region of width N >= 2 is, when *SIMD*, a loop over
 ;;;; samples in which each of its nodes of width N is computed across its
@@ -70,10 +71,15 @@
 ;;;; is packed into a vector, its pad lanes 0; one that does not change
 ;;;; within the loop is packed once before it. Every lane is the scalar
 ;;;; code's operations, in its order, so the result is bit-equal to the
-;;;; :simd nil build's (the contract tests check it). A delay line in the
-;;;; region is scalar code on each channel, as a narrower node is: its input
-;;;; and time are read from the lanes, and its outputs packed where a vector
-;;;; reads them.
+;;;; :simd nil build's (the contract tests check it).
+;;;;
+;;;; A region with a delay line, a runtime loop or a local-feedback is such a
+;;;; loop only when it is wide because of a vector inside one channel, as a
+;;;; saw's 32 samples to come are, not because it has many channels
+;;;; (SIMD-REGION-P); else its channels are scalar code. In one that is, the
+;;;; line, the loop (LOOP-LINES) or the local-feedback's line is the code it
+;;;; is in any other region, channel by channel: what it reads is read from
+;;;; the lanes, and its results are packed where a vector reads them.
 ;;;;
 ;;;; Every node's value is the local n<id>, except in UPDATE, which reads
 ;;;; parameters as s.p[index] and block values as s.n<id>. A node of width N
@@ -715,6 +721,13 @@ result."
           (:loop-do)))
       (nreverse lines))))
 
+(defun scalar-lines (lir id ref)
+  "The per-sample lines of the :sample node ID on every channel, REF as for
+SCALAR-NODE-LINES: a runtime loop, once for all its channels, or the node's own."
+  (if (loop-run-op-p (second (loop-ir-node lir id)))
+      (loop-lines lir id ref (lambda (k value) (format nil "~A := ~A" (channel-base lir id k) value)))
+      (loop for k below (loop-ir-width lir id) append (scalar-node-lines lir id k ref))))
+
 ;;; SIMD across channels (see the file comment).
 
 (defun lane-groups (n)
@@ -736,23 +749,29 @@ code. One group of 2 lanes for N = 2, of 4 for N = 3 or 4; above, groups of
   "True when :vector regions are emitted vectorised across time."
   (and *simd* *vectorize-across-time* t))
 
-(defun simd-region-p (lir region)
-  "True when REGION of LIR is emitted with SIMD across channels. The one place
-that decides it: a rule on what is in a region goes here. Never a region that
-runs a runtime loop, whose loops are SIMD across iterations instead, nor one
-with a local-feedback, which runs in chunks (EMIT-CHUNKED-REGION). A region with
-a delay line is, though the line itself is scalar code (SIMD-NODE-P)."
-  (declare (ignore lir))
+(defun simd-region-p (region)
+  "True when REGION is emitted with SIMD across channels. The one place that
+decides it: a rule on what is in a region goes here. A region with a delay line, a
+runtime loop or a local-feedback is only when it is wide because of a vector inside
+one channel, as a saw's 32 samples to come are (:inner, FIND-REGIONS), not because it
+has many channels: the line or the loop itself is emitted as in any other region
+(SIMD-NODE-P), and carrying values between it and the vectors costs more than a few
+channels gain. The output is the same bits either way."
   (and *simd* (eq (region-kind region) :per-sample) (>= (getf region :width) 2)
-       (not (getf region :loop)) (not (getf region :chunks))))
+       (or (getf region :inner)
+           (not (or (getf region :delay) (getf region :loop) (getf region :chunks))))))
 
 (defun simd-node-p (lir region id)
   "True when node ID of the SIMD region REGION is computed in vectors: it
 has the region's width (an :input or a time value is one channel) and is not a
-delay line, whose channels each read their own place in memory."
-  (and (= (loop-ir-width lir id) (getf region :width))
-       (not (member (second (loop-ir-node lir id)) '(:input :delay)))))
-
+delay line or a local-feedback's, whose channels each read their own place in
+memory, nor a runtime loop or a value read from its result, which are locals per
+channel (LOOP-LINES)."
+  (let ((op (second (loop-ir-node lir id))))
+    (and (= (loop-ir-width lir id) (getf region :width))
+         (not (member op '(:input :delay :lfb-var :lfb)))
+         (not (loop-run-op-p op))
+         (not (loop-value-op-p op)))))
 
 (defun emit-lines (stream indent lines)
   (dolist (line lines)
@@ -793,7 +812,7 @@ lanes in runtime loops run SIMD across iterations (LOOP-SIMD-P)."
                    (cond ((and (vectorize-across-time-p) (member (region-kind region) '(:vector :chunked)))
                           (loop for id in (region-nodes region)
                                 when (libm id) collect (list (libm id) 4)))
-                         ((simd-region-p lir region)
+                         ((simd-region-p region)
                           (loop for id in (region-nodes region)
                                 when (and (libm id) (simd-node-p lir region id))
                                   append (loop for (nil nil lanes) in (lane-groups (getf region :width))
@@ -865,12 +884,12 @@ INTEGER-HELPERS (EMIT-INTEGER-HELPERS; none for an all-f64 library)."
                (format stream "	y = intrinsics.simd_replace(y, ~D, m_~A(intrinsics.simd_extract(x, ~D)))~%" lane f lane))
              (format stream "	return y~%}~%~%"))))
 
-(defun emit-simd-region (stream lir region outputs local)
-  "Writes the SIMD region REGION (see the file comment) to STREAM, inside a
-block of SEGMENT: vectors packed once, the state loaded, the loop over
-[from, to) and the state stored. OUTPUTS are its output channels, (channel
-node-id node-channel); (FUNCALL LOCAL id k) is the scalar name of channel K
-of node ID outside the region."
+(defun simd-region-lines (lir region outputs local)
+  "The code of the SIMD region REGION (see the file comment), as lists of lines
+(values before body after): BEFORE its loop, the vectors packed once and the
+state loaded; BODY, the sample at index i; AFTER the loop, the state stored.
+OUTPUTS are its output channels, (channel node-id node-channel); (FUNCALL LOCAL
+id k) is the scalar name of channel K of node ID outside the region."
   (let* ((width (getf region :width))
          (groups (lane-groups width))
          (nodes (region-nodes region))
@@ -941,15 +960,14 @@ of node ID outside the region."
                                            append (if (= lanes 1)
                                                       (scalar-node-lines lir id start #'sref)
                                                       (vector-lines id g)))
-                                     (loop for k below (loop-ir-width lir id)
-                                           append (scalar-node-lines lir id k #'sref))))
+                                     (scalar-lines lir id #'sref)))
                     (loop for (c id k) in outputs
                           collect (format nil "o~D[i] = ~A" c (sref id k)))))
              ;; The state: (load-line . store-lines) per variable. A delay
-             ;; line's is its write positions.
+             ;; line's is its write positions, a local-feedback's its lines'.
              (state
                (loop for id in nodes
-                     when (member (second (loop-ir-node lir id)) '(:z1 :fb-var :delay))
+                     when (member (second (loop-ir-node lir id)) '(:z1 :fb-var :delay :lfb-var))
                        append (if (gethash id simd)
                                   (loop for (start size lanes) in groups
                                         for g from 0
@@ -972,15 +990,23 @@ of node ID outside the region."
                                   (loop for f in (node-state-fields lir id)
                                         collect (list (format nil "~A := s.~A" f f)
                                                       (format nil "s.~A = ~A" f f)))))))
-        (emit-lines stream 1 (list "{"))
-        (emit-lines stream 2 (loop for (name . literal) in (reverse hoisted)
-                                   collect (format nil "~A := ~A" name literal)))
-        (emit-lines stream 2 (mapcar #'first state))
-        (emit-lines stream 2 (list "for i in from ..< to {"))
-        (emit-lines stream 3 body)
-        (emit-lines stream 2 (list "}"))
-        (emit-lines stream 2 (loop for entry in state append (rest entry)))
-        (emit-lines stream 1 (list "}"))))))
+        (values (append (loop for (name . literal) in (reverse hoisted)
+                              collect (format nil "~A := ~A" name literal))
+                        (mapcar #'first state))
+                body
+                (loop for entry in state append (rest entry)))))))
+
+(defun emit-simd-region (stream lir region outputs local)
+  "Writes the SIMD region REGION to STREAM, inside a block of SEGMENT, as one loop
+over [from, to). OUTPUTS and LOCAL are SIMD-REGION-LINES's."
+  (multiple-value-bind (before body after) (simd-region-lines lir region outputs local)
+    (emit-lines stream 1 (list "{"))
+    (emit-lines stream 2 before)
+    (emit-lines stream 2 (list "for i in from ..< to {"))
+    (emit-lines stream 3 body)
+    (emit-lines stream 2 (list "}"))
+    (emit-lines stream 2 after)
+    (emit-lines stream 1 (list "}"))))
 
 (defun emit-descriptor-table (stream descriptor-variables)
   "The exported synth_descriptors listing DESCRIPTOR-VARIABLES (names)."
@@ -1491,13 +1517,7 @@ hex content hash. EMIT-LIBRARY writes the rest of a library."
                    ;; HEADER, then REGION's nodes and outputs, one sample at a time.
                    (emit-lines stream indent (list header))
                    (dolist (id (region-nodes region))
-                     (if (loop-run-op-p (second (loop-ir-node lir id)))
-                         (emit-lines stream (1+ indent)
-                                     (loop-lines lir id local
-                                                 (lambda (k value)
-                                                   (format nil "~A := ~A" (channel-base lir id k) value))))
-                         (dotimes (k (loop-ir-width lir id))
-                           (emit-lines stream (1+ indent) (scalar-node-lines lir id k local)))))
+                     (emit-lines stream (1+ indent) (scalar-lines lir id local)))
                    (loop for (c id k) in (region-outputs region)
                          do (emit-lines stream (1+ indent)
                                         (list (format nil "o~D[i] = ~A" c (channel-base lir id k)))))
@@ -1511,7 +1531,8 @@ hex content hash. EMIT-LIBRARY writes the rest of a library."
                    ;; it; line l's sample for i is <base>_buf[i + n<l>_q].
                    ;; Within a chunk, a :chunked region runs four samples
                    ;; at a time (when vectorising across time), then one at
-                   ;; a time; any other region one at a time.
+                   ;; a time; any other region one at a time, on vectors
+                   ;; across its channels when it is a SIMD region.
                    (let* ((vars (remove-if-not (lambda (id) (eq (second (loop-ir-node lir id)) :lfb-var))
                                                (region-nodes region)))
                           (vector (and (vectorize-across-time-p) (eq (region-kind region) :chunked)))
@@ -1522,11 +1543,19 @@ hex content hash. EMIT-LIBRARY writes the rest of a library."
                                    (setf outer o)
                                    lines)))
                           (length-of (lambda (id)
-                                       (third (find id feedback-lines :key #'second)))))
+                                       (third (find id feedback-lines :key #'second))))
+                          (simd (simd-region-p region))
+                          (before (append (loop for f in state collect (format nil "~A := s.~A" f f))
+                                          (loop for (base . element) in (reverse outer)
+                                                collect (format nil "b_~A := ~A(~A)" base
+                                                                (vector-type element 4) base))))
+                          (body '())
+                          (after (loop for f in state collect (format nil "s.~A = ~A" f f))))
+                     (when simd
+                       (setf (values before body after)
+                             (simd-region-lines lir region (region-outputs region) local)))
                      (out "	{~%")
-                     (dolist (f state) (out "		~A := s.~A~%" f f))
-                     (loop for (base . element) in (reverse outer)
-                           do (out "		b_~A := ~A(~A)~%" base (vector-type element 4) base))
+                     (emit-lines stream 2 before)
                      (out "		i := from~%")
                      (out "		for i < to {~%")
                      (out "			e := to~%")
@@ -1538,19 +1567,22 @@ hex content hash. EMIT-LIBRARY writes the rest of a library."
                        (out "			for ; i + 4 <= e; i += 4 {~%")
                        (emit-lines stream 4 vector-lines)
                        (out "			}~%"))
-                     (emit-scalar-loop region 3 "for ; i < e; i += 1 {")
+                     (cond (simd (emit-lines stream 3 (list "for ; i < e; i += 1 {"))
+                                 (emit-lines stream 4 body)
+                                 (emit-lines stream 3 (list "}")))
+                           (t (emit-scalar-loop region 3 "for ; i < e; i += 1 {")))
                      (dolist (l vars)
                        (out "			n~D_pos = i64(i + n~D_q)~%" l l)
                        (out "			if n~D_pos == ~D {n~D_pos = 0}~%" l (funcall length-of l) l))
                      (out "		}~%")
-                     (dolist (f state) (out "		s.~A = ~A~%" f f))
+                     (emit-lines stream 2 after)
                      (out "	}~%"))))
           (dolist (region regions)
             (let ((state (loop for id in (region-nodes region) append (node-state-fields lir id))))
               (cond
                 ((getf region :chunks)
                  (emit-chunked-region region state))
-                ((simd-region-p lir region)
+                ((simd-region-p region)
                  (emit-simd-region stream lir region (region-outputs region) local))
                 ((and (vectorize-across-time-p) (eq (region-kind region) :vector))
                   ;; Prologue, four samples at a time from a multiple of 4, epilogue.

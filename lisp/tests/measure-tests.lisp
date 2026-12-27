@@ -3498,6 +3498,97 @@ channel by channel; returns the SIMD outputs."
   (let ((nami:*simd* simd))
     (at::proc-text (at::emitted-source name) "segment")))
 
+;;; SIMD across channels beside a delay line, a runtime loop or a local-feedback.
+;;; The line or the loop itself is emitted as in any other region, channel by
+;;; channel, and the rest of its region is vectors, with the bits of the :simd nil
+;;; build: but only when the region is wide because of a vector inside one channel,
+;;; as a saw's 32 samples to come are, not because it has many channels
+;;; (SIMD-REGION-P). The tests are in delay-tests.lisp and loops-tests.lisp.
+
+(defun define-inside-ugen (name width body &optional params)
+  "Defines the ugen NAME, whose value is BODY, a form of X, a list of WIDTH inputs
+of one channel each, and of PARAMS, ((symbol default) ...); and the internal
+synthdef NAME, one call of it on audio inputs 0 to WIDTH - 1. So the state that
+BODY keeps, WIDTH wide, is inside one channel. Returns NAME."
+  (let ((inputs (loop for k below width collect (intern (format nil "X~D" k) '#:nami-engine/measure-tests)))
+        (names (mapcar #'first params)))
+    (eval `(nami:defugen ,name (,@inputs ,@names) (let ((x (list ,@inputs))) ,body)))
+    (nami::define-synthdef name params
+      `((out 0 (,name ,@(loop for k below width collect `(%input ,k)) ,@names))) :internal t)
+    name))
+
+(defmacro with-inside-ugens (&body body)
+  "BODY, after which the ugens that it defines are gone."
+  `(let ((known (loop for name being the hash-keys of nami::*ugens* collect name)))
+     (unwind-protect (progn ,@body)
+       (dolist (name (loop for name being the hash-keys of nami::*ugens* collect name))
+         (unless (member name known :test #'string=) (remhash name nami::*ugens*))))))
+
+(defun vector-state-p (name)
+  "True when NAME's :simd t code keeps state in vectors across channels."
+  (let ((text (segment-text name t)))
+    (or (search "_prev := f64x" text) (search "_prev := i32x" text))))
+
+(defun scalar-source-p (name)
+  "True when NAME's :simd t source is its :simd nil source."
+  (flet ((source (simd) (let ((nami:*simd* simd)) (at::emitted-source name))))
+    (string= (source t) (source nil))))
+
+(defun region-shapes (name)
+  (mapcar (lambda (r) (list (getf r :kind) (getf r :width))) (nami:synthdef-regions name)))
+
+(defun check-simd-rule (key beside)
+  "Checks which regions with BESIDE in them, a form of V, a value, are SIMD: those
+of KEY, the key of FIND-REGIONS for what BESIDE is."
+  (flet ((define (value)
+           (nami::define-synthdef 'simd-rule '() `((out 0 (let ((v ,value)) ,beside))) :internal t))
+         (pitches (n) `(list ,@(loop for c below n collect (+ 110 (* 17 c)))))
+         (inputs (n) `(list ,@(loop for c below n collect `(%input ,c)))))
+    ;; A vector inside each channel, at any number of channels.
+    (loop for (ugen . args) in '((saw) (pulse 1/3))
+          do (dolist (n '(1 2 4 8))
+               (define `(,ugen ,(pitches n) ,@args))
+               (true (every (lambda (r) (and (getf r key) (getf r :inner))) (nami:synthdef-regions 'simd-rule))
+                     "~A at ~D: ~S" ugen n (nami:synthdef-regions 'simd-rule))
+               (true (search "f64x4{s." (segment-text 'simd-rule t)) "~A at ~D: no vectors" ugen n)))
+    (with-inside-ugens
+      (dolist (n '(2 3 4 5 8))
+        (let ((name (define-inside-ugen (numbered-name 'simd-rule n) n `(let ((v (onepole x 900))) ,beside))))
+          (is equal `((:per-sample ,n)) (region-shapes name))
+          (true (vector-state-p name) "~D inside a channel: no vectors" n))))
+    ;; Many channels alone: the scalar code, also at a saw's width.
+    (dolist (n '(2 4 8 32))
+      (define `(lpf ,(inputs n) (+ 900 (* 300 ,(inputs n)))))
+      (is equal `((:per-sample ,n)) (region-shapes 'simd-rule))
+      (true (scalar-source-p 'simd-rule) "lpf at ~D: not the scalar code" n))))
+
+(defun check-simd-exact (cases inputs &key (runs '(())))
+  "Checks CASES, ((name width what) ...), synthdefs of DEFINE-INSIDE-UGEN: that each
+is one region of its width, in vectors, and that its outputs on the first of INPUTS
+are bit-equal with SIMD and without, in blocks of 1 and 64 samples, with each
+of RUNS, more arguments of RUN-SYNTHDEF."
+  (dolist (block-size '(1 64))
+    (dolist (simd '(t nil))
+      (let ((nami:*simd* simd))
+        (nami:build-synthdefs (mapcar #'first cases) :block-size block-size :split t))))
+  (loop for (name w what) in cases
+        do (is equal `((:per-sample ,w)) (region-shapes name) "~A, width ~D" what w)
+           (true (vector-state-p name) "~A, width ~D: no vectors" what w)
+           (dolist (args runs)
+             (flet ((run (block-size simd)
+                      (apply #'am:run-synthdef name :frames (length (first inputs)) :inputs (subseq inputs 0 w)
+                                                    :block-size block-size :simd simd args)))
+               (let ((want (run 64 nil)))
+                 (is = w (length want))
+                 (true (every (lambda (c) (find-if-not #'zerop c)) want) "~A, width ~D, ~S: silent" what w args)
+                 (loop for (block-size simd) in '((64 t) (1 t) (1 nil))
+                       do (loop for got in (run block-size simd)
+                                for c in want
+                                for k from 0
+                                do (false (first-mismatch got c)
+                                          "~A, width ~D, channel ~D, ~S: block size ~D, ~:[scalar~;SIMD~]"
+                                          what w k args block-size simd))))))))
+
 (defun lpf-reference (x freq q)
   "LPF's Lisp reference over X at 48 kHz, FREQ and Q constant."
   (let ((ref (funcall (getf (nami:ugen-metadata 'lpf) :reference) 48000d0))

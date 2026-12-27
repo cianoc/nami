@@ -493,7 +493,14 @@ template is not usable)."
           :declared (loop for id being the hash-keys of (graph-declared graph)
                             using (hash-value declared)
                           collect (destructuring-bind (lo hi args) declared
-                                    (list id lo hi args))))
+                                    (list id lo hi args)))
+          ;; A state variable's width is the ugen's own when every input is one
+          ;; channel (a literal one, NIL, has none), or it is already that of a
+          ;; ugen the body calls.
+          :inner (loop with own = (every (lambda (w) (member w '(nil 1))) widths)
+                       for (id op width) in nodes
+                       when (and (eq op :fb-var) (> width 1) (or own (gethash id (graph-inner graph))))
+                         collect id))
          (reverse *single-floats*)
          (and *width-check* (car *width-check*)))))))
 
@@ -552,7 +559,7 @@ be widenable, and each expanding argument 1 or WIDTH wide). DELAY-MAX, a
 delay ugen's :MAX, is the maximum of a :delay node that has none
 (delays.lisp). Returns the value. Records for range analysis (ranges.lisp) that the state variables
 are UGEN's, and the declared output ranges of UGEN and of the ugens TEMPLATE
-calls."
+calls; and, for SIMD-REGION-P, which of them are vectors inside one channel."
   (let ((map (make-array (length (template-nodes template))))
         (dependent (template-dependent template))
         (calls '()))                    ; (template's random call . GRAPH's) pairs
@@ -578,6 +585,8 @@ calls."
                                                        (mapcar #'m (rest operands)))
                                                 :intern nil)))
                              (setf (gethash var (graph-owners graph)) (ugen-name ugen))
+                             (when (member id (template-inner template))
+                               (setf (gethash var (graph-inner graph)) t))
                              var))
                   ;; local-feedback's variable (delays.lisp): a new one, its
                   ;; delay kept.

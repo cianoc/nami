@@ -2350,7 +2350,7 @@ Examples:
 
 ### time-stretch
 
-`(sound ratio &key (method :rubberband) (grain-size 0.05d0) (jitter 0.01d0) (block-size 0.015d0) (seed 20261220) region (crossfade *default-crossfade*))`
+`(sound ratio &key (method :rubberband) (grain-size 0.05d0 grain-size-p) (jitter 0.01d0 jitter-p) (block-size 0.015d0 block-size-p) (seed 20261220 seed-p) (fft-size 2048 fft-size-p) (hop nil hop-p) (window :hann window-p) (phase-locking :identity phase-locking-p) (transient-reset t transient-reset-p) (channel-link t channel-link-p) region (crossfade *default-crossfade*))`
 
 Changes the duration of SOUND (or REGION) by RATIO without changing pitch,
 returning a new lazy SOUND version. RATIO > 1 lengthens; 0 < RATIO < 1 shortens.
@@ -2358,11 +2358,17 @@ METHOD selects the algorithm:
 - :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback
   (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
   slightly from later ones);
+- :PHASE-VOCODER — streaming STFT phase vocoder using the engine's FFT/IFFT and
+  windows (:FFT-SIZE default 2048, :HOP default FFT-SIZE/4, :WINDOW default :HANN,
+  :PHASE-LOCKING :IDENTITY [default] or :NONE, :TRANSIENT-RESET T [default] or
+  NIL for bin-selective rising-energy attack resets, :CHANNEL-LINK T [default]
+  or NIL for IPD-preserving stereo linking);
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — drops or repeats whole blocks (:BLOCK-SIZE, default 15 ms);
 - :ZERO-ORDER — zero-order sample drop/repeat with no interpolation.
 
+Supplying an option that does not apply to the chosen METHOD signals SOUND-ERROR.
 Regions, marks, labels, and loops scale with the length change; regions
 straddling a :REGION-scoped stretch continue across its boundaries. Exactness
 is dropped.

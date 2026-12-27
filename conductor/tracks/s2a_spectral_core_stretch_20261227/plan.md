@@ -38,17 +38,10 @@ Approved with changes by Cian on 2026-12-27. **Medium tier** on branch `sound-s2
   - [x] Mutation checks (corrupt WOLA denominator, remove boundary padding, relax NOLA floor, leak nonzero `im[0]`/`im[N/2]`, set `kept t`, plus both retained and build-and-drop spectrogram memory faults) & 5-min 48 kHz stereo 2 GB heap run (18.84 s, peak 718.9 MB).
 
 - [~] **Task 2 (`L`): Phase-tracking kernel & `time-stretch :method :phase-vocoder`**
-  - [ ] Write failing tests:
-    - Exact output frame counts (`0.5`, `1.5`, `2.0`, `1.0594631`); independent Goertzel pitch accuracy on off-bin `437.3`, `997.0`, `2741.3 Hz`.
-    - `:phase-locking :identity` vs `:none` envelope coherence on a multi-partial signal.
-    - **Bin-selective attack reset test:** sustained off-bin tone (`437.3 Hz`) held continuously underneath a sharp high-frequency drum/click hit — verify the drum hit stays sharp (`:transient-reset t` vs `nil`) AND the sustained tone shows **no click/phase discontinuity** across the drum hit (whereas a full-spectrum reset clicks!).
-    - Stereo IPD preservation (`:channel-link t`): bit-identical L/R on mono-in-stereo; time-domain cross-correlation lag preserved on 12-sample delayed stereo.
-    - Inapplicable-option errors on `time-stretch` for all methods (`:rubberband`, `:granular`, `:ola`, `:drop-repeat`, `:zero-order`, `:phase-vocoder`).
-    - Join S2 random-chain property tests (`time-stretch :method :phase-vocoder`, whole sound & `:region`, against `ref-scale` / `ref-replace`).
-  - [ ] Implement streaming phase-tracking kernel (unwrapped instantaneous frequency, Laroche–Dolson identity phase locking, bin-selective rising-energy attack reset, joint-power IPD-preserving stereo linking) and wire `:method :phase-vocoder` + strict option validation into `time-stretch`.
-  - [ ] Measure pitch/transient/click bounds and propose exact numbers to Cian; run mutation checks (disable phase unwrapping, disable identity locking, reset *all* bins on attack instead of rising bins only, break stereo link) and report by `file:line`.
-  - [ ] Draft shorter final S2a-only design-doc wording for Cian's approval.
-  - [ ] **CHECKPOINT: Claude review of Spectral Core + Phase-Tracking Kernel + Segment Maps (Tasks 1–2). Do not start Task 3 until this passes and Cian confirms design wording.**
+  - [x] Write failing tests (exact frame counts, off-bin Goertzel pitch accuracy, `:phase-locking :identity` vs `:none`, bin-selective attack reset on sustained 437.3 Hz note under sharp high-freq drum hit, stereo IPD link on mono-in-stereo & 12-sample delayed stereo, inapplicable-option errors across all `time-stretch` methods, S2a random-chain property tests > 1200 steps).
+  - [x] Implement streaming phase-tracking kernel (`lisp/sound/src/phase-vocoder.lisp`) and wire `:method :phase-vocoder` + strict option validation into `lisp/sound/src/stretch.lisp`.
+  - [x] Measure pitch/transient/click/scaling numbers, run mutation checks, and propose exact Task 2 bounds + shorter final S2a-only design-doc wording to Cian.
+  - [ ] **CHECKPOINT: Claude review of Spectral Core + Phase-Tracking Kernel + Segment Maps (Tasks 1–2), Cian confirmation of Task 2 measured bounds & design wording, and listening check. Do not start Task 3 until this passes.**
 
 ---
 

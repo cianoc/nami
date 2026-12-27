@@ -151,8 +151,26 @@ zero-order hold."
          (stretched (%drop-repeat-stretch-channels in-channels mid-frames block-frames cancel-check)))
     (%zero-order-stretch-channels stretched out-frames cancel-check)))
 
-(defun time-stretch (sound ratio &key (method :rubberband) (grain-size 0.05d0) (jitter 0.01d0)
-                                      (block-size 0.015d0) (seed 20261220)
+(defun %check-inapplicable-options (fn-name method supplied-alist allowed-keys)
+  "Signals SOUND-ERROR if any (KEY . SUPPLIED-P) in SUPPLIED-ALIST has SUPPLIED-P
+true and KEY is not in ALLOWED-KEYS for METHOD."
+  (dolist (entry supplied-alist)
+    (when (and (cdr entry) (not (member (car entry) allowed-keys)))
+      (error 'sound-error
+             :message (format nil "~A: option ~S does not apply to :METHOD ~S."
+                              fn-name (car entry) method)))))
+
+(defun time-stretch (sound ratio &key (method :rubberband)
+                                      (grain-size 0.05d0 grain-size-p)
+                                      (jitter 0.01d0 jitter-p)
+                                      (block-size 0.015d0 block-size-p)
+                                      (seed 20261220 seed-p)
+                                      (fft-size 2048 fft-size-p)
+                                      (hop nil hop-p)
+                                      (window :hann window-p)
+                                      (phase-locking :identity phase-locking-p)
+                                      (transient-reset t transient-reset-p)
+                                      (channel-link t channel-link-p)
                                       region (crossfade *default-crossfade*))
   "Changes the duration of SOUND (or REGION) by RATIO without changing pitch,
 returning a new lazy SOUND version. RATIO > 1 lengthens; 0 < RATIO < 1 shortens.
@@ -160,11 +178,17 @@ METHOD selects the algorithm:
 - :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback
   (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
   slightly from later ones);
+- :PHASE-VOCODER — streaming STFT phase vocoder using the engine's FFT/IFFT and
+  windows (:FFT-SIZE default 2048, :HOP default FFT-SIZE/4, :WINDOW default :HANN,
+  :PHASE-LOCKING :IDENTITY [default] or :NONE, :TRANSIENT-RESET T [default] or
+  NIL for bin-selective rising-energy attack resets, :CHANNEL-LINK T [default]
+  or NIL for IPD-preserving stereo linking);
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — drops or repeats whole blocks (:BLOCK-SIZE, default 15 ms);
 - :ZERO-ORDER — zero-order sample drop/repeat with no interpolation.
 
+Supplying an option that does not apply to the chosen METHOD signals SOUND-ERROR.
 Regions, marks, labels, and loops scale with the length change; regions
 straddling a :REGION-scoped stretch continue across its boundaries. Exactness
 is dropped.
@@ -178,57 +202,109 @@ Examples:
   (unless (and (realp ratio) (plusp ratio))
     (error 'sound-error
            :message (format nil "time-stretch: RATIO must be a positive real number, got ~S." ratio)))
-  (unless (member method '(:rubberband :granular :ola :drop-repeat :zero-order))
+  (unless (member method '(:rubberband :phase-vocoder :granular :ola :drop-repeat :zero-order))
     (error 'sound-error
-           :message (format nil "Unknown time-stretch method ~S; expected :RUBBERBAND, :GRANULAR, :OLA, :DROP-REPEAT, or :ZERO-ORDER."
+           :message (format nil "Unknown time-stretch method ~S; expected :RUBBERBAND, :PHASE-VOCODER, :GRANULAR, :OLA, :DROP-REPEAT, or :ZERO-ORDER."
                             method)))
-  (if region
-      (apply-to-region sound region
-                       (lambda (sub)
-                         (time-stretch sub ratio :method method
-                                                 :grain-size grain-size :jitter jitter
-                                                 :block-size block-size :seed seed))
-                       :crossfade crossfade)
-      (let* ((in-frames (sound-frames sound))
-             (sr (sound-rate sound))
-             (ratio-r (rational ratio))
-             (out-frames (if (zerop in-frames)
-                             0
-                             (max 1 (round (* in-frames ratio-r)))))
-             (g-frames (max 16 (time->frames grain-size sr)))
-             (j-frames (max 0 (time->frames jitter sr)))
-             (b-frames (max 1 (time->frames block-size sr)))
-             (engine (when (eq method :rubberband) (rubberband-engine-version)))
-             (alg-name (ecase method
-                         (:rubberband  (if (eq engine :r3) "rubberband:r3" "rubberband:r2"))
-                         (:granular    "nami:granular")
-                         (:ola         "nami:ola")
-                         (:drop-repeat "nami:drop-repeat")
-                         (:zero-order  "nami:zero-order")))
-             (map (scaled-map sound out-frames))
-             (extra (if engine
-                        (list :stretch-algorithm alg-name :rubberband-engine engine)
-                        (list :stretch-algorithm alg-name))))
-        (make-whole-buffer-sound
-         sound
-         (list :time-stretch (float ratio 1.0d0) :method method :algorithm alg-name)
-         map
-         (lambda (parent cancel-check)
-           (let ((in (pull-frames parent 0 (sound-frames parent))))
-             (ecase method
-               (:rubberband
-                (%rubberband-process-channels in sr ratio 1.0d0 out-frames
-                                              :formants :shift :engine engine :cancel-check cancel-check))
-               (:granular
-                (%ola-or-granular-channels in out-frames g-frames j-frames 1.0d0 seed cancel-check))
-               (:ola
-                (%ola-or-granular-channels in out-frames g-frames 0 1.0d0 seed cancel-check))
-               (:drop-repeat
-                (%drop-repeat-stretch-channels in out-frames b-frames cancel-check))
-               (:zero-order
-                (%zero-order-stretch-channels in out-frames cancel-check)))))
-         :frames out-frames
-         :extra-metadata extra))))
+  (let ((supplied (list (cons :grain-size grain-size-p)
+                        (cons :jitter jitter-p)
+                        (cons :block-size block-size-p)
+                        (cons :seed seed-p)
+                        (cons :fft-size fft-size-p)
+                        (cons :hop hop-p)
+                        (cons :window window-p)
+                        (cons :phase-locking phase-locking-p)
+                        (cons :transient-reset transient-reset-p)
+                        (cons :channel-link channel-link-p)))
+        (allowed (ecase method
+                   (:rubberband    '())
+                   (:phase-vocoder '(:fft-size :hop :window :phase-locking :transient-reset :channel-link))
+                   (:granular      '(:grain-size :jitter :seed))
+                   (:ola           '(:grain-size))
+                   (:drop-repeat   '(:block-size))
+                   (:zero-order    '()))))
+    (%check-inapplicable-options "time-stretch" method supplied allowed))
+  (let ((eff-hop (or hop (if (and (integerp fft-size) (>= fft-size 4))
+                             (floor fft-size 4)
+                             (max 1 (if (integerp fft-size) (floor fft-size 2) 1))))))
+    (when (eq method :phase-vocoder)
+      (%validate-fft-size-and-hop fft-size eff-hop "time-stretch")
+      (%validate-window-spec window)
+      (unless (member phase-locking '(:identity :none))
+        (error 'sound-error
+               :message (format nil "time-stretch: :PHASE-LOCKING must be :IDENTITY or :NONE, got ~S."
+                                phase-locking)))
+      (when (%ensure-harness-loaded :if-missing :ignore)
+        (%validate-wola-window-and-hop window fft-size eff-hop)))
+    (if region
+        (apply-to-region
+         sound region
+         (lambda (sub)
+           (ecase method
+             (:rubberband    (time-stretch sub ratio :method :rubberband))
+             (:phase-vocoder (time-stretch sub ratio :method :phase-vocoder
+                                                     :fft-size fft-size :hop eff-hop :window window
+                                                     :phase-locking phase-locking
+                                                     :transient-reset transient-reset
+                                                     :channel-link channel-link))
+             (:granular      (time-stretch sub ratio :method :granular
+                                                     :grain-size grain-size :jitter jitter :seed seed))
+             (:ola           (time-stretch sub ratio :method :ola :grain-size grain-size))
+             (:drop-repeat   (time-stretch sub ratio :method :drop-repeat :block-size block-size))
+             (:zero-order    (time-stretch sub ratio :method :zero-order))))
+         :crossfade crossfade)
+        (let* ((in-frames (sound-frames sound))
+               (sr (sound-rate sound))
+               (ratio-r (rational ratio))
+               (out-frames (if (zerop in-frames)
+                               0
+                               (max 1 (round (* in-frames ratio-r)))))
+               (g-frames (max 16 (time->frames grain-size sr)))
+               (j-frames (max 0 (time->frames jitter sr)))
+               (b-frames (max 1 (time->frames block-size sr)))
+               (engine (when (eq method :rubberband) (rubberband-engine-version)))
+               (alg-name (ecase method
+                           (:rubberband    (if (eq engine :r3) "rubberband:r3" "rubberband:r2"))
+                           (:phase-vocoder "nami:phase-vocoder")
+                           (:granular      "nami:granular")
+                           (:ola           "nami:ola")
+                           (:drop-repeat   "nami:drop-repeat")
+                           (:zero-order    "nami:zero-order")))
+               (map (scaled-map sound out-frames))
+               (extra (cond
+                        (engine
+                         (list :stretch-algorithm alg-name :rubberband-engine engine))
+                        ((eq method :phase-vocoder)
+                         (list :stretch-algorithm alg-name
+                               :fft-size fft-size :hop eff-hop :window window
+                               :phase-locking phase-locking
+                               :transient-reset (and transient-reset t)
+                               :channel-link (and channel-link t)))
+                        (t
+                         (list :stretch-algorithm alg-name)))))
+          (make-whole-buffer-sound
+           sound
+           (list :time-stretch (float ratio 1.0d0) :method method :algorithm alg-name)
+           map
+           (lambda (parent cancel-check)
+             (if (eq method :phase-vocoder)
+                 (%pv-stretch-sound parent out-frames fft-size eff-hop window
+                                    phase-locking transient-reset channel-link cancel-check)
+                 (let ((in (pull-frames parent 0 (sound-frames parent))))
+                   (ecase method
+                     (:rubberband
+                      (%rubberband-process-channels in sr ratio 1.0d0 out-frames
+                                                    :formants :shift :engine engine :cancel-check cancel-check))
+                     (:granular
+                      (%ola-or-granular-channels in out-frames g-frames j-frames 1.0d0 seed cancel-check))
+                     (:ola
+                      (%ola-or-granular-channels in out-frames g-frames 0 1.0d0 seed cancel-check))
+                     (:drop-repeat
+                      (%drop-repeat-stretch-channels in out-frames b-frames cancel-check))
+                     (:zero-order
+                      (%zero-order-stretch-channels in out-frames cancel-check))))))
+           :frames out-frames
+           :extra-metadata extra)))))
 
 (defun pitch-shift (sound amount &key (unit :semitones) (method :rubberband)
                                       (formants :shift) (grain-size 0.05d0) (jitter 0.01d0)

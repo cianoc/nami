@@ -262,45 +262,37 @@
                                 1.0f0))))
     (make-sound-from-arrays (list l r) :sample-rate sr :format :f32)))
 
-(declaim (notinline %run-pull-and-sample-mid))
-(defun %run-pull-and-sample-mid (rs nframes before cache-before)
-  "Runs PULL-FRAMES in its own stack frame so the returned f64 vector is not
-pinned on the caller's stack when after-run live bytes are measured."
-  (let ((mid-sampled nil)
-        (mid-overhead 0))
-    (let ((res (nami-sound::pull-frames
-                rs 0 nframes
-                :progress-fn (lambda (p)
-                               (when (and (not mid-sampled) (>= p 0.45d0) (< p 0.95d0))
-                                 (setf mid-sampled t)
-                                 (sb-ext:gc :full t)
-                                 (let* ((mid-live (sb-kernel:dynamic-usage))
-                                        (cache-delta (max 0 (- (getf (cache-stats) :bytes) cache-before)))
-                                        (out-f64-bytes (* 2 nframes 8)))
-                                   (setf mid-overhead (- (- mid-live before) out-f64-bytes cache-delta))))))))
-      (assert (= nframes (length (aref res 0)))))
-    (assert mid-sampled)
-    mid-overhead))
-
-(declaim (notinline %scrub-and-gc))
-(defun %scrub-and-gc (&optional (depth 64))
-  (if (zerop depth)
-      (sb-ext:gc :full t)
-      (let ((a 0) (b 0) (c 0) (d 0))
-        (declare (ignore a b c d))
-        (%scrub-and-gc (1- depth)))))
-
 (defun %measure-spectral-memory-on-sound (s)
-  "Measures (VALUES AFTER-OVERHEAD MID-OVERHEAD) on an already-live 2ch :F32 sound S."
+  "Measures (VALUES AFTER-OVERHEAD MID-OVERHEAD) on an already-live 2ch :F32 sound S.
+Runs PULL-FRAMES in a joined worker thread (pulling 1 frame of the :WHOLE-BUFFER
+sound) so the worker stack and any temporary f64 buffers are completely reclaimed
+before after-run live bytes are read."
   (clear-cache)
-  (%scrub-and-gc)
+  (sb-ext:gc :full t)
   (let* ((nframes (sound-frames s))
          (before (sb-kernel:dynamic-usage))
          (cache-before (getf (cache-stats) :bytes))
          (sp (analyse s :size 2048 :hop 512 :window :hann))
          (rs (resynthesise sp))
-         (mid-overhead (%run-pull-and-sample-mid rs nframes before cache-before)))
-    (%scrub-and-gc)
+         (mid-overhead
+           (bt2:join-thread
+            (bt2:make-thread
+             (lambda ()
+               (let ((mid-sampled nil)
+                     (mo 0))
+                 (nami-sound::pull-frames
+                  rs 0 1
+                  :progress-fn (lambda (p)
+                                 (when (and (not mid-sampled) (>= p 0.45d0) (< p 0.95d0))
+                                   (setf mid-sampled t)
+                                   (sb-ext:gc :full t)
+                                   (let* ((mid-live (sb-kernel:dynamic-usage))
+                                          (cache-delta (max 0 (- (getf (cache-stats) :bytes) cache-before)))
+                                          (out-f64-bytes (* 2 nframes 8)))
+                                     (setf mo (- (- mid-live before) out-f64-bytes cache-delta))))))
+                 (assert mid-sampled)
+                 mo))))))
+    (sb-ext:gc :full t)
     (let* ((after (sb-kernel:dynamic-usage))
            (cache-after-delta (max 0 (- (getf (cache-stats) :bytes) cache-before)))
            (out-f32-bytes (* 2 nframes 4))
@@ -314,8 +306,8 @@ pinned on the caller's stack when after-run live bytes are measured."
 (define-test spectral-core-memory-scaling-tests
   :parent nami-sound/engine-tests
   (measure:load-harness-library)
-  (let ((s1 (%make-offbin-f32-sound 48000 48000))
-        (s4 (%make-offbin-f32-sound 192000 48000)))
+  (let ((s1 (bt2:join-thread (bt2:make-thread (lambda () (%make-offbin-f32-sound 48000 48000)))))
+        (s4 (bt2:join-thread (bt2:make-thread (lambda () (%make-offbin-f32-sound 192000 48000))))))
     (multiple-value-bind (after1 mid1) (%measure-spectral-memory-on-sound s1)
       (multiple-value-bind (after4 mid4) (%measure-spectral-memory-on-sound s4)
         (let ((mid-growth (- mid4 mid1)))

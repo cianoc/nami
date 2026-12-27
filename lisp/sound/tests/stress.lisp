@@ -11,8 +11,8 @@
 ;;;; To compare two versions of the code, log the same SEED with both. The chains don't
 ;;;; depend on the code, so the logs hold the same versions line by line. A log also has
 ;;;; what the model can't judge: the order of annotations, copies, names, metadata, segment
-;;;; maps, regions on the silent outputs of a remix, and region functions that use other
-;;;; sounds than the one they edit.
+;;;; maps, regions on the silent outputs of a remix, and all but the loops of region functions
+;;;; that use other sounds than the one they edit.
 
 (defparameter *processes* 7)
 (defparameter *seeds* 14 "How many seeds, from the one given on, a MODEL or LOG run uses.")
@@ -538,8 +538,8 @@ channels, with regions with and without a list of channels."
 ;;; Region functions that use other sounds
 ;;;
 ;;; The model takes every source of an edit for one that it edits, but a region function that
-;;; uses other sounds edits only one. So the model doesn't judge these chains, and only COMPARE
-;;; does: everything a user can see has to stay as the old code has it, in the same order, but for
+;;; uses other sounds edits only one. GUEST-MODEL makes one edit of it, so a MODEL run judges the
+;;; loops of these chains, but not what else they do. COMPARE does: everything a user can see has to stay as the old code has it, in the same order, but for
 ;;; some warnings about loops of the other sounds, which JUDGED-WARNINGS judges. The sounds list
 ;;; their loops in any order, as files can.
 
@@ -964,7 +964,9 @@ a mismatch; this keeps those of the first edit that went wrong in each chain."
           (make-generator "real-operations"
                           100 (lambda (trials seed) (run-chains #'real-operation-chain trials seed))
                           50 #'real-operation-chain)
-          (make-generator "guests-in-functions" 0 nil 500 #'guest-chain 'write-guest-step))))
+          (make-generator "guests-in-functions"
+                          500 (lambda (trials seed) (run-guest-chains trials seed))
+                          500 #'guest-chain 'write-guest-step))))
 
 (defun judged-generators ()
   (remove 0 *generators* :key #'generator-model-chains))
@@ -1039,6 +1041,65 @@ only shows with NUMBERED-LOOPS: LOOP-HISTORY then takes a loop for the wrong one
                                 '(nil nil ((:trim (0) (1 4)) (:scale (1) (1)) (:join (2 2) ()))))))
     (or (equal '((((1 0 3 1) (2 3 6 2))) (((0)) ((1)) ((2) 2)) 3) history)
         (format t "~&A loop has the name of one loop and the details of another: ~A~%" (printed history)))))
+
+;;; GUEST-CHAIN beside the model: the other sounds of a region function are more sources of the one
+;;; edit. Only loops are compared. What the edit warns about is EXPECTED-WARNINGS' business.
+
+(defun guest-model (op models arguments)
+  "What GUEST-SOUND does to sounds, done to their MODELS."
+  (case op
+    (:same (first models))
+    (:function (destructuring-bind (a b steps) arguments
+                 (destructuring-bind (x . others) models
+                   (let ((new (run-guest-steps (cons (if a (ref-slice x a b) x) others) steps #'guest-model)))
+                     (if a (ref-replace x a b new) new)))))
+    (t (piece-model op models arguments))))
+
+(defun guest-edit-model (edit models)
+  "The model that EDIT of GUEST-CHAIN makes of those of the versions so far."
+  (destructuring-bind (op sources arguments) edit
+    (let* ((from (loop for k in sources collect (nth k models))) (used (remove-duplicates from)))
+      ;; A version used twice is one source, and so has each of its loops once.
+      (values (ref-edit used
+                        (lambda (&rest tagged)
+                          (guest-model op (loop for m in from collect (nth (position m used) tagged)) arguments))
+                        :by-name (member op '(:function :reverse-region :reverse-left :scale-region
+                                              :scale-region-reversed :replace-region)))))))
+
+(defun guest-mismatches (rng)
+  "The loops of the first version of GUEST-CHAIN that aren't as in the model, or NIL. Each has the number
+of the loop in the first sounds that it's named after, or none if it's a copy with a name of its own."
+  (let ((models '()) (in-code (make-hash-table)) (in-model (make-hash-table)) (edits '()))
+    (flet ((starting-model (s)
+             (let ((m (ref-new (sound-frames s) (sound-channels s))))
+               (dolist (track (nami-sound::sound-loop-tracks s) m)
+                 (setf m (ref-add m :loop :loop (nami-sound::loop-track-start track)
+                                  (nami-sound::loop-track-end track))
+                       (gethash (nami-sound::loop-track-name track) in-code) (hash-table-count in-model))
+                 (loop for (nil name) in (model-loop-parts m)
+                       unless (gethash name in-model)
+                         do (setf (gethash name in-model) (hash-table-count in-model))))))
+           (rows (parts numbers)
+             (sort-rows (loop for (place name) in parts collect (list place (gethash name numbers))))))
+      (guest-chain rng
+                   (lambda (edit version warnings mismatches)
+                     (declare (ignore warnings mismatches))
+                     (when edit (push edit edits))
+                     (let* ((m (if edit (guest-edit-model edit models) (starting-model (first version))))
+                            (expected (rows (model-loop-parts m) in-model))
+                            (got (rows (code-loop-parts (first version)) in-code)))
+                       (unless (equal expected got)
+                         (return-from guest-mismatches
+                           (list :chain (reverse edits) :mismatches (list (list :loops :expected expected :got got)))))
+                       (setf models (append models (list m))))))
+      nil)))
+
+(defun run-guest-chains (trials seed)
+  "Runs TRIALS chains of GUEST-CHAIN, and returns a plist for each with a mismatch."
+  (loop for trial below trials
+        for wrong = (guest-mismatches (chain-rng seed trial))
+        when (zerop (mod trial 100)) do (clear-cache)
+        when wrong collect (list* :seed seed :trial trial wrong)))
 
 (defun write-mismatches (seed out)
   "Writes (GENERATOR SEED CHAINS MISMATCHES JUDGED-CHANNELS) to OUT for each generator that the
@@ -1908,7 +1969,8 @@ the edits in OLD-LINES, the chain, that led to them."
   "Compares two logs of the same seeds from two versions of the code. Returns true if they have
 the same versions, no errors, and differ only where the old code is wrong by the model and
 the new code right, where copies of one region changed places, where copies of a loop swapped
-names, where regions list the same channels in another order, where JUDGED-WARNINGS finds the new warnings right, or as *KNOWN-DIFFERENCES* says.
+names, where regions list the same channels in another order, where JUDGED-WARNINGS finds the new
+warnings right, or as *KNOWN-DIFFERENCES* says.
 Prints the first line that breaks this in each of the first SHOW chains with any, and counts by
 kind."
   (let ((lines 0) (differing 0) (old-wrong 0) (new-wrong 0) (errors 0) (chains 0)

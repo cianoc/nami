@@ -196,6 +196,110 @@
       (let ((mag (sqrt (+ (expt (aref re 10) 2) (expt (aref im 10) 2)))))
         (true (< (abs (- mag 512d0)) 1d-9) "magnitude at bin 10 is ~A" mag)))))
 
+;;; FFT-REAL and IFFT-REAL with output arrays, and the inverse. What is exact
+;;; is asserted exactly; the measured errors are printed.
+
+(defun double-array (n &optional (fill 0d0))
+  (make-array n :element-type 'double-float :initial-element fill))
+
+(defun max-difference (a b)
+  (loop for x across a for y across b maximize (abs (- x y))))
+
+(define-test ifft-exact-spectra
+  ;; Spectra whose inverse has no rounding: every bin 1 is an impulse, bin 0
+  ;; alone is a constant, and bin n/2 alone alternates.
+  (dolist (n '(2 4 8 64 2048))
+    (let ((bins (1+ (/ n 2))))
+      (let ((x (am:ifft-real (double-array bins 1d0) (double-array bins))))
+        (true (typep x '(simple-array double-float (*))))
+        (is = n (length x))
+        (is = 1d0 (aref x 0))
+        (true (every #'zerop (subseq x 1)) "n = ~D: the impulse is not zero after sample 0" n))
+      (let ((re (double-array bins)))
+        (setf (aref re 0) (float n 1d0))
+        (true (every (lambda (v) (= v 1d0)) (am:ifft-real re (double-array bins)))
+              "n = ~D: bin 0 is not a constant" n))
+      (let ((re (double-array bins)))
+        (setf (aref re (/ n 2)) (float n 1d0))
+        (true (loop for v across (am:ifft-real re (double-array bins))
+                    for want = 1d0 then (- want)
+                    always (= v want))
+              "n = ~D: bin n/2 does not alternate" n)))))
+
+(define-test ifft-accepts-real-vectors
+  (is equalp (am:ifft-real (double-array 3 1d0) (double-array 3))
+      (am:ifft-real #(1 1 1) '(0 0 0))))
+
+(define-test ifft-measured-errors
+  ;; Printed, not asserted: the round trip, the difference from the private
+  ;; INVERSE-FFT-REAL, and a sine and cosine between known bins.
+  (dolist (n '(2 4 8 64 1024 2048 4096 65536))
+    (let ((x (am:white-noise n)))
+      (multiple-value-bind (re im) (am:fft-real x)
+        (let ((y (am:ifft-real re im)))
+          (is = n (length y))
+          (format t "~&ifft-real n = ~D: round trip ~,2E, against inverse-fft-real ~,2E"
+                  n (max-difference x y)
+                  (max-difference y (am::inverse-fft-real re im n)))))))
+  (let* ((n 1024) (re (double-array 513)) (im (double-array 513)))
+    ;; 1/2 cos(bin 10) - 1/4 sin(bin 37)
+    (setf (aref re 10) 256d0 (aref im 37) 128d0)
+    (let ((want (double-array n)))
+      (dotimes (i n)
+        (setf (aref want i) (- (* 1/2 (cos (/ (* 2 pi 10 i) n))) (* 1/4 (sin (/ (* 2 pi 37 i) n))))))
+      (format t "~&ifft-real n = ~D: known spectrum ~,2E~%" n (max-difference want (am:ifft-real re im))))))
+
+(define-test fft-output-arrays
+  ;; The arrays given are the ones returned, hold what a call without them
+  ;; returns, bit for bit, and are overwritten by the next call.
+  (dolist (n '(2 64 2048))
+    (let* ((bins (1+ (/ n 2)))
+           (re (double-array bins 9d0)) (im (double-array bins 9d0)) (x (double-array n 9d0)))
+      (dolist (seed '(1 2))
+        (let ((signal (am:white-noise n :seed seed)))
+          (multiple-value-bind (want-re want-im) (am:fft-real signal)
+            (multiple-value-bind (got-re got-im) (am:fft-real signal re im)
+              (is eq re got-re)
+              (is eq im got-im))
+            (is equalp want-re re)
+            (is equalp want-im im)
+            (is eq x (am:ifft-real re im x))
+            (is equalp (am:ifft-real want-re want-im) x)
+            ;; The inverse leaves its spectrum alone.
+            (is equalp want-re re)
+            (is equalp want-im im)))))))
+
+(define-test fft-refusals
+  (let ((x (double-array 8)) (re (double-array 5)) (im (double-array 5)))
+    ;; Sizes: the inverse's length is twice one less than the bins.
+    (dolist (bins '(0 1 4 6 7))
+      (fail (am:ifft-real (double-array bins) (double-array bins)) am:harness-error))
+    (fail (am:fft-real (double-array 0)) am:harness-error)
+    (fail (am:fft-real (double-array 1)) am:harness-error)
+    (fail (am:fft-real (double-array 12)) am:harness-error)
+    (fail (am:ifft-real re (double-array 3)) am:harness-error)
+    (fail (am:ifft-real (double-array 3) im) am:harness-error)
+    (fail (am:ifft-real #(1 :x 0) #(0 0 0)) am:harness-error)
+    (fail (am:ifft-real #(1 0 0) #(0 :x 0)) am:harness-error)
+    ;; Output arrays: the exact length and type, so nothing is written elsewhere.
+    (dolist (bad (list (double-array 4) (double-array 6)
+                       (make-array 5 :initial-element 0d0)
+                       (make-array 5 :element-type 'single-float)
+                       (make-array 5 :element-type 'double-float :adjustable t)
+                       (make-array 5 :element-type 'double-float :fill-pointer 5)
+                       (list 0d0 0d0 0d0 0d0 0d0)))
+      (fail (am:fft-real x bad im) am:harness-error)
+      (fail (am:fft-real x re bad) am:harness-error))
+    (dolist (bad (list (double-array 7) (double-array 16)
+                       (make-array 8 :initial-element 0d0)
+                       (make-array 8 :element-type 'single-float)
+                       (make-array 8 :element-type 'double-float :adjustable t)))
+      (fail (am:ifft-real re im bad) am:harness-error))
+    ;; One output without the other, or one array for both.
+    (fail (am:fft-real x re) am:harness-error)
+    (fail (am:fft-real x nil im) am:harness-error)
+    (fail (am:fft-real x re re) am:harness-error)))
+
 (define-test window-from-lisp
   (let ((w (am:window :hann 16)))
     (is = 16 (length w))

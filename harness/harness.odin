@@ -31,6 +31,7 @@ package harness
 //   ah_last_error() -> cstring                  "" if none; valid until the next failing call on this thread
 //   ah_now_ns() -> u64                          CLOCK_MONOTONIC
 //   ah_fft_real(n, x, re, im) -> i32            dsp.fft_real; re and im hold n/2+1 bins
+//   ah_ifft_real(n, re, im, x) -> i32           dsp.ifft_real, the inverse, scaled by 1/n; x holds n samples
 //   ah_window_fill(kind, param, n, out) -> i32  dsp.window_fill; kind is a dsp.Window value
 //
 // Values. Start argument i and event i carry counts[i] (ev_count[i]) values,
@@ -774,6 +775,23 @@ ah_fft_real :: proc "c" (n: i64, x: [^]f64, re: [^]f64, im: [^]f64) -> i32 {
 	defer delete(work)
 	if !dsp.fft_real(m, x[:m], re[:m / 2 + 1], im[:m / 2 + 1], work) {
 		return set_error(AH_ERR_ARG, "ah_fft_real: fft_real refused size %d", n)
+	}
+	return 0
+}
+
+@(export)
+ah_ifft_real :: proc "c" (n: i64, re: [^]f64, im: [^]f64, x: [^]f64) -> i32 {
+	context = runtime.default_context()
+	defer free_all(context.temp_allocator)
+	if re == nil || im == nil || x == nil {return set_error(AH_ERR_ARG, "ah_ifft_real: null buffer")}
+	if n < 2 || n > 1 << dsp.MAX_FFT_LOG2 || n & (n - 1) != 0 {
+		return set_error(AH_ERR_ARG, "ah_ifft_real: size %d is not a power of two in [2, 2^%d]", n, dsp.MAX_FFT_LOG2)
+	}
+	m := int(n)
+	work := make([]f64, 2 * m)
+	defer delete(work)
+	if !dsp.ifft_real(m, re[:m / 2 + 1], im[:m / 2 + 1], x[:m], work) {
+		return set_error(AH_ERR_ARG, "ah_ifft_real: ifft_real refused size %d", n)
 	}
 	return 0
 }

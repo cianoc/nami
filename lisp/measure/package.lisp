@@ -23,7 +23,7 @@
    #:synthdef-instance #:new-synthdef-instance #:free-synthdef-instance #:with-synthdef-instance
    #:start-synthdef-instance #:render-synthdef-instance
    #:reset-synthdef-instance #:state-equals-image-p
-   #:fft-real
+   #:fft-real #:ifft-real
    #:window
    #:now-ns
    ;; Test signals (signals.lisp)

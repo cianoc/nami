@@ -255,12 +255,18 @@ Examples:
 
 ### fft-real
 
-`(vector)`
+`(vector &optional re im)`
 
-The unnormalised forward FFT of the real VECTOR (length a power of two,
+The unnormalised forward FFT of the real VECTOR (length n a power of two,
 2 to 2^24), by the engine's own FFT: (values re im), each a
 (simple-array double-float (n/2+1)). VECTOR may hold any reals, which are
 converted to double-float.
+
+RE and IM, given together, are the arrays to write the result to and return,
+two different (simple-array double-float (n/2+1)), so that many frames can be
+transformed without new arrays; without them the arrays are new. Any other type
+or length signals HARNESS-ERROR. A VECTOR that is not itself a (simple-array
+double-float (*)) is still converted to a new one. IFFT-REAL is the inverse.
 
 Examples:
 
@@ -271,6 +277,11 @@ Examples:
 => #(1.0d0 1.0d0 1.0d0)
 (nth-value 1 (fft-real (bin-sine 4 1)))
 => #(0.0d0 -2.0d0 0.0d0)
+(let ((re (make-array 3 :element-type 'double-float))
+      (im (make-array 3 :element-type 'double-float)))
+  (fft-real #(1 0 0 0) re im)
+  re)
+=> #(1.0d0 1.0d0 1.0d0)
 ```
 
 ### free-synthdef-instance
@@ -334,6 +345,36 @@ Examples:
 (handler-case (harness-error "~D frames" 3)
   (harness-error (c) (princ-to-string c)))
 => "3 frames"
+```
+
+### ifft-real
+
+`(re im &optional x)`
+
+The inverse of FFT-REAL, scaled by 1/n, by the engine's own FFT: the n real
+samples, a (simple-array double-float (n)), whose spectrum is RE + j IM. RE and
+IM hold bins 0 to n/2, so each has length n/2+1, where n is a power of two, 2 to
+2^24. They may hold any reals, which are converted to double-float, and are not
+changed. A real signal's IM is 0 at bins 0 and n/2: set them to 0 after changing
+a spectrum, as another value there is not ignored but spoils the samples.
+
+X, when given, is the array to write the samples to and return, a (simple-array
+double-float (n)), so that many frames can be transformed without new arrays;
+without it the array is new. Any other type or length signals HARNESS-ERROR. An
+RE or IM that is not itself a (simple-array double-float (*)) is still converted
+to a new one.
+
+Examples:
+
+```lisp
+(ifft-real #(1 1 1) #(0 0 0))
+=> #(1.0d0 0.0d0 0.0d0 0.0d0)
+(ifft-real #(4 0 0) #(0 0 0))
+=> #(1.0d0 1.0d0 1.0d0 1.0d0)
+(let ((x (make-array 4 :element-type 'double-float)))
+  (ifft-real #(0 0 4) #(0 0 0) x)
+  x)
+=> #(1.0d0 -1.0d0 1.0d0 -1.0d0)
 ```
 
 ### impulse

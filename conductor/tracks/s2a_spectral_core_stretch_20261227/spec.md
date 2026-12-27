@@ -10,7 +10,8 @@
 ## Pre-Coding Answers (Confirmed Before Task 1)
 
 ### 1. Following regions, labels, and loops through a spectral chain containing `freeze-spectrum` (without editing `segments.lisp`)
-Every `spectral` object carries a cumulative provenance state `map-kind` relative to its root `source-sound` `s0`:
+*(Internal S2a-only representation; S2b's two-sound chains will need a multi-source map representation.)*
+Every `spectral` object carries an internal cumulative provenance state `map-kind` relative to its root `source-sound` `s0`:
 - `analyse s0` starts with `map-kind = :identity` (`source = s0`, `out-frames = (sound-frames s0)`).
 - Any in-place spectral op (`blur-spectrum`, `shift-spectrum`) preserves its parent `spectral`'s `map-kind` and `out-frames`: `:identity → :identity`, `:scaled → :scaled`, `:synthetic → :synthetic`.
 - `freeze-spectrum` **always** transitions `map-kind` to `:synthetic` (absorbing everything upstream, regardless of whether its input was `:identity`, `:scaled`, or already `:synthetic`) and sets `out-frames` to the freeze duration in samples. Any later spectral op on the frozen `spectral` (e.g. `analyse → blur → freeze → shift → resynthesise`) keeps `map-kind = :synthetic`.
@@ -35,7 +36,7 @@ Every `spectral` object carries a cumulative provenance state `map-kind` relativ
   - **Costs:**
     - Sequential access (`f = 0, 1, 2, ...`, including `resynthesise`): $O(1)$ amortized per frame (zero replay).
     - Nearby/repeated access after a block is cached: $O(1)$ cache hit, or $< 64$ frames from the nearest prior checkpoint.
-    - Cold jump to frame $f$ on an uncached `blur-spectrum`: replays forward from the nearest cached prior checkpoint (frame 0 on the first cold jump) to $f$, costing $O(f \cdot N \log N)$ time (e.g. ~30–60 ms for $f = 938$, i.e. 10 s at 48 kHz / hop 512) and $O(W \cdot N)$ transient working memory (~1–2 MB), while populating checkpoints along the way so later queries do not replay from 0.
+    - Cold jump to frame $f$ on an uncached `blur-spectrum`: replays forward from the nearest cached prior checkpoint (frame 0 on the first cold jump) to $f$, costing $O(f \cdot N \log N)$ time and $O(W \cdot N)$ transient working memory (~1–2 MB), while populating checkpoints along the way so later queries do not replay from 0. **Actual cold-replay cost will be measured in Task 3** (the engine's FFT computes its sines and cosines on every call; if FFT time turns out to matter, report it to Cian for the engine side rather than working around it).
 
 ### 3. Sources and licences for every S2a method
 No external code is copied into `nami-sound`; every algorithm is implemented cleanly from scratch in Common Lisp under **GPL-3.0-or-later** using `nami-engine/measure` (`fft-real`, `ifft-real`, `window`).
@@ -47,7 +48,7 @@ No external code is copied into `nami-sound`; every algorithm is implemented cle
 | **Bin-selective attack phase reset** | Röbel (2003), *"A New Approach to Transient Processing in the Phase Vocoder"*, DAFx-03 | From scratch from published paper; resets only bins whose energy rises so sustained partials under a transient stay phase-continuous. |
 | **`blur-spectrum` & `freeze-spectrum`** | Standard STFT temporal smoothing & phase-coherent freeze (Wishart, *Audible Design*, 1994; CDP conceptual documentation) | From scratch from mathematical definitions; no CDP source code (LGPL-2.1/mixed) studied or copied. |
 | **Paulstretch** (`time-stretch :paulstretch`) | Nasca Octavian Paul (2006), published Paulstretch algorithm description (large windowed FFT, uniform random bin phases, overlap-add) | `paulnasca/paulstretch_python` and `paulnasca/paulstretch_cpp` are **GPL-2.0-or-later** (compatible with GPL-3.0-or-later); PaulXStretch is GPL-3.0. Implemented cleanly from scratch from the published algorithm description with our SplitMix64 PRNG. |
-| **NessStretch** (`time-stretch :nessstretch`) | Alex Ness & Sam Pluta, *"The NessStretch: This Paul Stretch Goes to 9"*, ICMC proceedings (multi-resolution octave-band parallel STFT stretching with decreasing power-of-two FFT sizes from lowest to highest octave, band-limited random-phase synthesis, summed) | **Audit finding:** `spluta/TimeStretch` and `spluta/ness_stretch` on GitHub have **no root `LICENSE` file** (all rights reserved by default), and the crates.io `ness_stretch` crate is **GPL-3.0** (GPL-3.0-only, **not** compatible with copying into a GPL-3.0-or-later project). **We do NOT read, study, or copy any code from those repos or crate**; implemented strictly from scratch from the published ICMC algorithm description. |
+| **NessStretch** (`time-stretch :nessstretch`) | Alex Ness & Sam Pluta, *"The NessStretch: This Paul Stretch Goes to 9"*, ICMC proceedings (multi-resolution octave-band parallel STFT stretching with decreasing power-of-two FFT sizes from lowest to highest octave, band-limited random-phase synthesis, summed) | **Audit finding:** `spluta/TimeStretch` and `spluta/ness_stretch` on GitHub have **no root `LICENSE` file** (all rights reserved by default), and the crates.io `ness_stretch` crate is **GPL-3.0** (GPL-3.0-only, **not** compatible with copying into a GPL-3.0-or-later project). **We do NOT read, study, or copy any code from those repos or crate**; implemented strictly from scratch from the published ICMC algorithm description. Any detail left open by the published paper is decided by us and documented as our choice — never checked against the repositories. |
 | **PV pitch shift & cepstral formants** (`pitch-shift :phase-vocoder`) | PV time-stretch + `libsamplerate` `:best` + real-cepstrum liftering (Oppenheim & Schafer, *Discrete-Time Signal Processing*) | From scratch from textbook equations using `fft-real`/`ifft-real`. |
 | **Linear frequency shift** (`shift-spectrum`) | Analytic-signal STFT modulation $y_m[n] = \operatorname{Re}\{z_m[n] e^{j 2\pi \Delta f (s_m + n)/f_s}\}$ using real/Hilbert `ifft-real` + band-edge muting | From scratch from first principles; uses engine `fft-real`/`ifft-real`. |
 
@@ -91,6 +92,7 @@ No external code is copied into `nami-sound`; every algorithm is implemented cle
     3. Modulate by global phase $\theta_m[n] = 2\pi \Delta f \cdot (s_m + n) / f_s$: $y_m[n] = x_r[n]\cos\theta_m[n] - x_i[n]\sin\theta_m[n]$.
     4. Run `fft-real` on $y_m$ (with DC/Nyquist imaginary parts zeroed) to yield the shifted spectral frame.
   - Because $\theta_m[n]$ uses the exact global sample index $s_m + n$, overlapping frames $m$ and $m+1$ advance phase by exactly $\Delta\omega H = 2\pi \Delta f H / f_s$ and agree sample-for-sample in the overlap region for **any** fractional or sub-Hz shift $\Delta f$, with zero bin-rounding error or bin-collision phasiness.
+  - The docstring of `shift-spectrum` must explicitly state what happens to content pushed below `0 Hz` or above Nyquist (`rate / 2`): it is muted cleanly (with a short edge taper) rather than folding back or aliasing.
 
 ### Exported Symbols (S2a)
 `spectral`, `spectralp`, `spectral-rate`, `spectral-channels`, `spectral-fft-size`, `spectral-hop`, `spectral-window`, `spectral-frame-count`, `spectral-bin-count`, `spectral-audio-frames`, `spectral-duration`, `spectral-format`, `spectral-parent`, `spectral-operation`, `spectral-frame`, `analyse`, `resynthesise`, `blur-spectrum`, `freeze-spectrum`, `shift-spectrum` (plus `:phase-vocoder`, `:paulstretch`, `:nessstretch` on `time-stretch` and `:phase-vocoder` on `pitch-shift`).
@@ -103,5 +105,5 @@ No external code is copied into `nami-sound`; every algorithm is implemented cle
 - **Performance & memory scaling tests:** verify runtime grows linearly with input length ($T(4L)/T(L)$ within linear scaling bound) and live memory beyond the rendered output buffer does **not** grow with input length.
 
 ### Out of Scope for S2a
-- S2b (`cross-synthesise`, `morph-spectrum`, `average-spectrum`, `trace-partials`, `filter-spectrum`, `gate-spectrum`, `edit-spectrum`, `compute-spectrogram`) — gets its own proposal after S2a merges.
+- S2b (`cross-synthesise`, `morph-spectrum`, `average-spectrum`, `trace-partials`, `filter-spectrum`, `gate-spectrum`, `edit-spectrum`, `compute-spectrogram`) — gets its own proposal after S2a merges. Note: S2a's internal single-source `map-kind` is S2a-only; S2b chains made from two sounds will need a multi-source map representation.
 - SDIF and PVOC-EX file import/export.

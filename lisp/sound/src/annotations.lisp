@@ -114,11 +114,16 @@ Examples:
 (region-end (make-region :intro 50 100))
 => 100"
       (documentation 'region-channels 'function)
-      "Returns the channel list of REGION, or NIL for all channels.
+      "Returns the channel list of REGION, or NIL for all channels. COPY puts the channels of its
+result in the order of this list.
 
 Examples:
 (region-channels (make-region :intro 0 10 :channels '(1)))
-=> (1)"
+=> (1)
+(let ((s (make-sound-from-arrays '(#(0.1d0) #(0.2d0) #(0.3d0)) :format :f64)))
+  (map 'list (lambda (channel) (aref channel 0))
+       (sound-samples (copy s (make-region :swapped 0 1 :channels '(2 0))))))
+=> (0.3d0 0.1d0)"
       (documentation 'region-text 'function)
       "Returns the optional descriptive text of REGION, or NIL.
 

@@ -278,10 +278,24 @@ The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand
 
 7. **A loop, region or label that reaches past the end of the sound** (accepted 2026-12-26, found while listing the inputs that no generator tries). A WAV can have such a loop, because `read-sound` doesn't check. Regions and labels can only get there through `make-sound-from-arrays`. If a region function covers the whole sound and its steps move nothing, as `gain` or `add-mark`, the new code keeps them as they are. The old code cut them off at the end: 6 frames with loops [2, 9) [0, 3) [7, 9) came out with only [0, 3) and two warnings, and a region [2, 9) became [2, 6). That changes the loop list and a file written afterwards. Outside a function, both codes keep them; when a step does move something, both drop such loops. No generator makes such inputs, so `compare` has no rule for them. There's a test each for a loop, a region and a label.
 
+8. **The order of a region's channel list where parts of it are joined** (accepted by Cian for now, 2026-12-27). S has 3 channels and 3 frames, and a region on all frames of channels `(2 0)`. S2 is S with two channels swapped and swapped back, so its region reads `(0 2)`. E is S joined to S2. After `(cut e (samples 1) (samples 4))`, both parts are one region. The old code gives it the list of the last part, `(0 2)`, and the new code that of the first, `(2 0)`. If a later step of the same region function cuts the first part off, or reverses the result, the new code still gives the first part's list. The region is on the same channels either way, but **the difference can change the channel order of `copy`**, which puts its output channels in the order of the list: here `(copy c :r)` has channels 0, 2 in the old code and 2, 0 in the new. `stat` lists `:per-channel` in that order too. No generator makes two orders for one region. In 6,000 random chains made for this, 1,876 of 33,113 versions differ from the old code, in the order alone.
+
+9. **The name of a loop made of pieces of two loops, then reversed in one region function** (2026-12-27). The new code is right, by an approved rule: a loop is named after its first piece, and all that a region function does is one edit (Task 5, step 4). The model gives the same. S has 2 frames and a loop on both, W is S joined to S, and a region function on W has these steps:
+
+   ```lisp
+   ((:trim (0) (0 1)) (:trim (0) (3 4)) (:join (1 2) ()) (:reverse (3) ()))
+   ```
+
+   The piece from the second S plays first, so the loop has that S's name. The old code gives it the name of the first S. *A user sees* a warning too few or a false one in a later edit: with the first S in place of the result, the loop of the result is lost, and only the new code says so. It was already a fix of Task 5, but `guests-in-functions` also finds it, and the model doesn't judge that generator. There it's 2 of 140,000 chains, `5520003/3436` and `5520003/3481`. The reference model, given the other sounds as more sources in a scratch script, agrees with the new code on every loop of both.
+10. **Alike loop slivers kept apart at a merge, in `guests-in-functions`** (2026-12-27). This is Q12, in one chain of 140,000: `5510006/4594`, which merges a mono sound with its own reverse. The old code lists 64 loop parts and the new one 96; each extra one is a sliver that the old list has at least once. The model gives exactly the new list in the same scratch script. Smallest recipe: two alike slivers on one channel, merged with themselves, are one in the old code and two in the new and in the model. *A user sees* what Q12 says: a loop missing or one too many after a later join, also in a written file. In this chain itself, nothing.
+
+    For 9 and 10, `compare` has the three chains by name. For 9, only the loops that the steps have may differ, not how many or the result; for 10, only slivers may be added, and only where the old code has the same one.
+
 **Follow-ups after S1c (Cian, 2026-12-26),** not built in S1c:
 
 - `read-sound` and `make-sound-from-arrays` should check for positions past the sound's end.
 - A false warning, which `main` gives too. E has a loop, and S is E with silence inserted inside that loop. A region function on S that cuts the silence out again, and also trims E, gives the loop back whole, but still warns that it was dropped. When warnings are decided, a loop put together from pieces that were cut off before the edit doesn't count as whole.
+- *Proposed, waiting for Cian's approval (2026-12-27):* a region's channels are always listed in ascending order, while a selection keeps the order it was written in. That would remove known difference 8, but change what `copy` gives for a region written as `(2 0)`.
 
 **Known bug, to fix after S1c (Cian, 2026-12-26):** a channel that one output mixes and another passes on alone. Its regions are divided on both outputs. This isn't an accepted difference, and it isn't fixed in S1c: Appendix E.
 

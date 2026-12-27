@@ -98,6 +98,14 @@
     | 2 | [0, 4), [0, 3), [0, 2) | [0, 4) |
 
     After the merge, [0, 3) has been split off twice, and [0, 4) and [0, 2) once each, so those two tie. By that wording [0, 4) keeps the name, because both were on channel 2 and it had the name there. The old code, the new code and the model all give it to [0, 2), as the final sentence does: channel 1 is the lowest that has a tied copy whole. S in place of everything then warns about [0, 4) and [0, 3). The new code follows the final sentence in 44,000 random merges of three channels, 6,442 of them ties, and in 14,000 more of two to four.
+- **Left open on purpose (Cian, 2026-12-26): loop copies that start apart at a merge, and only start together after a later scaling.** The sentence in Q13 is about copies that start at the same frame at the merge, so it doesn't cover them. The code, old and new, and the model agree: the copy that was mixed in first gets the name. S has 4 frames, 2 channels and a loop on all of them. The recipe is from the model's maintainer:
+
+    ```lisp
+    ((:split (0) (0)) (:insert-silence (1) (0 4)) (:trim (2) (0 4)) (:scale (1) (2)) (:insert-silence (4) (0 1)) (:insert-silence (5) (3 1))
+     (:overlay (3 6) (0)) (:overlay (7 1) (0)) (:merge (3 8) ()) (:scale (9) (2)))
+    ```
+
+    After the merge the loops are [0, 4) and [1, 3), and [0, 4) has the name because it starts first; S in place of everything then warns about [1, 3). Scaled to 2 frames they are [0, 2) and [0, 1). Now [0, 1), which was mixed in first, has the name, and the warning is about [0, 2). No rule says this and no test pins it.
 - **Changes found in Task 4 that stay (2026-12-25), each with a test:** a mix of three channels no longer lists one region twice; the stretches beside a dropped zero-length part are one again, for labels too; a region limited to channels `(2 0)` keeps that order when its channels are split and merged in one edit. Real overlapping copies from a mix are still listed separately, with a test.
 - **Stop before Task 5 (2026-12-25):** report the cut on 16,000 copies beside S1a in the same session, the suite's peak memory, and the expected size of `segments.lisp`, split into code and comments. Push once the suite is green, then wait for Cian.
 - **Added: cut speed.** Try to recover S1a's speed for one cut (11.3 ms on 16,000 copies, now 29–30 ms), and report absolute times at every stage. See D8.

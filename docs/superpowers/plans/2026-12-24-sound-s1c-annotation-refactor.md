@@ -551,6 +551,25 @@ A fresh agent on the most capable model, given the branch and this plan but not 
 - `silent-outputs` hardly notices when a mix doesn't separate copies; `mixes-in-functions` does. More chains with channels that nearly match would help.
 - In a chain that isn't listed, where the old code is wrong on `:region`, `compare` doesn't look at copies and order on a silent output.
 
+**Result (2026-12-27, on `d3e834c`): ready, nothing blocking.** The [review](https://github.com/cianoc/nami/pull/32#issuecomment-8125059903) has every recipe, table and planted fault. What became of its findings:
+
+- **1, fixed:** `removed-points-stay-removed-tests` removes a region and a label of no length inside a region function. It fails with the review's planted fault 4.
+- **2, fixed:** the remove steps in `stress.lisp` pass the name, so `guests-in-functions` really removes regions, marks and labels.
+  Afterwards `stress model` has 0 mismatches in 111,300 chains (seed 9910001). On seeds 1–14 the removals change 3,035 lines of the log, in old and new code alike, and `compare` passes with the same counts as before the fix. No new difference turned up there, not even of kind 10; the review found one of that kind in 21,000 chains.
+- **5:** in Appendix E.
+
+Noted, not fixed (Cian, 2026-12-27):
+
+- **3:** where the old code is wrong about regions and the new one agrees with the model, `compare` accepts any change in the `regions` field (`fixed-kinds`). The model doesn't judge order there, or which copy is which. This is wider than the third open finding above, but it concerns few lines: 42 of 724,516 on the review's seeds.
+- **4:** `compare` accepts known differences by chain, so it fails on fresh seeds: 46 versions in 5 of 28,000 chains from seeds 16180001 to 16180014. All five are known differences 1, 2, 3 or 5, with the same audio. The review suggests not listing them: after the merge the comparison with `8c6b4ce` has done its job, and `*known-differences*` can go.
+- **6:** `expected-warnings` takes a loop for lost unless a whole loop in the result starts with it. By the model a loop survives if any frame of a whole loop is from it. The check can only reject right code, not pass wrong code (`guest-chain` seed 11, trial 4164).
+- **7,** smaller limits of the checks:
+  - `stress model` compares loop names only in `guests-in-functions`. The log's verdicts and the suite cover the rest.
+  - It hardly notices faults in three rules: a sliver's side, which channel plays first, and which copies a mix separates. The suite and `compare` catch all three.
+  - Nothing tests the checks themselves. A model check for other sounds that compared too little would go unseen.
+  - The model doesn't judge the warnings of chains with other sounds, so a fault that old and new code share passes.
+  - Only `stress model` tests the loop half of `4202df6`, so neither the suite nor CI covers it.
+
 A squash message goes in the pull request when it is ready to merge.
 
 ## Appendix A: proposed correction to the model (Q1)
@@ -647,3 +666,26 @@ Found by the review of `stress.lisp`. The old and the new code do the same, and 
    - *A ruling is needed first:* the spec tracks "each overlapping copy made by a mix" separately, and doesn't say whether two copies that a mix made of one region are one again when a later mix brings them together.
    - *If they are one:* roughly 20 to 40 lines, in `%separate-groups`, `%lanes-by-copy` and `%same-on-channels`, and a change to the model by its maintainer. This is a guess: the simple form, matching all copies split from one region, is wrong and fails 4 tests, 3 of them against the model.
    - *Memory:* a copy has to know which one it was split from, also after the edit. One more slot in each lane and in each region costs 16 bytes apiece, together about 0.5 MB for a cut on 16,000 copies, which would put it at about 11.9 MB, over the target of 11.7. So the copy's own number has to carry it.
+
+**Another disagreement about mixes (the review's finding 5, 2026-12-27).** The code and the model disagree on a rare mix inside a region function, in 2 of 45,000 of the reviewer's chains with up to 4 channels. The old code gives the same as the new. `test-scale-sound` is the test helper, and S has 4 channels of 5 frames, with `:r` on frames 0–4:
+
+```lisp
+(apply-to-region s nil
+  (lambda (x)
+    (let* ((apart (merge-channels (loop for ch in (split-channels x) collect (test-scale-sound ch 3))))
+           (y (apply-to-region apart (make-selection 1 2 :channels '(0 2 3))
+                (lambda (z)
+                  (let ((ch (split-channels z)))
+                    (test-scale-sound (remix (join-sounds (list (nth 3 ch) (nth 0 ch)) :crossfade 0)
+                                             '((1) (1) (1) (1)))
+                                      1)))
+                :crossfade 0)))
+      (remix y '((0 0.3d0 0 0.3d0)))))
+  :crossfade 0)
+```
+
+- **Old and new code:** `:r` is 0–2.
+- **Model:** 0–1 and 1–2.
+- **The same steps as separate edits,** code and model: 0–1, 0–2 and 1–2.
+
+Before the mix, channel 1 has `:r` on 0–2, and channel 3 has it on 0–1 and 1–2. In the second chain (the reviewer's seed 102, trial 12276) the code groups a region's channels in another way than the model. The spec doesn't say what one edit should give here. It belongs with the second half above, and needs the same ruling: when two copies are one.

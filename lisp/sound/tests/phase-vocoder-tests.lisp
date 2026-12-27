@@ -114,6 +114,10 @@ Hann-windowed DFT grid search + parabolic refinement (shares zero code with STFT
                    (cents (abs (* 1200.0d0 (log (/ f-meas freq) 2.0d0)))))
               (is = exp-f (sound-frames st))
               (is = exp-f (length v))
+              ;; Approved bound: <= 0.01 cents on off-bin tones
+              (true (<= cents 0.01d0)
+                    "PV pitch error for ~,1F Hz at ratio ~,4F was ~,4F cents (> 0.01)"
+                    freq ratio cents)
               (when (> cents worst-cents) (setf worst-cents cents))))))
       (format t "~&; Task 2 measure (pitch): worst off-bin error across 12 cases = ~,4F cents~%"
               worst-cents))))
@@ -236,7 +240,15 @@ Hann-windowed DFT grid search + parabolic refinement (shares zero code with STFT
                       pk-rst pk-no)
                 (true (> crest-rst crest-no)
                       "Transient reset high-freq crest (~,2F) should exceed non-reset (~,2F)"
-                      crest-rst crest-no)))))))))
+                      crest-rst crest-no)
+                ;; Approved bounds for held 437.3 Hz note under sharp drum hit:
+                ;; amplitude dip <= 0.02 and phase error <= 0.02 rad.
+                (true (<= amp-dip-rst 0.02d0)
+                      "Sustained 437.3 Hz tone dipped by ~,4F (> 0.02) across drum hit"
+                      amp-dip-rst)
+                (true (<= ph-err-rst 0.02d0)
+                      "Sustained 437.3 Hz tone phase jumped by ~,4F rad (> 0.02) across drum hit"
+                      ph-err-rst)))))))))
 
 (define-test pv-stereo-coherence-and-region-tests
   :parent nami-sound/engine-tests
@@ -293,3 +305,71 @@ Hann-windowed DFT grid search + parabolic refinement (shares zero code with STFT
       (is equalp (aref ref 0) (aref out 0))
       (is = (aref orig-l 100) (aref (aref out 0) 100))
       (is equalp orig-l (aref (sound-samples s) 0)))))
+
+(defun %measure-pv-memory-on-sound (s)
+  "Measures (VALUES AFTER-OVERHEAD MID-OVERHEAD) for a 1.5x :PHASE-VOCODER
+stretch of an already-live 2ch :F32 sound S using a joined worker thread."
+  (clear-cache)
+  (sb-ext:gc :full t)
+  (let* ((before (sb-kernel:dynamic-usage))
+         (cache-before (getf (cache-stats) :bytes))
+         (st (time-stretch s 1.5d0 :method :phase-vocoder))
+         (out-n (sound-frames st))
+         (mid-overhead
+           (bt2:join-thread
+            (bt2:make-thread
+             (lambda ()
+               (let ((mid-sampled nil)
+                     (mo 0))
+                 (nami-sound::pull-frames
+                  st 0 1
+                  :progress-fn (lambda (p)
+                                 (when (and (not mid-sampled) (>= p 0.45d0) (< p 0.95d0))
+                                   (setf mid-sampled t)
+                                   (sb-ext:gc :full t)
+                                   (let* ((mid-live (sb-kernel:dynamic-usage))
+                                          (cache-delta (max 0 (- (getf (cache-stats) :bytes) cache-before)))
+                                          (out-f64-bytes (* 2 out-n 8)))
+                                     (setf mo (- (- mid-live before) out-f64-bytes cache-delta))))))
+                 (assert mid-sampled)
+                 mo))))))
+    (sb-ext:gc :full t)
+    (let* ((after (sb-kernel:dynamic-usage))
+           (cache-after-delta (max 0 (- (getf (cache-stats) :bytes) cache-before)))
+           (out-f32-bytes (* 2 out-n 4))
+           (after-overhead (- (- after before) out-f32-bytes cache-after-delta)))
+      (assert (and (plusp (sound-frames s))
+                   (plusp (sound-frames st))))
+      (values after-overhead mid-overhead))))
+
+(define-test pv-time-and-memory-scaling-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; 1. Time scaling (fastest of 5 runs, 1.5x stereo 1s vs 4s): approved <= 6.0
+  (flet ((best-time-ms (thunk)
+           (loop repeat 5
+                 minimize (let ((t0 (get-internal-real-time)))
+                            (funcall thunk)
+                            (* 1000.0d0 (/ (- (get-internal-real-time) t0)
+                                           (float internal-time-units-per-second 1.0d0)))))))
+    (let* ((s1 (%make-offbin-f32-sound 48000 48000))
+           (s4 (%make-offbin-f32-sound 192000 48000))
+           (t1 (best-time-ms (lambda () (sound-samples (time-stretch s1 1.5d0 :method :phase-vocoder)))))
+           (t4 (best-time-ms (lambda () (sound-samples (time-stretch s4 1.5d0 :method :phase-vocoder)))))
+           (ratio (if (plusp t1) (/ t4 t1) 0.0d0)))
+      (format t "~&; Task 2 measure (PV time 1.5x stereo): 1s=~,1Fms 4s=~,1Fms ratio=~,2Fx~%"
+              t1 t4 ratio)
+      (true (<= ratio 6.0d0) "PV time scaling ratio ~,2Fx > 6.0" ratio)))
+
+  ;; 2. Memory scaling (after4 <= 256 KB, mid-growth 4s - 1s <= 1 MB)
+  (let ((s1 (bt2:join-thread (bt2:make-thread (lambda () (%make-offbin-f32-sound 48000 48000)))))
+        (s4 (bt2:join-thread (bt2:make-thread (lambda () (%make-offbin-f32-sound 192000 48000))))))
+    (multiple-value-bind (after1 mid1) (%measure-pv-memory-on-sound s1)
+      (multiple-value-bind (after4 mid4) (%measure-pv-memory-on-sound s4)
+        (let ((mid-growth (- mid4 mid1)))
+          (format t "~&; Task 2 measure (PV mem 1.5x stereo): 1s after=~D mid=~D | 4s after=~D mid=~D | mid-growth=~D~%"
+                  after1 mid1 after4 mid4 mid-growth)
+          (true (<= after4 (* 256 1024))
+                "PV after-run non-output memory overhead ~D > 256 KB" after4)
+          (true (<= mid-growth (* 1024 1024))
+                "PV mid-run non-output memory growth (4s - 1s) ~D > 1 MB" mid-growth))))))

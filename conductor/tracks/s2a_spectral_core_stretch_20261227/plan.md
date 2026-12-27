@@ -40,8 +40,8 @@ Approved with changes by Cian on 2026-12-27. **Medium tier** on branch `sound-s2
 - [~] **Task 2 (`L`): Phase-tracking kernel & `time-stretch :method :phase-vocoder`**
   - [x] Write failing tests (exact frame counts, off-bin Goertzel pitch accuracy, `:phase-locking :identity` vs `:none`, bin-selective attack reset on sustained 437.3 Hz note under sharp high-freq drum hit, stereo IPD link on mono-in-stereo & 12-sample delayed stereo, inapplicable-option errors across all `time-stretch` methods, S2a random-chain property tests > 1200 steps).
   - [x] Implement streaming phase-tracking kernel (`lisp/sound/src/phase-vocoder.lisp`) and wire `:method :phase-vocoder` + strict option validation into `lisp/sound/src/stretch.lisp`.
-  - [x] Measure pitch/transient/click/scaling numbers, run mutation checks, and propose exact Task 2 bounds + shorter final S2a-only design-doc wording to Cian.
-  - [ ] **CHECKPOINT: Claude review of Spectral Core + Phase-Tracking Kernel + Segment Maps (Tasks 1–2), Cian confirmation of Task 2 measured bounds & design wording, and listening check. Do not start Task 3 until this passes.**
+  - [x] Measure pitch/transient/click/scaling numbers, run mutation checks, and lock in approved bounds (`<= 0.01 cents`, held-note `amp-dip <= 0.02` & `ph-err <= 0.02 rad`, PV time ratio `<= 6.0`, PV memory `after4 <= 256 KB` & `mid-growth <= 1 MB`). Shorter final S2a-only design text approved to land with Task 6.
+  - [ ] **CHECKPOINT: Claude review of Spectral Core + Phase-Tracking Kernel + Segment Maps (Tasks 1–2) & listening check. Do not start Task 3 until the review is back.**
 
 ---
 

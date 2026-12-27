@@ -30,21 +30,17 @@ amplification bounded (<= 4.0x across all 12 engine windows).")
 ;;; Thread-safe harness library pre-loading
 
 (defvar *harness-load-lock* (bt2:make-lock :name "nami-sound harness-load"))
-(defvar *harness-loaded-p* nil)
 
 (defun %ensure-harness-loaded (&key (if-missing :error))
   "Ensures NAMI-ENGINE/MEASURE's harness library is loaded safely under a lock.
+Always calls LOAD-HARNESS-LIBRARY under the lock (no cached Lisp boolean flag),
+so saving/restoring an image or unloading the library reloads safely.
 When IF-MISSING is :IGNORE, returns NIL instead of signalling if the harness
 shared library is not yet built."
-  (when *harness-loaded-p*
-    (return-from %ensure-harness-loaded t))
   (bt2:with-lock-held (*harness-load-lock*)
-    (when *harness-loaded-p*
-      (return-from %ensure-harness-loaded t))
     (handler-case
         (progn
           (nami-engine/measure:load-harness-library)
-          (setf *harness-loaded-p* t)
           t)
       (error (e)
         (if (eq if-missing :ignore)

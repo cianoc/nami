@@ -37,6 +37,16 @@
     (fail (time-stretch s 1.5d0 :method :phase-vocoder :seed 42) sound-error)
     (fail (time-stretch s 1.5d0 :method :phase-vocoder :phase-locking :bogus) sound-error)
     (fail (time-stretch s 1.5d0 :method :phase-vocoder :fft-size 1000) sound-error)
+    ;; :phase-vocoder hop/window limits:
+    ;; - :phase-locking :none refuses hop > N/4
+    ;; - :phase-locking :identity allows hop <= N/2 and refuses hop > N/2
+    ;; - :rect at hop = N refused for :phase-vocoder only (analyse still allows it)
+    (fail (time-stretch s 1.5d0 :method :phase-vocoder :fft-size 1024 :hop 512 :phase-locking :none) sound-error)
+    (fail (time-stretch s 1.5d0 :method :phase-vocoder :fft-size 1024 :hop 257 :phase-locking :none) sound-error)
+    (fail (time-stretch s 1.5d0 :method :phase-vocoder :fft-size 1024 :hop 513 :phase-locking :identity) sound-error)
+    (fail (time-stretch s 1.5d0 :method :phase-vocoder :fft-size 1024 :hop 1024 :window :rect :phase-locking :identity) sound-error)
+    (true (soundp (time-stretch s 1.5d0 :method :phase-vocoder :fft-size 1024 :hop 512 :phase-locking :identity)))
+    (true (spectralp (analyse s :size 1024 :hop 1024 :window :rect)))
     ;; Valid :phase-vocoder construction is lazy and preserves default :rubberband
     (let ((pv (time-stretch s 1.5d0 :method :phase-vocoder :fft-size 1024 :hop 256
                                     :window :hann :phase-locking :identity

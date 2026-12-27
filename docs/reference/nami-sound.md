@@ -2361,8 +2361,20 @@ METHOD selects the algorithm:
 - :PHASE-VOCODER — streaming STFT phase vocoder using the engine's FFT/IFFT and
   windows (:FFT-SIZE default 2048, :HOP default FFT-SIZE/4, :WINDOW default :HANN,
   :PHASE-LOCKING :IDENTITY [default] or :NONE, :TRANSIENT-RESET T [default] or
-  NIL for bin-selective rising-energy attack resets, :CHANNEL-LINK T [default]
-  or NIL for IPD-preserving stereo linking);
+  NIL, :CHANNEL-LINK T [default] or NIL).
+  Hop limits: :PHASE-LOCKING :NONE requires HOP <= FFT-SIZE/4; :IDENTITY allows
+  up to FFT-SIZE/2, though hops above FFT-SIZE/4 degrade moving pitches (glides
+  and vibrato); :RECT at HOP = FFT-SIZE is refused.
+  Timing: with :TRANSIENT-RESET T, detected hits run through short 1:1 zones so
+  hits land on time while audio between hits may shift by up to |RATIO - 1|
+  times the zone length (at extreme ratios such as 4x or dense rolls, local
+  stretch between zones rises above RATIO and hit timing can drift by a few
+  milliseconds); :TRANSIENT-RESET NIL gives a straight stretch. Regions,
+  marks, labels, and loops always follow the straight time-scaled map.
+  Stereo: :CHANNEL-LINK T preserves inter-channel phase differences across
+  channels but pulls detuned channels toward each other; :CHANNEL-LINK NIL
+  avoids this while still sharing one transient time map so channels do not
+  drift apart;
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — drops or repeats whole blocks (:BLOCK-SIZE, default 15 ms);

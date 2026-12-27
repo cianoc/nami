@@ -71,7 +71,7 @@ From Cian, 2026-12-26, after Task 8's timings:
 
 From Cian, 2026-12-26, before Task 9:
 
-13. Letting the compiler choose scalar code for a region where SIMD is slower is a follow-up after 3b4, not part of Task 9, and it starts with the first rule only. It is on the roadmap, unscheduled.
+13. Letting the compiler choose scalar code for a region where SIMD is slower is a follow-up after 3b4, not part of Task 9, and it starts with the first rule only. It is on the roadmap, unscheduled. (The rule below is replaced by ruling 18, after the timings it asked for.)
     - **The rule:** a per-sample region 2 channels wide with an 8 to 32-bit integer `/`, `mod` or `rem` is scalar. On arm64 only, until there are real amd64 timings.
     - **Estimate:** about 25 lines in the compiler, 10 of them a way to force SIMD, and 60 to 80 of tests. A cost table for regions that mix integer division with filters would bring the compiler part to 55 to 70 lines; it is not planned.
     - **It decides for whole regions, not node by node:** each crossing between vectors and lanes costs time. The bitcrusher before Task 8 was such a mix, and took 16.9 ns at 2 channels on macOS, against 15.6 all in vectors and 10.6 all scalar.
@@ -111,6 +111,59 @@ From Cian, 2026-12-26, before Task 9:
     | 8 | 1.27 / 1.22 | 1.22 / 1.23 | 1.31 / 1.21 |
 
     Slower were mostly filters with moving inputs, `log-cosh`, and ugens that call log, exp or sine. The two runs agreed within 2.6%, but for one case (`sin-osc` at 2 channels into the comb, Linux: 7.7% apart, slower in both). Not timed: amd64, and synths with more than 8 channels.
+17. Ruling 16's rule also needs a vector at least 32 wide inside one channel (Cian, 2026-12-27). Only vectors that wide were timed, and code 2 to 4 wide was often slower. Tests can force SIMD on narrower vectors, and only tests can. The Spec note's wording, the addition to "Synthdef identity" and both roadmap lines are approved and land with the code.
+18. The follow-up after 3b4 (Cian, 2026-12-27) has a new rule, which replaces ruling 13's about integer division. Nothing in 3b4 changes for it. In ordinary regions (no delay line, runtime loop or local feedback) on arm64, use SIMD across channels only from 8 channels up, or for vectors at least 32 wide inside one channel. Scalar was faster in most other cases at 2 and 4 channels. Measure amd64 before applying it there. It is on the roadmap, unscheduled.
+
+    **What was timed** (2026-12-27, 15:56 to 16:03, the Mac quiet, two runs on macOS arm64 and then two in the Linux arm64 VM; about 1,170 rounds a run): `8e0273a`, SIMD against scalar code, 34 cases at 2, 4 and 8 channels. Ugens with moving inputs, common chains, and ruling 13's bitcrusher cases. The figures are scalar time / SIMD time, so above 1 SIMD is faster. "Faster" is by more than 2%.
+
+    | macOS / Linux | 2 channels | 4 | 8 |
+    |---|---|---|---|
+    | `saw` and `pulse`, 5 cases: median | 1.47 / 1.32 | 1.43 / 1.35 | 1.61 / 1.33 |
+    | SIMD faster | 5 / 5 | 5 / 5 | 5 / 5 |
+    | The other 29: median | 0.94 / 0.92 | 0.97 / 0.97 | 1.00 / 1.00 |
+    | scalar faster | 19 / 19 | 16 / 15 | 3 / 10 |
+    | SIMD faster | 0 / 2 | 3 / 3 | 7 / 10 |
+
+    Every case, macOS / Linux. "Moving" is a cutoff that changes every sample; ugens alone have moving inputs:
+
+    | Case | 2 channels | 4 | 8 |
+    |---|---|---|---|
+    | `pulse` | 1.32 / 1.24 | 1.33 / 1.24 | 1.33 / 1.23 |
+    | `saw` | 1.48 / 1.38 | 1.43 / 1.35 | 1.44 / 1.33 |
+    | `saw` into `crusher` | 1.47 / 1.32 | 1.45 / 1.35 | 1.61 / 1.37 |
+    | `saw` into `lpf` | 1.51 / 1.33 | 1.49 / 1.35 | 1.68 / 1.36 |
+    | `saw` into `lpf`, moving | 1.33 / 1.23 | 1.42 / 1.26 | 1.63 / 1.32 |
+    | `adaa-1` | 0.93 / 0.91 | 0.91 / 0.99 | 0.98 / 1.04 |
+    | `allpass-1` | 1.00 / 1.00 | 1.00 / 1.00 | 1.00 / 0.99 |
+    | `ar-smoother` | 0.94 / 0.87 | 1.00 / 0.94 | 1.00 / 0.99 |
+    | `bpf` | 0.85, 0.92 / 0.89 | 0.94 / 0.90 | 0.98 / 0.96 |
+    | `env-follow-ar-peak` | 0.95 / 0.89 | 0.97 / 0.93 | 1.00 / 0.98 |
+    | `env-follow-ar-rms` | 0.92 / 0.91 | 0.93 / 0.92 | 0.99 / 0.97 |
+    | `hpf` | 0.94 / 0.88 | 0.95 / 0.92 | 0.99 / 0.98 |
+    | `irand` | 1.00 / 0.99 | 1.00 / 0.98 | 0.99 / 0.99 |
+    | `lf-pulse` | 1.00 / 1.01 | 1.04 / 1.04 | 1.03 / 1.04 |
+    | `lf-saw` | 1.00 / 1.00 | 1.01 / 1.01 | 1.02 / 1.02 |
+    | `lpf` | 0.92 / 0.89 | 0.93 / 0.92 | 0.98 / 0.96 |
+    | `onepole` | 0.92 / 0.89 | 0.93 / 0.70 | 0.99 / 0.96 |
+    | `phase-advance` | 1.00 / 1.00 | 1.00 / 1.00 | 1.00 / 1.00 |
+    | `sin-osc` | 0.97 / 0.96 | 1.02 / 1.03 | 0.99 / 1.00 |
+    | `thiran-1` | 0.94 / 0.94 | 0.93 / 0.93 | 0.94 / 0.94 |
+    | `tpt-1pole` | 0.93 / 0.88 | 0.94 / 0.88 | 0.98 / 0.96 |
+    | `workshop-lowpass` | 0.94 / 0.92 | 0.95 / 0.71 | 1.00 / 0.98 |
+    | four `lpf` into `crusher` | 0.98 / 0.98 | 0.97 / 0.96 | 0.99 / 0.99 |
+    | eight shapers into `crusher` | 0.87 / 0.87 | 0.86 / 0.86 | 1.32 / 1.33 |
+    | `crusher` | 0.69 / 0.68 | 0.89 / 0.88 | 1.05 / 1.06 |
+    | `hpf` into `lpf` | 0.99 / 0.99 | 0.99 / 0.99 | 1.00 / 1.02 |
+    | `hpf` into `lpf`, moving | 0.91 / 0.91 | 0.98 / 0.95 | 0.99 / 0.99 |
+    | `lpf` into `crusher` | 0.83 / 0.83 | 0.97 / 0.97 | 1.02 / 1.04 |
+    | `lpf` into `lpf` | 0.99 / 0.99 | 1.00 / 1.00 | 0.99 / 1.00 |
+    | `lpf` into `lpf`, moving | 0.91 / 0.91 | 1.00 / 1.00 | 0.93 / 0.96 |
+    | `lpf` into `tanh-exp` | 1.01 / 1.00 | 0.98 / 1.00 | 1.05 / 1.05 |
+    | `lpf` into `tanh-exp`, moving | 0.91 / 0.92 | 0.97 / 1.00 | 0.98 / 0.97 |
+    | `lpf` into `tanh-fast` | 1.01 / 1.03 | 1.06 / 1.08 | 1.11 / 1.10 |
+    | `lpf` into `tanh-fast`, moving | 0.92 / 1.12 | 0.95 / 0.98 | 1.00 / 1.04 |
+
+    The two runs agreed within 3%, but for `bpf` at 2 channels on macOS, whose two runs are both given. Not timed: amd64, more than 8 channels, and ugens without state, which on their own are vectorised across time.
 
 Also in force: stop for Cian at each listening check, each measured-number proposal, each spec change beyond S1–S8, and at Task 9's results if SIMD beside delays has to be limited, even by a simple rule, or dropped.
 

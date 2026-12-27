@@ -22,3 +22,6 @@
 
 - [~] **Track: S1b — Sound: Mastering Basics, SRC, Stretch & Pitch**
   *Link: [./tracks/s1b_mastering_src_stretch_20261223/index.md](./tracks/s1b_mastering_src_stretch_20261223/index.md)*
+
+- [ ] **Track: S2a — Sound: Spectral Core, Phase Vocoder, Blur, Freeze & Stretch/Pitch**
+  *Link: [./tracks/s2a_spectral_core_stretch_20261227/index.md](./tracks/s2a_spectral_core_stretch_20261227/index.md)*

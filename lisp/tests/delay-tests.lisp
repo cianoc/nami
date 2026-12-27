@@ -290,51 +290,60 @@ built library (found by the descriptor's name, the hash)."
   (is = 4 (at::count-of "_p] = intrinsics.simd_extract(" (segment-text 'delay-lpf4 t))))
 
 (define-test delay-simd-exact
-  (at::with-scratch-synthdef-cache (cache)
-    (let* ((frames 1500)                ; past the longest delay, 960 samples
-           (xs (loop for seed from 1 to 8 collect (noise-input frames seed)))
-           (cases
-             (loop for w in '(2 3 4 5 8)
-                   for x = `(list ,@(loop for k below w collect `(%input ,k)))
-                   for times = `(list ,@(loop for k below w collect (/ (+ 3 (* 2 k)) 1001)))
-                   append
-                   (loop for (what body)
-                           in `(("delay-n" (delay-n (onepole ,x 900) 1/99 :max 1/50))
-                                ("delay-l" (delay-l (onepole ,x 900) 1/99 :max 1/50))
-                                ("feedback comb" (fb (y) (+ ,x (* 1/2 (delay-l y 1/301 :max 1/50)))))
-                                ;; A time per channel, moving every sample; sin is
-                                ;; libm's, on each lane.
-                                ("a time per channel"
-                                 (delay-l ,x (* ,times (+ 1 (* 1/2 (sin (onepole ,x 50))))) :max 1/50))
-                                ("two in series"
-                                 (delay-c (onepole (delay-n ,x 1/700 :max 1/50) 900) 1/301 :max 1/50))
-                                ;; A line narrower than its region.
-                                ("one line for all"
-                                 (onepole (* ,times (delay-l (mix ,x) 1/301 :max 1/50)) 900)))
-                         for i from 0
-                         collect (let ((name (numbered-name 'delay-simd w i)))
-                                   (nami::define-synthdef name '() `((out 0 ,body)) :internal t)
-                                   (list name w what))))))
-      (dolist (block-size '(1 64))
-        (dolist (simd '(t nil))
-          (nami-engine/contract-tests::prebuild-synthdefs (mapcar #'first cases)
-                                                          :block-size block-size :simd simd)))
-      (loop for (name w what) in cases
-            do (is equal `((:per-sample ,w)) (mapcar (lambda (r) (list (getf r :kind) (getf r :width)))
-                                                     (nami:synthdef-regions name)))
-               (flet ((run (block-size simd)
-                        (am:run-synthdef name :frames frames :inputs (subseq xs 0 w)
-                                              :block-size block-size :simd simd)))
-                 (let ((want (run 64 nil)))
-                   (is = w (length want))
-                   (true (every (lambda (c) (find-if-not #'zerop c)) want) "~A, width ~D: silent" what w)
-                   (loop for (block-size simd) in '((64 t) (1 t) (1 nil))
-                         do (loop for got in (run block-size simd)
-                                  for c in want
-                                  for k from 0
-                                  do (false (first-mismatch got c)
-                                            "~A, width ~D, channel ~D: block size ~D, ~:[scalar~;SIMD~]"
-                                            what w k block-size simd)))))))))
+  (at::with-scratch-ugens (delay-test-mod)
+    (at::with-scratch-synthdef-cache (cache)
+      ;; An i32 state with mod and /, both of negative numbers too.
+      (eval '(nami:defugen delay-test-mod (x)
+              (state (h 0 :type i32))
+              (setf h (mod (+ (* 3 h) (i32 (* x 32767))) -1009))
+              (/ (f64 (/ h 7)) 145)))
+      (let* ((frames 1500)              ; past the longest delay, 960 samples
+             (xs (loop for seed from 1 to 8 collect (noise-input frames seed)))
+             (cases
+               (loop for w in '(2 3 4 5 8)
+                     for x = `(list ,@(loop for k below w collect `(%input ,k)))
+                     for times = `(list ,@(loop for k below w collect (/ (+ 3 (* 2 k)) 1001)))
+                     append
+                     (loop for (what body)
+                             in `(("delay-n" (delay-n (onepole ,x 900) 1/99 :max 1/50))
+                                  ("delay-l" (delay-l (onepole ,x 900) 1/99 :max 1/50))
+                                  ("feedback comb" (fb (y) (+ ,x (* 1/2 (delay-l y 1/301 :max 1/50)))))
+                                  ;; The delay is the feedback's whole body.
+                                  ("fb of a delay" (fb (y) (delay-l (+ ,x (* 1/2 y)) 1/301 :max 1/50)))
+                                  ("integer state" (delay-l (delay-test-mod ,x) 1/301 :max 1/50))
+                                  ;; A time per channel, moving every sample; sin is
+                                  ;; libm's, on each lane.
+                                  ("a time per channel"
+                                   (delay-l ,x (* ,times (+ 1 (* 1/2 (sin (onepole ,x 50))))) :max 1/50))
+                                  ("two in series"
+                                   (delay-c (onepole (delay-n ,x 1/700 :max 1/50) 900) 1/301 :max 1/50))
+                                  ;; A line narrower than its region.
+                                  ("one line for all"
+                                   (onepole (* ,times (delay-l (mix ,x) 1/301 :max 1/50)) 900)))
+                           for i from 0
+                           collect (let ((name (numbered-name 'delay-simd w i)))
+                                     (nami::define-synthdef name '() `((out 0 ,body)) :internal t)
+                                     (list name w what))))))
+        (dolist (block-size '(1 64))
+          (dolist (simd '(t nil))
+            (nami-engine/contract-tests::prebuild-synthdefs (mapcar #'first cases)
+                                                            :block-size block-size :simd simd)))
+        (loop for (name w what) in cases
+              do (is equal `((:per-sample ,w)) (mapcar (lambda (r) (list (getf r :kind) (getf r :width)))
+                                                       (nami:synthdef-regions name)))
+                 (flet ((run (block-size simd)
+                          (am:run-synthdef name :frames frames :inputs (subseq xs 0 w)
+                                                :block-size block-size :simd simd)))
+                   (let ((want (run 64 nil)))
+                     (is = w (length want))
+                     (true (every (lambda (c) (find-if-not #'zerop c)) want) "~A, width ~D: silent" what w)
+                     (loop for (block-size simd) in '((64 t) (1 t) (1 nil))
+                           do (loop for got in (run block-size simd)
+                                    for c in want
+                                    for k from 0
+                                    do (false (first-mismatch got c)
+                                              "~A, width ~D, channel ~D: block size ~D, ~:[scalar~;SIMD~]"
+                                              what w k block-size simd))))))))))
 
 ;;; A region with a delay line that also runs a runtime loop, or holds a
 ;;; local-feedback, gives the same bits with and without SIMD.

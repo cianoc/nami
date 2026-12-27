@@ -1099,7 +1099,9 @@ So clamp a held start:
 
 The clamp limits the start, not the answer, which still reaches 1098.61.
 Choose limits a little wider than the answers you usually expect, and small
-enough that `exp` can't overflow there: e^x does so above about 709.
+enough that `exp` can't overflow there: e^x does so above about 709. A
+clamped start can still stick where the slope at the clamp is almost 0, so
+put the clamp where f still has a clear slope.
 
 ## Noise and seeds
 

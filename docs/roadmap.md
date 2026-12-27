@@ -35,7 +35,10 @@ Every feature in `docs/spec.md` is assigned to a plan below, or listed under "La
 
 ## Light steps between plans
 
-- **Right after 3b4 merges, before 3c: build the harness with `-o:speed`** (Light). It is built without an optimisation level today, so a real FFT of 2048 samples takes about 120 µs instead of 22 µs. Check that every result stays bit-identical to the unoptimised build's, and that the tests' error bounds and the harness's argument checks still hold.
+- **First after 3b4 merges: a runtime loop uses channel 0's `when` test for every channel** (wrong output, on main since before 3b4; found by 3b4's whole-branch review). It happens in a ugen when the test has more channels than the loop's term. With `(defugen tw (a (n :expand nil)) (loop for i below (i64 n) :max 3 when (> a 0) sum 1))`, `a` = (−5, 1, −5) and `n` = 3, the output is 0, 0, 0 instead of 0, 3, 0. The probable cause is that the reduction takes its width from its term only (`lisp/src/compiler/graph.lisp`, near line 363). Written directly in a `defsynth`, the same loop is a compile error. The fix needs a test for each kind of reduction and a new compiler version.
+- **After that, still before 3c: build the harness with `-o:speed`** (Light). It is built without an optimisation level today, so a real FFT of 2048 samples takes about 120 µs instead of 22 µs. Check that every result stays bit-identical to the unoptimised build's, and that the tests' error bounds and the harness's argument checks still hold.
+
+- Unscheduled, small: a whole integer state array can't be set from plain integers. With `(state (s #(1 2) :type i32))`, `(setf s #(3 4))` and `(setf s (vec 3 4))` are compile errors ("is f64, not i32"), though `(setf (aref s 0) 3)` and `(setf s (vec (i32 3) (i32 4)))` work. It is refused, never wrong (`lisp/src/compiler/defugen.lisp`, near line 353).
 
 ## Later (not planned yet)
 

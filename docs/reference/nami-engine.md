@@ -1767,7 +1767,9 @@ a vector (the form then gives a vector of its length). Options:
 :MAX-ITERATIONS, a literal from 1 to 64 (default 8); :TOLERANCE, a one-channel
 value (default 1d-9); and :DERIVATIVE, (lambda (x) form ...), which replaces the
 derivative that the compiler works out: a number, or for a vector the matrix whose
-element I J is the derivative of the form's element I by X's element J. One
+element I J is the derivative of the form's element I by X's element J. Where a
+slope jumps, the compiler takes the argument's own for ABS at 0, and the second
+argument's for MIN and MAX of equal ones. One
 iteration computes the form, its derivative and the step, the form divided by the
 derivative (SOLVE for a vector). If the step would make an element of X infinite
 or NaN it stops, and X stays as it was; otherwise it subtracts the step from X, and

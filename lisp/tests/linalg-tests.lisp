@@ -780,6 +780,21 @@ derivative DF, written by the rules."
                                          '(0d0))))
                     "integers with :derivative"))))
 
+(define-test newton-ties
+  (at::with-scratch-synthdef-cache (cache)
+    ;; Where a slope has two answers: ABS at 0 takes that of its argument, and MIN
+    ;; and MAX of equal arguments that of the second. One step from Z = 0, a tie,
+    ;; and in the second channel from -2, where there is none.
+    (loop for (f . want) in '(((- (abs x) 1) 1d0 -1d0) ; the other slope gives -1 at the tie
+                              ((- (abs (- x)) 1) -1d0 -1d0)
+                              ((- (min x (* 3 x)) 3) 1d0 1d0) ; and here 3
+                              ((- (min (* 3 x) x) 3) 3d0 1d0)
+                              ((- (max x (* 3 x)) 3) 1d0 3d0)
+                              ((- (max (* 3 x) x) 3) 3d0 3d0))
+          do (is equal want (output-values `(solve-newton (lambda (x) ,f) (list z (- z 2)) :max-iterations 1)
+                                           :params '((z 0d0)))
+                 "~S" f))))
+
 (defparameter *circle*
   '(lambda (v) (let ((x (aref v 0)) (y (aref v 1))) (vec (- (+ (* x x) (* y y)) 4 u0) (- (* x y) 1))))
   "x^2 + y^2 = 4 + u, x y = 1.")

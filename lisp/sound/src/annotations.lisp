@@ -6,13 +6,12 @@
 ;;;; edits can follow it (see segments.lisp):
 ;;;;   ID     identifies the annotation, and is kept by every edit.
 ;;;;   COPY   tells apart copies of it that can sound at the same time.
-;;;;   SPANS  lists the pieces of the original annotation it's made of, each
-;;;;          (OFFSET LENGTH DIR COV-START COV-END &optional STRETCH): from frame
-;;;;          OFFSET of this one, LENGTH frames play the original in direction DIR
-;;;;          (1 forward, -1 backward), covering original source interval
-;;;;          [COV-START, COV-END) evenly across those LENGTH frames. STRETCH
-;;;;          distinguishes spans brought to the same rate by a scaling so they
-;;;;          stay separate. NIL means the whole original, unchanged.
+;;;;   SPANS  lists the parts of the original annotation it's made of, each
+;;;;          (OFFSET LENGTH DIR COV-START COV-END): from frame OFFSET of this one,
+;;;;          LENGTH frames play the original in direction DIR (1 forward, -1
+;;;;          backward), covering its frames [COV-START, COV-END) evenly. LENGTH is
+;;;;          0 for the part of a loop that got no frames of its own. NIL means the
+;;;;          whole original, unchanged.
 
 (defvar *annotation-id-lock* (bt2:make-lock :name "nami-sound annotation-id"))
 (defvar *next-annotation-id* 0)

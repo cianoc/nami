@@ -863,7 +863,7 @@ SRC/stretch ops exist."
                                                (muffling (trim s (fr 0) (fr 2)))))))
          (c1 (test-scale-sound swapped 1)))
     (is equal '() (loop-spans c1)))
-  ;; Fix 4: removing (setf run nil) in %join-pieces: loop [0, 6) with an untouching
+  ;; Fix 4: a sliver doesn't end a run: loop [0, 6) with an untouching
   ;; sliver sitting at boundary 3 between [1, 3) (cov [0,2)) and [3, 9) (cov [2,6))
   ;; must still join into [1, 9).
   (let* ((s (make-sound-from-arrays (make-array 6 :initial-element 0.0d0)
@@ -1359,7 +1359,7 @@ SRC/stretch ops exist."
          (joined (join-sounds (list (trim y (fr 0) (fr 1)) (trim s (fr 1) (fr 2))))))
     (is equal '((:r 0 2)) (region-spans joined)))
 
-  ;; 5. %name-new-slivers shares one origin across channels for matching new slivers
+  ;; 5. %name-slivers shares one origin across channels for matching new slivers
   ;;    so swapping channels on the :after side of a cut still drops the :after sliver.
   (let* ((s (add-region (silent-sound 4 :channels 2) :r (fr 0) (fr 4)))
          ;; Reverse [0, 2) on ch 0 so ch 0 and ch 1 are separate region objects;
@@ -1429,7 +1429,7 @@ SRC/stretch ops exist."
       (is equal '((0 2)) (loop-spans out))
       (is equal (list (loop-warning 0 1)) warnings)))
 
-  ;; 4. Heard runs get run-seq so %derive-loops sorts with a strict weak ordering;
+  ;; 4. Runs and slivers of loops are sorted with a strict weak ordering;
   ;;    without it, loops are lost, doubled, or invented (including in written files).
   (let* ((s (looped-sound 3 '(1 3)))
          (path (make-temp-audio-path "loop-seq-order" "wav")))
@@ -1451,9 +1451,8 @@ SRC/stretch ops exist."
       (when (probe-file path) (delete-file path))))
 
   ;; 5. Merging origin intervals by (start, end) prevents exponential doubling
-  ;;    across repeated split/merge rounds in one region function (both
-  ;;    %runs-of-copy on identical channels and %spread-runs on separately
-  ;;    stretched channels).
+  ;;    across repeated split/merge rounds in one region function (both on
+  ;;    identical channels and on separately stretched channels).
   (let* ((s (make-sound-from-arrays
              (list (make-array 4 :initial-element 0.0d0)
                    (make-array 4 :initial-element 0.0d0))

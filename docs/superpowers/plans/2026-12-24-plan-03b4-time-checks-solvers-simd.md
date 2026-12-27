@@ -79,6 +79,10 @@ From Cian, 2026-12-26, before Task 9:
     - **Risks:** output can't change, since scalar and SIMD builds are bit-equal, so a wrong choice costs only speed. The 2-lane tests (`int-simd-edges`, `int-simd`, the contract tests at 2 channels) would silently compare scalar with scalar, so tests need a way to force SIMD, which is part of the cache hash too. On amd64, scalar integer division may be much slower than on arm64. It needs a new compiler version.
     - **What shows it is right:** the emitted code on both sides of the rule; the library's and workshop's emitted code unchanged (none divides integers, ruling 12); a table where the choice is never slower than the better of the two by more than the noise.
 14. Delays, runtime loops and local feedback are judged separately: any one can be kept and another dropped. The delay gate covers every library and workshop ugen with a delay at 1, 2 and 4 channels, as well as Task 9's 8. The timed cases are listed for Cian before the slot is asked for. If delays need a rule, Cian is told first, and it is written as one function that ruling 13's follow-up can extend.
+15. How the timings of Tasks 9 and 10 are judged (Cian, 2026-12-27). This replaces "the best of several runs" in Task 9 Step 5 and the 1.2 rule in Task 10 Step 2.
+    - The figure is the median of same-round ratios. The best of several rounds is given as well for any case near a limit. "Slower" means slower than before by more than the noise, in both runs.
+    - Runtime loops and local feedback are judged separately, and each at each channel count. SIMD is kept where the median gain over the cases is at least 1.2 times on both platforms and no case is slower. It can be kept at 4 and 8 channels and dropped at 2. If a few single cases are slower, they are listed and Cian decides.
+    - The six sources are also timed into a 16-term `sum` loop, at 2, 4 and 8 channels.
 
 Also in force: stop for Cian at each listening check, each measured-number proposal, each spec change beyond S1–S8, and at Task 9's results if SIMD beside delays has to be limited, even by a simple rule, or dropped.
 

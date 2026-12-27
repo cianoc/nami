@@ -797,7 +797,7 @@ lanes in runtime loops run SIMD across iterations (LOOP-SIMD-P)."
   (loop for (e) in *element-types*
         when (some (lambda (l) (member e l)) lists) collect e))
 
-(defun emit-header (stream libm-functions &optional vector-libm-functions integer-elements integer-helpers)
+(defun emit-header (stream &key libm-functions vector-libm-functions integer-elements integer-helpers)
   "The package clause, the import and the libm declarations of LIBM-FUNCTIONS
 (names, as LIBM-FUNCTIONS-USED gives them), the vector versions of
 VECTOR-LIBM-FUNCTIONS (((name lanes) ...), as VECTOR-LIBM-FUNCTIONS gives
@@ -976,21 +976,36 @@ of node ID outside the region."
   (format stream "@(export)~%synth_descriptors :: proc \"c\" (count: ^int) -> [^]^abi.Synth_Desc {~%")
   (format stream "	count^ = len(descs)~%	return raw_data(descs[:])~%}~%~%"))
 
+(defun emit-library (stream loop-irs write-bodies)
+  "Writes the Odin source of a library holding the synthdefs of LOOP-IRS to
+STREAM: the header, the bodies and the descriptor table. (FUNCALL
+WRITE-BODIES s) writes the bodies (EMIT-SYNTHDEF-BODY) to the stream s and
+returns the names of their descriptor variables, in order. It runs first,
+since the header holds the integer helpers that the bodies call."
+  (let* ((*integer-helpers* '())
+         (descriptors '())
+         (bodies (with-output-to-string (s)
+                   (setf descriptors (funcall write-bodies s)))))
+    (emit-header stream
+                 :libm-functions (sort (remove-duplicates
+                                        (loop for lir in loop-irs
+                                              append (libm-functions-used (loop-ir-ir lir)))
+                                        :test #'string=)
+                                       #'string<)
+                 :vector-libm-functions (merge-vector-libm-functions (mapcar #'vector-libm-functions loop-irs))
+                 :integer-elements (merge-integer-elements (mapcar #'loop-ir-integer-elements loop-irs))
+                 :integer-helpers *integer-helpers*)
+    (write-string bodies stream)
+    (emit-descriptor-table stream descriptors)))
 
 (defun emit-synthdef (stream &key name loop-ir num-outputs hash block-size)
   "Writes the Odin source of a library holding synthdef NAME (a string),
 whose LOOP-IR is LOWER-TO-LOOP-IR's, to STREAM. HASH is the 64-digit hex
 content hash."
-  ;; The body first: the header holds the integer helpers it calls.
-  (let* ((*integer-helpers* '())
-         (descriptor nil)
-         (body (with-output-to-string (s)
-                 (setf descriptor (emit-synthdef-body s :name name :loop-ir loop-ir :num-outputs num-outputs
-                                                        :hash hash :block-size block-size)))))
-    (emit-header stream (libm-functions-used (loop-ir-ir loop-ir)) (vector-libm-functions loop-ir)
-                 (loop-ir-integer-elements loop-ir) *integer-helpers*)
-    (write-string body stream)
-    (emit-descriptor-table stream (list descriptor))))
+  (emit-library stream (list loop-ir)
+                (lambda (s)
+                  (list (emit-synthdef-body s :name name :loop-ir loop-ir :num-outputs num-outputs
+                                              :hash hash :block-size block-size)))))
 
 (defun param-state-ref (node)
   "Where the :param, :param-elt or :param-len NODE reads its value in the
@@ -1004,8 +1019,7 @@ state s: s.p[i], or array parameter i's s.a<i>[k] and s.a<i>_len."
   "Writes synthdef NAME's code from its LOOP-IR, package-level names
 starting with PREFIX (a valid Odin identifier start, \"\" for a library of
 one), and returns the name of its descriptor variable. HASH is the 64-digit
-hex content hash. EMIT-HEADER and EMIT-DESCRIPTOR-TABLE write the rest of a
-library."
+hex content hash. EMIT-LIBRARY writes the rest of a library."
   (let* ((lir loop-ir)
          (ir (loop-ir-ir lir))
          (rates (loop-ir-rates lir))

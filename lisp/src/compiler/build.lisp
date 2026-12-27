@@ -832,29 +832,17 @@ ENV is the build environment snapshot to hash and build with."
      source
      (with-output-to-string (s)
        (with-standard-io-syntax
-         ;; The bodies first: the header holds the integer helpers they call.
-         (let* ((*integer-helpers* '())
-                (descriptors '())
-                (bodies (with-output-to-string (b)
-                          (loop for d in synthdefs
-                                for lir in loop-irs
-                                for hash in hashes
-                                for k from 0
-                                do (push (emit-synthdef-body b :name hash :loop-ir lir
-                                                               :num-outputs (%synthdef-num-outputs d)
-                                                               :hash hash :block-size block-size
-                                                               :prefix (format nil "s~D_" k))
-                                         descriptors)
-                                   (write-string (synthdef-source-extra d) b)))))
-           (emit-header s (sort (remove-duplicates
-                                 (loop for d in synthdefs append (libm-functions-used (%synthdef-ir d)))
-                                 :test #'string=)
-                                #'string<)
-                        (merge-vector-libm-functions (mapcar #'vector-libm-functions loop-irs))
-                        (merge-integer-elements (mapcar #'loop-ir-integer-elements loop-irs))
-                        *integer-helpers*)
-           (write-string bodies s)
-           (emit-descriptor-table s (nreverse descriptors))))))
+         (emit-library s loop-irs
+                       (lambda (b)
+                         (loop for d in synthdefs
+                               for lir in loop-irs
+                               for hash in hashes
+                               for k from 0
+                               collect (emit-synthdef-body b :name hash :loop-ir lir
+                                                             :num-outputs (%synthdef-num-outputs d)
+                                                             :hash hash :block-size block-size
+                                                             :prefix (format nil "s~D_" k))
+                               do (write-string (synthdef-source-extra d) b)))))))
     (run-odin-build :dir dir :source source :library library
                     :name (format nil "batch of ~{~S~^ ~}" (mapcar #'%synthdef-name synthdefs))
                     :flags-text flags-text

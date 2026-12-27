@@ -286,7 +286,7 @@ The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand
    ((:trim (0) (0 1)) (:trim (0) (3 4)) (:join (1 2) ()) (:reverse (3) ()))
    ```
 
-   The piece from the second S plays first, so the loop has that S's name. The old code gives it the name of the first S. *A user sees* a warning too few or a false one in a later edit: with the first S in place of the result, the loop of the result is lost, and only the new code says so. It was already a fix of Task 5, but `guests-in-functions` also finds it, and the model doesn't judge that generator. There `compare` finds it in 4 of 280,000 chains: `5520003/3436`, `5520003/3481`, `8820001/657` and `8820007/2509`. In `8820001/657` the two pieces are from two versions of one loop, so the name is the same and only the number in the log differs: a user sees nothing. The log has loop numbers rather than names, so `compare` misses most cases. By the model, the old code has a wrong loop name in 17 of the 140,000 chains from seeds 8810001 and 8820001, and the new code in none; those 17 aren't sorted by cause. The reference model, given the other sounds as more sources in a scratch script, agrees with the new code on every loop of all four.
+   The piece from the second S plays first, so the loop has that S's name. The old code gives it the name of the first S. *A user sees* a warning too few or a false one in a later edit: with the first S in place of the result, the loop of the result is lost, and only the new code says so. It was already a fix of Task 5, but `guests-in-functions` also finds it, and the model doesn't judge that generator. There `compare` finds it in 4 of 280,000 chains: `5520003/3436`, `5520003/3481`, `8820001/657` and `8820007/2509`. In `8820001/657` the two pieces are from two versions of one loop, so the name is the same and only the number in the log differs: a user sees nothing. The log has loop numbers rather than names, so `compare` misses most cases. By the model, the old code has a wrong loop name in 17 of the 140,000 chains from seeds 8810001 and 8820001, and the new code in none. Those 17 aren't sorted by cause, and needn't be, since the new code is right in all of them (Cian, 2026-12-27). The reference model, given the other sounds as more sources in a scratch script, agrees with the new code on every loop of all four.
 10. **Alike loop slivers kept apart at a merge, in `guests-in-functions`** (2026-12-27). This is Q12, in one chain of 140,000: `5510006/4594`, which merges a mono sound with its own reverse. The old code lists 64 loop parts and the new one 96; each extra one is a sliver that the old list has at least once. The model gives exactly the new list in the same scratch script. Smallest recipe: two alike slivers on one channel, merged with themselves, are one in the old code and two in the new and in the model. *A user sees* what Q12 says: a loop missing or one too many after a later join, also in a written file. In this chain itself, nothing.
 
     For 9 and 10, `compare` has the five chains by name. For 9, only the loops that the steps have may differ, not how many or the result; for 10, only slivers may be added, and only where the old code has the same one.
@@ -341,6 +341,29 @@ Measured on a quiet Mac, in three rounds with the versions taking turns:
 | One cut, 16,000 loops | 37.2–38.6 ms, 45.5 MB (`8c6b4ce`) | 37.7–38.1 ms, 45.5 MB | 21.8–22.1 ms, 29.1 MB | |
 | The same in a region function | 90.6–91.7 ms, 97.9 MB (`8c6b4ce`) | 89.4–91.7 ms, 97.9 MB | 24.7–25.9 ms, 33.4 MB | |
 | 10 cuts in a region function | 865–877 ms, 934 MB (`8c6b4ce`) | 877–914 ms, 935 MB | 217–223 ms, 254 MB | |
+
+**After Task 6 (2026-12-27, `7c1c912`):** `segments.lisp` has 1,783 lines: 426 more than on `8c6b4ce`, and 705 fewer than after Task 5. Measured again on a quiet Mac, since the deletion and the hand-off fix changed the timed code. Three rounds, with the versions taking turns; each cell has the fastest and slowest round.
+
+| | S1a | Old (`8c6b4ce`) | Now | Target |
+|---|---|---|---|---|
+| One cut, 1,600 copies | 1.12 ms, 1.17 MB | 2.56–2.66 ms, 3.10 MB | 0.82–0.91 ms, 1.15 MB | 1.1 ms |
+| One cut, 16,000 copies | 11.12–11.39 ms, 11.65 MB | 26.75–27.78 ms, 31.8 MB | 8.17–8.59 ms, 11.40 MB | 11.3 ms, 11.7 MB |
+
+| 16,000 copies, or as stated | Old | Now |
+|---|---|---|
+| `apply-to-region` on 100 frames, 3 steps | 62.7–63.7 ms, 74.8 MB | 11.5–11.6 ms, 15.1 MB |
+| Region function on the whole sound, 3 steps | 164–165 ms, 191 MB | 22.0–22.1 ms, 27.0 MB |
+| Split, reverse one channel, merge, in a region function | 323–340 ms, 333 MB | 43.9–45.1 ms, 60.4 MB |
+| Mix two channels | 27.9–28.1 ms, 31.8 MB | 9.3–9.5 ms, 11.4 MB |
+| One cut, 16,000 labels | 29.2–30.7 ms, 36.8 MB | 8.2–8.4 ms, 11.4 MB |
+| One cut, 16,000 loops | 36.7–37.7 ms, 45.5 MB | 21.1–22.4 ms, 29.1 MB |
+| The same in a region function | 87.6–88.8 ms, 97.9 MB | 22.8–23.4 ms, 31.1 MB |
+| 10 cuts in a region function | 847–858 ms, 934 MB | 182–186 ms, 231 MB |
+| One cut sliver repeated 1,000 / 4,000 times | 7.9–8.0 / 30.0–30.3 ms | 2.6 / 10.3–10.4 ms |
+| Moving region stretches, per step, 50 / 200 steps | 1.72–1.77 / 2.87 ms | 0.33 / 0.51–0.52 ms |
+| `zigzag`, 1,000 legs over 1,000 regions | 13.6–14.0 ms, 17.9 MB | 8.8–8.9 ms, 9.6 MB |
+
+All three points of the success criterion are met: the old machinery is gone, both targets are met, and the model finds no mismatch.
 
 ---
 
@@ -495,15 +518,15 @@ Per-task review: no; the whole-branch review follows at once.
 
 **Interfaces:** Produces: `(defstruct edit layouts origins lost)` and `*edit*`, in place of `pending-loops`, `*pending-loops*` and `*defer-handoff*`; `%as-one-edit` keeps its name and arguments. `*edit*` also keeps the order of labels of no length that a step adds, which `%raw` gives today.
 
-- [ ] **Step 1: Write tests that must hold before and after.**
+- [x] **Step 1: Write tests that must hold before and after.**
   - `failed-edit-leaves-nothing-behind-tests`: a region function scales, cuts, then signals an error. Afterwards the same edit without the error gives the same rows and warnings as on a fresh sound.
   - `saved-step-is-settled-in-a-later-edit-tests`: save a step that has a sliver, and use it in a second region function. The result equals that of the same version made by a top-level edit.
-- [ ] **Step 2:** Delete `piece`, `run`, `item`, `item-index`, `%item-pieces`, `%handoff-empty-pieces`, `%join-pieces`, `%runs-of-copy`, `%run-span-key`, `%coalesce-spans`, `%item-equiv-key`, `%index-items`, `%item-copy-in`, `%spread-runs`, `%name-new-slivers`, `%settle-sliver-sides`, `%follow-spans`, `%settle-sound-after-edit`, `%raw` and the sliver tables. Task 5 left these without a caller too: `%piece-src-before-p`, `%piece-before-p`, `%pieces-touch-in-chain-p`, `%lowest-channel`, `%item-lowest-channel`, `%items-in`, `%derive-loops`, `%note-origins`, `%loop-origins`, `%track-origin-intervals`, `%clip-origin-intervals`, `%shift-origin-intervals`, `%merge-origin-intervals`, `%sliver-origin`, `%sliver-side`, `%record-sliver-meta`. `%derive-sound` makes one sound, already settled, and stores its layouts in `*edit*` if there is one.
-- [ ] **Step 3:** `grep -nE "equiv-key|folded|same-runs|first-dir|defer-p|defer-handoff|pending-" lisp/sound/src/*.lisp` finds nothing. Bring the comment at the top of `segments.lisp` up to date.
-- [ ] **Step 4: Laziness and progress.** `eval.lisp` has no diff, and E3 shows the same segment maps. Run `s1b-futures-progress-and-cancellation-tests` (`s1b-integration-tests.lisp:7`) and the evaluator tests (`eval-tests.lisp:89, 147, 396`). Then repeat the reviewer's check in the scratchpad: 5,000 random chains with whole-buffer steps, a random span pulled with and without a progress function on old and new code. The number of whole-buffer runs and the audio must be the same in all four.
+- [x] **Step 2:** Delete `piece`, `run`, `item`, `item-index`, `%item-pieces`, `%handoff-empty-pieces`, `%join-pieces`, `%runs-of-copy`, `%run-span-key`, `%coalesce-spans`, `%item-equiv-key`, `%index-items`, `%item-copy-in`, `%spread-runs`, `%name-new-slivers`, `%settle-sliver-sides`, `%follow-spans`, `%settle-sound-after-edit`, `%raw` and the sliver tables. Task 5 left these without a caller too: `%piece-src-before-p`, `%piece-before-p`, `%pieces-touch-in-chain-p`, `%lowest-channel`, `%item-lowest-channel`, `%items-in`, `%derive-loops`, `%note-origins`, `%loop-origins`, `%track-origin-intervals`, `%clip-origin-intervals`, `%shift-origin-intervals`, `%merge-origin-intervals`, `%sliver-origin`, `%sliver-side`, `%record-sliver-meta`. `%derive-sound` makes one sound, already settled, and stores its layouts in `*edit*` if there is one.
+- [x] **Step 3:** `grep -nE "equiv-key|folded|same-runs|first-dir|defer-p|defer-handoff|pending-" lisp/sound/src/*.lisp` finds nothing. Bring the comment at the top of `segments.lisp` up to date.
+- [x] **Step 4: Laziness and progress.** `eval.lisp` has no diff, and E3 shows the same segment maps. Run `s1b-futures-progress-and-cancellation-tests` (`s1b-integration-tests.lisp:7`) and the evaluator tests (`eval-tests.lisp:89, 147, 396`). Then repeat the reviewer's check in the scratchpad: 5,000 random chains with whole-buffer steps, a random span pulled with and without a progress function on old and new code. The number of whole-buffer runs and the audio must be the same in all four.
 **Order (Cian, 2026-12-26):** the maintainer session runs beside steps 1–3, on `sound-s1c-model`, and those steps are checked with the suite only. When Cian says its commit is ready: merge that branch, step 5b, new verdicts for the old logs, and only then step 4's comparisons, E3 for the deletion and step 6. Once the old code is gone, also list what in `segments.lisp` could still be simpler, with rough line counts, for the whole-branch review; nothing is simplified here. Work stops at the end of step 8b with a report.
 
-- [ ] **Step 5: The maintainer session,** before the large runs, so that they run against the corrected model. Tell Cian it's time, with its prompt, `2026-12-24-sound-s1c-maintainer-prompt.md` beside this plan, and wait for the session's commit. The default suite then has no skips. The prompt has this list, which is complete; nobody works from memory.
+- [x] **Step 5: The maintainer session,** before the large runs, so that they run against the corrected model. Tell Cian it's time, with its prompt, `2026-12-24-sound-s1c-maintainer-prompt.md` beside this plan, and wait for the session's commit. The default suite then has no skips. The prompt has this list, which is complete; nobody works from memory.
   - *Fault:* Q13, with its four recipes, the results the rules require, and the approved sentence. The prompt says nothing about how S1c's own work deals with it.
   - *Entries:* move both entries of `*known-mismatches*`, `:region-scaled-then-channels-mixed` and `:loop-copies-separated-after-hand-off`, to normal tests.
   - *Rule lines* for the comment at the top of the model file, word for word as in the spec. The model already does the first two. The third is the one it breaks in Q13's recipe A:
@@ -512,14 +535,14 @@ Per-task review: no; the whole-branch review follows at once.
     3. (Q13, loops) "When a merge leaves copies that start at the same frame with equal standing, the lowest channel that has one of them whole decides: of those on it, the one that came first there before the merge gets the loop's identity."
   - Not on the list: silent outputs (Q11). The model isn't changed for them.
   - A rule that Cian approves during Task 5 is added here, word for word, in the commit that brings it into the spec.
-- [ ] **Step 5b: Compare the corrected model with S1c's scratch version** of it, after the commit: both on the recipe, on the suite's tests of the model, and on the same stress seeds, version by version. Report every difference to Cian; don't change the maintainer's work.
+- [x] **Step 5b: Compare the corrected model with S1c's scratch version** of it, after the commit: both on the recipe, on the suite's tests of the model, and on the same stress seeds, version by version. Report every difference to Cian; don't change the maintainer's work.
   For step 6 (Cian, 2026-12-27): run at least 100,000 `guests-in-functions` chains on fresh seeds, old code against new, and let the model judge them too. If a difference has exactly the cause of known difference 9 or 10, and the model agrees with the new code, list it and carry on. Stop for anything else.
 - [x] **Step 6: Large runs,** against the corrected model. E2 with at least 500,000 chains on fresh seeds, in runs of about a minute each. E3 on seeds 1–14. Report known mismatches the old code had, those left (0), those of Q13's cause (0 from now on), and anything else (0). A mismatch in `silent-outputs` with exactly the cause noted under Q11 (the run's own step for `remix`) is checked by hand and counted; stop and tell Cian if there are more than three, or if one has another cause. The old logs need new verdicts first: copy the corrected model into the old tree and record them again.
   *Result (2026-12-27):* 556,500 fresh chains against the model, from seeds 9101001, 9102001, 9103001, 9104001 and 9105001: no mismatch in any generator, `silent-outputs` included. In 140,000 fresh `guests-in-functions` chains (seeds 8810001 and 8820001), old against new: 6 versions differ only in warnings (known difference 6), and 2 are known difference 9. The model finds no wrong loop in the new code.
-- [ ] **Step 7: Timings** before and after, alone on the machine, for every row of the baseline, with S1a's cut beside them. Say plainly, for each of the three points of the success criterion, whether it is met.
-- [ ] **Step 8:** All of these pass: `lisp/sound/test.sh`, `engine` and `docs` modes (the reference unchanged), `lisp/patterns/test.sh`, `make test`. Commit: `sound: remove the piece and run code that lanes replace`.
-- [ ] **Step 8b: Estimate the fix for Appendix E** on the finished code: which functions change, how many lines, what it does to time and memory for a cut, and what changes in the model's step. Report it to Cian; don't fix it in S1c.
-- [ ] **Step 9: Linux:** a fresh clone in `nami-linux`, with the PATH and `SBCL` of its own toolchain; sound (default, engine) and patterns. Then set S1c to done in both roadmaps, rewrite the pull request's description, and wait for CI. The description mentions that `main` has the fault in Q12, with what it can do to loops, warnings and written files.
+- [x] **Step 7: Timings** before and after, alone on the machine, for every row of the baseline, with S1a's cut beside them. Say plainly, for each of the three points of the success criterion, whether it is met.
+- [x] **Step 8:** All of these pass: `lisp/sound/test.sh`, `engine` and `docs` modes (the reference unchanged), `lisp/patterns/test.sh`, `make test`. Commit: `sound: remove the piece and run code that lanes replace`.
+- [x] **Step 8b: Estimate the fix for Appendix E** on the finished code: which functions change, how many lines, what it does to time and memory for a cut, and what changes in the model's step. Report it to Cian; don't fix it in S1c.
+- [x] **Step 9: Linux:** a fresh clone in `nami-linux`, with the PATH and `SBCL` of its own toolchain; sound (default, engine) and patterns. Then set S1c to done in both roadmaps, rewrite the pull request's description, and wait for CI. The description mentions that `main` has the fault in Q12, with what it can do to loops, warnings and written files.
 
 ### Whole-branch review
 
@@ -612,4 +635,15 @@ Found by the review of `stress.lisp`. The old and the new code do the same, and 
 - **Correct:** `:r` on channel 0 is 0–6, as it is now with `(0 0 1)` for the last row. The spec has a region go on while its source position moves on, and nothing overlaps on that output.
 - **Why the stress run doesn't report it:** the model's step for a remix, `separate-mixed-channels` in `stress.lisp`, gives what is on a mixed channel a new copy on every output, as the code does. It was changed for `silent-outputs` 70609/386, where a region is on no mixed channel at all and rightly goes on. The step stays as it is.
 - **The reviewer's patch** decides it for each output: `2026-12-24-sound-s1c-remix-per-output.patch`, beside this plan. It changes the model's step only, not the code, and applies to `stress.lisp` as of Task 4. With it `stress model` reports the bug, in 2 of 22,400 `silent-outputs` chains (61013/363, 71005/194). It's wrong in 12 others: a later mix takes the two copies of one region for different ones and lists it twice, against the model's rule that one frame of a copy on several channels is one when they are mixed. So the fix must also keep the two together at a later mix, in the code and in the step.
-- Task 6 estimates the code fix (step 8b).
+
+**Estimate (step 8b, 2026-12-27).** From a prototype outside the branch; nothing is fixed here. The fix has two halves.
+
+1. *An output that gets a channel on its own keeps that channel's lanes as they are.* This cures the bug above: `:r` on channel 0 is 0–6.
+   - *Code:* 5 lines in `%separate-copies`, where SOURCE is a lane.
+   - *Tests:* one expectation in `lane-channel-tests` changes (`segment-map-tests.lisp:1630`), since it has today's behaviour; the rest of the suite passes. A test with the recipe comes on top.
+   - *The model's step:* the reviewer's patch, which still applies. `separate-mixed-channels` goes, so `stress.lisp` gets shorter. `reference-model-tests.lisp` doesn't change. Prototype and patched step together: 0 mismatches in 222,600 chains from seeds 61001 and 71001, which have both chains named above. Today's code with the patched step has 5 in the first half of them.
+   - *Time and memory of a cut:* no change. A cut doesn't come through this code; the prototype allocates the same 11.40 MB on 16,000 copies.
+2. *A later mix takes the two copies for one where they're the same.* With the first half alone, mixing channels 0 and 2 of the recipe's result lists `:r` as 0–6 and also as 0–2, 2–5 and 5–6. The code and the patched step agree on that, so the stress run doesn't report it.
+   - *A ruling is needed first:* the spec tracks "each overlapping copy made by a mix" separately, and doesn't say whether two copies that a mix made of one region are one again when a later mix brings them together.
+   - *If they are one:* roughly 20 to 40 lines, in `%separate-groups`, `%lanes-by-copy` and `%same-on-channels`, and a change to the model by its maintainer. This is a guess: the simple form, matching all copies split from one region, is wrong and fails 4 tests, 3 of them against the model.
+   - *Memory:* a copy has to know which one it was split from, also after the edit. One more slot in each lane and in each region costs 16 bytes apiece, together about 0.5 MB for a cut on 16,000 copies, which would put it at about 11.9 MB, over the target of 11.7. So the copy's own number has to carry it.

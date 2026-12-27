@@ -184,13 +184,18 @@ METHOD selects the algorithm:
   NIL, :CHANNEL-LINK T [default] or NIL).
   Hop limits: :PHASE-LOCKING :NONE requires HOP <= FFT-SIZE/4; :IDENTITY allows
   up to FFT-SIZE/2, though hops above FFT-SIZE/4 degrade moving pitches (glides
-  and vibrato); :RECT at HOP = FFT-SIZE is refused.
-  Timing: with :TRANSIENT-RESET T, detected hits run through short 1:1 zones so
-  hits land on time while audio between hits may shift by up to |RATIO - 1|
-  times the zone length (at extreme ratios such as 4x or dense rolls, local
-  stretch between zones rises above RATIO and hit timing can drift by a few
-  milliseconds); :TRANSIENT-RESET NIL gives a straight stretch. Regions,
-  marks, labels, and loops always follow the straight time-scaled map.
+  and vibrato); :RECT at HOP = FFT-SIZE is refused. With :PHASE-LOCKING :NONE,
+  steady tones can lose level across abrupt starts or onsets due to vertical
+  phase incoherence between adjacent bins; :IDENTITY avoids this.
+  Timing: with :TRANSIENT-RESET T, a multi-band SuperFlux detector (85 ms Hann
+  window resolving tones down to 25 Hz and dense rolls down to ~60 ms, purely
+  local loudness normalization, ms time constants across 8-96 kHz) places
+  detected hits into short 1:1 zones so hits land on time while audio between
+  hits may shift by up to |RATIO - 1| times the zone length. Zones shrink or
+  drop at both ends and between dense hits so local stretch/compression never
+  exceeds 2.5x the requested RATIO (avoiding frozen holds or cut-off endings).
+  :TRANSIENT-RESET NIL gives a straight stretch. Regions, marks, labels, and
+  loops always follow the straight time-scaled map.
   Stereo: :CHANNEL-LINK T preserves inter-channel phase differences across
   channels but pulls detuned channels toward each other; :CHANNEL-LINK NIL
   avoids this while still sharing one transient time map so channels do not

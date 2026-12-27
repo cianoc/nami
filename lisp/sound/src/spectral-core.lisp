@@ -458,17 +458,20 @@ zero-padding outside [0, TOTAL-FRAMES)."
            (src (when buf (aref buf channel)))
            (lo (max 0 (- start-sample)))
            (hi (min fft-size (- total start-sample))))
-      (dotimes (k lo)
-        (setf (aref dst k) 0.0d0))
-      (when (and src (< lo hi))
-        (let ((src-base (- (+ start-sample lo) bstart)))
-          (declare (type (simple-array double-float (*)) src)
-                   (type fixnum src-base))
-          (loop for k from lo below hi
-                for si from src-base
-                do (setf (aref dst k) (* (aref src si) (aref win-vec k))))))
-      (loop for k from (max lo hi) below fft-size
-            do (setf (aref dst k) 0.0d0)))))
+      (let ((z-lo (min lo fft-size))
+            (z-hi (max 0 (min fft-size (max lo hi)))))
+        (declare (type fixnum z-lo z-hi))
+        (dotimes (k z-lo)
+          (setf (aref dst k) 0.0d0))
+        (when (and src (< lo hi))
+          (let ((src-base (- (+ start-sample lo) bstart)))
+            (declare (type (simple-array double-float (*)) src)
+                     (type fixnum src-base))
+            (loop for k from lo below hi
+                  for si from src-base
+                  do (setf (aref dst k) (* (aref src si) (aref win-vec k))))))
+        (loop for k from z-hi below fft-size
+              do (setf (aref dst k) 0.0d0))))))
 
 ;;; Frame streaming protocol
 

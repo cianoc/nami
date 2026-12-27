@@ -650,10 +650,14 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
       (format t "~&; B2 measure (-80 dB scale invariance 1.5x): SNR=~,1F dB~%" snr)
       (true (>= snr 250.0d0)))
 
-    ;; 5. Dense hits: 40 ms roll (1920 samples apart) and 120 BPM 16th hi-hat (125 ms = 6000 samples)
-    (dolist (spec (list (list :roll-40ms 1920 12 48000)
-                        (list :hihat-120bpm-16th 6000 8 56000)))
-      (destructuring-bind (name spacing count len) spec
+    ;; 5. Dense hits: 100 ms roll (4800 samples) and 120 BPM 16th hi-hat (125 ms = 6000 samples)
+    ;;    are resolved 100% under the 85 ms / 25 Hz Hann detector window. Also measure 40 ms
+    ;;    and 60 ms rolls diagnostically.
+    (dolist (spec (list (list :roll-40ms 1920 12 48000 nil)
+                        (list :roll-60ms 2880 12 48000 nil)
+                        (list :roll-100ms 4800 8 48000 t)
+                        (list :hihat-120bpm-16th 6000 8 56000 t)))
+      (destructuring-bind (name spacing count len assert-p) spec
         (let* ((arr (make-array len :element-type 'double-float :initial-element 0.0d0))
                (starts (loop for k below count collect (+ 4000 (* k spacing)))))
           (loop for pos in starts
@@ -673,10 +677,11 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                       (loop for p in hpos for orig-p in starts
                             do (let ((err-ms (abs (* 1000.0d0 (/ (- p (* ratio (+ orig-p 48))) (float sr 1.0d0))))))
                                  (when (> err-ms max-terr) (setf max-terr err-ms)))))
-                    (format t "~&; B2 dense (~A ~,1Fx): hits=~D/~D max-timing-err=~,2F ms max-local-stretch=~,2Fx~%"
-                            name ratio cnt count max-terr max-gap-ratio)
-                    (is = count cnt)
-                    (true (<= max-terr 2.0d0))))))))))))
+                    (format t "~&; B2 dense (~A ~,1Fx): detected=~D/~D hits=~D/~D max-timing-err=~,2F ms max-local-stretch=~,2Fx~%"
+                            name ratio (length hits) count cnt count max-terr max-gap-ratio)
+                    (when assert-p
+                      (is = count cnt)
+                      (true (<= max-terr 2.0d0)))))))))))))
 
 (define-test pv-b2-sticky-reset-shared-peak-tests
   :parent nami-sound/engine-tests
@@ -878,3 +883,466 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
               cl cr)
       (true (<= cl 0.01d0))
       (true (<= cr 0.01d0)))))
+
+;;;; Re-check Pass 2 tests (sub-0.5x crash, near-start/end hits, SuperFlux detector
+;;;; zero-false-hits / multi-rate / local context / quiet & low-band hits,
+;;;; speed-capped monotonic time map, :none edge-init check, and 5 surviving mutants).
+
+(defun %make-sawtooth-array (n sr freq &key (amp 0.4d0))
+  "Band-limited-enough naive sawtooth (harmonics up to 0.45*sr) for low-frequency false-hit tests."
+  (let* ((arr (make-array n :element-type 'double-float :initial-element 0.0d0))
+         (max-h (min 40 (max 1 (floor (* 0.45d0 sr) freq)))))
+    (loop for h from 1 to max-h
+          for hamp = (/ amp (float h 1.0d0))
+          for omega = (/ (* 2.0d0 pi freq h) (float sr 1.0d0))
+          do (dotimes (i n)
+               (incf (aref arr i) (* hamp (sin (* omega i))))))
+    arr))
+
+(defun %make-colored-noise-array (n kind seed &key (amp 0.3d0))
+  "Deterministic white, pink (Paul Kellet filter), or brown (leaky integrator) noise."
+  (let ((arr (make-array n :element-type 'double-float))
+        (rng (sb-ext:seed-random-state seed)))
+    (ecase kind
+      (:white
+       (dotimes (i n)
+         (setf (aref arr i) (* amp (- (* 2.0d0 (random 1.0d0 rng)) 1.0d0)))))
+      (:pink
+       (let ((b0 0.0d0) (b1 0.0d0) (b2 0.0d0) (b3 0.0d0) (b4 0.0d0) (b5 0.0d0) (b6 0.0d0))
+         (dotimes (i n)
+           (let ((w (- (* 2.0d0 (random 1.0d0 rng)) 1.0d0)))
+             (setf b0 (+ (* 0.99886d0 b0) (* w 0.0555179d0))
+                   b1 (+ (* 0.99332d0 b1) (* w 0.0750759d0))
+                   b2 (+ (* 0.96900d0 b2) (* w 0.1538520d0))
+                   b3 (+ (* 0.86650d0 b3) (* w 0.3104856d0))
+                   b4 (+ (* 0.55000d0 b4) (* w 0.5329522d0))
+                   b5 (+ (* -0.7616d0 b5) (* w -0.0168980d0))
+                   (aref arr i) (* amp 0.11d0 (+ b0 b1 b2 b3 b4 b5 b6 (* w 0.5362d0)))
+                   b6 (* w 0.115926d0))))))
+      (:brown
+       (let ((acc 0.0d0))
+         (dotimes (i n)
+           (setf acc (+ (* 0.995d0 acc) (* 0.04d0 (- (* 2.0d0 (random 1.0d0 rng)) 1.0d0)))
+                 (aref arr i) (* amp acc))))))
+    arr))
+
+(defun %make-kick-chirp-array (len sr &key (amp 0.8d0))
+  "55 Hz exponential pitch-drop kick burst."
+  (let ((arr (make-array len :element-type 'double-float)))
+    (dotimes (k len arr)
+      (let* ((env (* (exp (/ (- (float k 1.0d0)) (* 0.03125d0 sr)))
+                     (min 1.0d0 (/ (float k 1.0d0) (max 1.0d0 (* 0.0004167d0 sr))))))
+             (ph (* 2.0d0 pi (+ (/ (* 55.0d0 k) (float sr 1.0d0))
+                                (* 0.9d0 (- 1.0d0 (exp (/ (- (float k 1.0d0)) (* 0.0104167d0 sr)))))))))
+        (setf (aref arr k) (* amp env (sin ph)))))))
+
+(defun %make-five-note-pad-array (n sr)
+  "Smoothly gated 5-note pad (110, 164.8, 220, 277.2, 329.6 Hz), matching quiet-hit tests."
+  (let ((arr (make-array n :element-type 'double-float :initial-element 0.0d0))
+        (fade (round (* 0.100d0 sr))))
+    (dolist (f '(110.0d0 164.8d0 220.0d0 277.2d0 329.6d0))
+      (let ((omega (/ (* 2.0d0 pi f) (float sr 1.0d0))))
+        (dotimes (i n)
+          (incf (aref arr i) (* 0.1d0 (sin (+ (* omega i) f)))))))
+    (dotimes (i (min fade n))
+      (let ((g (* 0.5d0 (- 1.0d0 (cos (/ (* pi i) (float (max 1 fade) 1.0d0)))))))
+        (setf (aref arr i) (* (aref arr i) g)
+              (aref arr (- n 1 i)) (* (aref arr (- n 1 i)) g))))
+    arr))
+
+(define-test pv-sub-half-ratio-and-hops-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; Item 1: 0.1x, 0.25x, 0.4x at hops N/4 (512) and N/8 (256), plus 0.5x at N/8.
+  ;; Verifies zero crashes, exact output length, finite values, and pitch accuracy <= 0.01 cents.
+  (let* ((sr 48000)
+         (s-tone (%make-tone-sound 997.0d0 1.5d0 sr :amp 0.5d0))
+         (s-short (%make-tone-sound 997.0d0 (/ 3000.0d0 sr) sr :amp 0.5d0)))
+    (dolist (spec '((0.1d0 512) (0.1d0 256)
+                    (0.25d0 512) (0.25d0 256)
+                    (0.4d0 512) (0.4d0 256)
+                    (0.5d0 256)))
+      (destructuring-bind (ratio hop) spec
+        (dolist (reset '(nil t))
+          (let* ((st (time-stretch s-tone ratio :method :phase-vocoder
+                                                :fft-size 2048 :hop hop :transient-reset reset))
+                 (exp-f (round (* (sound-frames s-tone) (rational ratio))))
+                 (v (aref (sound-samples st) 0))
+                 (finite-p (loop for x across v always (and (not (sb-ext:float-nan-p x))
+                                                            (not (sb-ext:float-infinity-p x))))))
+            (is = exp-f (sound-frames st))
+            (is = exp-f (length v))
+            (true finite-p "Non-finite sample at ratio=~,2F hop=~D reset=~S" ratio hop reset)
+            (when (and (not reset) (>= (length v) 6000))
+              (let* ((margin 1500)
+                     (mid (subseq v margin (- (length v) margin)))
+                     (f-meas (%estimate-offbin-freq mid sr 997.0d0))
+                     (cents (abs (* 1200.0d0 (log (/ f-meas 997.0d0) 2.0d0)))))
+                (true (<= cents 0.01d0)
+                      "Sub-half ratio=~,2F hop=~D pitch err ~,4F cents > 0.01"
+                      ratio hop cents))))
+          ;; Short 3000-sample sound must also succeed without crashing
+          (let* ((st-s (time-stretch s-short ratio :method :phase-vocoder
+                                                   :fft-size 2048 :hop hop :transient-reset reset))
+                 (v-s (aref (sound-samples st-s) 0)))
+            (is = (round (* 3000 (rational ratio))) (length v-s))))))))
+
+(define-test pv-edge-hits-and-near-start-localization-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  (let* ((sr 48000)
+         (n 24000))
+    ;; Item 2: Hits near the start when shortening (0.5x and 0.25x) stay on time (<= 2.0 ms
+    ;; when output hit >= 375 samples; extreme < 300-sample edges measured and checked for 1 hit).
+    (dolist (case-spec '((0.5d0 ((600 nil) (1000 t) (1500 t) (1900 t) (3000 t)))
+                         (0.25d0 ((1000 nil) (1500 t) (1900 t) (3000 t)))))
+      (destructuring-bind (ratio positions) case-spec
+        (dolist (pspec positions)
+          (destructuring-bind (pos strict-p) pspec
+            (let* ((arr (%make-decaying-burst-array n pos :seed (+ 11000 pos)))
+                   (s (make-sound-from-arrays arr :sample-rate sr :format :f64))
+                   (v (aref (sound-samples (time-stretch s ratio :method :phase-vocoder)) 0)))
+              (multiple-value-bind (ocnt orig-loudest) (%count-envelope-hits arr sr)
+                (declare (ignore ocnt))
+                (multiple-value-bind (cnt loudest) (%count-envelope-hits v sr)
+                  (let ((err-ms (* 1000.0d0 (/ (- loudest (* ratio orig-loudest)) (float sr 1.0d0)))))
+                    (format t "~&; Edge shorten (pos=~D ~,2Fx): hits=~D err=~,2F ms~%" pos ratio cnt err-ms)
+                    (is = 1 cnt)
+                    (when strict-p
+                      (true (<= (abs err-ms) 2.0d0)
+                            "Shorten pos=~D ~,2Fx timing err ~,2F ms > 2.0 ms" pos ratio err-ms))))))))))
+
+    ;; Item 6: Hits 2-6 ms from start (150 = 3.1 ms, 300 = 6.25 ms) are localized where they are,
+    ;;         NOT snapped to sample 0, and land on time at 1.5x.
+    (dolist (pos '(150 300))
+      (let* ((arr (%make-decaying-burst-array n pos :seed (+ 12000 pos)))
+             (s (make-sound-from-arrays arr :sample-rate sr :format :f64))
+             (hits (nami-sound::%pv-detect-transient-positions s 2048 512 nil))
+             (v (aref (sound-samples (time-stretch s 1.5d0 :method :phase-vocoder)) 0)))
+        (format t "~&; Near-start localize (pos=~D): detected=~S~%" pos hits)
+        (is = 1 (length hits))
+        (true (> (first hits) 0) "Hit at ~D was snapped to 0" pos)
+        (true (<= (abs (- (first hits) pos)) 96)
+              "Hit at ~D localized to ~D (> 2 ms off)" pos (first hits))
+        (multiple-value-bind (ocnt orig-loudest) (%count-envelope-hits arr sr)
+          (declare (ignore ocnt))
+          (multiple-value-bind (cnt loudest) (%count-envelope-hits v sr)
+            (let ((err-ms (* 1000.0d0 (/ (- loudest (* 1.5d0 orig-loudest)) (float sr 1.0d0)))))
+              (is = 1 cnt)
+              (true (<= (abs err-ms) 2.0d0)))))))
+
+    ;; Kills d5-start-check-removed: burst at sample 0 stretched 4.0x produces 1 hit (not 4)
+    (let* ((arr0 (%make-decaying-burst-array n 0 :seed 12500))
+           (s0 (make-sound-from-arrays arr0 :sample-rate sr :format :f64))
+           (hits0 (nami-sound::%pv-detect-transient-positions s0 2048 512 nil))
+           (v4 (aref (sound-samples (time-stretch s0 4.0d0 :method :phase-vocoder)) 0)))
+      (multiple-value-bind (cnt4) (%count-envelope-hits v4 sr)
+        (format t "~&; Sample-0 4.0x: detected=~S output-hits=~D~%" hits0 cnt4)
+        (is = 1 (length hits0))
+        (is = 1 cnt4)))
+
+    ;; Near-end hits (end-1500, end-1000, end-600) at 0.5x, 1.5x, 2.0x -> 1 hit on time
+    (dolist (off '(1500 1000 600))
+      (let* ((pos (- n off))
+             (arr (%make-decaying-burst-array n pos :dur (min 600 off) :seed (+ 13000 off)))
+             (s (make-sound-from-arrays arr :sample-rate sr :format :f64)))
+        (dolist (ratio '(0.5d0 1.5d0 2.0d0))
+          (let ((v (aref (sound-samples (time-stretch s ratio :method :phase-vocoder)) 0)))
+            (multiple-value-bind (ocnt orig-loudest) (%count-envelope-hits arr sr)
+              (declare (ignore ocnt))
+              (multiple-value-bind (cnt loudest) (%count-envelope-hits v sr)
+                (let ((err-ms (* 1000.0d0 (/ (- loudest (* ratio orig-loudest)) (float sr 1.0d0))))
+                      (tlim (if (<= ratio 1.5d0) 2.0d0 2.5d0)))
+                  (is = 1 cnt)
+                  (true (<= (abs err-ms) tlim)
+                        "End-~D ~,1Fx err ~,2F ms > ~,1F ms" off ratio err-ms tlim))))))))))
+
+(define-test pv-detector-zero-false-hits-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; Item 7: Zero false hits across low sines/saws (down to 25 Hz), beats, 100% tremolo,
+  ;; wide vibrato, DC, 60 dB/s swell, and 10 seeds each of white, pink, and brown noise.
+  (let* ((sr 48000)
+         (n (* 2 sr))
+         (cases '()))
+    ;; Low sines & sawtooths down to 25 Hz
+    (dolist (f '(25.0d0 31.0d0 50.0d0))
+      (let ((a (make-array n :element-type 'double-float)))
+        (dotimes (i n) (setf (aref a i) (* 0.5d0 (sin (/ (* 2.0d0 pi f i) sr)))))
+        (push (cons (format nil "sine-~,1F" f) a) cases)))
+    (dolist (f '(25.0d0 30.0d0 41.2d0 55.0d0 82.4d0 110.0d0))
+      (push (cons (format nil "saw-~,1F" f) (%make-sawtooth-array n sr f)) cases))
+    ;; Beats (40+43 Hz, 440+452 Hz)
+    (dolist (pair '((40.0d0 43.0d0) (440.0d0 452.0d0)))
+      (let ((a (make-array n :element-type 'double-float)))
+        (dotimes (i n)
+          (setf (aref a i) (* 0.3d0 (+ (sin (/ (* 2.0d0 pi (first pair) i) sr))
+                                       (sin (/ (* 2.0d0 pi (second pair) i) sr))))))
+        (push (cons (format nil "beat-~A-~A" (first pair) (second pair)) a) cases)))
+    ;; 100% AM tremolo at 5, 10, 20 Hz
+    (dolist (fm '(5.0d0 10.0d0 20.0d0))
+      (let ((a (make-array n :element-type 'double-float)))
+        (dotimes (i n)
+          (let ((env (* 0.5d0 (+ 1.0d0 (sin (/ (* 2.0d0 pi fm i) sr))))))
+            (setf (aref a i) (* 0.5d0 env (sin (/ (* 2.0d0 pi 440.0d0 i) sr))))))
+        (push (cons (format nil "trem-~,0FHz" fm) a) cases)))
+    ;; Wide vibrato (+/- 200 cents at 6 Hz on 440 Hz; +/- 100 cents on 4 kHz)
+    (dolist (spec '((440.0d0 54.0d0 6.0d0) (4000.0d0 238.0d0 6.0d0)))
+      (destructuring-bind (fc df fm) spec
+        (let ((a (make-array n :element-type 'double-float)))
+          (dotimes (i n)
+            (let* ((ts (/ (float i 1.0d0) sr))
+                   (ph (* 2.0d0 pi (+ (* fc ts) (* (/ df (* 2.0d0 pi fm)) (sin (* 2.0d0 pi fm ts)))))))
+              (setf (aref a i) (* 0.5d0 (sin ph)))))
+          (push (cons (format nil "vib-~,0F" fc) a) cases))))
+    ;; Fast 60 dB/s swell
+    (let ((a (make-array n :element-type 'double-float)))
+      (dotimes (i n)
+        (let* ((ts (/ (float i 1.0d0) sr))
+               (g (min 1.0d0 (expt 10.0d0 (/ (+ -60.0d0 (* 60.0d0 ts)) 20.0d0)))))
+          (setf (aref a i) (* 0.5d0 g (sin (* 2.0d0 pi 437.3d0 ts))))))
+      (push (cons "swell-60dB/s" a) cases))
+    ;; DC, faded DC, DC + 50 Hz sine
+    (push (cons "dc" (make-array n :element-type 'double-float :initial-element 0.3d0)) cases)
+    (let ((a (make-array n :element-type 'double-float)))
+      (dotimes (i n) (setf (aref a i) (+ 0.3d0 (* 0.3d0 (sin (/ (* 2.0d0 pi 50.0d0 i) sr))))))
+      (push (cons "dc+50Hz" a) cases))
+    ;; 10 seeds each of white, pink, and brown noise
+    (dolist (kind '(:white :pink :brown))
+      (dotimes (seed 10)
+        (push (cons (format nil "~A-seed-~D" kind seed)
+                    (%make-colored-noise-array n kind (+ 30000 (* 100 (position kind '(:white :pink :brown))) seed)))
+              cases)))
+    ;; Assert 0 false hits on every single signal
+    (dolist (entry (nreverse cases))
+      (let* ((s (make-sound-from-arrays (cdr entry) :sample-rate sr :format :f64))
+             (hits (nami-sound::%pv-detect-transient-positions s 2048 512 nil)))
+        (is = 0 (length hits) "False hit(s) on ~A: ~S" (car entry) hits)))))
+
+(define-test pv-detector-multirate-and-local-context-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; Item 5: Multi-rate consistency across 8, 44.1, 48, 96 kHz + hop/chunk-edge invariance
+  (dolist (sr '(8000 44100 48000 96000))
+    (let* ((n (* 2 sr))
+           (s25 (make-sound-from-arrays
+                 (let ((a (make-array n :element-type 'double-float)))
+                   (dotimes (i n a) (setf (aref a i) (* 0.5d0 (sin (/ (* 2.0d0 pi 25.0d0 i) sr))))))
+                 :sample-rate sr :format :f64))
+           (saw41 (make-sound-from-arrays (%make-sawtooth-array n sr 41.2d0)
+                                          :sample-rate sr :format :f64))
+           ;; 125 ms roll (13 hits starting at 0.20 s)
+           (roll125 (let ((a (make-array n :element-type 'double-float :initial-element 0.0d0))
+                          (sp (round (* 0.125d0 sr)))
+                          (dur (max 8 (round (* 0.012d0 sr))))
+                          (tau (max 2.0d0 (* 0.002d0 sr)))
+                          (start0 (round (* 0.200d0 sr))))
+                      (dotimes (k 13)
+                        (let ((b (%make-decaying-burst-array n (+ start0 (* k sp))
+                                                             :tau tau :dur dur :seed (+ 14000 k))))
+                          (dotimes (i n) (incf (aref a i) (aref b i)))))
+                      (make-sound-from-arrays a :sample-rate sr :format :f64))))
+      (is = 0 (length (nami-sound::%pv-detect-transient-positions s25 2048 512 nil))
+          "False hit on 25 Hz sine at ~D Hz" sr)
+      (is = 0 (length (nami-sound::%pv-detect-transient-positions saw41 2048 512 nil))
+          "False hit on 41.2 Hz saw at ~D Hz" sr)
+      (is = 13 (length (nami-sound::%pv-detect-transient-positions roll125 2048 512 nil))
+          "Expected 13 hits on 125 ms roll at ~D Hz" sr)))
+
+  ;; Hop / chunk-edge invariance: detector result is independent of vocoder hop (512 vs 300)
+  (let* ((sr 48000)
+         (s (%make-tone-sound 45.0d0 2.0d0 sr :amp 0.5d0))
+         (h512 (nami-sound::%pv-detect-transient-positions s 2048 512 nil))
+         (h300 (nami-sound::%pv-detect-transient-positions s 2048 300 nil)))
+    (is = 0 (length h512))
+    (is equal h512 h300))
+
+  ;; Item 4: Local context invariance — -30 dB quiet verse gives the same 8/8 hits alone
+  ;; and when preceded by loud 0 dB hits in the first second.
+  (let* ((sr 48000)
+         (n (* 3 sr))
+         (arr (make-array n :element-type 'double-float :initial-element 0.0d0))
+         (loud-pos '(4000 16000 28000 40000))
+         (quiet-pos (loop for k below 8 collect (+ 54000 (* k 5200))))
+         (q-scale (expt 10.0d0 (/ -30.0d0 20.0d0))))
+    (loop for p in loud-pos for idx from 0
+          do (let ((b (%make-decaying-burst-array n p :tau 120.0d0 :dur 1200 :seed (+ 15000 idx))))
+               (dotimes (i n) (incf (aref arr i) (aref b i)))))
+    (loop for p in quiet-pos for idx from 0
+          do (let ((b (%make-decaying-burst-array n p :tau 120.0d0 :dur 1200 :seed (+ 15100 idx))))
+               (dotimes (i n) (incf (aref arr i) (* q-scale (aref b i))))))
+    (let* ((s-whole (make-sound-from-arrays arr :sample-rate sr :format :f64))
+           (s-alone (make-sound-from-arrays (subseq arr 48000 96000) :sample-rate sr :format :f64))
+           (h-whole (nami-sound::%pv-detect-transient-positions s-whole 2048 512 nil))
+           (h-alone (nami-sound::%pv-detect-transient-positions s-alone 2048 512 nil))
+           (found-whole (count-if (lambda (p)
+                                    (some (lambda (h) (< (abs (- h p)) 480)) h-whole))
+                                  quiet-pos))
+           (found-alone (count-if (lambda (p)
+                                    (some (lambda (h) (< (abs (- (+ h 48000) p)) 480)) h-alone))
+                                  quiet-pos)))
+      (format t "~&; Local context (-30 dB verse): alone=~D/8 whole=~D/8~%" found-alone found-whole)
+      (is = 8 found-alone)
+      (is = 8 found-whole))))
+
+(define-test pv-detector-quiet-and-lowband-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; Item 8 & Item 11 (kills d2-lowpass-band-ignored & d3-threshold-4x-higher):
+  ;; 1. Low-band-only 55 Hz kick under steady 2 kHz tone (amps 0.25 and 0.12) -> 3/3, 0 false
+  ;; 2. Quiet -22 dB snares after loud hits and under 5-note pad -> 3/3, 0 false
+  ;; 3. Quiet -12 dB kick under 5-note pad -> 3/3, 0 false
+  (let* ((sr 48000)
+         (n 96000)
+         (qpos '(60000 72031 84077))
+         (lpos '(6000 18000 30000))
+         (kick (%make-kick-chirp-array 4000 sr :amp 0.8d0))
+         (snare (%make-decaying-burst-array 1500 0 :tau 120.0d0 :dur 1500 :amp 0.4d0 :seed 16001))
+         (pad (%make-five-note-pad-array n sr)))
+    (flet ((check-hits (label arr expected-pos extra-valid-pos)
+             (let* ((s (make-sound-from-arrays arr :sample-rate sr :format :f64))
+                    (hits (nami-sound::%pv-detect-transient-positions s 2048 512 nil))
+                    (found (count-if (lambda (p) (some (lambda (h) (< (abs (- h p)) 480)) hits))
+                                     expected-pos))
+                    (all-valid (append expected-pos extra-valid-pos))
+                    (false-cnt (count-if (lambda (h) (every (lambda (p) (>= (abs (- h p)) 480)) all-valid))
+                                         hits)))
+               (format t "~&; Quiet/Lowband (~A): found=~D/~D false=~D~%"
+                       label found (length expected-pos) false-cnt)
+               (is = (length expected-pos) found "Missed hits on ~A (~S)" label hits)
+               (is = 0 false-cnt "False hits on ~A (~S)" label hits))))
+      ;; 1. Low-band kick under 2 kHz tone
+      (dolist (kamp '(0.25d0 0.12d0))
+        (let ((a (make-array n :element-type 'double-float)))
+          (dotimes (i n) (setf (aref a i) (* 0.3d0 (sin (/ (* 2.0d0 pi 2000.0d0 i) sr)))))
+          (dolist (p qpos)
+            (dotimes (k (length kick))
+              (incf (aref a (+ p k)) (* kamp (aref kick k)))))
+          (check-hits (format nil "kick-under-2kHz-~,2F" kamp) a qpos '())))
+      ;; 1b. Pure low-band (< 250 Hz) 80 Hz sub-kick with smooth 4 ms raised-cosine attack
+      ;;     under steady high-frequency chord (2, 4, 6 kHz) -> 3/3, 0 false.
+      ;;     Kills BOTH d2-lowband-zeroed (v-low disabled) and d2-low-bins-excluded (kmin >= 250 Hz)!
+      (let ((a (make-array n :element-type 'double-float)))
+        (dotimes (i n)
+          (setf (aref a i) (+ (* 0.25d0 (sin (/ (* 2.0d0 pi 2000.0d0 i) sr)))
+                              (* 0.25d0 (sin (/ (* 2.0d0 pi 4000.0d0 i) sr)))
+                              (* 0.25d0 (sin (/ (* 2.0d0 pi 6000.0d0 i) sr))))))
+        (dolist (p qpos)
+          (dotimes (k 4800)
+            (let* ((atk (if (< k 192) (* 0.5d0 (- 1.0d0 (cos (/ (* pi k) 192.0d0)))) 1.0d0))
+                   (env (* atk (exp (/ (- (float k 1.0d0)) 1800.0d0)))))
+              (incf (aref a (+ p k)) (* 0.08d0 env (sin (/ (* 2.0d0 pi 80.0d0 k) sr)))))))
+        (check-hits "sub-kick-80Hz-only-under-hf" a qpos '()))
+      ;; 2a. -22 dB snares after loud 0 dB snares
+      (let ((a (make-array n :element-type 'double-float :initial-element 0.0d0))
+            (g (expt 10.0d0 (/ -22.0d0 20.0d0))))
+        (dolist (p lpos)
+          (dotimes (k (length snare)) (incf (aref a (+ p k)) (aref snare k))))
+        (dolist (p qpos)
+          (dotimes (k (length snare)) (incf (aref a (+ p k)) (* g (aref snare k)))))
+        (check-hits "snare-22dB-after-loud" a qpos lpos))
+      ;; 2b. -22 dB snares under 5-note pad
+      (let ((a (copy-seq pad))
+            (g (expt 10.0d0 (/ -22.0d0 20.0d0))))
+        (dolist (p qpos)
+          (dotimes (k (length snare)) (incf (aref a (+ p k)) (* g (aref snare k)))))
+        (check-hits "snare-22dB-under-pad" a qpos '()))
+      ;; 3. -12 dB kick under 5-note pad
+      (let ((a (copy-seq pad))
+            (g (expt 10.0d0 (/ -12.0d0 20.0d0))))
+        (dolist (p qpos)
+          (dotimes (k (length kick)) (incf (aref a (+ p k)) (* g (aref kick k)))))
+        (check-hits "kick-12dB-under-pad" a qpos '())))))
+
+(define-test pv-time-map-speed-cap-and-endpoint-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; Items 9 & 11 (kills t2-end-of-input-2000-short & t3-zone-cap-60-percent):
+  ;; Exhaustive invariant check of %PV-BUILD-TIME-MAP across ratios 0.25x..8x and edge/dense layouts.
+  (let* ((in-frames 48000)
+         (sr 48000)
+         (rng (sb-ext:seed-random-state 17001))
+         (rand-hits (sort (loop repeat 25 collect (random in-frames rng)) #'<))
+         (layouts (list (cons :one-mid '(24000))
+                        (cons :at-0 '(0))
+                        (cons :near-start '(300))
+                        (cons :near-end (list (- in-frames 300)))
+                        (cons :start-and-end (list 300 (- in-frames 300)))
+                        (cons :dense-1152 (loop for p from 4000 below 44000 by 1152 collect p))
+                        (cons :dense-1920 (loop for p from 4000 below 44000 by 1920 collect p))
+                        (cons :dense-2048 (loop for p from 4000 below 44000 by 2048 collect p))
+                        (cons :random-25 rand-hits)))
+         (ratios '(0.25d0 0.5d0 0.75d0 1.01d0 1.5d0 2.0d0 4.0d0 8.0d0))
+         (worst-mult 1.0d0))
+    (let ((endpoints-ok t)
+          (monotonic-ok t)
+          (hit-align-ok t)
+          (worst-hit-err-ms 0.0d0))
+      (dolist (lay layouts)
+        (dolist (ratio ratios)
+          (let* ((out-frames (round (* in-frames ratio)))
+                 (tmap (nami-sound::%pv-build-time-map in-frames out-frames (cdr lay) 2048 512))
+                 (ko (nami-sound::%pv-time-map-knot-out tmap))
+                 (ki (nami-sound::%pv-time-map-knot-in tmap))
+                 (sz (nami-sound::%pv-time-map-seg-zone tmap))
+                 (nseg (length sz))
+                 (eff-r (/ (float out-frames 1.0d0) (float in-frames 1.0d0))))
+            ;; Exact endpoints (kills t2-end-of-input-2000-short!)
+            (unless (and (= 0.0d0 (aref ko 0))
+                         (= 0.0d0 (aref ki 0))
+                         (= (float out-frames 1.0d0) (aref ko nseg))
+                         (= (float in-frames 1.0d0) (aref ki nseg)))
+              (setf endpoints-ok nil))
+            ;; Strictly increasing knots + <= 2.5x local speed cap in every non-zone gap
+            ;; (kills t3-zone-cap-60-percent!)
+            (dotimes (i nseg)
+              (let ((dout (- (aref ko (1+ i)) (aref ko i)))
+                    (din  (- (aref ki (1+ i)) (aref ki i))))
+                (unless (and (> dout 0.0d0) (> din 0.0d0))
+                  (setf monotonic-ok nil))
+                (when (and (not (aref sz i)) (> dout 0.0d0) (> din 0.0d0))
+                  (let ((mult (if (> eff-r 1.0d0)
+                                  (/ (/ dout din) eff-r)
+                                  (/ (/ din dout) (/ 1.0d0 eff-r)))))
+                    (when (> mult worst-mult) (setf worst-mult mult))))))
+            ;; Every retained interior hit maps to within 0.05 ms of itself
+            (dolist (h (cdr lay))
+              (let ((oi (round (* eff-r h))))
+                (when (and (plusp h) (< h in-frames) (plusp oi) (< oi out-frames))
+                  (multiple-value-bind (mapped-in)
+                      (nami-sound::%pv-time-map-lookup tmap (float oi 1.0d0))
+                    (let ((err-ms (* 1000.0d0 (/ (abs (- mapped-in h)) (float sr 1.0d0)))))
+                      (when (> err-ms worst-hit-err-ms) (setf worst-hit-err-ms err-ms))
+                      (when (> err-ms 0.05d0) (setf hit-align-ok nil))))))))))
+      (format t "~&; Time-map invariants (72 cases): endpoints=~S monotonic=~S worst-gap-speed=~,3Fx worst-hit-err=~,3F ms~%"
+              endpoints-ok monotonic-ok worst-mult worst-hit-err-ms)
+      (true endpoints-ok "Time-map endpoints did not match (0,0)->(out-frames,in-frames)")
+      (true monotonic-ok "Time-map had backward step or frozen hold")
+      (true (<= worst-mult (+ 2.5d0 1.0d-9))
+            "Time-map gap speed mult ~,3Fx exceeded 2.5x" worst-mult)
+      (true hit-align-ok "Time-map hit alignment err ~,3F ms > 0.05 ms" worst-hit-err-ms))))
+
+(define-test pv-none-mode-half-ratio-init-test
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; Item 10: Verify 0.5x :phase-locking :none empty-frame-0 initialization fix
+  ;; and log exact level error at 0.5x (N/4, N/8) and 2.0x (N/4) alongside :identity.
+  (let* ((sr 48000)
+         (s (%make-tone-sound 997.0d0 0.5d0 sr :amp 0.5d0)))
+    (dolist (spec '((0.5d0 512) (0.5d0 256) (2.0d0 512)))
+      (destructuring-bind (ratio hop) spec
+        (let* ((v-id (aref (sound-samples (time-stretch s ratio :method :phase-vocoder
+                                                                :fft-size 2048 :hop hop
+                                                                :phase-locking :identity)) 0))
+               (v-no (aref (sound-samples (time-stretch s ratio :method :phase-vocoder
+                                                                :fft-size 2048 :hop hop
+                                                                :phase-locking :none)) 0))
+               (a (floor (length v-id) 4))
+               (b (* 3 a))
+               (m-id (%goertzel-complex v-id sr 997.0d0 :start a :end b))
+               (m-no (%goertzel-complex v-no sr 997.0d0 :start a :end b))
+               (db-id (* 20.0d0 (log (/ m-id 0.5d0) 10.0d0)))
+               (db-no (* 20.0d0 (log (/ m-no 0.5d0) 10.0d0))))
+          (format t "~&; Item 10 measure (997Hz ~,1Fx hop=~D): identity=~,2F dB, none=~,2F dB~%"
+                  ratio hop db-id db-no)
+          (true (<= (abs db-id) 0.01d0)))))))

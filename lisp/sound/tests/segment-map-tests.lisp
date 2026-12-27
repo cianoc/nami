@@ -2507,6 +2507,22 @@ it makes a version that RECIPE has several times only once."
                      (replaced `(:join (:reverse (:trim ,part 1 4)) (:reverse (:trim ,w 0 2))) 5)
                      '((0 6)) '())))))
 
+(define-test reversed-loop-of-two-pieces-has-its-first-pieces-name-tests
+  :parent nami-sound/tests
+  ;; W is S twice, with loops of their own: the first is S's. The start of the first and the end of
+  ;; the second make one loop, and in one region function it can be reversed as well. The name is
+  ;; that of the piece that plays first in the end, so then S's loop is the one that's lost.
+  (loop for (name lost . steps) in '(("as it is" () (:join (1 2) ()))
+                                     ("reversed" ((0 2)) (:join (1 2) ()) (:reverse (3) ()))
+                                     ("pieces at two rates, scaled and reversed" ((0 8))
+                                      (:scale (2) (3)) (:join (1 3) ()) (:scale-reversed (4) (8))))
+        for frames = (if (equal lost '((0 8))) 8 2)
+        do (check-loops name (looped-version 2 '((0 2)))
+                        `(:replace-region (:edit-region (:repeat s) nil nil nil
+                                                        ((:trim (0) (0 1)) (:trim (0) (3 4)) ,@steps))
+                                          s 0 ,frames)
+                        '((0 2)) lost)))
+
 (define-test step-that-changes-nothing-keeps-lost-loops-tests
   :parent nami-sound/tests
   ;; S twice has loops [0, 2) and [2, 4). Frames 1 and 2 joined to themselves have the start of

@@ -1625,7 +1625,10 @@ why not."
     ("pieces-in-functions-2-deep seed 1037 trial 33" :loop-names)
     ("channels-in-functions-2-deep seed 41004 trial 59" :loop-names)
     ("channels-in-functions-2-deep seed 83008 trial 39" :loop-names)
-    ("channels-in-functions-2-deep seed 7340014 trial 30" :loop-names))
+    ("channels-in-functions-2-deep seed 7340014 trial 30" :loop-names)
+    ("guests-in-functions seed 5520003 trial 3436" :step-loop-names)
+    ("guests-in-functions seed 5520003 trial 3481" :step-loop-names)
+    ("guests-in-functions seed 5510006 trial 4594" :alike-slivers))
   "The chains in which regions or loop names may differ from the old code's though the model
 doesn't ask for it, each with the ways in which they may, one of which must hold for each line.
 The plan of S1c says why. A chain that isn't here is an error, however much it looks like these.
@@ -1684,6 +1687,32 @@ same in one place have each other's names."
     (and (only-loop-names-differ-p old new)
          (equal (named-places old) (named-places new)))))
 
+(defun only-step-loop-names-differ-p (old new)
+  "True if all that differs between the lines OLD and NEW is which loops the steps of a region
+function have, by the LOOP-HISTORY: the same loops before, the same steps with as many loops each,
+and the same result."
+  (and (equal (line-version old) (line-version new))
+       (equal '("history") (mapcar #'first (differing-fields old new)))
+       (equal (last (fields old)) (last (fields new)))
+       (destructuring-bind (old-before old-steps old-result) (line-value "history" old)
+         (destructuring-bind (before steps result) (line-value "history" new)
+           (flet ((but-numbers (step) (cons (first step) (length step))))
+             (and (equal old-before before) (equal old-result result)
+                  (equal (mapcar #'but-numbers old-steps) (mapcar #'but-numbers steps))))))))
+
+(defun only-alike-slivers-added-p (old new)
+  "True if all that differs between the lines OLD and NEW is that NEW has some slivers of loops more
+often than OLD, which has each of them at least once in the same place."
+  (and (equal (line-version old) (line-version new))
+       (equal '("loop-parts") (mapcar #'first (differing-fields old new)))
+       (equal (last (fields old)) (last (fields new)))
+       (let ((was (line-value "loop-parts" old)) (is (line-value "loop-parts" new)))
+         (loop for row in (remove-duplicates (append was is) :test #'equal)
+               for before = (count row was :test #'equal)
+               for after = (count row is :test #'equal)
+               always (or (= before after)
+                          (and (= (first row) (second row)) (< 0 before after)))))))
+
 (defun known-difference (old new)
   "The first of the kinds in *KNOWN-DIFFERENCES* for the chain of the lines OLD and NEW that is
 all that differs between them, or NIL:
@@ -1692,11 +1721,17 @@ all that differs between them, or NIL:
   :LISTED-ONCE       a region that the old code lists more than once, and the new code less often,
                      on the same channels;
   :PLACES            the order of regions that start at one frame;
-  :COPY-NAMES        the names that the log gives to copies; or
-  :LOOP-NAMES        which loops have which name."
+  :COPY-NAMES        the names that the log gives to copies;
+  :LOOP-NAMES        which loops have which name;
+  :STEP-LOOP-NAMES   which loops the steps of a region function have; or
+  :ALIKE-SLIVERS     slivers of a loop that a merge kept apart, where the old code made them one."
   (let ((kinds (rest (assoc (line-chain old) *known-differences* :test #'string=))))
     (when (and (member :loop-names kinds) (only-loop-names-differ-p old new))
       (return-from known-difference :loop-names))
+    (when (and (member :step-loop-names kinds) (only-step-loop-names-differ-p old new))
+      (return-from known-difference :step-loop-names))
+    (when (and (member :alike-slivers kinds) (only-alike-slivers-added-p old new))
+      (return-from known-difference :alike-slivers))
     (when (and kinds
                (equal (line-version old) (line-version new))
                (equal '("regions") (mapcar #'first (differing-fields old new)))
@@ -1714,7 +1749,7 @@ all that differs between them, or NIL:
                        (:places (and (equal (sort-rows old-rows) (sort-rows new-rows))
                                      (equal (mapcar #'second old-rows) (mapcar #'second new-rows))))
                        (:copy-names (copies-renamed-p old-rows new-rows))
-                       (:loop-names nil))) ; seen to above
+                       ((:loop-names :step-loop-names :alike-slivers) nil))) ; seen to above
                    kinds))))))
 
 (defun loop-warnings (rows)

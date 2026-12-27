@@ -632,10 +632,18 @@ channels). Returns the number of outputs per op, in order."
   "The symbol BASE-PART-PART..., a name for each synthdef of a batch."
   (intern (format nil "~A~{-~A~}" base parts) '#:nami-engine/measure-tests))
 
-(defun prebuild-simd-and-scalar (names)
-  "Builds the synthdefs NAMES in two batches, with SIMD and without."
-  (dolist (simd '(t nil))
-    (nami-engine/contract-tests::prebuild-synthdefs names :block-size 64 :simd simd)))
+(defun prebuild-simd-and-scalar (names &key split)
+  "Builds the synthdefs NAMES in two batches, with SIMD and without, or, with
+SPLIT, each of the two in several at the same time (BUILD-SYNTHDEFS). Fails
+the test when a batch doesn't build, though its synthdefs then build one by
+one: a batch has one header for all of them, and one that lacks a helper
+shows only here."
+  (dolist (nami:*simd* '(t nil))
+    (let ((fallback nil))
+      (handler-bind ((nami:batched-build-fallback
+                       (lambda (c) (setf fallback c) (muffle-warning c))))
+        (nami:build-synthdefs names :block-size 64 :split split))
+      (false fallback "~:[scalar~;SIMD~]: ~A" nami:*simd* fallback))))
 
 (define-test int-reference
   (at::with-scratch-synthdef-cache (cache)
@@ -960,7 +968,8 @@ samples) each."
              append (loop for width in widths
                           for name = (numbered-name 'int-edges type-name width)
                           do (define-edge-synth name type-name width)
-                          collect name)))
+                          collect name))
+       :split t)
       (dolist (type *int-types*)
         (let* ((type-name (first type))
                (pairs (edge-pairs type 600))
@@ -979,10 +988,10 @@ samples) each."
                      (late (if (= width 1) 0 1)) ; z1's sample
                      (simd (am:run-synthdef name :frames frames :inputs wide-inputs :simd t))
                      (scalar (am:run-synthdef name :frames frames :inputs wide-inputs :simd nil)))
-                (when (> width 1)
-                  (true (find-if (lambda (r) (and (eq (getf r :kind) :per-sample) (= (getf r :width) width)))
-                                 (nami:synthdef-regions name))
-                        "~A width ~D: no SIMD region" type-name width))
+                (is equal (list (list (if (= width 1) :vector :per-sample) width))
+                    (mapcar (lambda (r) (list (getf r :kind) (getf r :width)))
+                            (nami:synthdef-regions name))
+                    "~A width ~D: regions" type-name width)
                 (is = (* width (length expected)) (length simd))
                 (is = (length scalar) (length simd))
                 (loop for (op . samples) in expected
@@ -1005,6 +1014,56 @@ each, at the first such frame."
     (append (differ "SIMD against scalar" simd scalar 0)
             (differ "SIMD against the reference" simd want late)
             (differ "scalar against the reference" scalar want late))))
+
+;;; The other two places where integer code is SIMD: a runtime loop, across
+;;; its iterations, and a local-feedback's chunks, across time.
+
+(define-test int-simd-loops-and-chunks
+  (at::with-scratch-synthdef-cache (cache)
+    (let* ((type (int-type 'i32))
+           (pairs (edge-pairs type 600))
+           (frames (length pairs))
+           (inputs (edge-inputs type pairs))
+           (ops '(("/" (/ a b)) ("mod" (mod a b)) ("rem" (rem a b)) ("ash 3" (ash a 3)) ("ash -3" (ash a -3))
+                  ("f64 to i32" (i32 x)) ("i32 to u8" (u8 a))))
+           (names '(int-loops int-chunks)))
+      (flet ((outs (wrap)
+               ;; Each op, where WRAP puts it and binds A, B and X (from
+               ;; inputs 0, 1 and 2).
+               (loop for (nil form) in ops
+                     for bus from 0
+                     collect `(out ,bus ,(funcall wrap `(f64 ,form))))))
+        ;; Up to 11 iterations: groups of four and a rest.
+        (nami::define-synthdef 'int-loops '((n 11))
+          (outs (lambda (form)
+                  `(loop for k below n :max 11
+                         sum (let ((a (i32 (- (%input 0) k))) (b (i32 (+ (%input 1) k))) (x (* (%input 2) (+ k 1))))
+                               ,form))))
+          :internal t)
+        (nami::define-synthdef 'int-chunks '()
+          (outs (lambda (form)
+                  `(local-feedback (y :delay 37)
+                     (let ((a (i32 (+ (%input 0) y))) (b (i32 (%input 1))) (x (+ (%input 2) y)))
+                       (+ (* 1/2 y) ,form)))))
+          :internal t))
+      (true (find :chunked (nami:synthdef-regions 'int-chunks) :key (lambda (r) (getf r :kind))))
+      (dolist (name names)
+        (dolist (helper '("div_i32x4(" "mod_i32x4(" "rem_i32x4(" "cvt_i32x4(" "simd_shl(" "simd_shr("))
+          (true (search helper (at::proc-text (at::emitted-source name) "segment"))
+                "~A: no ~A in its SIMD code" name helper)))
+      (prebuild-simd-and-scalar names)
+      (dolist (name names)
+        (flet ((run (simd)
+                 (am:run-synthdef name :frames frames :inputs (subseq inputs 0 3) :simd simd
+                                       :events (when (eq name 'int-loops)
+                                                 (loop for n in '(8 3 5 0 11)
+                                                       for frame from 100 by 100
+                                                       collect `(,frame :n ,n))))))
+          (loop for simd in (run t)
+                for scalar in (run nil)
+                for (op) in ops
+                do (true (find-if-not #'zerop scalar) "~A ~A: silent" name op)
+                   (check-bit-equal simd scalar (format nil "~A ~A" name op))))))))
 
 ;;; What the bits need not show: a conversion from f64 to an integer that
 ;;; doesn't fit is undefined in LLVM, yet can come out right by luck (MIN / -1

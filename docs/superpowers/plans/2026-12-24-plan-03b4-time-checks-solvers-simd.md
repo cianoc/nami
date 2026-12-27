@@ -69,6 +69,17 @@ From Cian, 2026-12-26, after Task 8's timings:
     Medians of about 1,100 rounds in one run with the Mac quiet, before (`314a2e1`), after (`3e68fb6`) and scalar in turn; a second run agreed within 1%. All channels together, with the test oscillators and the writing of the output included, so they can't be compared with the prototypes' table below.
 12. No library or workshop ugen uses integer `/`, `mod` or `rem`, so none has that loss. Checked in the code emitted for all 47 at 1, 2 and 4 channels, before and after Task 8: apart from helpers that are no longer emitted when unused, only `irand` changed, by one i64 to f64 conversion that is now a vector one.
 
+From Cian, 2026-12-26, before Task 9:
+
+13. Letting the compiler choose scalar code for a region where SIMD is slower is a follow-up after 3b4, not part of Task 9, and it starts with the first rule only. It is on the roadmap, unscheduled.
+    - **The rule:** a per-sample region 2 channels wide with an 8 to 32-bit integer `/`, `mod` or `rem` is scalar. On arm64 only, until there are real amd64 timings.
+    - **Estimate:** about 25 lines in the compiler, 10 of them a way to force SIMD, and 60 to 80 of tests. A cost table for regions that mix integer division with filters would bring the compiler part to 55 to 70 lines; it is not planned.
+    - **It decides for whole regions, not node by node:** each crossing between vectors and lanes costs time. The bitcrusher before Task 8 was such a mix, and took 16.9 ns at 2 channels on macOS, against 15.6 all in vectors and 10.6 all scalar.
+    - **Measurements it needs, before any code:** one quiet slot on macOS and Linux arm64, SIMD against scalar, at 2 and 4 channels: the bitcrusher alone, then with one `lpf`, four `lpf`, a `saw` and eight shapers. If the filters cost the same either way, the first rule is enough. Real amd64 timings before the rule applies there.
+    - **Risks:** output can't change, since scalar and SIMD builds are bit-equal, so a wrong choice costs only speed. The 2-lane tests (`int-simd-edges`, `int-simd`, the contract tests at 2 channels) would silently compare scalar with scalar, so tests need a way to force SIMD, which is part of the cache hash too. On amd64, scalar integer division may be much slower than on arm64. It needs a new compiler version.
+    - **What shows it is right:** the emitted code on both sides of the rule; the library's and workshop's emitted code unchanged (none divides integers, ruling 12); a table where the choice is never slower than the better of the two by more than the noise.
+14. Delays, runtime loops and local feedback are judged separately: any one can be kept and another dropped. The delay gate covers every library and workshop ugen with a delay at 1, 2 and 4 channels, as well as Task 9's 8. The timed cases are listed for Cian before the slot is asked for. If delays need a rule, Cian is told first, and it is written as one function that ruling 13's follow-up can extend.
+
 Also in force: stop for Cian at each listening check, each measured-number proposal, each spec change beyond S1–S8, and at Task 9's results if SIMD beside delays has to be limited, even by a simple rule, or dropped.
 
 ## What the prototypes showed

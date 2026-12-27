@@ -40,6 +40,7 @@ The spec marks these as later or far future, or as open risks with no design yet
 - Synthdef export as a CLAP plugin; the engine as a plugin (host-driven driver, in-process mode); Ableton Link; AU and LV2 hosting.
 - Spatial audio: layout tags, spatial ugens and the output stage.
 - A choice per region between SIMD across channels and scalar code, made by the compiler: SIMD can be the slower one at 2 to 4 channels, in code that is mostly division. Until then `simd-gain` compares the two and `:simd nil` turns SIMD off.
+- The first step of that choice, unscheduled: on arm64, a region 2 channels wide that divides 8 to 32-bit integers runs as scalar code. amd64 waits for real timings there. The estimate, risks and measurements are in ruling 13 of the 3b4 plan (`docs/superpowers/plans/2026-12-24-plan-03b4-time-checks-solvers-simd.md`).
 - SIMD across instances of one synthdef; parallel work inside a native ugen; fused groups compiled into one synthdef.
 - Engine-side asynchronous resampling between devices; a remote compile host; small Linux boards in baked mode.
 - Ugen library packaging; a general "domain with its own clock" framework.

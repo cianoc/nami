@@ -300,10 +300,16 @@ exactly the scalar code's."
                                             args)
                                     element elements))))))))
 
+(defun input-local (k)
+  "SEGMENT's local for the samples of audio input K: i<k>, but in64 for input
+64, because SEGMENT calls the type i64 by its name. It never does so with i8,
+i16 and i32, which inputs 8, 16 and 32 hide (see EMIT-INTEGER-HELPERS)."
+  (if (= k 64) "in64" (format nil "i~D" k)))
+
 (defun time-node-lines (base op lanes)
   "The lines of the node BASE of OP, :sample-time or :node-elapsed, at sample i
 or, with LANES (4), at the samples from i. SEGMENT declares time0, elapsed0 and
-start_frac. Sums are of ints: the input locals would shadow the name i64."
+start_frac. Sums are of ints, as i is."
   (flet ((at-samples (from element)
            (let ((type (scalar-odin-type element)))
              (if lanes
@@ -327,7 +333,7 @@ start_frac. Sums are of ints: the input locals would shadow the name i64."
 index i, with operands (FUNCALL REF operand-id channel)."
   (destructuring-bind (op &rest operands) (rest (loop-ir-node lir id))
     (let ((base (channel-base lir id k)))
-      (cond ((eq op :input) (list (format nil "~A := i~D[i]" base (first operands))))
+      (cond ((eq op :input) (list (format nil "~A := ~A[i]" base (input-local (first operands)))))
             ((member op '(:sample-time :node-elapsed)) (time-node-lines base op nil))
             ;; z1: the value kept from the last sample, then keep this one's.
             ((eq op :z1) (list (format nil "~A := ~A_prev" base base)
@@ -362,7 +368,7 @@ channel)."
     (let ((base (channel-base lir id k)))
       (case op
         (:input
-         (list (format nil "~A := intrinsics.unaligned_load((^f64x4)(&i~D[i]))" base (first operands))))
+         (list (format nil "~A := intrinsics.unaligned_load((^f64x4)(&~A[i]))" base (input-local (first operands)))))
         ((:sample-time :node-elapsed) (time-node-lines base op 4))
         ;; local-feedback, in a chunk: four samples of the line, which no
         ;; sample of the chunk wrote, then the four values stored there.
@@ -1411,7 +1417,7 @@ hex content hash. EMIT-LIBRARY writes the rest of a library."
       (loop for c below num-outputs
             do (out "	o~D := ctx.outputs[~D]~%" c c))
       (dolist (k (sort (mapcar #'third inputs) #'<))
-        (out "	i~D := ctx.inputs[~D]~%" k k))
+        (out "	~A := ctx.inputs[~D]~%" (input-local k) k))
       ;; The sample counter and the node's elapsed samples at frame 0.
       (when (loop-ir-reads-op-p lir :sample-time)
         (out "	time0 := int(ctx.sample_time)~%"))

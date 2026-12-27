@@ -239,6 +239,38 @@ built library (found by the descriptor's name, the hash)."
                                                 ((< i 13000) -3d0) (t 1.25d0)))))
                    "~A at ~D, events" kind sr)))))))
 
+;;; Audio input 64 is a local of SEGMENT, as Odin's type i64 is a name there: a
+;;; line's write position, an i64, is still stored. Inputs 8, 16 and 32 likewise.
+
+(defun check-input-64 (name body want-of)
+  "Checks the synthdef NAME of BODY, a form that reads audio inputs 8, 16, 32 and
+64 as X, SIMD and scalar, against (FUNCALL WANT-OF x), x their sum."
+  (at::with-scratch-synthdef-cache (cache)
+    (let* ((frames 300)
+           (numbers '(8 16 32 64))
+           (inputs (loop for k to 64
+                         collect (if (member k numbers)
+                                     (noise-input frames k)
+                                     (make-array frames :element-type 'double-float :initial-element 0d0))))
+           (sum (make-array frames :element-type 'double-float)))
+      (dotimes (i frames)
+        (setf (aref sum i) (reduce #'+ numbers :key (lambda (k) (aref (nth k inputs) i)))))
+      (nami::define-synthdef name '()
+        `((out 0 (let ((x (+ ,@(loop for k in numbers collect `(%input ,k))))) ,body)))
+        :internal t)
+      (dolist (simd '(t nil))
+        (false (first-mismatch (first (am:run-synthdef name :frames frames :inputs inputs :simd simd))
+                               (funcall want-of sum))
+               "~A ~:[scalar~;SIMD~]" name simd)))))
+
+(define-test delay-input-64
+  (check-input-64 'delay-input-64 '(delay-l x 1/1000 :max 1/500)
+                  (lambda (x) (delay-reference-run :l 1/500 48000 x (constantly 0.001d0)))))
+
+(define-test local-feedback-input-64
+  (check-input-64 'lfb-input-64 '(local-feedback (y :delay 37) (+ x (* 1/2 y)))
+                  (lambda (x) (comb-reference x 37))))
+
 ;;; Reset clears the lines: a reset instance renders what a fresh one does.
 
 (define-test delay-reset

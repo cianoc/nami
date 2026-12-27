@@ -428,8 +428,8 @@ vectors of 2 and 4 lanes, and those of their helpers that are in HELPERS (see
 ash_<t> (the count an i64) and cvt_<t> (from f64); and of div, rem, mod (up to
 32 bits) and cvt the vector versions, div_<t>x4 and so on."
   ;; <type>_t aliases each integer type (and i64, the shift count's) for the
-  ;; procs of a synthdef, whose input locals i8, i16, i32 and i64 shadow the
-  ;; types' own names.
+  ;; procs of a synthdef, whose input locals i8, i16 and i32 (INPUT-LOCAL)
+  ;; shadow the types' own names.
   (when elements
     (dolist (e (if (member :i64 elements) elements (cons :i64 elements)))
       (format stream "~A_t :: ~A~%" (element-odin-type e) (element-odin-type e)))

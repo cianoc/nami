@@ -1029,6 +1029,17 @@ files are deleted in any case."
 
 ;;; Against the model
 
+(defun hand-off-keeps-name-and-details-p ()
+  "True if a loop that's handed the frames of another one of its copies has all its details from the
+one it's named after. The end of one loop and the start of the next are scaled to one frame, twice in
+a row, so the second time the start plays first. In real sounds the two have the same details, so this
+only shows with NUMBERED-LOOPS: LOOP-HISTORY then takes a loop for the wrong one."
+  (let* ((s (looped-sound 3 '(0 3)))
+         (history (loop-history (list (join-sounds (list s s) :crossfade 0))
+                                '(nil nil ((:trim (0) (1 4)) (:scale (1) (1)) (:join (2 2) ()))))))
+    (or (equal '((((1 0 3 1) (2 3 6 2))) (((0)) ((1)) ((2) 2)) 3) history)
+        (format t "~&A loop has the name of one loop and the details of another: ~A~%" (printed history)))))
+
 (defun write-mismatches (seed out)
   "Writes (GENERATOR SEED CHAINS MISMATCHES JUDGED-CHANNELS) to OUT for each generator that the
 model judges."
@@ -1055,7 +1066,7 @@ model judges."
   "Prints the first mismatches of each chain that has any, then how many chains of each
 generator do. Returns true if none does, all chains were made, and regions were judged on some
 channels of those with silent outputs."
-  (let ((rows '()) (complete t))
+  (let ((rows '()) (complete (hand-off-keeps-name-and-details-p)))
     (run-in-processes "model" seed
       (lambda (path)
         (let ((*package* (find-package '#:nami-sound/tests)))
@@ -1713,6 +1724,16 @@ often than OLD, which has each of them at least once in the same place."
                always (or (= before after)
                           (and (= (first row) (second row)) (< 0 before after)))))))
 
+(defun only-channel-order-differs-p (old new)
+  "True if all that differs between the lines OLD and NEW is the order in which some regions list
+their channels. Edits of a region change the same channels then; only COPY uses the order. This is
+known difference 8 in the plan of S1c."
+  (flet ((in-order (row) (append (subseq row 0 3) (list (sort (copy-list (fourth row)) #'<)) (nthcdr 4 row))))
+    (and (equal (line-version old) (line-version new))
+         (equal '("regions") (mapcar #'first (differing-fields old new)))
+         (equal (last (fields old)) (last (fields new)))
+         (equal (mapcar #'in-order (line-value "regions" old)) (mapcar #'in-order (line-value "regions" new))))))
+
 (defun known-difference (old new)
   "The first of the kinds in *KNOWN-DIFFERENCES* for the chain of the lines OLD and NEW that is
 all that differs between them, or NIL:
@@ -1887,11 +1908,11 @@ the edits in OLD-LINES, the chain, that led to them."
   "Compares two logs of the same seeds from two versions of the code. Returns true if they have
 the same versions, no errors, and differ only where the old code is wrong by the model and
 the new code right, where copies of one region changed places, where copies of a loop swapped
-names, where JUDGED-WARNINGS finds the new warnings right, or as *KNOWN-DIFFERENCES* says.
+names, where regions list the same channels in another order, where JUDGED-WARNINGS finds the new warnings right, or as *KNOWN-DIFFERENCES* says.
 Prints the first line that breaks this in each of the first SHOW chains with any, and counts by
 kind."
   (let ((lines 0) (differing 0) (old-wrong 0) (new-wrong 0) (errors 0) (chains 0)
-        (places 0) (only-places 0) (swapped 0) (swapped-chains '()) (known 0) (known-chains '())
+        (places 0) (only-places 0) (swapped 0) (swapped-chains '()) (reordered 0) (known 0) (known-chains '())
         (judged 0) (judged-chains '()) (judged-kinds (make-hash-table :test #'equal))
         (bad 0) (bad-chains '()) (expected 0) (other-code-p nil)
         (accepted (make-hash-table :test #'equal)) (rejected (make-hash-table :test #'equal)))
@@ -1938,6 +1959,8 @@ kind."
                                   (cond ((and (null kinds) old new (loop-names-swapped-p old new))
                                          (incf swapped)
                                          (pushnew (line-chain old) swapped-chains :test #'string=))
+                                        ((and (null kinds) old new (only-channel-order-differs-p old new))
+                                         (incf reordered))
                                         ((and (null kinds) old new (known-difference old new))
                                          (incf known)
                                          (pushnew (line-chain old) known-chains :test #'string=))
@@ -1956,12 +1979,13 @@ kind."
     (format t "~&~%~:D versions. By the model, the old code is wrong in ~:D and the new code in ~:D.~%"
             lines old-wrong new-wrong)
     (format t "~:D differ: in ~:D the new code is right where the old code is wrong, in ~:D not.~%"
-            differing (- differing bad only-places swapped known judged)
-            (+ bad only-places swapped known judged))
+            differing (- differing bad only-places swapped reordered known judged)
+            (+ bad only-places swapped reordered known judged))
     (format t "Copies of one region changed places in ~:D, in ~:D of them with nothing else.~%"
             places only-places)
     (format t "Copies of a loop in one place swapped names in ~:D, in ~:D chain~:P, with nothing else.~%"
             swapped (length swapped-chains))
+    (format t "Regions list the same channels in another order in ~:D, with nothing else.~%" reordered)
     (format t "In ~:D, in ~:D chain~:P, only warnings about loops of other sounds differ, ~
                and the new ones are right.~%"
             judged (length judged-chains))

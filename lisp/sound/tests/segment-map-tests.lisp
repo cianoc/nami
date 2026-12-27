@@ -2523,6 +2523,114 @@ it makes a version that RECIPE has several times only once."
                                           s 0 ,frames)
                         '((0 2)) lost)))
 
+;;; The order of a region's channel list
+
+(defun region-in-two-orders ()
+  "A sound of 3 frames and 3 channels with a label, a loop, and a region on all frames of channels
+(2 0), and the same with two channels swapped and swapped back, so that its region, with the same
+id, lists them as (0 2)."
+  (let ((s (add-region (make-sound-from-arrays
+                        (loop for c below 3 collect (make-array 3 :initial-element (/ (1+ c) 10.0d0)))
+                        :sample-rate 1000 :format :f64
+                        :metadata '(:loops ((:mode :forward :start 0 :end 2 :count 0))))
+                       :r (fr 0) (fr 3) :channels '(2 0) :text "text"))
+        (swap '((0 1 0) (1 0 0) (0 0 1))))
+    (setf s (add-label s :l (fr 0) :end (fr 2)))
+    (values s (remix (remix s swap) swap))))
+
+(define-test region-details-after-hand-off-tests
+  :parent nami-sound/tests
+  ;; The end of one region and the start of the other are scaled to one frame, twice in a row. Only
+  ;; the end is heard. The second time it's handed the start, which plays just before it. Then the
+  ;; region has the details of the start, just as a loop has the name of its first piece.
+  (multiple-value-bind (s other) (region-in-two-orders)
+    (flet ((lists (first second)
+             (let ((joined (join-sounds (list first second) :crossfade 0)))
+               (mapcar #'region-channels
+                       (sound-regions
+                        (apply-to-region joined nil
+                                         (lambda (x)
+                                           (let ((y (test-scale-sound (trim x (fr 1) (fr 4)) 1)))
+                                             (join-sounds (list y y) :crossfade 0)))
+                                         :crossfade 0))))))
+      (is equal '((2 0) (0 2)) (lists s other))
+      (is equal '((0 2) (2 0)) (lists other s)))))
+
+(define-test joined-region-parts-keep-the-first-channel-order-tests
+  :parent nami-sound/tests
+  ;; The code before S1c gave the list of the last part, (0 2). Which one it is has a meaning
+  ;; only for COPY. The plan of S1c has this as known difference 8.
+  (multiple-value-bind (s other) (region-in-two-orders)
+    (let ((c (cut (join-sounds (list s other) :crossfade 0) (fr 1) (fr 4))))
+      (is equal '((2 0)) (mapcar #'region-channels (sound-regions c)))
+      (is equalp '(0.3d0 0.1d0)
+          (map 'list (lambda (channel) (aref channel 0)) (sound-samples (copy c :r)))))))
+
+(define-test parts-of-a-lane-have-the-same-details-tests
+  :parent nami-sound/tests
+  ;; When parts are joined, or slivers handed off, the result has the details of one of them. Only
+  ;; the channel lists of a region's parts may differ, and the channels that a region lists are
+  ;; those that its lanes are on, whatever these lists say. 200 random chains with one region in
+  ;; two orders, and on other channels.
+  (let ((rng (sb-ext:seed-random-state 20261227)) (lists 0) (wrong '()))
+    (labels ((pick (list) (nth (random (length list) rng) list))
+             (details (object)
+               (etypecase object
+                 (nami-sound::region (list (nami-sound::region-id object) (region-name object) (region-text object)))
+                 (nami-sound::label (list (nami-sound::label-id object) (label-name object) (label-text object)))
+                 (nami-sound::loop-track
+                  (list (nami-sound::loop-track-id object) (nami-sound::loop-track-mode object)
+                        (nami-sound::loop-track-count object) (nami-sound::loop-track-length object)))))
+             (compare-parts (a b)
+               (let ((a (nami-sound::part-object a)) (b (nami-sound::part-object b)))
+                 (unless (equal (details a) (details b)) (push (list a b) wrong))
+                 (when (and (nami-sound::region-p a) (not (equal (region-channels a) (region-channels b))))
+                   (incf lists))))
+             (step-on (s pool depth)
+               (let* ((n (sound-frames s)) (a (random n rng)) (b (+ a 1 (random (- n a) rng)))
+                      (other (pick pool)) (permutation (pick '(((0 1 0) (1 0 0) (0 0 1)) ((0 0 1) (0 1 0) (1 0 0))))))
+                 (ecase (random (if (plusp depth) 8 6) rng)
+                   ((0 1) (if (< n 40) (join-sounds (list s other) :crossfade 0) s))
+                   (2 (if (< (- b a) n) (cut s (fr a) (fr b)) s))
+                   (3 (reverse-sound s))
+                   (4 (test-scale-sound s (1+ (random 12 rng))))
+                   (5 (remix (remix s permutation) permutation))
+                   ((6 7) (apply-to-region s (when (zerop (random 2 rng)) (span a b))
+                                           (lambda (x)
+                                             (let ((y x))
+                                               (dotimes (k 3 y) (setf y (step-on y (list x y other) (1- depth))))))
+                                           :crossfade 0))))))
+      (sb-int:encapsulate 'nami-sound::%append-part 'check
+                          (lambda (function parts part)
+                            (when parts (compare-parts (first parts) part))
+                            (funcall function parts part)))
+      (sb-int:encapsulate 'nami-sound::%hand-off 'check
+                          (lambda (function lane keep-slivers-p)
+                            (loop for (a b) on (coerce (nami-sound::lane-parts lane) 'list)
+                                  while b do (compare-parts a b))
+                            (funcall function lane keep-slivers-p)))
+      (sb-int:encapsulate 'nami-sound::%run-channels 'check
+                          (lambda (function mask object-channels channels)
+                            (let ((listed (funcall function mask object-channels channels)))
+                              (unless (= mask (if listed
+                                                  (nami-sound::%channels->mask listed)
+                                                  (nami-sound::%full-mask channels)))
+                                (push (list mask object-channels listed) wrong))
+                              listed)))
+      (unwind-protect
+           (muffling
+             (dotimes (chain 200)
+               (multiple-value-bind (s other) (region-in-two-orders)
+                 (let ((pool (list s other (remix s '((0 0 1) (0 1 0) (1 0 0)))
+                                   (remix s '((0 1 0) (1 0 0) (0 0 1)))))
+                       (x (join-sounds (list s other) :crossfade 0)))
+                   (dotimes (k 6) (setf x (step-on x pool 2)))))))
+        (dolist (name '(nami-sound::%append-part nami-sound::%hand-off nami-sound::%run-channels))
+          (sb-int:unencapsulate name 'check))))
+    (is equal '() wrong)
+    ;; It came to that at all.
+    (true (plusp lists))))
+
 (define-test step-that-changes-nothing-keeps-lost-loops-tests
   :parent nami-sound/tests
   ;; S twice has loops [0, 2) and [2, 4). Frames 1 and 2 joined to themselves have the start of

@@ -1179,7 +1179,8 @@ the side that comes first in the output. Each channel and each cut is decided fo
 counting parts, or the earlier of two. A chain goes on only while each part plays on
 exactly from the one before. Slivers in a chain without a heard part are dropped, unless
 KEEP-SLIVERS-P. All frames of a part that gets some of a loop are then from everything the
-slivers were from too, and the first one is named after the first of them."
+slivers were from too, and the first one is named after the first of them. The part's other
+details are from that one as well."
   (let* ((parts (lane-parts lane)) (count (length parts)))
     (if (every #'%heard-p parts)
         lane
@@ -1199,7 +1200,8 @@ slivers were from too, and the first one is named after the first of them."
                      (if (= low high)
                          part
                          (let ((longer (copy-part part)) (first (aref parts low)) (last (aref parts high)))
-                           (setf (part-cov-start longer) (min (part-cov-start first) (part-cov-start last))
+                           (setf (part-object longer) (part-object first)
+                                 (part-cov-start longer) (min (part-cov-start first) (part-cov-start last))
                                  (part-cov-end longer) (max (part-cov-end first) (part-cov-end last)))
                            (when (part-origins part)
                              (setf (part-origins longer) (origins part low high)))

@@ -295,7 +295,7 @@ The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand
 
 - `read-sound` and `make-sound-from-arrays` should check for positions past the sound's end.
 - A false warning, which `main` gives too. E has a loop, and S is E with silence inserted inside that loop. A region function on S that cuts the silence out again, and also trims E, gives the loop back whole, but still warns that it was dropped. When warnings are decided, a loop put together from pieces that were cut off before the edit doesn't count as whole.
-- *Proposed, waiting for Cian's approval (2026-12-27):* a region's channels are always listed in ascending order, while a selection keeps the order it was written in. That would remove known difference 8, but change what `copy` gives for a region written as `(2 0)`.
+- A region's channels in ascending order (approved by Cian, 2026-12-27, as a follow-up). It removes known difference 8, but changes what `copy` gives for a region written as `(2 0)`. The spec sentence, approved word for word, lands with the code: "A region's channels are always listed in ascending order; a selection keeps the order it was written in, and `copy` puts its output channels in that order."
 
 **Known bug, to fix after S1c (Cian, 2026-12-26):** a channel that one output mixes and another passes on alone. Its regions are divided on both outputs. This isn't an accepted difference, and it isn't fixed in S1c: Appendix E.
 
@@ -513,6 +513,7 @@ Per-task review: no; the whole-branch review follows at once.
   - Not on the list: silent outputs (Q11). The model isn't changed for them.
   - A rule that Cian approves during Task 5 is added here, word for word, in the commit that brings it into the spec.
 - [ ] **Step 5b: Compare the corrected model with S1c's scratch version** of it, after the commit: both on the recipe, on the suite's tests of the model, and on the same stress seeds, version by version. Report every difference to Cian; don't change the maintainer's work.
+  For step 6 (Cian, 2026-12-27): run at least 100,000 `guests-in-functions` chains on fresh seeds, old code against new, and let the model judge them too. If a difference has exactly the cause of known difference 9 or 10, and the model agrees with the new code, list it and carry on. Stop for anything else.
 - [ ] **Step 6: Large runs,** against the corrected model. E2 with at least 500,000 chains on fresh seeds, in runs of about a minute each. E3 on seeds 1–14. Report known mismatches the old code had, those left (0), those of Q13's cause (0 from now on), and anything else (0). A mismatch in `silent-outputs` with exactly the cause noted under Q11 (the run's own step for `remix`) is checked by hand and counted; stop and tell Cian if there are more than three, or if one has another cause. The old logs need new verdicts first: copy the corrected model into the old tree and record them again.
 - [ ] **Step 7: Timings** before and after, alone on the machine, for every row of the baseline, with S1a's cut beside them. Say plainly, for each of the three points of the success criterion, whether it is met.
 - [ ] **Step 8:** All of these pass: `lisp/sound/test.sh`, `engine` and `docs` modes (the reference unchanged), `lisp/patterns/test.sh`, `make test`. Commit: `sound: remove the piece and run code that lanes replace`.

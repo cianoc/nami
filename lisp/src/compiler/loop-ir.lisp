@@ -647,7 +647,7 @@ width, then :loop t when the region runs a runtime loop, :delay t when it
 has a delay line, :chunks t when it has a local-feedback line, and :inner t
 when it is as wide as a state variable that is a vector inside one channel, one of
 the table INNER (GRAPH-INNER). Any of the first three makes a :per-sample region
-SIMD across channels only with the last (SIMD-REGION-P)."
+SIMD across channels only with the last, at least 32 wide (SIMD-REGION-P)."
   (let* ((segment (loop-ir-segment lir))
          (parent (make-hash-table)))
     (labels ((root (id)
@@ -717,7 +717,8 @@ region of width 2 or more across its channels (see *SIMD*). A region with a
 delay line has :DELAY T beside the others, one with a runtime loop :LOOP T and one
 with a local-feedback :CHUNKS T: these are computed across their channels only
 when they also have :INNER T, that is, when W is the width of a vector that a ugen
-keeps inside one channel, as SAW does, rather than the number of channels.
+keeps inside one channel, as SAW does, rather than the number of channels, and W is
+at least 32.
 
 Examples:
 (defsynth doc-pair ((freq 220)) (out 0 (list (lf-saw freq) (z1 (lf-saw freq)))))

@@ -14,7 +14,7 @@
 ;;;; functions SBCL's TAN, SIN, ... call for a double, so references can match
 ;;;; bit for bit.
 
-(defparameter *compiler-version* "0.39.0"
+(defparameter *compiler-version* "0.40.0"
   "The version of the defsynth compiler, a string; part of every synthdef
 hash, so a new compiler rebuilds every synthdef.
 
@@ -42,8 +42,8 @@ a :per-sample region of width N >= 2 computes its values and state in
 #simd[W]f64 lanes (SIMD across channels; see EMIT-SYNTHDEF-BODY), and
 :vector regions are vectorised across time when *VECTORIZE-ACROSS-TIME*.
 A region with a delay line, a runtime loop or a local-feedback is computed in
-lanes only when it is wide because of a vector inside one channel, as SAW's
-is, not because of its many channels (see SYNTHDEF-REGIONS).
+lanes only when it is wide because of a vector at least 32 wide inside one
+channel, as SAW's is, not because of its many channels (see SYNTHDEF-REGIONS).
 NIL: no SIMD at all; every channel is scalar code. Part of the synthdef
 hash.
 

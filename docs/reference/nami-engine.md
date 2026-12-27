@@ -103,8 +103,8 @@ the calling thread, at low priority and on one thread; a failure signals
 SYNTH-BUILD-ERROR with Odin's output. SIMD (default *SIMD*, which is T)
 true emits SIMD code: a per-sample region of N >= 2 channels computes them
 in #simd[W]f64 lanes (one with a delay line, a runtime loop or a local-feedback
-only for a vector inside one channel, see SYNTHDEF-REGIONS), and stateless
-regions are vectorised across time (when *VECTORIZE-ACROSS-TIME*); NIL emits
+only for a vector at least 32 wide inside one channel, see SYNTHDEF-REGIONS), and
+stateless regions are vectorised across time (when *VECTORIZE-ACROSS-TIME*); NIL emits
 every channel as scalar code. It is part of the hash, so the two builds are
 cached apart; the output is the same, bit for bit. Reads the build environment
 first (see REFRESH-BUILD-ENVIRONMENT).
@@ -1386,7 +1386,8 @@ region of width 2 or more across its channels (see *SIMD*). A region with a
 delay line has :DELAY T beside the others, one with a runtime loop :LOOP T and one
 with a local-feedback :CHUNKS T: these are computed across their channels only
 when they also have :INNER T, that is, when W is the width of a vector that a ugen
-keeps inside one channel, as SAW does, rather than the number of channels.
+keeps inside one channel, as SAW does, rather than the number of channels, and W is
+at least 32.
 
 Examples:
 
@@ -2970,8 +2971,8 @@ a :per-sample region of width N >= 2 computes its values and state in
 #simd[W]f64 lanes (SIMD across channels; see EMIT-SYNTHDEF-BODY), and
 :vector regions are vectorised across time when *VECTORIZE-ACROSS-TIME*.
 A region with a delay line, a runtime loop or a local-feedback is computed in
-lanes only when it is wide because of a vector inside one channel, as SAW's
-is, not because of its many channels (see SYNTHDEF-REGIONS).
+lanes only when it is wide because of a vector at least 32 wide inside one
+channel, as SAW's is, not because of its many channels (see SYNTHDEF-REGIONS).
 NIL: no SIMD at all; every channel is scalar code. Part of the synthdef
 hash.
 

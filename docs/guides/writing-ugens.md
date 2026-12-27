@@ -568,8 +568,8 @@ same, bit for bit, so only the cost changes.
 
 Next to a delay line, a runtime loop or a `local-feedback`, having many channels
 isn't enough: what is computed together with one of these uses SIMD lanes only when
-it is wide because of a vector inside one channel, such as the 32 samples that
-`saw` keeps for each of its channels.
+it is wide because of a vector at least 32 wide inside one channel, such as the 32
+samples that `saw` keeps for each of its channels.
 
 ## A cascade of stages: a state array and a loop
 

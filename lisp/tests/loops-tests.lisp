@@ -147,7 +147,7 @@ NaN 0, then clamped to [0, MAX]."
 
 (define-test loop-simd-exact
   (with-inside-ugens
-    (at::with-scratch-synthdef-cache (cache)
+    (with-narrow-simd
       (eval '(nami:defugen loop-test-cascade (in b (stages :expand nil))
               ;; A DO loop that carries state.
               (state (z #(0 0 0 0 0 0)) (y 0))
@@ -176,58 +176,61 @@ NaN 0, then clamped to [0, MAX]."
                                      (vec (- (+ (* a a) (* b b)) (+ 1 (abs u))) (- a (* 2 b)))))
                                  (vec 2 0.6d0))
                    (vec 1 10))))
-      (flet ((cases (params bodies)
-               (loop for w in '(2 3 4 5 7 8)
-                     append (loop for (what body) in bodies
-                                  for i from 0
-                                  ;; :KS, a factor per channel.
-                                  for ks = `(list ,@(loop for k below w collect (/ (+ 3 (* 2 k)) 7)))
-                                  collect (list (define-inside-ugen (numbered-name (if params 'loop-simd 'newton-simd) w i)
-                                                  w (subst ks :ks body) params)
-                                                w what))))
-             (inputs (frames) (loop for seed from 1 to 8 collect (noise-input frames seed))))
-        (check-simd-exact
-         (append
-          (saw-and-pulse-cases 'loop-simd-saw '(+ v (loop for i below n :max 6 sum (/ v (+ 1 (f64 i)))))
-                               '((n 6)))
-          (cases '((n 6))
-                 '(("a sum of each channel's terms, its result on that channel"
-                    (let ((v (onepole x 900)))
-                      (onepole (* v (+ 1 (loop for i below n :max 6 sum (/ v (+ 1 (f64 i)))))) 700)))
-                   ("a sum fed back to the channel its terms read"
-                    (fb (y) (+ x (* 1/8 (loop for i below n :max 6 sum (/ y (+ 1 (f64 i))))))))
-                   ("a sum with state per iteration"
-                    (+ (onepole x 900) (loop for i below n :max 6 sum (* 1/9 (sin-osc (* 300 :ks (+ 1 (f64 i))))))))
-                   ("maximize when"
-                    (let ((v (onepole x 900)))
-                      (+ v (onepole (loop for i below n :max 6 when (> (* v (+ 1 (f64 i))) 1/50)
-                                          maximize (* v (+ 1 (f64 i))))
-                                    700))))
-                   ("one collect for all channels"
-                    (let ((c (loop for i below n :max 6 collect (sin-osc (* 100 (+ 1 (f64 i)))))))
-                      (onepole (* :ks x (+ 1 (aref c 0) (aref c 2) (f64 (length c)))) 700)))
-                   ("do, carrying state" (onepole (+ x (loop-test-cascade (onepole x 900) (* 1/9 :ks) n)) 700))
-                   ("an integer sum"
-                    (onepole (+ x (* 1/900 (f64 (loop for i below n :max 6
-                                                      sum (logand (i64 (* 1000 (onepole x 900))) (+ i 21))))))
-                             700))
-                   ("integer state"
-                    (let ((v (inside-mod x))) (+ v (loop for i below n :max 6 sum (/ v (+ 1 (f64 i)))))))
-                   ("a sum, then a delay line"
-                    (let ((v (onepole x 900)))
-                      (delay-l (+ v (loop for i below n :max 6 sum (/ v (+ 1 (f64 i))))) 1/301 :max 1/50))))))
-         (inputs 600)
-         ;; Counts of 0, 1, the maximum, one more than the lanes, above the maximum, and
-         ;; changed by events off the multiples of 4.
-         :runs '((:args (:n 0)) (:args (:n 1)) (:args (:n 6)) (:args (:n 5)) (:args (:n 9))
-                 (:args (:n 2) :events ((101 :n 6) (330 :n 1)) :start-offset 181/4)))
+      (labels ((cases (params bodies)
+                 (loop for w in '(2 3 4 5 7 8)
+                       append (loop for (what body) in bodies
+                                    for i from 0
+                                    ;; :KS, a factor per channel.
+                                    for ks = `(list ,@(loop for k below w collect (/ (+ 3 (* 2 k)) 7)))
+                                    collect (list (define-inside-ugen (numbered-name (if params 'loop-simd 'newton-simd) w i)
+                                                    w (subst ks :ks body) params)
+                                                  w what))))
+               (check-counts (cases)
+                 ;; Counts of 0, 1, the maximum, one more than the lanes, above the maximum, and
+                 ;; changed by events off the multiples of 4.
+                 (check-simd-exact cases (inputs)
+                                   :runs '((:args (:n 0)) (:args (:n 1)) (:args (:n 6)) (:args (:n 5)) (:args (:n 9))
+                                           (:args (:n 2) :events ((101 :n 6) (330 :n 1)) :start-offset 181/4))))
+               (inputs () (loop for seed from 1 to 8 collect (noise-input 600 seed))))
+        ;; In a cache that isn't WITH-NARROW-SIMD's, so by the normal rule.
+        (at::with-scratch-synthdef-cache (cache)
+          (check-counts
+           (saw-and-pulse-cases 'loop-simd-saw '(+ v (loop for i below n :max 6 sum (/ v (+ 1 (f64 i)))))
+                                '((n 6)))))
+        (check-counts
+         (cases '((n 6))
+                '(("a sum of each channel's terms, its result on that channel"
+                   (let ((v (onepole x 900)))
+                     (onepole (* v (+ 1 (loop for i below n :max 6 sum (/ v (+ 1 (f64 i)))))) 700)))
+                  ("a sum fed back to the channel its terms read"
+                   (fb (y) (+ x (* 1/8 (loop for i below n :max 6 sum (/ y (+ 1 (f64 i))))))))
+                  ("a sum with state per iteration"
+                   (+ (onepole x 900) (loop for i below n :max 6 sum (* 1/9 (sin-osc (* 300 :ks (+ 1 (f64 i))))))))
+                  ("maximize when"
+                   (let ((v (onepole x 900)))
+                     (+ v (onepole (loop for i below n :max 6 when (> (* v (+ 1 (f64 i))) 1/50)
+                                         maximize (* v (+ 1 (f64 i))))
+                                   700))))
+                  ("one collect for all channels"
+                   (let ((c (loop for i below n :max 6 collect (sin-osc (* 100 (+ 1 (f64 i)))))))
+                     (onepole (* :ks x (+ 1 (aref c 0) (aref c 2) (f64 (length c)))) 700)))
+                  ("do, carrying state" (onepole (+ x (loop-test-cascade (onepole x 900) (* 1/9 :ks) n)) 700))
+                  ("an integer sum"
+                   (onepole (+ x (* 1/900 (f64 (loop for i below n :max 6
+                                                     sum (logand (i64 (* 1000 (onepole x 900))) (+ i 21))))))
+                            700))
+                  ("integer state"
+                   (let ((v (inside-mod x))) (+ v (loop for i below n :max 6 sum (/ v (+ 1 (f64 i)))))))
+                  ("a sum, then a delay line"
+                   (let ((v (onepole x 900)))
+                     (delay-l (+ v (loop for i below n :max 6 sum (/ v (+ 1 (f64 i))))) 1/301 :max 1/50))))))
         (check-simd-exact
          (cases '()
                 '(("a clipper" (onepole (loop-test-clipper (* 10 (onepole x 900))) 700))
                   ("a clipper fed back" (fb (y) (loop-test-clipper (* 9 :ks (- x (* 1/2 y))))))
                   ("a solution held in state" (* :ks (loop-test-held (onepole x 900))))
                   ("two unknowns" (onepole (loop-test-pair (onepole x 900)) 700))))
-         (inputs 600))))))
+         (inputs))))))
 
 ;;; A ranged count with no :max: the range's upper bound is the maximum,
 ;;; and a value above it, which :CLAMP NIL lets in, is clamped to it at run time.

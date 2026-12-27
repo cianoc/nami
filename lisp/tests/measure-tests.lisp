@@ -3624,8 +3624,41 @@ channel by channel; returns the SIMD outputs."
 ;;; The line or the loop itself is emitted as in any other region, channel by
 ;;; channel, and the rest of its region is vectors, with the bits of the :simd nil
 ;;; build: but only when the region is wide because of a vector inside one channel,
-;;; as a saw's 32 samples to come are, not because it has many channels
-;;; (SIMD-REGION-P). The tests are in delay-tests.lisp and loops-tests.lisp.
+;;; at least 32 wide, as a saw's 32 samples to come are, not because it has many
+;;; channels (SIMD-REGION-P). The tests are in delay-tests.lisp and loops-tests.lisp;
+;;; those that compare bits force the rule on narrower vectors (WITH-NARROW-SIMD),
+;;; which put every size of lane group beside each of the three.
+
+(defvar *narrow-simd-caches* 0 "How many WITH-NARROW-SIMD has made in this process.")
+
+(defun call-with-narrow-simd (function)
+  (let* ((cache (merge-pathnames (format nil "build/test-narrow-simd-~D-~D/" (cffi:foreign-funcall "getpid" :int)
+                                         (incf *narrow-simd-caches*))
+                                 (nami:repository-root)))
+         (nami:*synthdef-cache-directory* cache))
+    (assert (null (nami::live-servers)) () "WITH-NARROW-SIMD while a server is running.")
+    (assert (not (sb-int:encapsulated-p 'nami::simd-region-p 'narrow-simd)) () "WITH-NARROW-SIMD inside another.")
+    (unwind-protect
+         (progn
+           (sb-int:encapsulate 'nami::simd-region-p 'narrow-simd
+                               (lambda (rule region)
+                                 (funcall rule (if (and (getf region :inner)
+                                                        (eq nami:*synthdef-cache-directory* cache))
+                                                   (list* :width (max 4096 (getf region :width)) region)
+                                                   region))))
+           (funcall function))
+      (sb-int:unencapsulate 'nami::simd-region-p 'narrow-simd)
+      (uiop:delete-directory-tree cache :validate t :if-does-not-exist :ignore))))
+
+(defmacro with-narrow-simd (&body body)
+  "BODY, in which a vector inside one channel makes its region SIMD beside a delay
+line, a runtime loop or a local-feedback whatever its width, as one at least 32 wide
+does. The compiler has no option for this: its rule, SIMD-REGION-P, is wrapped
+meanwhile. The hash doesn't cover it, so BODY has a synthdef cache of its own, deleted
+afterwards, in a directory that no other use has, as a library once opened can stay
+known by its path; and only code for that cache is forced, in any thread. A server
+knows libraries by hash alone, so none may be running."
+  `(call-with-narrow-simd (lambda () ,@body)))
 
 (defun define-inside-ugen (name width body &optional params)
   "Defines the ugen NAME, whose value is BODY, a form of X, a list of WIDTH inputs
@@ -3668,8 +3701,8 @@ gone."
   (mapcar (lambda (r) (list (getf r :kind) (getf r :width))) (nami:synthdef-regions name)))
 
 (defun check-simd-rule (key beside)
-  "Checks which regions with BESIDE in them, a form of V, a value, are SIMD: those
-of KEY, the key of FIND-REGIONS for what BESIDE is."
+  "Checks which regions with BESIDE in them, a form of V, a value, are SIMD. KEY is
+the key of FIND-REGIONS for what BESIDE is."
   (flet ((define (value)
            (nami::define-synthdef 'simd-rule '() `((out 0 (let ((v ,value)) ,beside))) :internal t))
          (pitches (n) `(list ,@(loop for c below n collect (+ 110 (* 17 c)))))
@@ -3682,10 +3715,14 @@ of KEY, the key of FIND-REGIONS for what BESIDE is."
                      "~A at ~D: ~S" ugen n (nami:synthdef-regions 'simd-rule))
                (true (search "f64x4{s." (segment-text 'simd-rule t)) "~A at ~D: no vectors" ugen n)))
     (with-inside-ugens
-      (dolist (n '(2 3 4 5 8))
+      (dolist (n '(2 3 4 5 8 31 32 40))
         (let ((name (define-inside-ugen (numbered-name 'simd-rule n) n `(let ((v (onepole x 900))) ,beside))))
           (is equal `((:per-sample ,n)) (region-shapes name))
-          (true (vector-state-p name) "~D inside a channel: no vectors" n))))
+          (true (getf (first (nami:synthdef-regions name)) :inner) "~D inside a channel" n)
+          (cond ((>= n 32) (true (vector-state-p name) "~D inside a channel: no vectors" n))
+                (t (true (scalar-source-p name) "~D inside a channel: not the scalar code" n)
+                   (with-narrow-simd
+                     (true (vector-state-p name) "~D inside a channel, forced: no vectors" n)))))))
     ;; Many channels alone: the scalar code, also at a saw's width.
     (dolist (n '(2 4 8 32))
       (define `(lpf ,(inputs n) (+ 900 (* 300 ,(inputs n)))))
@@ -3702,9 +3739,9 @@ of KEY, the key of FIND-REGIONS for what BESIDE is."
 (defun check-simd-exact (cases inputs &key (runs '(())))
   "Checks CASES, ((name width what [region-width]) ...), synthdefs of
 DEFINE-INSIDE-UGEN: that each is one region of its width, or REGION-WIDTH, in
-vectors, and that its outputs on the first of INPUTS
-are bit-equal with SIMD and without, in blocks of 1 and 64 samples, with each
-of RUNS, more arguments of RUN-SYNTHDEF."
+vectors (if narrower than 32, call it in WITH-NARROW-SIMD), and that its outputs on
+the first of INPUTS are bit-equal with SIMD and without, in blocks of 1 and 64
+samples, with each of RUNS, more arguments of RUN-SYNTHDEF."
   (dolist (block-size '(1 64))
     (dolist (simd '(t nil))
       (let ((nami:*simd* simd))

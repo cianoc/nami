@@ -1332,7 +1332,7 @@ exact answer is at most 0; divided by DIVISOR when given."
   ;; Each kind of region reads the three values: SIMD across channels, four
   ;; samples at a time, and in a local-feedback's chunks. The start and the
   ;; events are off the multiples of 4.
-  (at::with-scratch-synthdef-cache (cache)
+  (with-narrow-simd
     (at::with-scratch-ugens (time-simd-delayed)
       (eval '(nami:defugen time-simd-delayed (g)
               (delay-n (fb (y)
@@ -1351,7 +1351,8 @@ exact answer is at most 0; divided by DIVISOR when given."
                                      (f64 (rem (sample-time) (list ,@(loop for c from 3 repeat width
                                                                            collect `(i64 ,c)))))))))
               ;; The values beside a delay line, which is scalar code, and a vector
-              ;; inside one channel, which makes the rest of the region SIMD.
+              ;; inside one channel, which makes the rest of the region SIMD (forced: it
+              ;; is narrower than 32).
               (:per-sample 6 (time-simd-delayed g) :simd)
               (:vector 2 (+ (sin (* g (list 100 200) (node-elapsed)))
                             (session-seconds)

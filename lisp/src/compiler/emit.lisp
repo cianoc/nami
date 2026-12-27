@@ -74,9 +74,9 @@
 ;;;; :simd nil build's (the contract tests check it).
 ;;;;
 ;;;; A region with a delay line, a runtime loop or a local-feedback is such a
-;;;; loop only when it is wide because of a vector inside one channel, as a
-;;;; saw's 32 samples to come are, not because it has many channels
-;;;; (SIMD-REGION-P); else its channels are scalar code. In one that is, the
+;;;; loop only when it is wide because of a vector at least 32 wide inside one
+;;;; channel, as a saw's 32 samples to come are, not because it has many
+;;;; channels (SIMD-REGION-P); else its channels are scalar code. In one that is, the
 ;;;; line, the loop (LOOP-LINES) or the local-feedback's line is the code it
 ;;;; is in any other region, channel by channel: what it reads is read from
 ;;;; the lanes, and its results are packed where a vector reads them.
@@ -749,16 +749,21 @@ code. One group of 2 lanes for N = 2, of 4 for N = 3 or 4; above, groups of
   "True when :vector regions are emitted vectorised across time."
   (and *simd* *vectorize-across-time* t))
 
+(defconstant +simd-inner-width+ 32
+  "SIMD-REGION-P's least width of a vector inside one channel: that of saw and pulse,
+which were timed. Narrower code of the same kind was often slower than scalar code.")
+
 (defun simd-region-p (region)
   "True when REGION is emitted with SIMD across channels. The one place that
 decides it: a rule on what is in a region goes here. A region with a delay line, a
 runtime loop or a local-feedback is only when it is wide because of a vector inside
-one channel, as a saw's 32 samples to come are (:inner, FIND-REGIONS), not because it
-has many channels: the line or the loop itself is emitted as in any other region
-(SIMD-NODE-P), and carrying values between it and the vectors costs more than a few
-channels gain. The output is the same bits either way."
+one channel (:inner, FIND-REGIONS), at least 32 wide (+SIMD-INNER-WIDTH+), as a saw's
+32 samples to come are, not because it has many channels: the line or the loop itself
+is emitted as in any other region (SIMD-NODE-P), and carrying values between it and
+the vectors costs more than a few channels gain. The output is the same bits either
+way."
   (and *simd* (eq (region-kind region) :per-sample) (>= (getf region :width) 2)
-       (or (getf region :inner)
+       (or (and (getf region :inner) (>= (getf region :width) +simd-inner-width+))
            (not (or (getf region :delay) (getf region :loop) (getf region :chunks))))))
 
 (defun simd-node-p (lir region id)

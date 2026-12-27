@@ -211,9 +211,10 @@ or an operand is an integer (types.lisp)."
                ;; Still needed? After an Odin (so LLVM) upgrade, delete
                ;; this clause, so the conversion is the plain <type>_t(a)
                ;; below without opaque_<type>'s volatile load, and run the
-               ;; test int-signed-to-unsigned-lanes
-               ;; (lisp/tests/types-tests.lisp) on Linux. If it passes,
-               ;; the workaround can go; see "Upgrading Odin" in the README.
+               ;; tests int-signed-to-unsigned and
+               ;; int-signed-to-unsigned-lanes (lisp/tests/types-tests.lisp)
+               ;; on Linux. If both pass, the workaround can go; see
+               ;; "Upgrading Odin" in the README.
                ((and (element-signed-p from) (not (element-signed-p element)))
                 (integer-helper-call "opaque" element nil (format nil "~A_t(~A)" ty a)))
                ;; Through the alias <type>_t: the input locals i8, i16,

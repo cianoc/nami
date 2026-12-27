@@ -50,6 +50,18 @@
 ;;;;     the same frame. Equal standing is having been split off as a separate copy the
 ;;;;     same number of times. Where channels differ at a merge, the higher channel's is
 ;;;;     split off too, so a mixed-in copy on a lower channel can win over it.
+;;;;   - When a mix joins matching parts of a region that were compressed to zero frames on
+;;;;     two channels, and they lie on different sides of a cut, the lower channel's side is
+;;;;     kept.
+;;;;   - When a mix brings parts of different copies of a region that were compressed to zero
+;;;;     frames, from opposite sides of a cut, to the same frame, the lower channel's part
+;;;;     counts as playing first.
+;;;;   - When a merge leaves copies that start at the same frame with equal standing, the
+;;;;     lowest channel that has one of them whole decides: of those on it, the one that came
+;;;;     first there before the merge gets the loop's identity.
+;;;;     "Came first there" means the copy that had the loop's identity on that channel. If
+;;;;     it's no longer among the tied ones, it's the next in line: split off less often, then
+;;;;     mixed in earlier.
 
 (defvar *ann-count* 0)
 
@@ -155,6 +167,10 @@ CELLS, and comes from all of them."
            (= (cell-cov-hi next) (cell-cov-lo prev)))))
 
 (defun cell-width (cell) (- (cell-cov-hi cell) (cell-cov-lo cell)))
+
+(defun cell-copy-depth (cell)
+  "How many times the copy that CELL plays was split off as a separate one."
+  (loop for copy = (cell-copy cell) then (third copy) while copy count t))
 
 ;;; Reading runs off the frames
 
@@ -350,7 +366,9 @@ handed off yet: that takes the whole edit."
                       (gaps (aref (ref-gaps out) c))
                       (mixed (make-hash-table))) ; boundary -> slivers placed from the source channels so far
                   (dolist (source (if (eq sources :none) '() sources))
-                    (let ((mine (make-hash-table))) ; the same, from this one, last to first
+                    (let ((mine (make-hash-table)) ; the same, from this one, last to first
+                          (played-here (make-hash-table)) ; output frame -> its (PLACE . CELL)s
+                          (source-lane (aref (ref-cells model) source)))
                       (flet ((place-sliver (p cell) (push cell (gethash p mine))))
                         (dolist (item (ref-play-order model source a b backward))
                           (if (consp item)
@@ -362,7 +380,7 @@ handed off yet: that takes the whole edit."
                                 (when (follows-p whole)
                                   (let ((heard (loop for u from 0 for f across played
                                                      when (and (<= (span-start item) f) (< f (span-end item)))
-                                                       collect (+ at u))))
+                                                       collect u)))
                                     (if heard
                                         (let ((cells (ref-share-evenly (placed whole) (length heard))))
                                           ;; Unscaled, each frame is still of the loops it was, and
@@ -374,11 +392,22 @@ handed off yet: that takes the whole edit."
                                                                  (span-cells item))
                                                   do (setf (cell-inst cell) (cell-inst old)
                                                            (cell-name cell) (cell-name old))))
-                                          (loop for i in heard for cell in cells
-                                                do (setf (aref lane i)
-                                                         (ref-add-cells (aref lane i) (list cell)))))
+                                          (loop for u in heard for cell in cells
+                                                for f = (aref played u)
+                                                for old = (nth (- f (span-start item))
+                                                               (span-cells item))
+                                                for place = (position old (aref source-lane f)
+                                                                      :test #'eq)
+                                                do (push (cons place cell)
+                                                         (gethash (+ at u) played-here))))
                                         (place-sliver (boundary (if backward (span-end item) (span-start item)))
                                                       (placed whole)))))))))
+                      ;; The copies at a frame stay in the order they have in the source,
+                      ;; wherever their spans start and whichever way they play.
+                      (loop for i being the hash-keys of played-here using (hash-value cells)
+                            do (setf (aref lane i)
+                                     (ref-add-cells (aref lane i)
+                                                    (mapcar #'cdr (sort cells #'< :key #'car)))))
                       (loop for p being the hash-keys of mine using (hash-value slivers)
                             do (setf (gethash p mixed)
                                      (ref-add-cells (gethash p mixed) (reverse slivers))))))
@@ -494,8 +523,10 @@ the slivers in chains without one, only loops keep theirs."
 (defun ref-separate-channels (m kinds &key spread)
   "Gives runs and slivers of KINDS that aren't on the lowest channel their copy
 reaches a copy of their own, so that they can share a channel. With SPREAD, puts
-every one on all channels. The same sliver on several channels is one sliver; of
-several alike at one boundary, the first on one channel is the first on another."
+every one on all channels: at each frame, those of the lowest channel first, and of
+one channel's, those split off less often before now first. The same sliver on several
+channels is one sliver; of several alike at one boundary, the first on one channel is
+the first on another."
   (let ((new-copy (make-hash-table :test #'eq))
         (tag (gensym "CHANNEL"))
         (groups '())) ; (LOWEST-CHANNEL . CELLS), for each run and each sliver
@@ -525,15 +556,20 @@ several alike at one boundary, the first on one channel is the first on another.
                      collect (let ((new (copy-cell cell)))
                                (setf (cell-copy new) (gethash cell new-copy (cell-copy cell)))
                                new)))
-             (separated (lanes c i)
+             (by-standing (cells) (stable-sort (copy-list cells) #'< :key #'cell-copy-depth))
+             (separated (lanes c i order)
                (append (renamed (remove-if #'spreads-p (aref (aref lanes c) i)))
                        (let ((all '()))
                          (dotimes (from (ref-channels m) all)
-                           (setf all (ref-add-cells
-                                      all (renamed (remove-if-not #'spreads-p (aref (aref lanes from) i))))))))))
+                           (let ((more (remove-if-not #'spreads-p (aref (aref lanes from) i))))
+                             (setf all (ref-add-cells all (renamed (funcall order more))))))))))
       (ref-map-cells m
-                     (lambda (c i cells) (declare (ignore cells)) (separated (ref-cells m) c i))
-                     (lambda (c p cells) (declare (ignore cells)) (separated (ref-gaps m) c p))))))
+                     (lambda (c i cells)
+                       (declare (ignore cells))
+                       (separated (ref-cells m) c i #'by-standing))
+                     (lambda (c p cells) ; slivers stay in the order they play
+                       (declare (ignore cells))
+                       (separated (ref-gaps m) c p #'identity))))))
 
 (defun ref-spread (m)
   "Labels, loops and marks are the whole sound's, so they reach every channel. That
@@ -576,7 +612,7 @@ can be recognised after an edit, and gives every sliver an identity. Returns
 
 (defun ref-copy-depth (run)
   "How many times RUN was made a separate copy."
-  (loop for copy = (cell-copy (first (fifth run))) then (third copy) while copy count t))
+  (cell-copy-depth (first (fifth run))))
 
 (defun ref-settle (m occurrences by-name)
   "Returns M ready for the next edit, and the OCCURRENCES of which no whole loop
@@ -585,7 +621,8 @@ is left. BY-NAME, a loop that several SOURCES have is one loop."
         (used '())
         (alive '()))
     ;; The first whole one keeps the name. Of several at one place, that's the original,
-    ;; not a copy mixed in with it; of equally deep copies, the lower channel's.
+    ;; not a copy mixed in with it; of equally deep copies, the lower channel's; and of
+    ;; several on that channel, the first in the order of the copies at a frame.
     (dolist (run (stable-sort (stable-sort (ref-runs m :loop) #'< :key #'ref-copy-depth)
                               #'< :key #'second))
       (when (ref-whole-loop-p run)
@@ -1712,7 +1749,22 @@ them, half of the sounds are stereo instead of a quarter."
                      (:edit-region (1) (1 2 nil ((:scale (0) (2)) (:split (1) (0)) (:trim (2) (1 2))
                                                  (:scale (2) (1)) (:merge (3 4) ()))))
                      (:reverse (2) ())))
-           :spans ()))
+           :spans ())
+          (:region-scaled-then-channels-mixed
+           ;; Most of the region is scaled to one frame, then the channels are mixed, which
+           ;; differ in one of the frames that were scaled.
+           :frames 8 :annotation (:region 0 8)
+           :recipe (:edit-region (:edit-region s 4 6 (1) ((:join (0 0) ()) (:scale (1) (2)))) nil nil nil
+                    ((:edit-region (0) (0 5 nil ((:split (0) (1)) (:merge (1 1) ()))))
+                     (:edit-region (1) (nil nil nil ((:scale-region (0) (0 7 1)) (:blend (1) ()))))))
+           :spans ((0 1) (1 2)))
+          (:loop-copies-separated-before-hand-off
+           ;; A merge separates the channels' copies of a loop before slivers are handed off,
+           ;; also when it's an edit of its own.
+           :frames 1 :annotation (:loop 0 1)
+           :recipe (:merge (:repeat (:scale (:split (:insert (:join (:scale s 4) (:scale s 4)) s 3) 0) 1))
+                           (:scale (:split (:insert (:join (:scale s 4) (:scale s 4)) s 3) 1) 2))
+           :spans ((0 1) (1 2))))
         do (destructuring-bind (&key frames annotation recipe spans) case
              (multiple-value-bind (model code) (recipe-spans frames annotation recipe)
                (is equal spans model "~(~A~), the model" name)
@@ -1762,6 +1814,87 @@ them, half of the sounds are stereo instead of a quarter."
                 (:merge (8 6 1) ())))
              '((0 3) (0 4)) '(0 4) '(:merge s (:split s 0))))))
 
+;; Copies of a loop that a merge leaves with equal standing at one frame. S has 4 frames
+;; with a loop on all of them, and STEPS are those of a region function on all of S. Then S
+;; replaces everything, so the loops that are lost are the copies without the name.
+(define-test merged-loop-identity-tests
+  :parent nami-sound/tests
+  (let ((two-copies
+          ;; 5 has only the first half of the loop. 7 has two copies: [0, 4), which has the
+          ;; name, and [0, 2), split off once by the merge.
+          '((:split (0) (0)) (:scale (1) (2)) (:insert-silence (2) (2 2)) (:trim (1) (0 2))
+            (:insert-silence (4) (2 2)) (:merge (1 3) ()) (:split (6) (0))))
+        (parts
+          ;; 1 is the loop, 3 four frames of silence, 4 the loop scaled to 2 frames.
+          '((:split (0) (0)) (:insert-silence (1) (0 4)) (:trim (2) (0 4)) (:scale (1) (2)))))
+    (loop
+      for (name channels loops dropped . steps) in
+      `(;; [0, 4) had the name on the only channel that has them whole, and still ties.
+        ("A: a part on the lower channel" 2 ((0 2) (0 4)) ((0 2))
+         ,@two-copies (:merge (5 7) ()))
+        ;; [0, 6) had the name, but is split off twice now, [0, 4) once.
+        ("B: the one with the name split off more often" 2 ((0 4) (0 6)) ((0 6))
+         (:split (0) (0)) (:insert-silence (1) (0 6)) (:trim (2) (0 6)) (:scale (1) (6))
+         (:overlay (3 4) (0)) (:overlay (5 1) (0)) (:trim (6) (4 6)) (:insert-silence (7) (2 4))
+         (:merge (8 6) ()))
+        ;; The lower channel has only [0, 2) whole.
+        ("C: the other one whole on the lower channel" 2 ((0 2) (0 4)) ((0 4))
+         ,@two-copies (:trim (7) (0 2)) (:insert-silence (8) (2 2)) (:merge (9 7) ()))
+        ;; [0, 3) is split off twice, the others once. Channel 1 has [0, 2) whole, not [0, 4).
+        ("D: three channels" 3 ((0 2) (0 3) (0 4)) ((0 3) (0 4))
+         (:split (0) (0)) (:scale (1) (3)) (:insert-silence (2) (3 1)) (:scale (1) (2))
+         (:insert-silence (4) (2 2)) (:overlay (1 3) (0)) (:overlay (6 5) (0)) (:trim (7) (2 4))
+         (:insert-silence (8) (0 2)) (:trim (7) (0 3)) (:insert-silence (10) (3 1))
+         (:merge (9 11 7) ()))
+        ;; [0, 2) is mixed in twice, then [0, 4) once, so that has the name. The lower channel
+        ;; has its end, so it's split off twice as well.
+        ("The one with the name mixed in last" 2 ((0 2) (0 4)) ((0 2))
+         ,@parts (:insert-silence (4) (2 2)) (:overlay (3 5) (0)) (:overlay (3 6) (0))
+         (:overlay (7 1) (0)) (:trim (8) (2 4)) (:insert-silence (9) (0 2)) (:merge (10 8) ()))
+        ;; All three tie, and [0, 4) had the name.
+        ("Three copies on one channel" 2 ((0 2) (0 3) (0 4)) ((0 2) (0 3))
+         (:split (0) (0)) (:scale (1) (3)) (:insert-silence (2) (3 1)) (:scale (1) (2))
+         (:insert-silence (4) (2 2)) (:merge (1 3 5) ()) (:split (6) (0))
+         (:trim (1) (3 4)) (:insert-silence (8) (0 3)) (:merge (9 7) ()))
+        ("Silence on a channel between them" 3 ((0 2) (0 4)) ((0 2))
+         ,@two-copies (:insert-silence (1) (0 4)) (:trim (8) (0 4)) (:merge (5 9 7) ()))
+        ;; The first merge splits [0, 4) off, so in the second one nothing differs from it.
+        ("Merged twice" 3 ((0 2) (0 4)) ((0 2))
+         ,@two-copies (:merge (5 7) ()) (:split (8) (0)) (:merge (5 5 9) ()))
+        ("Reversed twice before the merge" 2 ((0 2) (0 4)) ((0 2))
+         ,@two-copies (:reverse-region (7) (0 4)) (:reverse (8) ()) (:merge (5 9) ()))
+        ("Reversed twice after the merge" 2 ((0 2) (0 4)) ((0 2))
+         ,@two-copies (:merge (5 7) ()) (:reverse (8) ()) (:reverse (9) ()))
+        ("Scaled after the merge" 2 ((0 4) (0 8)) ((0 4))
+         ,@two-copies (:merge (5 7) ()) (:scale (8) (8)))
+        ;; Both are mixed in once, [0, 3) first.
+        ("Mixed in one after the other" 2 ((0 2) (0 3)) ((0 2))
+         ,@parts (:insert-silence (4) (2 2)) (:scale (1) (3)) (:insert-silence (6) (3 1))
+         (:overlay (3 7) (0)) (:overlay (8 5) (0)) (:merge (3 9) ()))
+        ;; The same for [0, 4) and [2, 4), which start together once they're reversed.
+        ("Mixed in at different frames, then reversed" 2 ((0 2) (0 4)) ((0 2))
+         ,@parts (:insert-silence (4) (0 2)) (:overlay (3 1) (0)) (:overlay (6 5) (0))
+         (:reverse (7) ()) (:merge (3 8) ()))
+        ;; [0, 4) first, then [1, 3), which start together once they're scaled to 2 frames.
+        ("Mixed in at different frames, then scaled" 2 ((0 1) (0 2)) ((0 1))
+         ,@parts (:insert-silence (4) (0 1)) (:insert-silence (5) (3 1)) (:overlay (3 1) (0))
+         (:overlay (7 6) (0)) (:scale (8) (2)) (:scale (3) (2)) (:merge (10 9) ())))
+      do (let* ((s (make-sound-from-arrays
+                    (loop repeat channels collect (make-array 4 :initial-element 0.0d0))
+                    :sample-rate 1000 :format :f64
+                    :metadata '(:loops ((:mode :forward :start 0 :end 4 :count 0)))))
+                (original (make-version 's s (ref-add (ref-new 4 channels) :loop :loop 0 4)))
+                (version (apply-piece-edit :edit-region (list original) (list nil nil nil steps))))
+           (is equal loops (ref-view (version-model version) :loop) "~A, the model's loops" name)
+           (is equal loops (sound-view (version-sound version) :loop) "~A, the code's loops" name)
+           (multiple-value-bind (replaced lost warnings)
+               (apply-piece-edit :replace-region (list version original)
+                                 (list 0 (ref-frames (version-model version))))
+             (declare (ignore replaced))
+             (is equal dropped (sort-rows lost) "~A, dropped by the model" name)
+             (is equal (mapcar (lambda (l) (apply #'loop-warning l)) dropped) (sort-rows warnings)
+                 "~A, dropped by the code" name))))))
+
 ;; S, 4 frames, has a loop on all of them, and T is S twice, with loops [0, 4) and [4, 8).
 ;; Joined to itself, T's [2, 6) has the start of the second loop right before the end of
 ;; the first, so those four frames are one span, but each is still of its own loop. A step
@@ -1809,41 +1942,3 @@ them, half of the sounds are stereo instead of a quarter."
                          (apply-piece-edit :replace-region (list reversed original) '(0 4))
                        (check (format nil "~A, reversed and replaced" name)
                               '((0 4)) '() replaced lost warnings)))))))))
-
-;;; Known mismatches
-;;;
-;;; Chains on which the model and the sound code differ. Where an entry doesn't say which
-;;; of them is wrong, that is still open: the S1b review decides, and the refactor after
-;;; S1b fixes them. Until then they are expected to fail, so they count as skipped, not
-;;; as passed or failed.
-
-(defparameter *known-mismatches*
-  '((:region-scaled-then-channels-mixed
-     ;; No cause known. It isn't the region split at the edge of a mix, a fault in the
-     ;; code: dropping the unmatched slivers at the mix doesn't explain this one.
-     :frames 8 :annotation (:region 0 8)
-     :recipe (:edit-region (:edit-region s 4 6 (1) ((:join (0 0) ()) (:scale (1) (2)))) nil nil nil
-              ((:edit-region (0) (0 5 nil ((:split (0) (1)) (:merge (1 1) ()))))
-               (:edit-region (1) (nil nil nil ((:scale-region (0) (0 7 1)) (:blend (1) ()))))))
-     :model ((0 1) (1 2)) :code ((0 2)))
-    (:loop-copies-separated-after-hand-off
-     ;; The model is right. The code separates the channels' copies of a loop at a
-     ;; top-level merge after handing off slivers, not before.
-     :frames 1 :annotation (:loop 0 1)
-     :recipe (:merge (:repeat (:scale (:split (:insert (:join (:scale s 4) (:scale s 4)) s 3) 0) 1))
-                     (:scale (:split (:insert (:join (:scale s 4) (:scale s 4)) s 3) 1) 2))
-     :model ((0 1) (1 2)) :code ((1 2))))
-  "(NAME :FRAMES :ANNOTATION :RECIPE :MODEL :CODE) for each: stereo sound S of FRAMES
-with one annotation (KIND START END), the edits, and where each side has it after them.")
-
-(define-test known-mismatch-tests
-  :parent nami-sound/tests
-  (loop for (name . case) in *known-mismatches*
-        do (destructuring-bind (&key frames annotation recipe model code) case
-             (multiple-value-bind (model-now code-now) (recipe-spans frames annotation recipe)
-               (unless (and (equal model model-now) (equal code code-now))
-                 (let ((*print-pretty* nil))
-                   (format t "~&Known mismatch ~(~A~) has changed: the model has ~S, the code ~S~:[~; (they agree: make it a normal test)~].~%"
-                           name model-now code-now (equal model-now code-now))))
-               (skip ("Known mismatch ~(~A~)" name)
-                 (is equal model-now code-now))))))

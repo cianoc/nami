@@ -1684,6 +1684,90 @@ SRC/stretch ops exist."
                       (is equal (loop for (start end) in dropped collect (loop-warning start end)) warnings
                           "~A, swapped ~A, snapshots ~A, warnings" spans swapped-p snapshots)))))))
 
+(defun check-edit (expected edit sound &optional (what "the edit"))
+  "Checks the regions, labels, loops and warnings that EDIT, a function, gives for SOUND."
+  (multiple-value-bind (out warnings) (collecting-warnings (funcall edit sound))
+    (destructuring-bind (regions labels loops dropped) expected
+      (is equal regions (region-spans out) "~A: regions" what)
+      (is equal labels (label-spans out) "~A: labels" what)
+      (is equal loops (loop-spans out) "~A: loops" what)
+      (is equal (loop for (start end) in dropped collect (loop-warning start end)) warnings
+          "~A: warnings" what))))
+
+(define-test failed-edit-leaves-nothing-behind-tests
+  :parent nami-sound/tests
+  ;; S has 8 frames, with a region, a label and a loop on [0, 3), and a loop on [3, 5). A region
+  ;; function makes [2, 4) one frame, in which the last frame of the first three gets no place of
+  ;; its own, and cuts that frame. It also uses a part of a sound with a loop on [1, 3).
+  (labels ((original ()
+             (add-label (add-region (looped-sound 8 '(0 3) '(3 5)) :r (fr 0) (fr 3))
+                        :l (fr 0) :end (fr 3)))
+           (edited (s &optional fail-p)
+             (apply-to-region
+              s nil
+              (lambda (x)
+                (let* ((scaled (apply-to-region x (span 2 4) (lambda (sub) (test-scale-sound sub 1))
+                                                :crossfade 0))
+                       (rest (cut scaled (fr 2) (fr 3)))
+                       (part (trim (looped-sound 4 '(1 3)) (fr 0) (fr 2))))
+                  (when fail-p (error "This edit fails."))
+                  (join-sounds (list rest part))))))
+           (check-edits (s what)
+             (check-edit '(((:r 0 2)) ((:l 0 2)) ((0 2)) ((3 5) (1 3))) #'edited s what)
+             ;; Other edits don't report what the failed one lost, and do report their own.
+             (check-edit '(((:r 0 3)) ((:l 0 3)) ((0 3) (3 5)) ())
+                         (lambda (s) (apply-to-region s nil (lambda (x) (gain x -3.0d0)))) s what)
+             (check-edit '(((:r 0 3)) ((:l 0 3)) ((0 3)) ((3 5)))
+                         (lambda (s) (trim s (fr 0) (fr 4))) s what)))
+    (check-edits (original) "a fresh sound")
+    (let ((s (original)))
+      (fail (edited s t))
+      (check-edits s "after a failed edit"))))
+
+(define-test saved-step-is-settled-in-a-later-edit-tests
+  :parent nami-sound/tests
+  ;; S has 4 frames, with a region, a label and a loop on [0, 3). Scaling [2, 4) to one frame
+  ;; leaves the last frame of all three without a place of its own.
+  (let* ((s (add-label (add-region (looped-sound 4 '(0 3)) :r (fr 0) (fr 3)) :l (fr 0) :end (fr 3)))
+         (steps (list
+                 ;; The last two frames alone. The regions and labels have nothing there.
+                 (lambda (x) (test-scale-sound (trim x (fr 2) (fr 4)) 1))
+                 ;; All of S. The two frames before cover the third one too.
+                 (lambda (x)
+                   (apply-to-region x (span 2 4) (lambda (sub) (test-scale-sound sub 1)) :crossfade 0))))
+         (alone (muffling (loop for step in steps collect (funcall step s))))
+         (saved '()))
+    (muffling
+      (apply-to-region s nil (lambda (x)
+                               (setf saved (loop for step in steps collect (funcall step x)))
+                               (join-sounds saved))))
+    (loop for (last-two all) in (list alone saved)
+          for what in '("made on its own" "saved from a region function")
+          do ;; The original's third frame goes on from the first two, which don't cover it.
+             (check-edit '(((:r 0 3)) ((:l 0 3)) ((0 2)) ())
+                         (lambda (s)
+                           (join-sounds
+                            (list (apply-to-region
+                                   s nil
+                                   (lambda (x)
+                                     (cut (join-sounds (list (trim x (fr 0) (fr 2)) last-two))
+                                          (fr 2) (fr 3))))
+                                  (muffling (trim s (fr 2) (fr 3))))))
+                         s what)
+             ;; Half of what the first two frames cover: from the middle of the second one on. So
+             ;; the loop isn't whole.
+             (check-edit '(((:r 0 2)) ((:l 0 2)) () ((0 3)))
+                         (lambda (s)
+                           (apply-to-region
+                            s nil
+                            (lambda (x) (join-sounds (list (trim x (fr 0) (fr 1)) (trim all (fr 1) (fr 3)))))))
+                         s what)
+             ;; The loop is reported lost where that version has it, not where S does.
+             (check-edit '(((:r 0 1)) ((:l 0 1)) () ((0 2)))
+                         (lambda (s)
+                           (apply-to-region s nil (lambda (x) (declare (ignore x)) (trim all (fr 1) (fr 3)))))
+                         (silent-sound 4) what))))
+
 (define-test labels-keep-their-order-tests
   :parent nami-sound/tests
   ;; The order in which SOUND-LABELS lists labels that start together.

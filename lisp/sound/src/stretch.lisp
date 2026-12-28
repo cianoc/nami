@@ -191,12 +191,18 @@ Returns NIL, T, or a sorted list of integer sample positions in [0, SOUND-FRAMES
             :message (format nil "~A: :TRANSIENT-RESET must be NIL, T, or a list of hit times, got ~S."
                              who spec)))))
 
+(defun %default-pv-fft-size (sample-rate)
+  "Returns the power of two nearest 85 ms at SAMPLE-RATE
+(2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz)."
+  (let ((target (max 64.0d0 (* 0.085d0 (float sample-rate 1.0d0)))))
+    (max 64 (min 65536 (ash 1 (round (log target 2.0d0)))))))
+
 (defun time-stretch (sound ratio &key (method :rubberband)
                                       (grain-size 0.05d0 grain-size-p)
                                       (jitter 0.01d0 jitter-p)
                                       (block-size 0.015d0 block-size-p)
                                       (seed 20261220 seed-p)
-                                      (fft-size 2048 fft-size-p)
+                                      (fft-size nil fft-size-p)
                                       (min-fft-size 512 min-fft-size-p)
                                       (max-fft-size 65536 max-fft-size-p)
                                       (hop nil hop-p)
@@ -212,11 +218,12 @@ METHOD selects the algorithm:
   (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
   slightly from later ones);
 - :PHASE-VOCODER — streaming STFT phase vocoder using the engine's FFT/IFFT and
-  windows (:FFT-SIZE default 2048, :HOP default FFT-SIZE/4 when RATIO >= 0.5
-  and scaled to round(RATIO * FFT-SIZE/2) when RATIO < 0.5 so input steps stay
-  <= FFT-SIZE/2 and short hits are not skipped, :WINDOW default :HANN,
-  :PHASE-LOCKING :IDENTITY [default] or :NONE, :TRANSIENT-RESET NIL [default], T,
-  or a list of hit times, :CHANNEL-LINK T [default] or NIL).
+  windows (:FFT-SIZE defaults to the power of two nearest 85 ms — 2048 at
+  22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz; :HOP defaults to FFT-SIZE/4
+  when RATIO >= 0.5 and scales to round(RATIO * FFT-SIZE/2) when RATIO < 0.5 so
+  input steps stay <= FFT-SIZE/2 and short hits are not skipped; :WINDOW default
+  :HANN, :PHASE-LOCKING :IDENTITY [default] or :NONE, :TRANSIENT-RESET NIL
+  [default], T, or a list of hit times, :CHANNEL-LINK T [default] or NIL).
   Hop limits: :PHASE-LOCKING :NONE requires HOP <= FFT-SIZE/4; :IDENTITY allows
   up to FFT-SIZE/2, though hops above FFT-SIZE/4 degrade moving pitches (glides
   and vibrato); :RECT at HOP = FFT-SIZE is refused. An explicit :HOP is always
@@ -307,7 +314,12 @@ Examples (engine):
                    (:drop-repeat   '(:block-size))
                    (:zero-order    '()))))
     (%check-inapplicable-options "time-stretch" method supplied allowed))
-  (let* ((eff-fft-size (if fft-size-p fft-size (if (eq method :paulstretch) 16384 2048)))
+  (let* ((eff-fft-size (if fft-size-p
+                           fft-size
+                           (case method
+                             (:paulstretch 16384)
+                             (:phase-vocoder (%default-pv-fft-size (sound-rate sound)))
+                             (otherwise 2048))))
          (eff-hop (or hop
                       (cond
                         ((and (eq method :phase-vocoder)
@@ -475,7 +487,7 @@ Examples (engine):
                                       (jitter 0.01d0 jitter-p)
                                       (block-size 0.015d0 block-size-p)
                                       (seed 20261220 seed-p)
-                                      (fft-size 2048 fft-size-p)
+                                      (fft-size nil fft-size-p)
                                       (hop nil hop-p)
                                       (window :hann window-p)
                                       (phase-locking :identity phase-locking-p)
@@ -489,19 +501,20 @@ version. METHOD selects the algorithm:
   (:FORMANTS :SHIFT or :KEEP);
 - :PHASE-VOCODER — Nami's phase vocoder time-stretch followed by libsamplerate
   :BEST resampling back to exact duration (:FORMANTS :SHIFT or :KEEP,
-  :FFT-SIZE default 2048, :HOP default FFT-SIZE/4 — automatically scaled down
-  below -12 semitones to keep input hop <= FFT-SIZE/2 when :HOP is omitted,
+  :FFT-SIZE defaults to the power of two nearest 85 ms — 2048 at 22.05 kHz,
+  4096 at 44.1/48 kHz, 8192 at 96 kHz; :HOP defaults to FFT-SIZE/4 and scales
+  down below -12 semitones to keep input hop <= FFT-SIZE/2 when :HOP is omitted;
   :WINDOW default :HANN, :PHASE-LOCKING :IDENTITY or :NONE, :TRANSIENT-RESET
   default NIL, T for percussive auto-detection, or a list of hit times in the
   original sound, :CHANNEL-LINK T or NIL).
   Shifting up anti-aliases cleanly via sinc resampling without foldback.
   Shifting down rolls off smoothly over the top 15% below Nyquist*ratio instead
-  of leaving a brick-wall silence cliff; with :FORMANTS :KEEP, formant envelopes
-  are preserved (peak-connected on periodic notes so sparse high-note harmonics
-  follow formants rather than single partials, power-smoothed on noise and
-  consonants so their level and colour stay intact, and non-tonal high-frequency
-  air above Nyquist*ratio is crossfaded smoothly from the input). A shift of 0
-  returns the input almost unchanged.
+  of leaving a brick-wall silence cliff (and does not refill above the cutoff
+  from the original). With :FORMANTS :KEEP, the shifted sound is filtered by the
+  temporally smoothed ratio of original to shifted Röbel & Rodet (2005) true
+  envelopes (never mixing original audio back in). :FORMANTS :KEEP suits single
+  voices and solo instruments; for piano and full mixes, :METHOD :RUBBERBAND is
+  recommended. A shift of 0 returns the input almost unchanged.
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — block drop/repeat stretch + zero-order resample (:BLOCK-SIZE);
@@ -553,45 +566,46 @@ Examples (engine):
                    (:zero-order    '(:block-size)))))
     (%check-inapplicable-options "pitch-shift" method supplied allowed))
   (let* ((pitch-scale (%pitch-amount->ratio amount unit))
+         (eff-fft-size (if fft-size-p fft-size (%default-pv-fft-size (sound-rate sound))))
          (eff-hop (or hop
                       (cond
                         ((and (eq method :phase-vocoder)
-                              (integerp fft-size) (>= fft-size 4)
+                              (integerp eff-fft-size) (>= eff-fft-size 4)
                               (< pitch-scale 0.5d0))
-                         (let ((q4 (floor fft-size 4))
-                               (min-h (if (>= fft-size 256) 16 1)))
+                         (let ((q4 (floor eff-fft-size 4))
+                               (min-h (if (>= eff-fft-size 256) 16 1)))
                            (max min-h (min q4 (round (* (float pitch-scale 1.0d0)
-                                                        (floor fft-size 2)))))))
-                        ((and (integerp fft-size) (>= fft-size 4))
-                         (floor fft-size 4))
+                                                        (floor eff-fft-size 2)))))))
+                        ((and (integerp eff-fft-size) (>= eff-fft-size 4))
+                         (floor eff-fft-size 4))
                         (t
-                         (max 1 (if (integerp fft-size) (floor fft-size 2) 1)))))))
+                         (max 1 (if (integerp eff-fft-size) (floor eff-fft-size 2) 1)))))))
     (when (eq method :phase-vocoder)
       (when (or (< pitch-scale (/ 1.0d0 256.0d0)) (> pitch-scale 256.0d0))
         (error 'sound-error
                :message (format nil "pitch-shift: :PHASE-VOCODER ratio ~,6F is outside supported range [1/256, 256]."
                                 pitch-scale)))
-      (%validate-fft-size-and-hop fft-size eff-hop "pitch-shift")
+      (%validate-fft-size-and-hop eff-fft-size eff-hop "pitch-shift")
       (%validate-window-spec window)
       (unless (member phase-locking '(:identity :none))
         (error 'sound-error
                :message (format nil "pitch-shift: :PHASE-LOCKING must be :IDENTITY or :NONE, got ~S."
                                 phase-locking)))
-      (when (and (eq window :rect) (= eff-hop fft-size))
+      (when (and (eq window :rect) (= eff-hop eff-fft-size))
         (error 'sound-error
                :message (format nil "pitch-shift: :PHASE-VOCODER refuses :WINDOW :RECT at :HOP ~D (= :FFT-SIZE); use :HOP <= ~D."
-                                eff-hop (floor fft-size 4))))
+                                eff-hop (floor eff-fft-size 4))))
       (if (eq phase-locking :none)
-          (when (> eff-hop (floor fft-size 4))
+          (when (> eff-hop (floor eff-fft-size 4))
             (error 'sound-error
                    :message (format nil "pitch-shift: :PHASE-VOCODER with :PHASE-LOCKING :NONE requires :HOP <= ~D (FFT-SIZE/4), got ~D."
-                                    (floor fft-size 4) eff-hop)))
-          (when (> eff-hop (floor fft-size 2))
+                                    (floor eff-fft-size 4) eff-hop)))
+          (when (> eff-hop (floor eff-fft-size 2))
             (error 'sound-error
                    :message (format nil "pitch-shift: :PHASE-VOCODER with :PHASE-LOCKING :IDENTITY requires :HOP <= ~D (FFT-SIZE/2), got ~D."
-                                    (floor fft-size 2) eff-hop))))
+                                    (floor eff-fft-size 2) eff-hop))))
       (when (%ensure-harness-loaded :if-missing :ignore)
-        (%validate-wola-window-and-hop window fft-size eff-hop)))
+        (%validate-wola-window-and-hop window eff-fft-size eff-hop)))
     (if region
         (apply-to-region
          sound region
@@ -599,7 +613,7 @@ Examples (engine):
            (ecase method
              (:rubberband    (pitch-shift sub amount :unit unit :method :rubberband :formants formants))
              (:phase-vocoder (pitch-shift sub amount :unit unit :method :phase-vocoder
-                                                     :formants formants :fft-size fft-size
+                                                     :formants formants :fft-size eff-fft-size
                                                      :hop eff-hop :window window
                                                      :phase-locking phase-locking
                                                      :transient-reset transient-reset
@@ -630,7 +644,7 @@ Examples (engine):
                          (list :pitch-algorithm alg-name :rubberband-engine engine :formants formants))
                         ((eq method :phase-vocoder)
                          (list :pitch-algorithm alg-name :formants formants
-                               :fft-size fft-size :hop eff-hop :window window
+                               :fft-size eff-fft-size :hop eff-hop :window window
                                :phase-locking phase-locking
                                :transient-reset (cond ((null resolved-tr) nil)
                                                       ((eq resolved-tr t) t)
@@ -646,7 +660,7 @@ Examples (engine):
            (lambda (parent cancel-check)
              (case method
                (:phase-vocoder
-                (%pv-pitch-shift-sound parent pitch-scale fft-size eff-hop window
+                (%pv-pitch-shift-sound parent pitch-scale eff-fft-size eff-hop window
                                        phase-locking resolved-tr formants channel-link cancel-check))
                (otherwise
                 (let ((in (pull-frames parent 0 (sound-frames parent))))

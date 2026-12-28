@@ -702,8 +702,9 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                      (* env (+ (* 0.25d0 (sin (/ (* 2.0d0 pi 505.0d0 k) sr)))
                                (* 0.40d0 (sin (/ (* 2.0d0 pi 3500.0d0 k) sr))))))))
     (let* ((s (make-sound-from-arrays arr :sample-rate sr :format :f64))
-           (v-rst (aref (sound-samples (time-stretch s 2.0d0 :method :phase-vocoder :transient-reset t)) 0))
-           (v-no  (aref (sound-samples (time-stretch s 2.0d0 :method :phase-vocoder :transient-reset nil)) 0))
+           ;; Shared-peak alignment (437.3 Hz bin 18.66 + 505 Hz bin 21.5) is for N=2048
+           (v-rst (aref (sound-samples (time-stretch s 2.0d0 :method :phase-vocoder :fft-size 2048 :transient-reset t)) 0))
+           (v-no  (aref (sound-samples (time-stretch s 2.0d0 :method :phase-vocoder :fft-size 2048 :transient-reset nil)) 0))
            (omega (/ (* 2.0d0 pi 437.3d0) sr))
            (out-hit (* hit-pos 2))
            (ref505 (make-array (length v-rst) :element-type 'double-float :initial-element 0.0d0)))
@@ -825,9 +826,10 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                        (* env (+ (* 0.25d0 (sin (/ (* 2.0d0 pi 505.0d0 k) sr)))
                                  (* 0.40d0 (sin (/ (* 2.0d0 pi 3500.0d0 k) sr))))))))
       (let* ((s (make-sound-from-arrays (list l-held r-held) :sample-rate sr :format :f64))
-             (ch-rst (sound-samples (time-stretch s 2.0d0 :method :phase-vocoder
+             ;; Shared-peak alignment (437.3 Hz + 505 Hz) is for N=2048
+             (ch-rst (sound-samples (time-stretch s 2.0d0 :method :phase-vocoder :fft-size 2048
                                                   :channel-link t :transient-reset t)))
-             (ch-no  (sound-samples (time-stretch s 2.0d0 :method :phase-vocoder
+             (ch-no  (sound-samples (time-stretch s 2.0d0 :method :phase-vocoder :fft-size 2048
                                                   :channel-link t :transient-reset nil)))
              (omega (/ (* 2.0d0 pi 437.3d0) sr))
              (out-hit (* hit-pos 2))
@@ -1001,7 +1003,7 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
           (destructuring-bind (pos tlim) pspec
             (let* ((arr (%make-decaying-burst-array n pos :seed (+ 11000 pos)))
                    (s (make-sound-from-arrays arr :sample-rate sr :format :f64))
-                   (v (aref (sound-samples (time-stretch s ratio :method :phase-vocoder :transient-reset t)) 0)))
+                   (v (aref (sound-samples (time-stretch s ratio :method :phase-vocoder :fft-size 2048 :transient-reset t)) 0)))
               (multiple-value-bind (ocnt orig-loudest) (%count-envelope-hits arr sr)
                 (declare (ignore ocnt))
                 (multiple-value-bind (cnt loudest) (%count-envelope-hits v sr)
@@ -1404,6 +1406,7 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                 (declare (ignore ocnt))
                 (dolist (ratio '(0.5d0 0.75d0 1.5d0 2.0d0))
                   (let* ((v (aref (sound-samples (time-stretch s ratio :method :phase-vocoder
+                                                               :fft-size 2048
                                                                :transient-reset (list time-arg))) 0))
                          (exp-pos (round (* ratio pos)))
                          (out-pk (%peak-slice v (max 0 (- exp-pos 240))
@@ -1426,6 +1429,7 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                    (hits (mapcar (lambda (m) (engine:samples (mark-position m))) (sound-marks s))))
               (dolist (ratio '(0.5d0 0.75d0 1.5d0 2.0d0))
                 (let* ((v (aref (sound-samples (time-stretch s ratio :method :phase-vocoder
+                                                             :fft-size 2048
                                                              :transient-reset hits)) 0))
                        (exp-pos (round (* ratio pos)))
                        (out-pk (%peak-slice v (max 0 (- exp-pos 240))
@@ -1457,7 +1461,7 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                    (orig-pk (%peak-slice arr pos (+ pos 400)))
                    (e-in (loop for x across arr sum (* x x)))
                    (s (make-sound-from-arrays arr :sample-rate sr :format :f64))
-                   (st (time-stretch s ratio :method :phase-vocoder :transient-reset nil))
+                   (st (time-stretch s ratio :method :phase-vocoder :fft-size 2048 :transient-reset nil))
                    (v (aref (sound-samples st) 0))
                    (out-pk (%peak-slice v 0 (length v)))
                    (e-out (loop for x across v sum (* x x)))
@@ -1484,13 +1488,14 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
            (st-exp (time-stretch s 0.25d0 :method :phase-vocoder :hop 512)))
       (is = 512 (getf (sound-metadata st-exp) :hop)))
 
-    ;; 3. Continuity across 0.5x: 0.49x and 0.51x sound alike (pitch & level match)
-    ;;    and take about the same time (no jump at 0.5x!).
+    ;; 3. Continuity across 0.5x (new 85 ms default = 4096 at 48 kHz -> hops 1004, 1024):
+    ;;    0.49x and 0.51x sound alike (pitch & level match) and take about the same time!
     (let* ((s (%make-tone-sound 997.0d0 1.0d0 sr :amp 0.5d0))
            (st49 (time-stretch s 0.49d0 :method :phase-vocoder))
            (st51 (time-stretch s 0.51d0 :method :phase-vocoder)))
-      (is = 502 (getf (sound-metadata st49) :hop))
-      (is = 512 (getf (sound-metadata st51) :hop))
+      (is = 4096 (getf (sound-metadata st49) :fft-size))
+      (is = 1004 (getf (sound-metadata st49) :hop))
+      (is = 1024 (getf (sound-metadata st51) :hop))
       ;; Warm once
       (sound-samples st49)
       (sound-samples st51)

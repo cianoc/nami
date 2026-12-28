@@ -1365,7 +1365,7 @@ Examples:
 
 ### pitch-shift
 
-`(sound amount &key (unit :semitones) (method :rubberband) (formants :shift formants-p) (grain-size 0.05d0 grain-size-p) (jitter 0.01d0 jitter-p) (block-size 0.015d0 block-size-p) (seed 20261220 seed-p) (fft-size 2048 fft-size-p) (hop nil hop-p) (window :hann window-p) (phase-locking :identity phase-locking-p) (transient-reset nil transient-reset-p) (channel-link t channel-link-p) region (crossfade *default-crossfade*))`
+`(sound amount &key (unit :semitones) (method :rubberband) (formants :shift formants-p) (grain-size 0.05d0 grain-size-p) (jitter 0.01d0 jitter-p) (block-size 0.015d0 block-size-p) (seed 20261220 seed-p) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) (phase-locking :identity phase-locking-p) (transient-reset nil transient-reset-p) (channel-link t channel-link-p) region (crossfade *default-crossfade*))`
 
 Shifts the pitch of SOUND (or REGION) by AMOUNT in UNIT (:SEMITONES default,
 :CENTS, or :RATIO) without changing duration, returning a new lazy SOUND
@@ -1374,19 +1374,20 @@ version. METHOD selects the algorithm:
   (:FORMANTS :SHIFT or :KEEP);
 - :PHASE-VOCODER — Nami's phase vocoder time-stretch followed by libsamplerate
   :BEST resampling back to exact duration (:FORMANTS :SHIFT or :KEEP,
-  :FFT-SIZE default 2048, :HOP default FFT-SIZE/4 — automatically scaled down
-  below -12 semitones to keep input hop <= FFT-SIZE/2 when :HOP is omitted,
+  :FFT-SIZE defaults to the power of two nearest 85 ms — 2048 at 22.05 kHz,
+  4096 at 44.1/48 kHz, 8192 at 96 kHz; :HOP defaults to FFT-SIZE/4 and scales
+  down below -12 semitones to keep input hop <= FFT-SIZE/2 when :HOP is omitted;
   :WINDOW default :HANN, :PHASE-LOCKING :IDENTITY or :NONE, :TRANSIENT-RESET
   default NIL, T for percussive auto-detection, or a list of hit times in the
   original sound, :CHANNEL-LINK T or NIL).
   Shifting up anti-aliases cleanly via sinc resampling without foldback.
   Shifting down rolls off smoothly over the top 15% below Nyquist*ratio instead
-  of leaving a brick-wall silence cliff; with :FORMANTS :KEEP, formant envelopes
-  are preserved (peak-connected on periodic notes so sparse high-note harmonics
-  follow formants rather than single partials, power-smoothed on noise and
-  consonants so their level and colour stay intact, and non-tonal high-frequency
-  air above Nyquist*ratio is crossfaded smoothly from the input). A shift of 0
-  returns the input almost unchanged.
+  of leaving a brick-wall silence cliff (and does not refill above the cutoff
+  from the original). With :FORMANTS :KEEP, the shifted sound is filtered by the
+  temporally smoothed ratio of original to shifted Röbel & Rodet (2005) true
+  envelopes (never mixing original audio back in). :FORMANTS :KEEP suits single
+  voices and solo instruments; for piano and full mixes, :METHOD :RUBBERBAND is
+  recommended. A shift of 0 returns the input almost unchanged.
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — block drop/repeat stretch + zero-order resample (:BLOCK-SIZE);
@@ -2480,7 +2481,7 @@ Examples:
 
 ### time-stretch
 
-`(sound ratio &key (method :rubberband) (grain-size 0.05d0 grain-size-p) (jitter 0.01d0 jitter-p) (block-size 0.015d0 block-size-p) (seed 20261220 seed-p) (fft-size 2048 fft-size-p) (min-fft-size 512 min-fft-size-p) (max-fft-size 65536 max-fft-size-p) (hop nil hop-p) (window :hann window-p) (phase-locking :identity phase-locking-p) (transient-reset nil transient-reset-p) (channel-link t channel-link-p) region (crossfade *default-crossfade*))`
+`(sound ratio &key (method :rubberband) (grain-size 0.05d0 grain-size-p) (jitter 0.01d0 jitter-p) (block-size 0.015d0 block-size-p) (seed 20261220 seed-p) (fft-size nil fft-size-p) (min-fft-size 512 min-fft-size-p) (max-fft-size 65536 max-fft-size-p) (hop nil hop-p) (window :hann window-p) (phase-locking :identity phase-locking-p) (transient-reset nil transient-reset-p) (channel-link t channel-link-p) region (crossfade *default-crossfade*))`
 
 Changes the duration of SOUND (or REGION) by RATIO without changing pitch,
 returning a new lazy SOUND version. RATIO > 1 lengthens; 0 < RATIO < 1 shortens.
@@ -2489,11 +2490,12 @@ METHOD selects the algorithm:
   (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
   slightly from later ones);
 - :PHASE-VOCODER — streaming STFT phase vocoder using the engine's FFT/IFFT and
-  windows (:FFT-SIZE default 2048, :HOP default FFT-SIZE/4 when RATIO >= 0.5
-  and scaled to round(RATIO * FFT-SIZE/2) when RATIO < 0.5 so input steps stay
-  <= FFT-SIZE/2 and short hits are not skipped, :WINDOW default :HANN,
-  :PHASE-LOCKING :IDENTITY [default] or :NONE, :TRANSIENT-RESET NIL [default], T,
-  or a list of hit times, :CHANNEL-LINK T [default] or NIL).
+  windows (:FFT-SIZE defaults to the power of two nearest 85 ms — 2048 at
+  22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz; :HOP defaults to FFT-SIZE/4
+  when RATIO >= 0.5 and scales to round(RATIO * FFT-SIZE/2) when RATIO < 0.5 so
+  input steps stay <= FFT-SIZE/2 and short hits are not skipped; :WINDOW default
+  :HANN, :PHASE-LOCKING :IDENTITY [default] or :NONE, :TRANSIENT-RESET NIL
+  [default], T, or a list of hit times, :CHANNEL-LINK T [default] or NIL).
   Hop limits: :PHASE-LOCKING :NONE requires HOP <= FFT-SIZE/4; :IDENTITY allows
   up to FFT-SIZE/2, though hops above FFT-SIZE/4 degrade moving pitches (glides
   and vibrato); :RECT at HOP = FFT-SIZE is refused. An explicit :HOP is always

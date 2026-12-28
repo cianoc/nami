@@ -358,8 +358,9 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
       (is eq :shift (getf (sound-metadata pv-def) :formants))
       (is eq :list (getf (sound-metadata pv-lst) :transient-reset))
       (is eq :keep (getf (sound-metadata pv-lst) :formants))
-      ;; Adaptive default hop below -12 st (0.25x -> hop 256 for N=2048)
-      (is = 256 (getf (sound-metadata pv-lst) :hop))
+      ;; Adaptive default hop below -12 st (0.25x -> hop 512 for 85 ms default N=4096 at 48 kHz)
+      (is = 4096 (getf (sound-metadata pv-lst) :fft-size))
+      (is = 512 (getf (sound-metadata pv-lst) :hop))
       (is eq :rubberband (getf (cddr (sound-operation def)) :method)))
     ;; 2. shift-spectrum validation, polymorphism, :local streaming, and map-kind
     (let* ((sh-snd (shift-spectrum s 85.0d0 :fft-size 64 :hop 16))

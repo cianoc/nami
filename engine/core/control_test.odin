@@ -767,6 +767,64 @@ test_load_entries_name_every_failure :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(h.c.libs), 0)
 }
 
+// load_check_reply: a LOAD with an entry whose stability check fails is refused
+// with kind load_check_failed, the node field the index of the first such entry
+// and the message that check's; nothing is bound, and what a name was bound to
+// stays. The good def in the failing one's library is unloaded with it.
+@(test)
+test_load_check_reply :: proc(t: ^testing.T) {
+	tr: mem.Tracking_Allocator
+	context.allocator = track_begin(&tr)
+	defer track_end(t, &tr)
+	h: Harness
+	harness_init(&h, {engine = {sample_rate = 22050, block_size = BS, num_outputs = 2}})
+	defer harness_destroy(&h)
+
+	path := fixture_path("fixture")
+	checked := fixture_path("failing_check")
+	fail :: proc(t: ^testing.T, h: ^Harness, rid: u64, entries: []Load_Entry, node: u64, loc := #caller_location) -> (msg: string, ok: bool) {
+		cmd, made := make_load_cmd(entries, context.temp_allocator)
+		if !testing.expect(t, made, "bad entries", loc = loc) {return}
+		control_handle_command(&h.c, rid, cmd)
+		return expect_error(t, h, rid, .load_check_failed, node, loc)
+	}
+
+	if msg, ok := fail(t, &h, 1, {{path, "fixture_level", "a"}, {checked, "failing_check", "b"}, {checked, "steady", "c"}}, 1); ok {
+		testing.expect_value(t, msg, FAILING_CHECK_22050) // the check's message alone
+	}
+	testing.expect_value(t, len(h.replies), 1) // one reply
+	testing.expect_value(t, len(h.c.names), 0)
+	testing.expect_value(t, len(h.c.by_hash), 0)
+	testing.expect_value(t, len(h.c.libs), 0)
+
+	// The same LOAD without that entry succeeds.
+	if !load_entries(t, &h, 2, {{path, "fixture_level", "a"}, {checked, "steady", "c"}}) {return}
+	testing.expect_value(t, len(h.c.names), 2)
+	testing.expect_value(t, len(h.c.by_hash), 2)
+	testing.expect_value(t, len(h.c.libs), 2)
+
+	// Other failing entries, a check's among them, follow in the usual format.
+	if msg, ok := fail(t, &h, 3, {
+		{path, "no_such_descriptor", "x"}, {path, "fixture_ramp", "y"},
+		{checked, "failing_check", "a"}, {checked, "failing_check", "z"},
+	}, 2); ok {
+		want := fmt.tprintf(
+			"%s\n  entry 0 (path %q, descriptor %q, name %q): %s\n  entry 3 (path %q, descriptor %q, name %q): %s",
+			FAILING_CHECK_22050,
+			path, "no_such_descriptor", "x", "the library has no such descriptor",
+			checked, "failing_check", "z", FAILING_CHECK_22050,
+		)
+		testing.expect_value(t, msg, want)
+	}
+	// Name a keeps the version bound before, and what was loaded stays.
+	testing.expect_value(t, len(h.c.names), 2)
+	testing.expect_value(t, h.c.names["a"], "fixture_level")
+	testing.expect_value(t, len(h.c.by_hash), 2)
+	testing.expect_value(t, len(h.c.libs), 2)
+	new_node(&h, 4, 1, "a")
+	expect_ok(t, &h, 4)
+}
+
 // Entries of one LOAD that share a display name or a descriptor: the latest bind wins,
 // and nothing is freed twice or used after it is freed (the tracking allocator checks).
 @(test)
@@ -879,7 +937,7 @@ test_hello :: proc(t: ^testing.T) {
 
 	control_handle_command(&h.c, 8, Cmd_Hello{protocol_version = 99})
 	if msg, eok := expect_error(t, &h, 8, .protocol_version, 0); eok {
-		testing.expectf(t, strings.contains(msg, "99") && strings.contains(msg, "engine speaks 7"), "message %q does not name both versions", msg)
+		testing.expectf(t, strings.contains(msg, "99") && strings.contains(msg, "engine speaks 8"), "message %q does not name both versions", msg)
 	}
 }
 

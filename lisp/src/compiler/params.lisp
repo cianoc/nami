@@ -1,6 +1,6 @@
 (in-package #:nami)
 
-;;;; Typed parameters (spec, "The language", Parameters; synth ABI v5).
+;;;; Typed parameters (spec, "The language", Parameters; synth ABI v6).
 ;;;;
 ;;;; A defsynth parameter is (name default), an f64 without a range as
 ;;;; before, or (name &key type default range clamp curve units description). TYPE

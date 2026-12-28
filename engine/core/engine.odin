@@ -91,7 +91,7 @@ import "engine:abi"
 //   read here; they arrive with the bus plan (plan 1 has no bus parameters).
 //   Channels on buses >= num_outputs are ignored.
 // - Inputs: nodes get num_in zeroed input buffers (bus inputs come later).
-// - Process_Ctx.flags is 0 (no flag bits are defined in ABI v5 yet).
+// - Process_Ctx.flags is 0 (no flag bits are defined in ABI v6 yet).
 
 DEFAULT_SAMPLE_RATE :: 48000.0
 DEFAULT_BLOCK_SIZE :: 64
@@ -270,7 +270,7 @@ Param_Value :: struct {
 @(private = "file")
 no_extension :: proc "c" (id: cstring) -> rawptr {return nil}
 
-// The Engine_Services every Process_Ctx points at (no extensions in ABI v5).
+// The Engine_Services every Process_Ctx points at (no extensions in ABI v6).
 // Shared with the offline harness (harness/harness.odin).
 default_services :: proc "contextless" () -> abi.Engine_Services {
 	return {struct_size = size_of(abi.Engine_Services), version = 1, get_extension = no_extension}

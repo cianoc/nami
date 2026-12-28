@@ -104,7 +104,8 @@ An array parameter, (name :type (array :max n [:element type]) :default
 current length is the length of the vector last sent.
 The BODY forms are
 (OUT bus signal), BUS a literal integer: the signal's channels go to
-consecutive channels from BUS. Signals are numbers, parameter names,
+consecutive channels from BUS; and stability checks, (LOAD-CHECK test message
+argument ...) (below). Signals are numbers, parameter names,
 ugen calls such as (SAW freq), (SIN-OSC freq), (PULSE freq width), (LPF in
 freq q), (HPF in freq q), (BPF in freq q) and (ONEPOLE in freq) (see
 ugen-library.lisp; inputs by position, then by keyword, as (LPF x :q 2), a
@@ -143,6 +144,29 @@ parameter, a signal or (sample-rate) is a compile error too; SELECT chooses by
 those. When no form is chosen, or a cond clause that has only a condition,
 there is no value, a compile error where one is used, and so is an ecase
 without a match.
+
+Time: (sample-time) is the engine's sample counter, an i64;
+(session-seconds) is the same time in seconds. (node-elapsed), or
+(node-elapsed :seconds), is the time since the node's start, and (node-elapsed
+:samples) the same in samples. Both count from the exact, sub-sample start: a
+node started at sample 1000.25 reads 0.75 samples at sample 1001. At its first
+sample, which can lie just before the exact start, it reads 0. A node asked to
+start at a time already past starts late, on a whole sample, and counts from
+there, not from the time asked for. The units :beats and :bars are a compile
+error until plan 5.
+
+Stability checks: (load-check test message argument ...) runs once, when the
+synthdef is loaded at the engine's sample rate, and refuses the load if TEST is 0
+or NaN: PLAY signals STABILITY-CHECK-FAILED, and the version loaded before keeps
+playing. Use it where a model works only at some sample rates. MESSAGE is a literal
+string, in which ~A stands for the next argument and ~~ for a tilde; it takes no
+other directive, and at most 8 arguments. TEST and the arguments may use only
+numbers, (sample-rate) and values computed from them; anything else, such as a
+parameter or the time, is a compile error. Checks run in the order written, and
+the first to fail is reported. A check has no value: it is a form of the body
+beside OUT, or a form before the last in the body of a LET or of a ugen, where it
+runs whether or not the ugen's value is used. Equal checks, as of a ugen called
+twice, run once; a multichannel test or argument makes one check per channel.
 
 Numeric types: signals are f64 unless converted with (i8 x), (i16 x),
 (i32 x), (i64 x), (u8 x), (u16 x), (u32 x), (u64 x) or back with (f64 x).
@@ -204,8 +228,50 @@ expands; so is an array parameter's name. An array is taken only by LET
 and LET* bindings, (aref a i) (I an integer literal or integer value,
 clamped to [0, length - 1]; 0 for an empty array), (length a) (an i64),
 (channels a) (a flat signal of its maximum's channels, 0 past the current
-length) and ugen inputs declared :type (array :max n); anywhere else it
-is a compile error.
+length), LOOP's ACROSS, ugen inputs declared :type (array :max n) and, when it
+is a vector, the operators below; anywhere else it is a compile error.
+
+Vectors and matrices: a vector is an array whose length is a constant from 2 to
+8: (vec a b ...), of any one-channel values, a vector literal or a state array
+of that length, or a COLLECT that always gives that many; an array parameter or
+array input is not one. (mat (a b) (c d)) is a matrix of 1 to 8 rows and
+columns, given row by row. + - * / work element by element on operands of one
+shape, or with one-channel numbers. (aref v i) and (mref m i j), I and J
+literals from 0, take an element; (identity-mat n), N a literal, is the N by N
+identity matrix; (dot u v) is the sum of the products of two vectors; (mat* a b)
+multiplies the matrix A by a matrix or a vector; (transpose m) swaps rows and
+columns; (solve m v) is the vector X for which (mat* m x) is V, by Gaussian
+elimination with partial pivoting. Sums run left to right, row by row. A
+singular matrix has no single answer: SOLVE gives infinite or NaN values, or,
+when rounding hides that it is singular, finite ones, which may be very large or
+look ordinary. Shapes that do not agree are a compile error, and so is a matrix
+anywhere but in a LET binding and these operators. The elements have one type,
+by the rules of LIST; SOLVE computes in f64.
+
+Equations: (solve-newton (lambda (x) form ...) x0) finds the X for which the
+last form is 0, by Newton's method from X0, a number (each channel on its own) or
+a vector (the form then gives a vector of its length). Options:
+:MAX-ITERATIONS, a literal from 1 to 64 (default 8); :TOLERANCE, a one-channel
+value (default 1d-9); and :DERIVATIVE, (lambda (x) form ...), which replaces the
+derivative that the compiler works out: a number, or for a vector the matrix whose
+element I J is the derivative of the form's element I by X's element J. Where a
+slope jumps, the compiler takes the argument's own for ABS at 0, and the second
+argument's for MIN and MAX of equal ones. One
+iteration computes the form, its derivative and the step, the form divided by the
+derivative (SOLVE for a vector). If the step would make an element of X infinite
+or NaN it stops, and X stays as it was; otherwise it subtracts the step from X, and
+stops if every element of the step is below the tolerance. The value is the last X, in f64,
+converged or not: nothing tells the two apart, so choose X0 near the answer. Where
+the derivative is close to 0, or its matrix close to singular, a step can be huge.
+So if X0 is the last answer, kept in a state variable, clamp it, as in (max -10
+(min 10 last)). Without the clamp, when the form has an EXP in it, X can stick at a
+finite, wrong value for good: from a huge start the EXP can overflow at every later
+sample, and then no step is taken again. The function may use any value from outside it,
+but has no memory: Z1, FB, LOCAL-FEEDBACK, SETF, delays, random numbers and ugens
+with any of these in it are compile errors. So are an integer operation on X
+without :DERIVATIVE, a derivative that is 0 whatever X is, and a SOLVE-NEWTON in
+the body of a runtime LOOP or in the function of another, when it depends on that
+one's variable. Its range is unbounded: a delay time made from it needs :MAX.
 
 The definition is compiled to the graph IR when the DEFSYNTH form is
 evaluated (anything else in the body is a SYNTH-COMPILE-ERROR then);
@@ -235,6 +301,47 @@ Examples:
 (handler-case (defsynth doc-no-if ((x 1)) (out 0 (if (> x 0) 1 2)))
   (synth-compile-error (c) (synth-compile-error-message c)))
 => \"The condition (> X 0) of IF must be known when the body compiles, but it depends on X, which is known only as the synth runs. SELECT chooses per sample, computing every value: (SELECT c a b).\"
+(defsynth doc-fade ((freq 220) (seconds 2))
+  (out 0 (* (min 1 (/ (node-elapsed) seconds)) (saw freq))))
+=> DOC-FADE
+(handler-case (defsynth doc-beats () (out 0 (node-elapsed :beats)))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> \"The unit :BEATS of NODE-ELAPSED arrives with plan 5 (clocks); for now it is :SECONDS or :SAMPLES.\"
+(defsynth doc-mix-matrix ((angle 3/10))
+  (out 0 (let* ((c (cos angle)) (s (sin angle))
+                (rotation (mat (c (- s)) (s c))))
+           (channels (mat* rotation (vec (saw 220) (saw 331)))))))
+(synthdef-num-outputs 'doc-mix-matrix)
+=> 2
+(defsynth doc-solve ((r 2))
+  (out 0 (let ((x (solve (mat (r 1) (1 3)) (vec 5 10)))) (dot x #(1/10 1/10)))))
+=> DOC-SOLVE
+(handler-case (defsynth doc-shapes ((x 1)) (out 0 (dot (vec x 1) #(1 2 3))))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> \"DOT takes two vectors of one length, not a vector of 2 and a vector of 3.\"
+(defsynth doc-clipper ((drive 4))
+  (out 0 (let ((u (* drive (sin-osc 220))))
+           (solve-newton (lambda (v) (+ (- v u) (* 1/100 (- (exp (* 4 v)) (exp (* -4 v))))))
+                         (max -1 (min 1 u))))))
+=> DOC-CLIPPER
+(defsynth doc-newton-vector ((r 2))
+  (out 0 (channels (solve-newton (lambda (v)
+                                   (let ((x (aref v 0)) (y (aref v 1)))
+                                     (vec (- (+ (* x x) (* y y)) (* r r)) (- (* x y) 1))))
+                                 (vec r 1/2)))))
+(synthdef-num-outputs 'doc-newton-vector)
+=> 2
+(handler-case (defsynth doc-newton-memory ((x 1))
+                (out 0 (solve-newton (lambda (v) (- v (z1 x))) 0)))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> \"The function of SOLVE-NEWTON has no memory (state, delays, feedback, random numbers), but Z1 does: compute it outside the function, and use its value there.\"
+(defsynth doc-string-step ()
+  (load-check (< (/ 340 (sample-rate)) 1/100) \"~A m is too long a step\" (/ 340 (sample-rate)))
+  (out 0 (/ 340 (sample-rate))))
+=> DOC-STRING-STEP
+(handler-case (defsynth doc-bad-check ((freq 220)) (load-check (> freq 0) \"no\") (out 0 freq))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> \"The test (> FREQ 0) of LOAD-CHECK is not known when the synthdef is loaded: it may use only numbers, (sample-rate) and values computed from them.\"
 (defsynth doc-crush ((x 1/3)) (out 0 (/ (f64 (i16 (* x 32767))) 32767)))
 => DOC-CRUSH
 (handler-case (defsynth doc-mixed ((x 1) (y 2)) (out 0 (+ (i32 x) (u8 y))))

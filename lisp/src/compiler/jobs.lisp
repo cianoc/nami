@@ -352,11 +352,12 @@ one build. It is one job of the build queue (see BUILD-SYNTHDEFS) and runs in
 the calling thread, at low priority and on one thread; a failure signals
 SYNTH-BUILD-ERROR with Odin's output. SIMD (default *SIMD*, which is T)
 true emits SIMD code: a per-sample region of N >= 2 channels computes them
-in #simd[W]f64 lanes, and stateless regions are vectorised across time
-(when *VECTORIZE-ACROSS-TIME*); NIL emits every channel as scalar code. It
-is part of the hash, so the two builds are cached apart; the output is the
-same, bit for bit. Reads the build environment first (see
-REFRESH-BUILD-ENVIRONMENT).
+in #simd[W]f64 lanes (one with a delay line, a runtime loop or a local-feedback
+only for a vector at least 32 wide inside one channel, see SYNTHDEF-REGIONS), and
+stateless regions are vectorised across time (when *VECTORIZE-ACROSS-TIME*); NIL emits
+every channel as scalar code. It is part of the hash, so the two builds are
+cached apart; the output is the same, bit for bit. Reads the build environment
+first (see REFRESH-BUILD-ENVIRONMENT).
 
 Examples:
 (defsynth doc-gain ((amp 1/2)) (out 0 (* amp 3)))

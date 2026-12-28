@@ -156,7 +156,8 @@ float, whose single-float warning it gives too (LITERAL-DOUBLE)."
 (defun known-variable (graph symbol)
   (let* ((binding (assoc symbol (graph-params graph)))
          (known (cdr (assoc binding *let-known* :test #'eq))))
-    (cond ((and binding (null known)) (values nil nil symbol))
+    (cond ((matrix-value-p (cdr binding)) (matrix-error symbol))
+          ((and binding (null known)) (values nil nil symbol))
           (known
            (when (known-error known)
              (error (known-error known)))
@@ -344,8 +345,8 @@ for the places where a literal or a LIST counts as written."
 (defun compile-conditional (graph form statement array-allowed &optional dropped)
   "The value of the forms that the conditional FORM chooses, compiled in its
 place like the body of a LET: statements when STATEMENT is true, the last one's
-value an array only when ARRAY-ALLOWED. When it chooses none, NIL if its value
-is DROPPED, else a compile error."
+value an array or a matrix only when ARRAY-ALLOWED lets it (*ARRAY-ALLOWED*).
+When it chooses none, NIL if its value is DROPPED, else a compile error."
   (multiple-value-bind (chosen narrow)
       (handler-case (chosen-forms graph form)
         (synth-width-error (e)
@@ -355,10 +356,7 @@ is DROPPED, else a compile error."
     (cond (chosen
            (note-choice narrow)
            (let ((value (compile-forms graph chosen statement array-allowed dropped)))
-             (when (and narrow (array-value-p value))
-               (setf value (copy-array-value value)
-                     (array-value-narrow value) t))
-             value))
+             (if (and narrow (shaped-value-p value)) (narrowed-shape value) value)))
           (dropped nil)
           ((and narrow *width-check*) (width-placeholder graph :chosen t))
           (t (let ((*depends-on-width* narrow))
@@ -384,7 +382,7 @@ in both places."
           (unless (known-error known)
             (known-value graph form))   ; for its single-float warnings
           (return-from compile-let-value (values known known)))))
-    (values (compile-value graph form) known)))
+    (values (compile-value graph form :matrix) known)))
 
 (defun no-signal-reason (graph form)
   "Why the known FORM is no signal, a string, or NIL when it is one."

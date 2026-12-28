@@ -225,6 +225,18 @@ output channel; or NIL."
                                                                    :block-size block-size)
                              "~A ~A at ~D Hz, block size ~D." ugen params sample-rate block-size)))))
 
+(define-test ranges-follow-nyquist
+  (dolist (ugen '(w:hz->pole w:phase-advance))
+    (let* ((freq (rest (find "FREQ" (getf (nami:ugen-metadata ugen) :inputs)
+                             :key #'first :test #'string=)))
+           ;; :RANGE is the widest over all rates; :RANGE-FORM, for a range that
+           ;; uses the sample rate, is it as written.
+           (range (or (getf freq :range-form) (getf freq :range))))
+      (loop for (sample-rate nyquist) in '((44100 22050d0) (48000 24000d0) (96000 48000d0))
+            do (is equal (list 0d0 nyquist)
+                   (multiple-value-list (nami:range-at range sample-rate))
+                   "~A at ~D Hz" ugen sample-rate)))))
+
 (defparameter *swept-freq* '(+ 3000 (* 2500 (sin-osc 7.3d0)))
   "A frequency between 500 and 5500 Hz, for ramps whose increment varies.")
 

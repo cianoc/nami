@@ -1,6 +1,6 @@
 (in-package #:nami)
 
-;;;; Wire protocol v7, the Lisp side of engine/core/protocol.odin, which it
+;;;; Wire protocol v8, the Lisp side of engine/core/protocol.odin, which it
 ;;;; must match byte for byte.
 ;;;;
 ;;;; Little-endian, packed (no alignment). Header, 16 bytes: size u32 (whole
@@ -10,17 +10,18 @@
 ;;;; equal the length, every field must fit and the payload must be consumed
 ;;;; exactly; anything else signals MALFORMED-MESSAGE.
 
-(defconstant +protocol-version+ 7
+(defconstant +protocol-version+ 8
   "The version of the wire protocol this client speaks. BOOT sends it in
 HELLO, and the engine refuses a client whose version differs from its own
 (an ENGINE-ERROR of kind :PROTOCOL-VERSION naming both). Version 6 (array
 parameters) gave each parameter of NEW_NODE and SET_PARAM a count of
 values; version 7 (random seeds) added SET_SEED and an optional seed to
-NEW_NODE.
+NEW_NODE; version 8 (stability checks) added the error kind
+:LOAD-CHECK-FAILED.
 
 Examples:
 +protocol-version+
-=> 7")
+=> 8")
 (defconstant +header-size+ 16)
 
 (defparameter *command-types*
@@ -36,8 +37,9 @@ Examples:
 
 (defparameter *error-kinds*
   #(nil :bad-message :protocol-version :load-failed :unknown-synthdef
-    :unknown-node :bad-param :not-offline :io-error :invalid-argument :array-pool-full)
-  "Error_Kind codes 1..10 as keywords, indexed by code.")
+    :unknown-node :bad-param :not-offline :io-error :invalid-argument :array-pool-full
+    :load-check-failed)
+  "Error_Kind codes 1..11 as keywords, indexed by code.")
 
 (define-condition malformed-message (error)
   ((reason :initarg :reason :reader malformed-message-reason))
@@ -279,7 +281,7 @@ Examples:
 
 KIND is one of :BAD-MESSAGE :PROTOCOL-VERSION :LOAD-FAILED :UNKNOWN-SYNTHDEF
 :UNKNOWN-NODE :BAD-PARAM :NOT-OFFLINE :IO-ERROR :INVALID-ARGUMENT
-:ARRAY-POOL-FULL. Signals MALFORMED-MESSAGE.
+:ARRAY-POOL-FULL :LOAD-CHECK-FAILED. Signals MALFORMED-MESSAGE.
 
 Examples:
 (decode-reply (coerce '(16 0 0 0 100 0 0 0 5 0 0 0 0 0 0 0)

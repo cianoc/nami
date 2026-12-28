@@ -130,6 +130,108 @@ NaN 0, then clamped to [0, MAX]."
                  (false (first-mismatch s (ref-harmonics 1500 (* k 110d0) (constantly 13)))
                         "width ~D channel ~D: reference" width k))))))
 
+;;; SIMD across channels beside a runtime loop (CHECK-SIMD-RULE and CHECK-SIMD-EXACT,
+;;; measure-tests.lisp): the loop is emitted as in any other region, reading a
+;;; channel's value from its lane, and its result is packed where a vector reads it.
+
+(define-test loop-region-simd
+  ;; SOLVE-NEWTON's loop, which is not SIMD across its iterations, so that the scalar
+  ;; source is all of the :simd nil build's.
+  (check-simd-rule :loop '(solve-newton (lambda (x) (- (+ x (exp x)) v)) 0))
+  ;; A sum is, in either region: 4 terms at a time.
+  (loop for (vectors value) in '((nil (lpf (list (%input 0) (%input 1)) 900)) (t (saw (list 110 220))))
+        do (nami::define-synthdef 'loop-beside '((n 4))
+             `((out 0 (let ((v ,value)) (+ v (loop for i below n :max 8 sum (/ v (+ 1 (f64 i)))))))) :internal t)
+           (true (search "_j + 4 <= " (segment-text 'loop-beside t)))
+           (is eq vectors (and (vector-state-p 'loop-beside) t))))
+
+(define-test loop-simd-exact
+  (with-inside-ugens
+    (with-narrow-simd
+      (eval '(nami:defugen loop-test-cascade (in b (stages :expand nil))
+              ;; A DO loop that carries state.
+              (state (z #(0 0 0 0 0 0)) (y 0))
+              (setf y in)
+              (loop for i below stages :max 6
+                    do (setf y (+ (* (- 1 b) y) (* b (aref z i)))) (setf (aref z i) y))
+              y))
+      (eval '(nami:defugen loop-test-clipper (u)
+              ;; A diode clipper: my-clipper of docs/guides/writing-ugens.md, without its drive.
+              (let* ((vt 0.04568d0)
+                     (k (* 2200 2.52d-9))
+                     (q (/ (abs u) (* 2 k)))
+                     (start (* (select (< u 0) -1 1)
+                               (min (abs u) (* vt (log (+ q (sqrt (+ (* q q) 1)))))))))
+                (solve-newton (lambda (v) (+ (- v u) (* k (- (exp (/ v vt)) (exp (- (/ v vt)))))))
+                              start))))
+      (eval '(nami:defugen loop-test-held (u)
+              ;; The start is the last solution, held in state.
+              (state (last 0))
+              (setf last (solve-newton (lambda (v) (- (+ v (exp v)) u)) (max -4 (min 4 last))))
+              last))
+      (eval '(nami:defugen loop-test-pair (u)
+              ;; Two unknowns.
+              (dot (solve-newton (lambda (v)
+                                   (let ((a (aref v 0)) (b (aref v 1)))
+                                     (vec (- (+ (* a a) (* b b)) (+ 1 (abs u))) (- a (* 2 b)))))
+                                 (vec 2 0.6d0))
+                   (vec 1 10))))
+      (labels ((cases (params bodies)
+                 (loop for w in '(2 3 4 5 7 8)
+                       append (loop for (what body) in bodies
+                                    for i from 0
+                                    ;; :KS, a factor per channel.
+                                    for ks = `(list ,@(loop for k below w collect (/ (+ 3 (* 2 k)) 7)))
+                                    collect (list (define-inside-ugen (numbered-name (if params 'loop-simd 'newton-simd) w i)
+                                                    w (subst ks :ks body) params)
+                                                  w what))))
+               (check-counts (cases)
+                 ;; Counts of 0, 1, the maximum, one more than the lanes, above the maximum, and
+                 ;; changed by events off the multiples of 4.
+                 (check-simd-exact cases (inputs)
+                                   :runs '((:args (:n 0)) (:args (:n 1)) (:args (:n 6)) (:args (:n 5)) (:args (:n 9))
+                                           (:args (:n 2) :events ((101 :n 6) (330 :n 1)) :start-offset 181/4))))
+               (inputs () (loop for seed from 1 to 8 collect (noise-input 600 seed))))
+        ;; In a cache that isn't WITH-NARROW-SIMD's, so by the normal rule.
+        (at::with-scratch-synthdef-cache (cache)
+          (check-counts
+           (saw-and-pulse-cases 'loop-simd-saw '(+ v (loop for i below n :max 6 sum (/ v (+ 1 (f64 i)))))
+                                '((n 6)))))
+        (check-counts
+         (cases '((n 6))
+                '(("a sum of each channel's terms, its result on that channel"
+                   (let ((v (onepole x 900)))
+                     (onepole (* v (+ 1 (loop for i below n :max 6 sum (/ v (+ 1 (f64 i)))))) 700)))
+                  ("a sum fed back to the channel its terms read"
+                   (fb (y) (+ x (* 1/8 (loop for i below n :max 6 sum (/ y (+ 1 (f64 i))))))))
+                  ("a sum with state per iteration"
+                   (+ (onepole x 900) (loop for i below n :max 6 sum (* 1/9 (sin-osc (* 300 :ks (+ 1 (f64 i))))))))
+                  ("maximize when"
+                   (let ((v (onepole x 900)))
+                     (+ v (onepole (loop for i below n :max 6 when (> (* v (+ 1 (f64 i))) 1/50)
+                                         maximize (* v (+ 1 (f64 i))))
+                                   700))))
+                  ("one collect for all channels"
+                   (let ((c (loop for i below n :max 6 collect (sin-osc (* 100 (+ 1 (f64 i)))))))
+                     (onepole (* :ks x (+ 1 (aref c 0) (aref c 2) (f64 (length c)))) 700)))
+                  ("do, carrying state" (onepole (+ x (loop-test-cascade (onepole x 900) (* 1/9 :ks) n)) 700))
+                  ("an integer sum"
+                   (onepole (+ x (* 1/900 (f64 (loop for i below n :max 6
+                                                     sum (logand (i64 (* 1000 (onepole x 900))) (+ i 21))))))
+                            700))
+                  ("integer state"
+                   (let ((v (inside-mod x))) (+ v (loop for i below n :max 6 sum (/ v (+ 1 (f64 i)))))))
+                  ("a sum, then a delay line"
+                   (let ((v (onepole x 900)))
+                     (delay-l (+ v (loop for i below n :max 6 sum (/ v (+ 1 (f64 i))))) 1/301 :max 1/50))))))
+        (check-simd-exact
+         (cases '()
+                '(("a clipper" (onepole (loop-test-clipper (* 10 (onepole x 900))) 700))
+                  ("a clipper fed back" (fb (y) (loop-test-clipper (* 9 :ks (- x (* 1/2 y))))))
+                  ("a solution held in state" (* :ks (loop-test-held (onepole x 900))))
+                  ("two unknowns" (onepole (loop-test-pair (onepole x 900)) 700))))
+         (inputs))))))
+
 ;;; A ranged count with no :max: the range's upper bound is the maximum,
 ;;; and a value above it, which :CLAMP NIL lets in, is clamped to it at run time.
 

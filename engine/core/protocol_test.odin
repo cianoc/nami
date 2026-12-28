@@ -318,6 +318,7 @@ test_roundtrip_all :: proc(t: ^testing.T) {
 		Reply_Error{kind = .io_error, node_id = 42, message = "disk full"},
 		Reply_Error{kind = .invalid_argument, node_id = 0, message = "entry 0"},
 		Reply_Error{kind = .array_pool_full, node_id = 3, message = "array pool full"},
+		Reply_Error{kind = .load_check_failed, node_id = 1, message = "unstable at 22050 Hz"},
 		Reply_Late{node_id = 7, late_by = 96},
 	}
 	for r, i in replies {
@@ -493,24 +494,28 @@ test_hello_old_versions_refused :: proc(t: ^testing.T) {
 	expect_error(t, &h, 4, .protocol_version, 0)
 	control_handle_command(&h.c, 5, Cmd_Hello{protocol_version = 5})
 	if msg, eok := expect_error(t, &h, 5, .protocol_version, 0); eok {
-		testing.expectf(t, strings.contains(msg, "client speaks 5, engine speaks 7"), "message %q", msg)
+		testing.expectf(t, strings.contains(msg, "client speaks 5, engine speaks 8"), "message %q", msg)
 	}
 	control_handle_command(&h.c, 6, Cmd_Hello{protocol_version = 6})
 	if msg, eok := expect_error(t, &h, 6, .protocol_version, 0); eok {
-		testing.expectf(t, strings.contains(msg, "client speaks 6, engine speaks 7"), "message %q", msg)
+		testing.expectf(t, strings.contains(msg, "client speaks 6, engine speaks 8"), "message %q", msg)
 	}
 	control_handle_command(&h.c, 7, Cmd_Hello{protocol_version = 7})
-	r, ok := last_reply(t, &h, 7)
+	if msg, eok := expect_error(t, &h, 7, .protocol_version, 0); eok {
+		testing.expectf(t, strings.contains(msg, "client speaks 7, engine speaks 8"), "message %q", msg)
+	}
+	control_handle_command(&h.c, 8, Cmd_Hello{protocol_version = 8})
+	r, ok := last_reply(t, &h, 8)
 	if ok {
 		hello, is_hello := r.(Reply_Hello_Ok)
 		testing.expect(t, is_hello)
-		testing.expect_value(t, hello.protocol_version, 7)
+		testing.expect_value(t, hello.protocol_version, 8)
 	}
 }
 
 @(test)
 test_protocol_v6 :: proc(t: ^testing.T) {
-	testing.expect_value(t, PROTOCOL_VERSION, 7)
+	testing.expect_value(t, PROTOCOL_VERSION, 8)
 	testing.expect_value(t, MSG_STATUS, 8)
 	testing.expect_value(t, MSG_STATUS_OK, 104)
 	buf: [128]u8
@@ -652,4 +657,28 @@ test_protocol_v7_seeds :: proc(t: ^testing.T) {
 	bad[44] = 2
 	_, _, ok = decode_command(bad[:])
 	testing.expect(t, !ok)
+}
+
+// Protocol v8: the error kind load_check_failed (11), a stability check that
+// failed; node_id is the index of the failing LOAD entry. The next kind up is
+// refused.
+@(test)
+test_load_check_failed_reply_vector :: proc(t: ^testing.T) {
+	vec := [?]u8{
+		0x1f, 0x00, 0x00, 0x00, 0x66, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x0b, 0x00,
+		0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x03, 0x00, 0x62, 0x61, 0x64,
+	}
+	reply := Reply(Reply_Error{kind = .load_check_failed, node_id = 2, message = "bad"})
+	buf: [64]u8
+	n := encode_reply(buf[:], 9, reply)
+	testing.expect(t, string(buf[:n]) == string(vec[:]))
+	rid, r, ok := decode_reply(vec[:])
+	testing.expect(t, ok)
+	testing.expect_value(t, rid, 9)
+	testing.expect(t, r == reply)
+	vec[16] = 0x0c
+	_, _, ok = decode_reply(vec[:])
+	testing.expect(t, !ok, "error kind 12 was accepted")
 }

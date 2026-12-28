@@ -1914,3 +1914,200 @@ each round. :RENDER takes the absolute frame to render up to."
         (setf nami::*late-print-stream* old-stream
               nami::*late-printer* old-printer)
         (nami:quit s)))))
+;;; Stability checks (LOAD-CHECK): a synthdef whose check fails at the engine's
+;;; rate is refused, and PLAY signals STABILITY-CHECK-FAILED. (CHECKED-STRING is
+;;; in compiler-tests.lisp.)
+
+(defun stability-error-of (thunk)
+  "The STABILITY-CHECK-FAILED that THUNK signals, or NIL."
+  (handler-case (progn (funcall thunk) nil)
+    (nami:stability-check-failed (e) e)))
+
+(defmacro with-null-server-at ((var rate) &body body)
+  `(let ((,var (nami:boot :driver :null :sample-rate ,rate)))
+     (unwind-protect (progn ,@body)
+       (nami:quit ,var))))
+
+(define-test load-check-rate
+  (with-play-scratch (cache "load-check-rate")
+    (unwind-protect
+         (progn
+           (define-string-ugens)
+           (define-checked-string)
+           (with-null-server-at (s 48000)
+             (let ((wav (scratch-wav "load-check-rate")))
+               (unwind-protect
+                    (progn
+                      (nami:play 'checked-string :server s :at (nami:samples 0))
+                      (render-to s 4800 wav)
+                      (let ((peak (reduce #'max (map 'vector #'abs (read-wav-f64 wav)))))
+                        (true (< 0 peak 10) "peak ~A" peak)))
+                 (uiop:delete-file-if-exists wav))))
+           (with-null-server-at (s 22050)
+             ;; The next PLAY tries again, with the same result.
+             (dotimes (k 2)
+               (let* ((commands (nami::server-next-id s))
+                      (nodes (node-table-count s))
+                      (c (stability-error-of (lambda () (nami:play 'checked-string :server s)))))
+                 (true c "no stability-check-failed")
+                 (when c
+                   (is equal "dx 0.01 is below the minimum 0.0154195" (nami:stability-check-failed-message c))
+                   (is = 22050 (nami:stability-check-failed-sample-rate c))
+                   ;; It is a SYNTHDEF-LOAD-REFUSED, so an ENGINE-ERROR.
+                   (true (typep c 'nami:synthdef-load-refused))
+                   (is eq 'checked-string (nami:synthdef-load-refused-synthdef c))
+                   (is eq s (nami:synthdef-load-refused-server c))
+                   (is eq :load-check-failed (nami:engine-error-kind c))
+                   (is eq :load-check-failed (nami:engine-error-kind (nami:synthdef-load-refused-cause c)))
+                   (dolist (word '("CHECKED-STRING" "dx 0.01 is below the minimum 0.0154195" "22050 Hz"))
+                     (true (search word (princ-to-string c)) "~S is not in ~A" word c)))
+                 ;; One LOAD and no NEW_NODE; no version is recorded.
+                 (is = 1 (- (nami::server-next-id s) commands))
+                 (is = nodes (node-table-count s))
+                 (false (nth-value 1 (gethash "checked-string" (nami::server-def-hashes s))))))))
+      (remhash 'checked-string nami::*synthdefs*)
+      (remhash "FD-STRING" nami::*ugens*)
+      (remhash "IMPULSE-AT-START" nami::*ugens*))))
+
+(define-test load-check-redefinition
+  ;; A synthdef redefined, as it plays, with a check that fails: the node keeps
+  ;; its sound, and PLAY signals until a valid version is defined.
+  (with-play-scratch (cache "load-check-redefinition")
+    (unwind-protect
+         (flet ((run (disturb)
+                  ;; The output from 0 to 3008, DISTURB called at 1024.
+                  (nami:defsynth lc-tone ((freq 441)) (out 0 (* 1/4 (lf-saw freq))))
+                  (with-null-server-at (s 22050)
+                    (let ((wav (scratch-wav "load-check-redefinition"))
+                          (node (nami:play 'lc-tone :server s :at (nami:samples 0))))
+                      (unwind-protect
+                           (append (progn (render-to s 1024 wav) (coerce (read-wav-f64 wav) 'list))
+                                   (progn (funcall disturb s node)
+                                          (render-to s 3008 wav)
+                                          (coerce (read-wav-f64 wav) 'list)))
+                        (uiop:delete-file-if-exists wav))))))
+           (let ((undisturbed (run (constantly nil)))
+                 (disturbed
+                   (run (lambda (s node)
+                          (let ((old (gethash "lc-tone" (nami::server-def-hashes s))))
+                            (nami:defsynth lc-tone ((freq 441))
+                              (load-check (> (sample-rate) 40000) "needs 40000 Hz, not ~A" (sample-rate))
+                              (out 0 (* 1/2 (lf-saw freq))))
+                            (dotimes (k 2)
+                              (let ((c (sends (s 1)
+                                         (stability-error-of (lambda () (nami:play 'lc-tone :server s))))))
+                                (true c "PLAY ~D did not signal" k)
+                                (when c
+                                  (is equal "needs 40000 Hz, not 22050" (nami:stability-check-failed-message c)))))
+                            (is = 1 (node-table-count s))
+                            (let ((label (node-label-message s node)))
+                              (true (search (format nil "lc-tone@~A" (subseq old 0 6)) label) "~A" label))
+                            ;; A valid version plays, beside the old node (silent here).
+                            (nami:defsynth lc-tone ((freq 441))
+                              (load-check (> (sample-rate) 20000) "needs 20000 Hz, not ~A" (sample-rate))
+                              (out 0 (* 0 (lf-saw freq))))
+                            (let ((new (gethash "lc-tone" (nami::server-def-hashes s)))
+                                  (n2 (nami:play 'lc-tone :server s)))
+                              (false new)
+                              (let ((label (node-label-message s n2))
+                                    (hash (nami:synthdef-hash 'lc-tone (nami:server-block-size s))))
+                                (true (search (format nil "lc-tone@~A" (subseq hash 0 6)) label)
+                                      "~A" label))))))))
+             (is = 6016 (length undisturbed))
+             (true (some #'plusp undisturbed))
+             (true (every (lambda (a b) (= (nami::double-bits a) (nami::double-bits b))) undisturbed disturbed)
+                   "the playing node changed")))
+      (remhash 'lc-tone nami::*synthdefs*))))
+
+(define-test load-check-batch
+  ;; Several synthdefs in one LOAD: the first whose check fails is named, with
+  ;; its own message, and none is loaded.
+  (with-play-scratch (cache "load-check-batch")
+    (unwind-protect
+         (progn
+           (nami:defsynth lc-a () (out 0 1))
+           (nami:defsynth lc-b () (load-check (> (sample-rate) 40000) "b at ~A" (sample-rate)) (out 0 2))
+           (nami:defsynth lc-c () (load-check 0 "c: \"~~\" ~A" 1/2) (out 0 3))
+           (nami:defsynth lc-d () (out 0 4))
+           (with-null-server-at (s 22050)
+             (flet ((check (names culprit message others)
+                      (let ((c (stability-error-of
+                                (lambda ()
+                                  (bt2:with-lock-held ((nami::server-load-lock s))
+                                    (nami::ensure-synthdefs-loaded s names))))))
+                        (true c "~S loaded" names)
+                        (when c
+                          (is eq culprit (nami:synthdef-load-refused-synthdef c))
+                          (is equal message (nami:stability-check-failed-message c))
+                          ;; The engine's whole message is the condition's, and is printed.
+                          (dolist (other others)
+                            (true (search other (nami:engine-error-message c)) "~A" c)
+                            (true (search other (princ-to-string c)) "~A" c))))))
+               (check '(lc-a lc-b lc-c lc-d) 'lc-b "b at 22050" '("c: \"~\" 0.5"))
+               (check '(lc-a lc-c lc-d lc-b) 'lc-c "c: \"~\" 0.5" '("b at 22050"))
+               (is = 0 (hash-table-count (nami::server-def-hashes s)))
+               ;; The others play on their own. Loaded, they are in no later LOAD.
+               (nami:play 'lc-a :server s)
+               (nami:play 'lc-d :server s)
+               (check '(lc-a lc-d lc-b) 'lc-b "b at 22050" '())
+               (is = 2 (hash-table-count (nami::server-def-hashes s)))
+               ;; A name given twice ends on its last entry.
+               (check '(lc-b lc-c lc-b) 'lc-c "c: \"~\" 0.5" '("b at 22050")))))
+      (dolist (name '(lc-a lc-b lc-c lc-d)) (remhash name nami::*synthdefs*)))))
+
+(define-test load-check-propagation
+  ;; A ugen redefined so that a check of a loaded synthdef fails: the change is
+  ;; installed, the warning has the condition, and PLAY signals it too.
+  (with-play-scratch (cache "load-check-propagation")
+    (unwind-protect
+         (progn
+           (eval '(nami:defugen lc-prop (x) (load-check (> (sample-rate) 20000) "low rate") x))
+           (nami:defsynth lc-dependent ((level 1)) (out 0 (lc-prop level)))
+           (with-null-server-at (s 22050)
+             (nami:play 'lc-dependent :server s)
+             (let ((warnings '()))
+               (handler-bind ((nami:propagation-load-failed
+                                (lambda (w) (push w warnings) (muffle-warning w))))
+                 (eval '(nami:defugen lc-prop (x) (load-check (> (sample-rate) 40000) "low rate") x)))
+               (is = 1 (length warnings))
+               (when warnings
+                 (destructuring-bind ((server . e)) (nami:propagation-load-failed-failures (first warnings))
+                   (is eq s server)
+                   (true (typep e 'nami:stability-check-failed))
+                   (is eq 'lc-dependent (nami:synthdef-load-refused-synthdef e)))))
+             (true (stability-error-of (lambda () (nami:play 'lc-dependent :server s))))))
+      (remhash 'lc-dependent nami::*synthdefs*)
+      (remhash "LC-PROP" nami::*ugens*))))
+
+(define-test load-check-message-text
+  ;; Through the emitted code, the engine and its reply, unchanged.
+  (with-play-scratch (cache "load-check-text")
+    (unwind-protect
+         (with-null-server-at (s 48000)
+           (dolist (text (load-check-hard-texts))
+             (nami::define-synthdef 'lc-text '() `((load-check 0 ,(tilde-doubled text)) (out 0 0)))
+             (let ((c (stability-error-of (lambda () (nami:play 'lc-text :server s)))))
+               (is equal text (and c (nami:stability-check-failed-message c))))))
+      (remhash 'lc-text nami::*synthdefs*))))
+
+(defun load-check-hard-texts ()
+  "Messages that a careless quoting, in Lisp or Odin, would change."
+  (list "say \"no\"" "back\\slash \\n \\x41 \\" "100% %d %s %v {0}" "$c0 $load $$" "~ ~A ~~"
+        (format nil "two~%lines and a~Atab" #\Tab) (format nil "caf~A ~A" (code-char 233) (code-char 955))
+        (string (code-char #x1F3B8)) "// no /* comment */" "`raw`" ""))
+
+(defun tilde-doubled (text)
+  "TEXT as a control string: each ~ doubled."
+  (with-output-to-string (s)
+    (loop for ch across text
+          do (when (char= ch #\~) (write-char ch s))
+             (write-char ch s))))
+
+(define-test engine-error-load-entry
+  ;; The number beside :LOAD-CHECK-FAILED is a LOAD entry's, not a node's.
+  (flet ((text (kind id)
+           (princ-to-string (make-condition 'nami:engine-error :kind kind :node-id id :message "bad"))))
+    (is equal "Nami engine error :LOAD-CHECK-FAILED (LOAD entry 1): bad" (text :load-check-failed 1))
+    (is equal "Nami engine error :LOAD-CHECK-FAILED (LOAD entry 0): bad" (text :load-check-failed 0))
+    (is equal "Nami engine error :UNKNOWN-NODE (node 1): bad" (text :unknown-node 1))
+    (is equal "Nami engine error :LOAD-FAILED: bad" (text :load-failed 0))))

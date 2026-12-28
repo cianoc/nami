@@ -15,7 +15,7 @@
 ;;;; needs no build does no file-system, hashing or ASDF work. The snapshot
 ;;;; is forgotten before saving an image.
 
-(defconstant +synth-abi-version+ 5
+(defconstant +synth-abi-version+ 6
   "SYNTH_ABI_VERSION of engine/abi/abi.odin, which emitted code is built against.")
 
 (defvar *synthdef-cache-directory* nil
@@ -465,22 +465,27 @@ environment ENV. Not the synthdef's name: identical bodies
 under different names share one library. Printed with standard syntax but
 not readably, so a base-string (as FORMAT makes) and a character string with
 the same characters print alike, and a NaN or infinity in the IR prints
-instead of signalling PRINT-NOT-READABLE."
-  (let ((synthdef (find-synthdef name)))
+instead of signalling PRINT-NOT-READABLE. The state that is a vector inside one
+channel (GRAPH-INNER) isn't in the IR and decides what is SIMD (SIMD-REGION-P), so
+its node ids are covered too, where there are any."
+  (let* ((synthdef (find-synthdef name))
+         (inner (getf (%synthdef-range-notes synthdef) :inner))
+         (inner (and inner (sort (loop for id being the hash-keys of inner collect id) #'<))))
     (with-standard-io-syntax
       (let ((*print-readably* nil))
         (prin1-to-string
-         (list :ir (%synthdef-ir synthdef)
-               :ugens (%synthdef-ugen-fingerprints synthdef)
-               :compiler *compiler-version*
-               ;; With :simd nil nothing is vectorised, whatever *VECTORIZE-ACROSS-TIME*.
-               :vectorize (and *simd* *vectorize-across-time* t)
-               :simd (and *simd* t)
-               :abi +synth-abi-version+
-               :odin (build-environment-odin-version env)
-               :flags (build-environment-flags-text env)
-               :block-size block-size
-               :target (target-string)))))))
+         (list* :ir (%synthdef-ir synthdef)
+                :ugens (%synthdef-ugen-fingerprints synthdef)
+                :compiler *compiler-version*
+                ;; With :simd nil nothing is vectorised, whatever *VECTORIZE-ACROSS-TIME*.
+                :vectorize (and *simd* *vectorize-across-time* t)
+                :simd (and *simd* t)
+                :abi +synth-abi-version+
+                :odin (build-environment-odin-version env)
+                :flags (build-environment-flags-text env)
+                :block-size block-size
+                :target (target-string)
+                (and inner (list :inner inner))))))))
 
 (defvar *default-checks* (make-hash-table :test 'equal :synchronized t)
   "By hash, the synthdefs hashed in this Lisp, ((name . DEFAULT-CHECKs) ...): what
@@ -516,7 +521,8 @@ ENV; notes its DEFAULT-CHECKs under it (*DEFAULT-CHECKS*)."
 
 (defun synthdef-hash (name block-size)
   "The content hash of synthdef NAME built for BLOCK-SIZE: lowercase hex
-SHA-256 of its graph IR, the fingerprint (version, inputs and body) of every
+SHA-256 of its graph IR, which of its state is a vector inside one channel (as
+that of saw and pulse is), the fingerprint (version, inputs and body) of every
 ugen it inlines, *COMPILER-VERSION*,
 *VECTORIZE-ACROSS-TIME*, *SIMD* (the :simd build option), the ABI version, the Odin
 version, the flags file, the block size and the target. The name is not
@@ -785,7 +791,7 @@ holds no user-chosen name. HASH, if given, is the synthdef's hash under ENV
        (with-output-to-string (s)
          (with-standard-io-syntax
            (emit-synthdef s :name hash
-                            :loop-ir (lower-to-loop-ir (%synthdef-ir synthdef))
+                            :loop-ir (synthdef-loop-ir synthdef)
                             :num-outputs (%synthdef-num-outputs synthdef)
                             :hash hash
                             :block-size block-size)
@@ -818,7 +824,7 @@ ENV is the build environment snapshot to hash and build with."
   (check-type block-size (integer 1))
   (let* ((synthdefs (mapcar #'find-synthdef names))
          (flags-text (build-environment-flags-text env))
-         (loop-irs (mapcar (lambda (d) (lower-to-loop-ir (%synthdef-ir d))) synthdefs))
+         (loop-irs (mapcar #'synthdef-loop-ir synthdefs))
          (hashes (mapcar (lambda (d) (compute-synthdef-hash d block-size env)) synthdefs))
          (key (sha-256-hex (format nil "~{~A~}" hashes)))
          (library (if path
@@ -832,22 +838,17 @@ ENV is the build environment snapshot to hash and build with."
      source
      (with-output-to-string (s)
        (with-standard-io-syntax
-         (emit-header s (sort (remove-duplicates
-                               (loop for d in synthdefs append (libm-functions-used (%synthdef-ir d)))
-                               :test #'string=)
-                              #'string<)
-                      (merge-vector-libm-functions (mapcar #'vector-libm-functions loop-irs))
-                      (merge-integer-elements (mapcar #'loop-ir-integer-elements loop-irs)))
-         (emit-descriptor-table
-          s (loop for d in synthdefs
-                  for lir in loop-irs
-                  for hash in hashes
-                  for k from 0
-                  collect (prog1 (emit-synthdef-body s :name hash :loop-ir lir
-                                                     :num-outputs (%synthdef-num-outputs d)
-                                                     :hash hash :block-size block-size
-                                                     :prefix (format nil "s~D_" k))
-                            (write-string (synthdef-source-extra d) s)))))))
+         (emit-library s loop-irs
+                       (lambda (b)
+                         (loop for d in synthdefs
+                               for lir in loop-irs
+                               for hash in hashes
+                               for k from 0
+                               collect (emit-synthdef-body b :name hash :loop-ir lir
+                                                             :num-outputs (%synthdef-num-outputs d)
+                                                             :hash hash :block-size block-size
+                                                             :prefix (format nil "s~D_" k))
+                               do (write-string (synthdef-source-extra d) b)))))))
     (run-odin-build :dir dir :source source :library library
                     :name (format nil "batch of ~{~S~^ ~}" (mapcar #'%synthdef-name synthdefs))
                     :flags-text flags-text

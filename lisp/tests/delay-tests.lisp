@@ -54,7 +54,7 @@ built library (found by the descriptor's name, the hash)."
                  ;; reaches past state_size.
                  (loop for i below (cffi:mem-ref count :int64)
                        for desc = (cffi:mem-aref table :pointer i)
-                       do (assert (= 5 nami::+synth-abi-version+ (cffi:mem-ref desc :uint32 4)) ()
+                       do (assert (= 6 nami::+synth-abi-version+ (cffi:mem-ref desc :uint32 4)) ()
                                   "Synth_Desc ABI version ~D: update DELAY-STATE-SIZE's offsets."
                                   (cffi:mem-ref desc :uint32 4))
                           (assert (>= (cffi:mem-ref desc :uint32 0) 64) ()
@@ -238,6 +238,329 @@ built library (found by the descriptor's name, the hash)."
                                           (cond ((< i 1000) 0.5d0) ((< i 5000) 7d0) ((< i 9000) (delay-nan))
                                                 ((< i 13000) -3d0) (t 1.25d0)))))
                    "~A at ~D, events" kind sr)))))))
+
+;;; Audio input 64 is a local of SEGMENT, as Odin's type i64 is a name there: a
+;;; line's write position, an i64, is still stored. Inputs 8, 16 and 32 likewise.
+
+(defun check-input-64 (name body want-of)
+  "Checks the synthdef NAME of BODY, a form that reads audio inputs 8, 16, 32 and
+64 as X, SIMD and scalar, against (FUNCALL WANT-OF x), x their sum."
+  (at::with-scratch-synthdef-cache (cache)
+    (let* ((frames 300)
+           (numbers '(8 16 32 64))
+           (inputs (loop for k to 64
+                         collect (if (member k numbers)
+                                     (noise-input frames k)
+                                     (make-array frames :element-type 'double-float :initial-element 0d0))))
+           (sum (make-array frames :element-type 'double-float)))
+      (dotimes (i frames)
+        (setf (aref sum i) (reduce #'+ numbers :key (lambda (k) (aref (nth k inputs) i)))))
+      (nami::define-synthdef name '()
+        `((out 0 (let ((x (+ ,@(loop for k in numbers collect `(%input ,k))))) ,body)))
+        :internal t)
+      (dolist (simd '(t nil))
+        (false (first-mismatch (first (am:run-synthdef name :frames frames :inputs inputs :simd simd))
+                               (funcall want-of sum))
+               "~A ~:[scalar~;SIMD~]" name simd)))))
+
+(define-test delay-input-64
+  (check-input-64 'delay-input-64 '(delay-l x 1/1000 :max 1/500)
+                  (lambda (x) (delay-reference-run :l 1/500 48000 x (constantly 0.001d0)))))
+
+(define-test local-feedback-input-64
+  (check-input-64 'lfb-input-64 '(local-feedback (y :delay 37) (+ x (* 1/2 y)))
+                  (lambda (x) (comb-reference x 37))))
+
+;;; SIMD across channels beside a delay line and a local-feedback: which regions
+;;; (CHECK-SIMD-RULE, measure-tests.lisp), and the bits.
+
+(define-test delay-region-simd
+  (check-simd-rule :delay '(delay-l v 1/100 :max 1/50))
+  (nami::define-synthdef 'delay-saw4 '()
+    '((out 0 (delay-l (saw (list 110 220 331 443)) 1/100 :max 1/50))) :internal t)
+  (with-inside-ugens
+    (define-inside-ugen 'delay-lpf4 4 '(delay-l (lpf x 900) 1/100 :max 1/50))
+    (flet ((check (name width)
+             (is equal `((:per-sample ,width)) (region-shapes name))
+             (false (search "f64x" (segment-text name nil)) "~A: the :simd nil segment has vectors" name)
+             (true (search "_prev := f64x4{s." (segment-text name t)) "~A: no state in vectors" name)))
+      (check 'delay-saw4 32)
+      (with-narrow-simd
+        (check 'delay-lpf4 4)
+        ;; Each line's input is a lane of the filters.
+        (is = 4 (at::count-of "_p] = intrinsics.simd_extract(" (segment-text 'delay-lpf4 t)))))))
+
+(define-test feedback-region-simd
+  (check-simd-rule :chunks '(local-feedback (y :delay 37) (+ v (* 1/2 y))))
+  (with-inside-ugens
+    (define-inside-ugen 'feedback-lpf4 4 '(local-feedback (y :delay 37) (+ (lpf x 900) (* 1/2 y))))
+    ;; The filters are vectors in each chunk, and each line takes a lane of their sum.
+    (with-narrow-simd
+      (is = 4 (at::count-of " := intrinsics.simd_extract(" (segment-text 'feedback-lpf4 t))))))
+
+(define-test narrow-simd-only-inside
+  ;; WITH-NARROW-SIMD, left normally and by an error, leaves the normal rule, and nothing
+  ;; in the normal cache.
+  (with-inside-ugens
+    (at::with-scratch-synthdef-cache (cache)
+      (let* ((name (define-inside-ugen 'narrow-simd 4 '(delay-l (onepole x 900) 1/100 :max 1/50)))
+             (hash (nami:synthdef-hash name 64))
+             (used '()))
+        (labels ((built-in-vectors-p ()
+                   (let ((library (nami:build-synthdef name :block-size 64)))
+                     (search "_prev := f64x4" (uiop:read-file-string (merge-pathnames "synth.odin" library)))))
+                 (force ()
+                   (push nami:*synthdef-cache-directory* used)
+                   (true (vector-state-p name))
+                   (true (built-in-vectors-p))
+                   ;; The forced code has the hash of the normal code, and is only for its own cache.
+                   (is string= hash (nami:synthdef-hash name 64))
+                   (let ((nami:*synthdef-cache-directory* cache))
+                     (true (scalar-source-p name))
+                     (false (nami::cached-library hash))))
+                 (check-undone (how)
+                   (false (sb-int:encapsulated-p 'nami::simd-region-p 'narrow-simd) "left ~A" how)
+                   (dolist (directory (cons cache used))
+                     (let ((nami:*synthdef-cache-directory* directory))
+                       (true (scalar-source-p name) "left ~A: the rule is still forced" how)
+                       (false (nami::cached-library hash) "left ~A: in the cache ~A" how directory)))
+                   (dolist (directory used) (false (probe-file directory) "left ~A: ~A" how directory))
+                   (false (directory (merge-pathnames "**/*.*" cache)) "left ~A: the normal cache" how)
+                   (let ((nami:*synthdef-cache-directory* nil))
+                     (false (nami::cached-library hash) "left ~A: the user's cache" how))))
+          (with-narrow-simd (force))
+          (check-undone "normally")
+          (is eq :left (handler-case (with-narrow-simd (force) (error "Out."))
+                         (simple-error () :left)))
+          (check-undone "by an error")
+          (is = 2 (length (remove-duplicates used :test #'equal)))
+          (false (built-in-vectors-p)))))))
+
+(define-test narrow-simd-batches
+  ;; Batches built in threads are forced too, each synthdef of them, and not for another cache.
+  (with-inside-ugens
+    (at::with-scratch-synthdef-cache (cache)
+      (let ((names (loop for w in '(2 3 4 5)
+                         collect (define-inside-ugen (numbered-name 'narrow-simd-batch w) w
+                                   '(delay-l (onepole x 900) 1/100 :max 1/50)))))
+        (flet ((build () (nami:build-synthdefs names :block-size 64 :split t :jobs 2)))
+          (with-narrow-simd
+            (is = 2 (length (remove-duplicates (mapcar #'first (build)) :test #'equal)))
+            (dolist (name names) (true (built-vector-state-p name 64) "~A: no vectors" name))
+            (let ((nami:*synthdef-cache-directory* cache))
+              (build)
+              (dolist (name names) (false (built-vector-state-p name 64) "~A: vectors in the normal cache" name)))))))))
+
+(define-test narrow-simd-refusals
+  ;; No server before or after, and nothing that an earlier process left in its directory.
+  (let ((servers '()) (ran nil)
+        (left (merge-pathnames "left/synth.odin" (narrow-simd-cache (1+ *narrow-simd-caches*)))))
+    (ensure-directories-exist left)
+    (with-open-file (s left :direction :output) (write-line "Left." s))
+    (with-narrow-simd (false (probe-file left)))
+    (sb-int:encapsulate 'nami::live-servers 'narrow-simd-refusals (lambda (f) (declare (ignore f)) servers))
+    (unwind-protect
+         (progn
+           (fail (with-narrow-simd (push :a-server servers)))
+           (false (sb-int:encapsulated-p 'nami::simd-region-p 'narrow-simd))
+           (fail (with-narrow-simd (setf ran t)))
+           (false ran))
+      (sb-int:unencapsulate 'nami::live-servers 'narrow-simd-refusals))))
+
+(define-test simd-region-without-the-three
+  ;; Many channels are enough in a region without a delay line, a runtime loop or
+  ;; a local-feedback.
+  (dolist (n '(2 4 32))
+    (nami::define-synthdef 'simd-ordinary '()
+      `((out 0 (lpf (list ,@(loop for c below n collect `(%input ,c))) 900))) :internal t)
+    (is equal `((:per-sample ,n)) (region-shapes 'simd-ordinary))
+    (true (vector-state-p 'simd-ordinary) "lpf at ~D: no vectors" n)))
+
+(define-test simd-region-wider-than-its-inner-vectors
+  ;; A saw at 40 channels, into one line per channel: the region is 40 wide, and its
+  ;; 32 samples to come are not what makes it so. The scalar code, so its bits too.
+  (nami::define-synthdef 'delay-saw40 '()
+    `((out 0 (delay-l (saw (list ,@(loop for c below 40 collect (+ 110 (* 7 c))))) 1/301 :max 1/50)))
+    :internal t)
+  (is equal '((:per-sample 40)) (region-shapes 'delay-saw40))
+  (true (scalar-source-p 'delay-saw40))
+  ;; The same of 4 in each of 5 channels, quicker to build: and run.
+  (with-inside-ugens
+    (at::with-scratch-synthdef-cache (cache)
+      (eval '(nami:defugen delay-four-in-one (x) (mix (onepole (* x (list 1 2 3 4)) 900))))
+      (nami::define-synthdef 'delay-four-by-five '()
+        `((out 0 (delay-l (delay-four-in-one (list ,@(loop for c below 5 collect `(%input ,c)))) 1/301 :max 1/50)))
+        :internal t)
+      (is equal '((:per-sample 5)) (region-shapes 'delay-four-by-five))
+      (with-narrow-simd (true (scalar-source-p 'delay-four-by-five)))
+      (is = 5 (length (check-simd-matches-scalar
+                       'delay-four-by-five "four in each of five channels" :frames 600
+                       :inputs (loop for seed from 1 to 5 collect (noise-input 600 seed))))))))
+
+(define-test simd-inner-marks
+  ;; Which state is a ugen's own vector: as wide in a call whatever the call gives.
+  (with-inside-ugens
+    (dolist (ugen '((simd-mark-saw (x) (* x (saw 440)))           ; the saw takes nothing from X
+                    (simd-mark-nested (x) (simd-mark-saw (* 2 x)))
+                    (simd-mark-whole ((xs :expand nil)) (+ (mix xs) (saw (chan xs 0))))
+                    (simd-mark-array ((xs :type (array :max 4))) (* (length xs) (saw (aref xs 0))))
+                    (simd-mark-literal (x (kind :one-of (:a :b))) (if (eq kind :a) (saw x) (onepole x 900)))
+                    ;; As wide as what the call gives it: channels.
+                    (simd-mark-channels ((xs :expand nil)) (onepole xs 900))
+                    (simd-mark-elements ((xs :type (array :max 4))) (onepole (channels xs) 900))))
+      (eval `(nami:defugen ,@ugen)))
+    (loop for (inner width body)
+            in '((t 32 (simd-mark-saw (%input 0)))
+                 (t 32 (simd-mark-saw (list (%input 0) (%input 1) (%input 2) (%input 3))))
+                 (t 32 (simd-mark-nested (list (%input 0) (%input 1) (%input 2) (%input 3))))
+                 (t 32 (simd-mark-whole (list (%input 0) (%input 1) (%input 2) (%input 3))))
+                 (t 32 (simd-mark-array #(110 220 331)))
+                 (t 32 (simd-mark-literal (list (%input 0) (%input 1)) :kind :a))
+                 (nil 2 (simd-mark-literal (list (%input 0) (%input 1)) :kind :b))
+                 (nil 4 (simd-mark-channels (list (%input 0) (%input 1) (%input 2) (%input 3))))
+                 (nil 4 (simd-mark-elements #(110 220 331)))
+                 ;; Outside any ugen there is no telling: channels.
+                 (nil 4 (fb (y) (+ (list (%input 0) (%input 1) (%input 2) (%input 3)) (* 1/2 y)))))
+          do (nami::define-synthdef 'simd-marks '() `((out 0 (delay-l ,body 1/100 :max 1/50))) :internal t)
+             (let ((regions (nami:synthdef-regions 'simd-marks)))
+               (is = width (reduce #'max regions :key (lambda (r) (getf r :width))) "~S" body)
+               (is eq inner (and (some (lambda (r) (getf r :inner)) regions) t) "~S" body)
+               (with-narrow-simd
+                 (is eq inner (and (vector-state-p 'simd-marks) t) "~S" body))))))
+
+;;; Two synthdefs can have one IR and one set of ugens, and differ only in which of
+;;; their state is inside one channel, and so in their source: they need two hashes.
+
+(define-test simd-inner-marks-in-the-hash
+  (with-inside-ugens
+    (define-inside-ugen 'simd-hash-inside 32 '(mix (onepole x 900)))
+    (eval '(nami:defugen simd-hash-channels ((x :expand nil)) (mix (onepole x 900))))
+    (let* ((inputs (loop for k below 32 collect `(%input ,k)))
+           (inside `(simd-hash-inside ,@inputs))
+           (channels `(simd-hash-channels (list ,@inputs))))
+      (flet ((define (name delayed alone)
+               (nami::define-synthdef name '()
+                 `((out 0 (delay-l ,delayed 1/100 :max 1/50)) (out 1 ,alone)) :internal t))
+             (source (name) (at::emitted-source name)))
+        (define 'simd-hash-1 inside channels)
+        (define 'simd-hash-2 channels inside)
+        (define 'simd-hash-3 inside channels)
+        (is equal (nami:synthdef-ir 'simd-hash-1) (nami:synthdef-ir 'simd-hash-2))
+        (isnt string= (source 'simd-hash-1) (source 'simd-hash-2))
+        (isnt string= (nami:synthdef-hash 'simd-hash-1 64) (nami:synthdef-hash 'simd-hash-2 64))
+        (is string= (nami:synthdef-hash 'simd-hash-1 64) (nami:synthdef-hash 'simd-hash-3 64))))
+    ;; Nothing more in the hash's input where there are none.
+    (flet ((input (body)
+             (nami::define-synthdef 'simd-hash-4 '() `((out 0 ,body)) :internal t)
+             (nami::synthdef-hash-input 'simd-hash-4 64 (nami::current-build-environment))))
+      (true (search ":INNER (" (input '(+ (saw 110) (saw 220) (saw 331)))))
+      (false (search ":INNER" (input '(delay-l (onepole (list (%input 0) (%input 1)) 900) 1/100 :max 1/50)))))))
+
+(define-test delay-simd-exact
+  (with-inside-ugens
+    (at::with-scratch-synthdef-cache (cache)
+      (check-simd-exact (saw-and-pulse-cases 'delay-simd-saw '(delay-l v 1/301 :max 1/50))
+                        (list (noise-input 1500 1))))
+    (with-narrow-simd
+      (check-simd-exact
+       (loop for w in '(2 3 4 5 7 8)
+             for times = `(list ,@(loop for k below w collect (/ (+ 3 (* 2 k)) 1001)))
+             append
+             (loop for (what body)
+                     in `(("delay-n" (delay-n (onepole x 900) 1/99 :max 1/50))
+                          ("delay-l" (delay-l (onepole x 900) 1/99 :max 1/50))
+                          ("feedback comb" (fb (y) (+ x (* 1/2 (delay-l y 1/301 :max 1/50)))))
+                          ;; The delay is the feedback's whole body.
+                          ("fb of a delay" (fb (y) (delay-l (+ x (* 1/2 y)) 1/301 :max 1/50)))
+                          ("integer state" (delay-l (inside-mod x) 1/301 :max 1/50))
+                          ;; A time per channel, moving every sample; sin is
+                          ;; libm's, on each lane.
+                          ("a time per channel"
+                           (delay-l x (* ,times (+ 1 (* 1/2 (sin (onepole x 50))))) :max 1/50))
+                          ("two in series"
+                           (delay-c (onepole (delay-n x 1/700 :max 1/50) 900) 1/301 :max 1/50))
+                          ;; A line narrower than its region.
+                          ("one line for all"
+                           (onepole (* ,times (delay-l (mix x) 1/301 :max 1/50)) 900)))
+                   for i from 0
+                   collect (list (define-inside-ugen (numbered-name 'delay-simd w i) w body) w what)))
+       ;; 1500 samples: past the longest delay, 960.
+       (loop for seed from 1 to 8 collect (noise-input 1500 seed))))))
+
+(define-test feedback-simd-exact
+  (with-inside-ugens
+    (flet ((comb (d v) `(local-feedback (y :delay ,d) (+ ,v (* g y))))
+           ;; From a multiple of 4, and not, with an event that isn't on one either.
+           (check (cases)
+             (check-simd-exact cases (loop for seed from 1 to 8 collect (noise-input 1000 seed))
+                               :runs '(() (:events ((501 :g 1/3)) :start-offset 181/4 :sample-time 1000001)))))
+      (at::with-scratch-synthdef-cache (cache)
+        (check (saw-and-pulse-cases 'feedback-simd-saw (comb 48 'v) '((g 1/2)))))
+      (with-narrow-simd
+        (check
+         (loop for w in '(2 3 4 5 7 8)
+               for ks = `(list ,@(loop for k below w collect (/ (+ 3 (* 2 k)) 7)))
+               append
+               (loop for (what body)
+                       in `(,@(loop for d in '(48 63 65) ; shorter and longer than the block of 64
+                                    collect `(,(format nil "a comb of ~D" d) ,(comb d '(onepole x 900))))
+                            ("state in the comb's loop"
+                             (local-feedback (y :delay 48) (onepole (+ x (* g y)) (* 900 ,ks))))
+                            ("integer state in the comb's loop"
+                             (local-feedback (y :delay 37) (inside-mod (+ x (* g y)))))
+                            ("two lines, one in the other's loop"
+                             (local-feedback (a :delay 5)
+                               (+ (onepole x 900) (* 1/3 (local-feedback (b :delay 65) (+ (* 1/2 a) (* g b)))))))
+                            ;; A line narrower than its region.
+                            ("one line for all" (onepole (* ,ks ,(comb 37 '(mix x))) 700))
+                            ("a delay line in the comb's loop"
+                             (local-feedback (y :delay 37) (+ (onepole x 900) (* g (delay-l y 1/301 :max 1/50)))))
+                            ("time values and integers"
+                             (local-feedback (y :delay 37)
+                               (+ (onepole x 900) (* 1/50 (sin (* ,ks 40 (node-elapsed))))
+                                  (* 1/90 (f64 (rem (sample-time) (i64 7))))
+                                  (* 1/200 (f64 (wrap-bits (* (i32 (* 1000 y)) 77) 8))) (* 1/4 y)))))
+                     for i from 0
+                     collect (list (define-inside-ugen (numbered-name 'feedback-simd w i) w body '((g 1/2)))
+                                   w what))))
+        ;; The delay is the block size, so the scalar run has the same blocks.
+        (dolist (w '(2 5))
+          (let ((name (define-inside-ugen (numbered-name 'feedback-simd-block w) w
+                        '(local-feedback (y :block) (+ (onepole x 900) (* 1/2 y))))))
+            (dolist (block-size '(1 64))
+              (true (built-vector-state-p name block-size) "~A, block size ~D: no vectors" name block-size)
+              (check-simd-matches-scalar-at name block-size
+                                            (loop for seed from 1 to w collect (noise-input 600 seed))))))))))
+
+(defun check-simd-matches-scalar-at (name block-size inputs)
+  (loop for a in (am:run-synthdef name :frames 600 :inputs inputs :block-size block-size :simd t)
+        for b in (am:run-synthdef name :frames 600 :inputs inputs :block-size block-size :simd nil)
+        for c from 0
+        do (true (find-if-not #'zerop b))
+           (check-bit-equal a b (format nil "~A, block size ~D, channel ~D" name block-size c))))
+
+;;; A region with a delay line that also runs a runtime loop, or holds a
+;;; local-feedback, or both of these, gives the same bits with and without SIMD.
+
+(define-test delay-beside-loop-and-feedback
+  (with-inside-ugens
+    (with-narrow-simd
+      (let ((inputs (loop for seed from 1 to 3 collect (noise-input 600 seed))))
+        (loop for (name body)
+                in '((delay-beside-loop
+                      (delay-l (* (onepole x 900) (loop for i below n :max 6 sum (sin (* i (chan x 0)))))
+                               1/301 :max 1/50))
+                     (delay-beside-feedback
+                      (delay-l (local-feedback (y :delay 37) (+ (onepole x 900) (* 1/2 y))) 1/301 :max 1/50))
+                     (loop-beside-feedback
+                      (local-feedback (y :delay 37)
+                        (+ (onepole x 900) (* 1/9 (loop for i below n :max 6 sum (/ y (+ 1 (f64 i)))))))))
+              do (define-inside-ugen name 3 body '((n 5)))
+                 (is equal '((:per-sample 3)) (region-shapes name))
+                 (true (built-vector-state-p name 64) "~A: no vectors" name)
+                 (let ((outs (check-simd-matches-scalar name name :frames 600 :inputs inputs)))
+                   (is = 3 (length outs))
+                   (true (every (lambda (c) (find-if-not #'zerop c)) outs) "~A: silent" name)))))))
 
 ;;; Reset clears the lines: a reset instance renders what a fresh one does.
 

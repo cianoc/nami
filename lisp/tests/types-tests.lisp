@@ -632,10 +632,18 @@ channels). Returns the number of outputs per op, in order."
   "The symbol BASE-PART-PART..., a name for each synthdef of a batch."
   (intern (format nil "~A~{-~A~}" base parts) '#:nami-engine/measure-tests))
 
-(defun prebuild-simd-and-scalar (names)
-  "Builds the synthdefs NAMES in two batches, with SIMD and without."
-  (dolist (simd '(t nil))
-    (nami-engine/contract-tests::prebuild-synthdefs names :block-size 64 :simd simd)))
+(defun prebuild-simd-and-scalar (names &key split)
+  "Builds the synthdefs NAMES in two batches, with SIMD and without, or, with
+SPLIT, each of the two in several at the same time (BUILD-SYNTHDEFS). Fails
+the test when a batch doesn't build, though its synthdefs then build one by
+one: a batch has one header for all of them, and one that lacks a helper
+shows only here."
+  (dolist (nami:*simd* '(t nil))
+    (let ((fallback nil))
+      (handler-bind ((nami:batched-build-fallback
+                       (lambda (c) (setf fallback c) (muffle-warning c))))
+        (nami:build-synthdefs names :block-size 64 :split split))
+      (false fallback "~:[scalar~;SIMD~]: ~A" nami:*simd* fallback))))
 
 (define-test int-reference
   (at::with-scratch-synthdef-cache (cache)
@@ -694,12 +702,417 @@ channels). Returns the number of outputs per op, in order."
                          (false m "~A width ~D output ~D: frame ~D got ~A want ~A"
                                 (first type) width k (first m) (second m) (third m)))))))))))
 
+;;; Native integer SIMD: across channels, an integer operation is one vector
+;;; operation or vector helper. Only 64-bit /, mod and rem, and ash by a
+;;; computed amount, run lane by lane.
+
+(defun lane-by-lane-lines (name)
+  "The lines of the SIMD code of synthdef NAME's SEGMENT that take a vector
+apart, but for those that store an output or the state after the loop."
+  (with-input-from-string (s (at::proc-text (at::emitted-source name) "segment"))
+    (loop for line = (read-line s nil)
+          while line
+          for text = (string-left-trim '(#\Tab) line)
+          when (and (search "simd_extract" text)
+                    (not (eql 0 (search "s." text)))
+                    (not (and (char= #\o (char text 0)) (search "[i] = " text))))
+            collect text)))
+
+(define-test int-simd-native
+  (unwind-protect
+       (progn
+         (nami::register-ugen 'int-crush '(x b)
+                              '((state (h 0 :type i32))
+                                (setf h (/ (+ h (i32 (* x 32767))) (i32 (* b 3))))
+                                (/ (f64 h) 300)))
+         (nami::register-ugen 'int-beat '(x)
+                              '((state (n 0 :type i32))
+                                (setf n (+ n 1))
+                                (let ((k (+ n (i32 (* 100 x)))))
+                                  (/ (f64 (wrap-bits (* k (logior (ash k -5) (ash k -8))) 8)) 128))))
+         (flet ((in (k) `(list ,@(loop for c below 4 collect `(%input ,(+ k c))))))
+           (loop for (name form) in `((int-native-crush (int-crush ,(in 0) ,(in 4)))
+                                      (int-native-beat (int-beat ,(in 0))))
+                 do (nami::define-synthdef name '() `((out 0 ,form)) :internal t)
+                    (true (search "i32x4" (at::proc-text (at::emitted-source name) "segment"))
+                          "~A has no integer vectors" name)
+                    (is equal '() (lane-by-lane-lines name) "~A" name))
+           ;; Every operation of INT-SIMD-EDGES, by itself, on every type.
+           (loop for (type-name bits) in *int-types*
+                 do (loop for (op form) in (edge-ops type-name `(,type-name ,(in 0)) `(,type-name ,(in 4))
+                                                     (in 8) `(i32 ,(in 12)))
+                          do (nami::define-synthdef 'int-native-op '() `((out 0 (f64 (z1 ,form)))) :internal t)
+                             (is eq (and (or (search "ash n" op)
+                                             (search "u64 /" op)
+                                             (and (= bits 64) (member op '("/" "mod" "rem") :test #'string=)))
+                                         t)
+                                 (and (lane-by-lane-lines 'int-native-op) t)
+                                 "~A ~A" type-name op)))))
+    (remhash "INT-CRUSH" nami::*ugens*)
+    (remhash "INT-BEAT" nami::*ugens*)))
+
+;;; Every integer operation on the edges of every type, against the Lisp
+;;; reference and scalar against SIMD: across 2, 3, 4 and 8 channels, and, one
+;;; channel wide, across time.
+
+(defun edge-shifts (bits)
+  "The shift counts to test on a type of BITS bits."
+  (let ((left (list 3 (1- bits) bits (1+ bits) 100)))
+    (append '(0) left (mapcar #'- left))))
+
+(defun edge-ops (type-name a b x n)
+  "The operations INT-SIMD-EDGES checks on TYPE-NAME: (name form result-type
+reference). FORM computes it from the forms A and B, of the type, X, an f64,
+and N, an i32 shift count. RESULT-TYPE names its type, F64 or an integer's;
+REFERENCE computes it from their values."
+  (let* ((type (int-type type-name))
+         (bits (second type))
+         (ops '()))
+    (labels ((op (name form result-type reference)
+               (push (list name form result-type reference) ops))
+             (converted (target a)
+               (ref-wrap (int-type target) a)))
+      (loop for (name reference) in (list (list '/ #'ref-div) (list 'mod #'ref-mod) (list 'rem #'ref-rem))
+            do (let ((reference reference))
+                 (op (string-downcase name) `(,name ,a ,b) type-name
+                     (lambda (a b x n) (declare (ignore x n)) (funcall reference type a b)))))
+      (loop for (name reference) in (list (list 'min #'min) (list 'max #'max))
+            do (let ((reference reference))
+                 (op (string-downcase name) `(,name ,a ,b) type-name
+                     (lambda (a b x n) (declare (ignore x n)) (funcall reference a b)))))
+      (loop for name in '(< <= > >= = /=)
+            do (let ((name name))
+                 (op (string name) `(,name ,a ,b) 'f64
+                     (lambda (a b x n) (declare (ignore x n)) (if (funcall name a b) 1d0 0d0)))))
+      (op "neg" `(- ,a) type-name
+          (lambda (a b x n) (declare (ignore b x n)) (ref-wrap type (- a))))
+      (op "abs" `(abs ,a) type-name
+          (lambda (a b x n) (declare (ignore b x n)) (ref-wrap type (abs a))))
+      (op "select on an integer" `(select ,b ,a 1) type-name
+          (lambda (a b x n) (declare (ignore x n)) (if (zerop b) 1 a)))
+      (op "select on an f64" `(select ,x ,a ,b) type-name
+          ;; NaN is not 0.
+          (lambda (a b x n)
+            (declare (ignore n))
+            (if (or (sb-ext:float-nan-p x) (/= x 0)) a b)))
+      (op "select f64 values on an integer" `(select ,a 2.5d0 1.5d0) 'f64
+          (lambda (a b x n) (declare (ignore b x n)) (if (zerop a) 1.5d0 2.5d0)))
+      (dolist (n (list 1 (1- bits) bits))
+        (let ((n n))
+          (op (format nil "wrap-bits ~D" n) `(wrap-bits ,a ,n) type-name
+              (lambda (a b x count) (declare (ignore b x count)) (ref-wrap-bits type a n)))))
+      (dolist (n (edge-shifts bits))
+        (let ((n n))
+          (op (format nil "ash ~D" n) `(ash ,a ,n) type-name
+              (lambda (a b x count) (declare (ignore b x count)) (ref-ash type a n)))))
+      (op "ash n" `(ash ,a ,n) type-name
+          (lambda (a b x n) (declare (ignore b x)) (ref-ash type a n)))
+      (op "from f64" `(,type-name ,x) type-name
+          (lambda (a b x n) (declare (ignore a b n)) (ref-from-f64 type x)))
+      (op "to f64" `(f64 ,a) 'f64
+          (lambda (a b x n) (declare (ignore b x n)) (coerce a 'double-float)))
+      (loop for (target) in *int-types*
+            unless (eq target type-name)
+              do (let ((target target))
+                   (op (format nil "to ~(~A~)" target) `(,target ,a) target
+                       (lambda (a b x n) (declare (ignore b x n)) (converted target a)))
+                   (op (format nil "to ~(~A~) to f64" target) `(f64 (,target ,a)) 'f64
+                       (lambda (a b x n)
+                         (declare (ignore b x n))
+                         (coerce (converted target a) 'double-float)))))
+      ;; A vector conversion whose lanes are then read one by one: the sign
+      ;; extension that LLVM 20 drops in scalar code (INT-SIGNED-TO-UNSIGNED).
+      (unless (eq type-name 'u64)
+        (op "to u64 / b" `(f64 (/ (u64 ,a) (u64 ,b))) 'f64
+            (lambda (a b x n)
+              (declare (ignore x n))
+              (coerce (ref-div (int-type 'u64) (converted 'u64 a) (converted 'u64 b)) 'double-float)))
+        (op "to u64 ash n" `(f64 (ash (u64 ,a) ,n)) 'f64
+            (lambda (a b x n)
+              (declare (ignore b x))
+              (coerce (ref-ash (int-type 'u64) (converted 'u64 a) n) 'double-float)))))
+    (nreverse ops)))
+
+(defun edge-integers (type)
+  "The values of TYPE to pair with each other."
+  (let ((min (type-min type)) (max (type-max type)))
+    (remove-duplicates
+     (append (list min (1+ min) (+ min 2) 0 1 2 3 7 (- max 2) (1- max) max)
+             (if (third type)
+                 (list -1 -2 -3 -7)
+                 ;; The values around the top bit, which is not a sign here.
+                 (let ((top (ash 1 (1- (second type))))) (list (1- top) top (1+ top))))
+             ;; Ties, and beside them, on conversion to f64.
+             (when (= 64 (second type))
+               (list (1+ (expt 2 53)) (+ 3 (expt 2 53)) (+ (ash max -1) 1 512) (+ (ash max -1) 1 513)))
+             (when (and (= 64 (second type)) (third type))
+               (list (- -1 (expt 2 53))))))))
+
+(defun edge-floats (type)
+  "The f64 values to convert to TYPE: NaN, the infinities, the zeros, halves,
+and each limit with the doubles beside it."
+  (append (list (nan) sb-ext:double-float-positive-infinity sb-ext:double-float-negative-infinity
+                0d0 -0d0 0.5d0 -0.5d0 1.5d0 -1.5d0 1d300 -1d300
+                least-positive-normalized-double-float least-negative-normalized-double-float)
+          (loop for limit in (list (type-min type) (1- (type-min type))
+                                   (type-max type) (1+ (type-max type)) 1 -1)
+                for x = (coerce limit 'double-float)
+                unless (zerop x)        ; 0 is above, and its neighbours are flushed to it
+                  append (list x (beside x 1) (beside x -1)))))
+
+(defun beside (x direction)
+  "The double next to X, not a zero nor an infinity: up for DIRECTION 1, down
+for -1."
+  (let ((bits (logior (ash (sb-kernel:double-float-high-bits x) 32) (sb-kernel:double-float-low-bits x)))
+        (step (if (plusp x) direction (- direction))))
+    (let ((next (+ bits step)))
+      (sb-kernel:make-double-float (ash next -32) (ldb (byte 32 0) next)))))
+
+(defun edge-pairs (type count)
+  "Every pair of EDGE-INTEGERS of TYPE, then COUNT pseudorandom pairs of all
+sizes, half of them one below a multiple of the divisor, where a quotient
+rounded up would show."
+  (let ((values (edge-integers type))
+        (state 1))
+    (labels ((next ()                   ; an LCG's upper bits
+               (setf state (ldb (byte 128 0) (+ 1 (* state 47026247687942121848144207491837523525))))
+               (ash state -64))
+             (any ()
+               (ref-wrap type (ash (ldb (byte (second type) 0) (next)) (- (mod (next) (second type)))))))
+      (append (loop for a in values append (loop for b in values collect (cons a b)))
+              (loop repeat count
+                    for k from 0
+                    collect (let ((a (any)) (b (any)))
+                              (cons (if (oddp k) (ref-wrap type (1- (* b (ref-div type a b)))) a) b)))))))
+
+(defun edge-inputs (type pairs)
+  "The input channels carrying PAIRS and, beside them, EDGE-FLOATS and
+EDGE-SHIFTS of TYPE: a, b, x and n, with a and b in two channels each, the
+upper 32 bits and the lower, for 64-bit types, whose values an f64 can't hold."
+  (let ((floats (coerce (edge-floats type) 'vector))
+        (shifts (coerce (edge-shifts (second type)) 'vector))
+        (frames (length pairs)))
+    (flet ((channel (values)
+             (map '(simple-array double-float (*)) (lambda (v) (coerce v 'double-float)) values)))
+      (append (loop for key in '(car cdr)
+                    for values = (mapcar key pairs)
+                    append (if (= 64 (second type))
+                               (list (channel (mapcar (lambda (v) (ash v -32)) values))
+                                     (channel (mapcar (lambda (v) (ldb (byte 32 0) v)) values)))
+                               (list (channel values))))
+              (list (channel (loop for i below frames collect (aref floats (mod i (length floats)))))
+                    (channel (loop for i below frames collect (aref shifts (mod i (length shifts))))))))))
+
+(defun define-edge-synth (name type-name width)
+  "Defines the internal synthdef NAME: EDGE-OPS on TYPE-NAME, WIDTH channels
+wide, on the channels of EDGE-INPUTS, WIDTH inputs each. Every value is read
+through Z1, so that all of it is one :per-sample region of WIDTH channels;
+for WIDTH 1 it isn't, so that every operation is in a :vector region."
+  (let ((type (int-type type-name))
+        (next 0))
+    (flet ((in ()
+             (prog1 (if (= width 1)
+                        `(%input ,next)
+                        `(list ,@(loop for c below width collect `(%input ,(+ next c)))))
+               (incf next width))))
+      (flet ((integer-in ()
+               (if (= 64 (second type))
+                   `(logior (ash (,type-name ,(in)) 32) (,type-name ,(in)))
+                   `(,type-name ,(in)))))
+        (let* ((a (integer-in)) (b (integer-in)) (x (in)) (n `(i32 ,(in)))
+               (bus 0))
+          (nami::define-synthdef name '()
+            (loop for (nil form result-type) in (edge-ops type-name a b x n)
+                  for value = (if (= width 1) form `(z1 ,form))
+                  append (loop for f in (edge-outputs result-type value)
+                               collect `(out ,(prog1 bus (incf bus width)) ,f)))
+            :internal t))))))
+
+(defun edge-outputs (result-type value)
+  "The output forms of the form VALUE, or, when it is an integer or a double,
+the outputs' values: two for a 64-bit integer, its lower 32 bits and the rest."
+  (if (consp value)
+      (cond ((eq result-type 'f64) (list value))
+            ((= 64 (second (int-type result-type)))
+             (list `(f64 (logand ,value #xFFFFFFFF)) `(f64 (ash ,value -32))))
+            (t (list `(f64 ,value))))
+      (cond ((eq result-type 'f64) (list value))
+            ((= 64 (second (int-type result-type)))
+             (list (coerce (ldb (byte 32 0) value) 'double-float) (coerce (ash value -32) 'double-float)))
+            (t (list (coerce value 'double-float))))))
+
+(defun edge-expected (type-name pairs)
+  "The outputs of DEFINE-EDGE-SYNTH's one-channel synth on PAIRS: (name .
+samples) each."
+  (let* ((type (int-type type-name))
+         (floats (coerce (edge-floats type) 'vector))
+         (shifts (coerce (edge-shifts (second type)) 'vector))
+         (frames (length pairs)))
+    (loop for (name nil result-type reference) in (edge-ops type-name nil nil nil nil)
+          append (let ((channels (loop repeat (length (edge-outputs result-type 0))
+                                       collect (make-array frames :element-type 'double-float))))
+                   (loop for (a . b) in pairs
+                         for i from 0
+                         for value = (funcall reference a b (aref floats (mod i (length floats)))
+                                              (aref shifts (mod i (length shifts))))
+                         do (loop for v in (edge-outputs result-type value)
+                                  for channel in channels
+                                  do (setf (aref channel i) v)))
+                   (mapcar (lambda (c) (cons name c)) channels)))))
+
+(define-test int-simd-edges
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((widths '(1 2 3 4 8)))
+      (prebuild-simd-and-scalar
+       (loop for (type-name) in *int-types*
+             append (loop for width in widths
+                          for name = (numbered-name 'int-edges type-name width)
+                          do (define-edge-synth name type-name width)
+                          collect name))
+       :split t)
+      (dolist (type *int-types*)
+        (let* ((type-name (first type))
+               (pairs (edge-pairs type 600))
+               (frames (length pairs))
+               (inputs (edge-inputs type pairs))
+               (expected (edge-expected type-name pairs)))
+          (flet ((rotated (channel c)
+                   ;; Channel C starts 97 C frames in, so the lanes differ.
+                   (let ((shift (mod (* 97 c) frames)))
+                     (concatenate '(simple-array double-float (*))
+                                  (subseq channel shift) (subseq channel 0 shift)))))
+            (dolist (width widths)
+              (let* ((name (numbered-name 'int-edges type-name width))
+                     (wide-inputs (loop for channel in inputs
+                                        append (loop for c below width collect (rotated channel c))))
+                     (late (if (= width 1) 0 1)) ; z1's sample
+                     (simd (am:run-synthdef name :frames frames :inputs wide-inputs :simd t))
+                     (scalar (am:run-synthdef name :frames frames :inputs wide-inputs :simd nil)))
+                (is equal (list (list (if (= width 1) :vector :per-sample) width))
+                    (mapcar (lambda (r) (list (getf r :kind) (getf r :width)))
+                            (nami:synthdef-regions name))
+                    "~A width ~D: regions" type-name width)
+                (is = (* width (length expected)) (length simd))
+                (is = (length scalar) (length simd))
+                (loop for (op . samples) in expected
+                      do (false (loop for c below width
+                                      for want = (rotated samples c)
+                                      for got-simd = (pop simd)
+                                      for got-scalar = (pop scalar)
+                                      append (edge-mismatches c got-simd got-scalar want late))
+                                "~A width ~D ~A" type-name width op))))))))))
+
+(defun edge-mismatches (channel simd scalar want late)
+  "Where channel CHANNEL of the SIMD run differs from the SCALAR one, and either
+from the reference WANT, LATE samples before: (channel what frame got want)
+each, at the first such frame."
+  (flet ((differ (what got want late)
+           (loop for i from late below (length got)
+                 for w = (aref want (- i late))
+                 unless (= (f64-bits (aref got i)) (f64-bits w))
+                   return (list (list channel what i (aref got i) w)))))
+    (append (differ "SIMD against scalar" simd scalar 0)
+            (differ "SIMD against the reference" simd want late)
+            (differ "scalar against the reference" scalar want late))))
+
+;;; The other two places where integer code is SIMD: a runtime loop, across
+;;; its iterations, and a local-feedback's chunks, across time.
+
+(define-test int-simd-loops-and-chunks
+  (at::with-scratch-synthdef-cache (cache)
+    (let* ((type (int-type 'i32))
+           (pairs (edge-pairs type 600))
+           (frames (length pairs))
+           (inputs (edge-inputs type pairs))
+           (ops '(("/" (/ a b)) ("mod" (mod a b)) ("rem" (rem a b)) ("ash 3" (ash a 3)) ("ash -3" (ash a -3))
+                  ("f64 to i32" (i32 x)) ("i32 to u8" (u8 a))))
+           (names '(int-loops int-chunks)))
+      (flet ((outs (wrap)
+               ;; Each op, where WRAP puts it and binds A, B and X (from
+               ;; inputs 0, 1 and 2).
+               (loop for (nil form) in ops
+                     for bus from 0
+                     collect `(out ,bus ,(funcall wrap `(f64 ,form))))))
+        ;; Up to 11 iterations: groups of four and a rest.
+        (nami::define-synthdef 'int-loops '((n 11))
+          (outs (lambda (form)
+                  `(loop for k below n :max 11
+                         sum (let ((a (i32 (- (%input 0) k))) (b (i32 (+ (%input 1) k))) (x (* (%input 2) (+ k 1))))
+                               ,form))))
+          :internal t)
+        (nami::define-synthdef 'int-chunks '()
+          (outs (lambda (form)
+                  `(local-feedback (y :delay 37)
+                     (let ((a (i32 (+ (%input 0) y))) (b (i32 (%input 1))) (x (+ (%input 2) y)))
+                       (+ (* 1/2 y) ,form)))))
+          :internal t))
+      (true (find :chunked (nami:synthdef-regions 'int-chunks) :key (lambda (r) (getf r :kind))))
+      (dolist (name names)
+        (dolist (helper '("div_i32x4(" "mod_i32x4(" "rem_i32x4(" "cvt_i32x4(" "simd_shl(" "simd_shr("))
+          (true (search helper (at::proc-text (at::emitted-source name) "segment"))
+                "~A: no ~A in its SIMD code" name helper)))
+      (prebuild-simd-and-scalar names)
+      (dolist (name names)
+        (flet ((run (simd)
+                 (am:run-synthdef name :frames frames :inputs (subseq inputs 0 3) :simd simd
+                                       :events (when (eq name 'int-loops)
+                                                 (loop for n in '(8 3 5 0 11)
+                                                       for frame from 100 by 100
+                                                       collect `(,frame :n ,n))))))
+          (loop for simd in (run t)
+                for scalar in (run nil)
+                for (op) in ops
+                do (true (find-if-not #'zerop scalar) "~A ~A: silent" name op)
+                   (check-bit-equal simd scalar (format nil "~A ~A" name op))))))))
+
+;;; What the bits need not show: a conversion from f64 to an integer that
+;;; doesn't fit is undefined in LLVM, yet can come out right by luck (MIN / -1
+;;; does on arm64). So the text of the vector helpers is checked: every such
+;;; conversion is of a value that fits, or of a quotient by neither 0 nor -1.
+
+(define-test int-simd-guards
+  (loop for (type-name bits signed) in *int-types*
+        for element = (nami::element-named type-name)
+        do (dolist (lanes '(2 4))
+             (flet ((check (name conversion &rest others)
+                      (let* ((helper (nami::integer-helper-name name element lanes))
+                             (text (at::proc-text
+                                    (format nil "~%~A"
+                                            (with-output-to-string (s)
+                                              (nami::emit-integer-helpers s (list element)
+                                                                          (list (list name element lanes)))))
+                                    helper)))
+                        (true text "no ~A" helper)
+                        (is = 1 (at::count-of (format nil ":= cast(~A)" (nami::vector-type element lanes)) text)
+                            "~A" helper)
+                        (dolist (line (cons conversion others))
+                          (true (search line text) "~A: no ~S in ~A" helper line text)))))
+               (let ((type (nami::vector-type element lanes))
+                     (floats (nami::vector-type :f64 lanes)))
+                 (check "cvt"
+                        (format nil "cast(~A)intrinsics.simd_select(high | low | nan, ~A(0), x)" type floats)
+                        (format nil "high := intrinsics.simd_lanes_ge(x, ~A(~A))" floats
+                                (nami::odin-f64 (coerce (1+ (type-max (int-type type-name))) 'double-float)))
+                        (format nil "low := intrinsics.simd_lanes_lt(x, ~A(~A))" floats
+                                (nami::odin-f64 (coerce (type-min (int-type type-name)) 'double-float)))
+                        "nan := intrinsics.simd_lanes_ne(x, x)")
+                 (when (<= bits 32)
+                   (dolist (name '("div" "rem" "mod"))
+                     (apply #'check name
+                            (format nil "cast(~A)((cast(~A)a) / (cast(~A)d))" type floats floats)
+                            (format nil "zero := intrinsics.simd_lanes_eq(b, ~A(0))" type)
+                            (format nil "d := intrinsics.simd_select(zero~:[~; | minus~], ~A(1), b)" signed type)
+                            (when signed
+                              (list (format nil "minus := intrinsics.simd_lanes_eq(b, ~A(-1))" type)))))))))))
+
 ;;; A signed value converted to a wider unsigned type keeps its sign
-;;; extension. Each conversion is its own synth, of the sum of A and B (a
-;;; whole vector in SIMD code): that is the shape in which LLVM 20's SLP
-;;; vectoriser, given the plain conversion, converts the narrow signed lanes
-;;; to f64 as unsigned and drops the extension (i8 to u32, i8 to u64 and i16
-;;; to u64; LLVM 22 does not). Directly, through i64, and through arithmetic.
+;;; extension. Each conversion is its own synth, of the sum of A and B:
+;;; directly, through i64, and through arithmetic. In SIMD code it is a vector
+;;; operation. INT-SIGNED-TO-UNSIGNED-LANES has the shape in which LLVM 20's
+;;; SLP vectoriser, given the plain conversion instead of opaque_<type>'s,
+;;; converts the narrow signed lanes to f64 as unsigned and drops the
+;;; extension (i8 to u32, i8 to u64 and i16 to u64; LLVM 22 does not): the
+;;; lanes of a vector converted one by one, in scalar code, then a vector again.
 
 (defun signed-to-unsigned-op (source target form)
   "The *INT-OPS* entry converting (+ a b) of SOURCE to TARGET in FORM
@@ -719,15 +1132,20 @@ channels). Returns the number of outputs per op, in order."
                   'double-float))
         :f64))
 
+(defun signed-to-unsigned-cases ()
+  "Every widening from a signed to an unsigned type, in every form of
+SIGNED-TO-UNSIGNED-OP: (source target form) each."
+  (loop for (source . targets) in '((i8 u16 u32 u64) (i16 u32 u64) (i32 u64))
+        append (loop for target in targets
+                     append (loop for form in '(:direct :via-i64 :plus-1)
+                                  collect (list source target form)))))
+
 (define-test int-signed-to-unsigned
   (at::with-scratch-synthdef-cache (cache)
     (let* ((n (length (int-test-values)))
            (frames (* n n))
            (inputs (pair-inputs frames))
-           (cases (loop for (source . targets) in '((i8 u16 u32 u64) (i16 u32 u64) (i32 u64))
-                        append (loop for target in targets
-                                     append (loop for form in '(:direct :via-i64 :plus-1)
-                                                  collect (list source target form))))))
+           (cases (signed-to-unsigned-cases)))
       (prebuild-simd-and-scalar
        (loop for (source target form) in cases
              for name = (numbered-name 'int-convert source target form)
@@ -749,25 +1167,289 @@ channels). Returns the number of outputs per op, in order."
                               (and m (aref (second inputs) (first m)))
                               (second m) (third m))))))))))
 
+;;; The conversions are those of single channels, so they are scalar code.
+
+(define-test int-signed-to-unsigned-lanes
+  (at::with-scratch-synthdef-cache (cache)
+    (let* ((n (length (int-test-values)))
+           (frames (* n n))
+           (per-channel (loop for c below 4 collect (pair-inputs frames :rotate (* 97 c))))
+           (inputs (append (mapcar #'first per-channel) (mapcar #'second per-channel)))
+           (cases (signed-to-unsigned-cases)))
+      (flet ((name (case) (apply #'numbered-name 'int-lanes case)))
+        (prebuild-simd-and-scalar
+         (loop for case in cases
+               for (source target form) = case
+               do (flet ((in (k) `(,source (list ,@(loop for c below 4 collect `(%input ,(+ k c))))))
+                         (converted (x)
+                           (second (funcall (second (signed-to-unsigned-op source target form)) x 0 nil nil))))
+                    (nami::define-synthdef (name case) '()
+                      ;; Channels 0 to 3: each lane converted to unsigned and
+                      ;; to f64 by itself. 4 to 7: to unsigned as a vector.
+                      `((out 0 (let ((v (+ ,(in 0) ,(in 4))))
+                                 (z1 (list ,@(loop for c below 4 collect `(f64 ,(converted `(chan v ,c))))))))
+                        (out 4 (let ((w ,(converted `(+ ,(in 0) ,(in 4)))))
+                                 (z1 (list ,@(loop for c below 4 collect `(f64 (chan w ,c))))))))
+                      :internal t))
+               collect (name case)))
+        (loop for case in cases
+              for *int-ops* = (list (apply #'signed-to-unsigned-op case))
+              do (dolist (simd '(t nil))
+                   (loop for got in (am:run-synthdef (name case) :frames frames :inputs inputs :simd simd)
+                         for channel-inputs in (append per-channel per-channel)
+                         for c from 0
+                         do (let ((want (first (int-expected (first case) channel-inputs frames))))
+                              ;; z1 is a sample late.
+                              (false (loop for i from 1 below frames
+                                           unless (= (f64-bits (aref got i)) (f64-bits (aref want (1- i))))
+                                             return (list i (aref got i) (aref want (1- i))))
+                                     "~A~:[ scalar~; SIMD~] channel ~D"
+                                     (first (first *int-ops*)) simd c)))))))))
+
 ;;; Integer state in a defugen.
 
 (define-test int-counter
   (at::with-scratch-synthdef-cache (cache)
     (unwind-protect
-         (progn
+         (let ((want (make-array 48000 :element-type 'double-float)))
+           (dotimes (n 48000)
+             (setf (aref want n)
+                   (/ (coerce (logand (* n (logand (ash n -8) 42)) 255) 'double-float) 128d0)))
            (nami::register-ugen 'int-bytebeat '()
                                 '((state (n 0 :type i64))
                                   (let ((y (/ (f64 (logand (* n (logand (ash n -8) 42)) 255)) 128d0)))
                                     (setf n (+ n 1))
                                     y)))
            (nami::define-synthdef 'int-counter '() '((out 0 (int-bytebeat))))
-           (let ((got (first (am:run-synthdef 'int-counter :frames 48000)))
-                 (want (make-array 48000 :element-type 'double-float)))
-             (dotimes (n 48000)
-               (setf (aref want n)
-                     (/ (coerce (logand (* n (logand (ash n -8) 42)) 255) 'double-float) 128d0)))
-             (false (first-mismatch got want))))
+           (false (first-mismatch (first (am:run-synthdef 'int-counter :frames 48000)) want))
+           ;; (sample-time) in place of the counter: the same samples.
+           (nami::register-ugen 'int-bytebeat '()
+                                '((let ((n (sample-time)))
+                                    (/ (f64 (logand (* n (logand (ash n -8) 42)) 255)) 128d0))))
+           (nami::define-synthdef 'int-counter '() '((out 0 (int-bytebeat))))
+           (dolist (simd '(t nil))
+             (false (first-mismatch (first (am:run-synthdef 'int-counter :frames 48000 :simd simd)) want)
+                    "with (sample-time), ~:[scalar~;SIMD~]" simd)))
       (remhash "INT-BYTEBEAT" nami::*ugens*))))
+
+;;; Time values (spec, "Time inside synths"): (sample-time), (session-seconds)
+;;; and (node-elapsed).
+
+(defun elapsed-reference (frames start-frame frac &optional divisor)
+  "FRAMES samples of (node-elapsed :samples) for a node started at frame
+START-FRAME + FRAC of the run: 0 before it and at its first sample, where the
+exact answer is at most 0; divided by DIVISOR when given."
+  (let ((want (make-array frames :element-type 'double-float :initial-element 0d0)))
+    (loop for i from start-frame below frames
+          do (let ((x (max 0d0 (- (float (- i start-frame) 1d0) (float frac 1d0)))))
+               (setf (aref want i) (if divisor (/ x divisor) x))))
+    want))
+
+(define-test time-values
+  (at::with-scratch-synthdef-cache (cache)
+    (destructuring-bind (elapsed counters) (at::define-time-value-synthdefs)
+      ;; A node started at sample 1000.25: 0 at 1000, where the exact answer
+      ;; is -0.25; then 0.75, 1.75.
+      (destructuring-bind (samples seconds)
+          (am:run-synthdef elapsed :frames 3 :sample-time 1000 :start-offset 1/4)
+        (is equalp #(0d0 0.75d0 1.75d0) samples)
+        (is equalp (vector 0d0 (/ 0.75d0 48000d0) (/ 1.75d0 48000d0)) seconds))
+      (destructuring-bind (seconds samples)
+          (am:run-synthdef counters :frames 3 :sample-time 1000 :start-offset 1/4)
+        (is = (/ 1001d0 48000d0) (aref seconds 1))
+        (is equalp #(1000d0 1001d0 1002d0) samples))
+      ;; The harness from sample 0, and the engine offline: the same bits.
+      (let ((from-0 (loop for name in (list elapsed counters)
+                          append (am:run-synthdef name :frames 1100 :start-offset 4001/4)))
+            (engine (loop for name in (list elapsed counters)
+                          append (at::render-time-values name 1100 4001/4))))
+        (false (first-mismatch (first from-0) (elapsed-reference 1100 1000 0.25d0)))
+        (false (first-mismatch (second from-0) (elapsed-reference 1100 1000 0.25d0 48000d0)))
+        (is = 4 (length engine))
+        (loop for got in from-0
+              for want in engine
+              for c from 0
+              do (check-bit-equal got want (format nil "harness against engine, output ~D" c)))))))
+
+(define-test time-values-late
+  (at::with-scratch-synthdef-cache (cache)
+    (destructuring-bind (elapsed counters) (at::define-time-value-synthdefs)
+      ;; 2^53 + 1 is no double: the counters are subtracted as integers.
+      (dolist (n0 (list (+ (expt 10 9) 1) (+ (expt 2 53) 1)))
+        (let ((seconds (first (am:run-synthdef counters :frames 1000 :sample-time n0)))
+              (want (make-array 1000 :element-type 'double-float)))
+          (dotimes (i 1000)
+            (setf (aref want i) (/ (float (+ n0 i) 1d0) 48000d0)))
+          (false (first-mismatch seconds want) "(session-seconds) from ~D" n0))
+        (let ((samples (first (am:run-synthdef elapsed :frames 1000 :sample-time n0))))
+          (is equalp #(0d0 1d0 2d0) (subseq samples 0 3))
+          (false (first-mismatch samples (elapsed-reference 1000 0 0)) "(node-elapsed) from ~D" n0))
+        (false (first-mismatch (first (am:run-synthdef elapsed :frames 1000 :sample-time n0
+                                                               :start-offset 1001/8))
+                               (elapsed-reference 1000 125 0.125d0))
+               "(node-elapsed) from ~D + 125.125" n0)))))
+
+(defun call-with-time-value-library (name block-size function)
+  (let ((lib (am:open-synthdef-library (nami:build-synthdef name :block-size block-size)
+                                       :block-size block-size)))
+    (unwind-protect (funcall function lib)
+      (am:close-synthdef-library lib))))
+
+(define-test node-elapsed-restart
+  (at::with-scratch-synthdef-cache (cache)
+    (call-with-time-value-library
+     (first (at::define-time-value-synthdefs)) 64
+     (lambda (lib)
+       (am:with-synthdef-instance (inst lib)
+         (am:start-synthdef-instance inst :start-offset 3/2)
+         (true (am:state-equals-image-p inst) "start changed the state")
+         (false (first-mismatch (first (am:render-synthdef-instance inst :frames 100))
+                                (elapsed-reference 100 1 0.5d0)))
+         ;; The next call continues.
+         (is = 98.5d0 (aref (first (am:render-synthdef-instance inst :frames 100)) 0))
+         (false (am:state-equals-image-p inst) "the start is not in the state")
+         (am:reset-synthdef-instance inst)
+         (true (am:state-equals-image-p inst) "reset did not clear the start")
+         ;; Started again, elsewhere on the timeline: from 0.
+         (am:start-synthdef-instance inst :sample-time 7000 :start-offset 41/4)
+         (false (first-mismatch (first (am:render-synthdef-instance inst :frames 100))
+                                (elapsed-reference 100 10 0.25d0))))))))
+
+(define-test node-elapsed-blocks
+  ;; The start is in the middle of a block of 64 and of 512.
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((name (first (at::define-time-value-synthdefs))))
+      (dolist (block-size '(1 64 512))
+        (destructuring-bind (samples seconds)
+            (am:run-synthdef name :frames 2048 :block-size block-size :sample-time 12345
+                                  :start-offset 2801/4)
+          (false (first-mismatch samples (elapsed-reference 2048 700 0.25d0))
+                 "samples, block size ~D" block-size)
+          (false (first-mismatch seconds (elapsed-reference 2048 700 0.25d0 48000d0))
+                 "seconds, block size ~D" block-size))))))
+
+(define-test time-values-simd
+  ;; Each kind of region reads the three values: SIMD across channels, four
+  ;; samples at a time, and in a local-feedback's chunks. The start and the
+  ;; events are off the multiples of 4.
+  (with-narrow-simd
+    (at::with-scratch-ugens (time-simd-delayed)
+      (eval '(nami:defugen time-simd-delayed (g)
+              (delay-n (fb (y)
+                         (+ (* 1/2 y) (* (list 1 2 3 4 5 6) g (node-elapsed :samples))
+                            (session-seconds)
+                            (f64 (logand (sample-time) 7))))
+                       1/1000 :max 1/500)))
+      (loop for (kind width body vectors) in
+            `(,@(loop for width in '(2 3 4 5)
+                      collect `(:per-sample ,width
+                                (fb (y)
+                                  (+ (* 1/2 y)
+                                     (* (list ,@(loop for c from 1 to width collect c))
+                                        g (node-elapsed :samples))
+                                     (session-seconds)
+                                     (f64 (rem (sample-time) (list ,@(loop for c from 3 repeat width
+                                                                           collect `(i64 ,c)))))))))
+              ;; The values beside a delay line, which is scalar code, and a vector
+              ;; inside one channel, which makes the rest of the region SIMD (forced: it
+              ;; is narrower than 32).
+              (:per-sample 6 (time-simd-delayed g) :simd)
+              (:vector 2 (+ (sin (* g (list 100 200) (node-elapsed)))
+                            (session-seconds)
+                            (f64 (logand (sample-time) 7))
+                            (node-elapsed :samples)))
+              (:chunked 2 (local-feedback (y :delay 37)
+                            (+ (* 1/2 y) (* (list 1 g) (node-elapsed)) (session-seconds)
+                               (f64 (logand (sample-time) 7))))))
+            do (nami::define-synthdef 'time-simd '((g 1/2)) `((out 0 ,body)))
+               (is equal (list (list kind width))
+                   (mapcar (lambda (r) (list (getf r :kind) (getf r :width)))
+                           (nami:synthdef-regions 'time-simd)))
+               (when vectors
+                 (true (built-vector-state-p 'time-simd 64) "width ~D: no vectors" width))
+               (flet ((run (simd)
+                        (am:run-synthdef 'time-simd :frames 1000 :simd simd :sample-time 1000001
+                                                    :start-offset 181/4
+                                                    :events '((99 :g 3/4) (514 :g 1/3)))))
+                 (let ((simd (run t))
+                       (scalar (run nil)))
+                   (is = width (length simd))
+                   (loop for a in simd
+                         for b in scalar
+                         for c from 0
+                         do (true (/= 0 (aref b 999)))
+                            (check-bit-equal a b (format nil "~(~A~), width ~D, channel ~D"
+                                                         kind width c)))))))))
+
+(define-test time-values-in-ugens-and-loops
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (progn
+           (nami::register-ugen 'time-ramp '(rate) '((* rate (node-elapsed :samples))))
+           (nami::define-synthdef 'time-nested '()
+             '((out 0 (time-ramp (list 2 3)))
+               (out 2 (loop for k below 4 sum (* k (sample-time))))))
+           (dolist (simd '(t nil))
+             (destructuring-bind (a b c)
+                 (am:run-synthdef 'time-nested :frames 9 :sample-time 50 :start-offset 1/2 :simd simd)
+               (dotimes (i 9)
+                 (let ((elapsed (max 0d0 (- i 0.5d0))))
+                   (is = (* 2 elapsed) (aref a i))
+                   (is = (* 3 elapsed) (aref b i))
+                   (is = (* 6 (+ 50 i)) (aref c i)))))))
+      (remhash "TIME-RAMP" nami::*ugens*))))
+
+(define-test time-value-ir
+  (nami::define-synthdef 'time-ir '()
+    '((out 0 (list (sample-time) (sample-time) (node-elapsed) (node-elapsed :seconds)))))
+  ;; One node each, sample rate; the seconds are the samples over the rate.
+  (let ((ir (nami:synthdef-ir 'time-ir)))
+    (is = 1 (count :sample-time ir :key #'second))
+    (is = 1 (count :node-elapsed ir :key #'second))
+    (is = 1 (count :/ ir :key #'second))
+    (is equal '(:i64) (ir-elements 'time-ir :sample-time))
+    (is equal '(:f64) (ir-elements 'time-ir :node-elapsed))
+    (let ((rates (nami::node-rate-classes ir)))
+      (dolist (node ir)
+        (when (member (second node) '(:sample-time :node-elapsed))
+          (is eq :sample (aref rates (first node)))))))
+  (let ((dot (with-output-to-string (s) (nami:synthdef-graphviz 'time-ir s))))
+    (true (search ":SAMPLE-TIME\\nw1 sample" dot) "~A" dot)
+    (true (search ":NODE-ELAPSED\\nw1 sample" dot) "~A" dot))
+  ;; The ranges: the counter is an i64 from 0.
+  (is equal (list 0d0 (expt 2d0 63) nil)
+      (multiple-value-list (nami:synthdef-value-range 'time-ir '(sample-time))))
+  (is equal (list 0d0 (expt 2d0 63) nil)
+      (multiple-value-list (nami:synthdef-value-range 'time-ir '(node-elapsed :samples))))
+  ;; Only a synthdef that reads (node-elapsed) keeps its start.
+  (flet ((source (form)
+           (nami::define-synthdef 'time-ir '() `((out 0 ,form)))
+           (at::emitted-source (quote time-ir))))
+    (true (search "start_sample" (source '(node-elapsed))))
+    (false (search "start_sample" (source '(session-seconds))))))
+
+(define-test time-value-errors
+  (flet ((check (form &rest parts)
+           (let ((m (compile-message '() `((out 0 ,form)))))
+             (true m "no error for ~S" form)
+             (dolist (p parts)
+               (true (and m (search p m)) "~S: ~S does not mention ~S" form m p)))))
+    ;; Beats and bars come with the clocks.
+    (check '(node-elapsed :beats) ":BEATS" "plan 5")
+    (check '(node-elapsed :bars) ":BARS" "plan 5")
+    (check '(node-elapsed :bars :clock :main) ":BARS" "plan 5")
+    (check '(node-elapsed :minutes) ":MINUTES" ":SECONDS" ":SAMPLES")
+    (check '(node-elapsed :samples 1) "NODE-ELAPSED" "1 argument")
+    (check '(sample-time 1) "SAMPLE-TIME" "0 arguments")
+    (check '(session-seconds 1) "SESSION-SECONDS" "0 arguments")
+    ;; Known only as the synth runs.
+    (check '(if (> (sample-time) 5) 1 2) "(SAMPLE-TIME)" "SELECT"))
+  ;; No ugen can take the names.
+  (dolist (name '(sample-time session-seconds node-elapsed))
+    (fail (nami::register-ugen name '() '(1d0))))
+  ;; A state variable starts at a constant or init-rate value.
+  (dolist (init '((sample-time) (session-seconds) (node-elapsed) (+ 1 (node-elapsed))))
+    (fail (nami::register-ugen 'time-state '() `((state (s ,init)) s)) 'nami:synth-compile-error)))
 
 (define-test int-state
   (at::with-scratch-synthdef-cache (cache)
@@ -879,15 +1561,26 @@ returns their names."
      (let ((*print-readably* nil))
        (prin1-to-string (list :ir ir :ugens fingerprints))))))
 
+(defun source-before-image-size (name)
+  "Synthdef NAME's emitted source without the line of its descriptor that synth
+ABI v6 added (plan 3b4 Task 3), Synth_Desc.image_size, which must be there once.
+The pinned digests, recorded before it, are of this: nothing else changed."
+  (let* ((source (at::emitted-source name))
+         (line (format nil "	image_size    = size_of(State),~%"))
+         (at (search line source)))
+    (unless (and at (null (search line source :start2 (1+ at))))
+      (error "The emitted code should have this once:~%~A" line))
+    (concatenate 'string (subseq source 0 at) (subseq source (+ at (length line))))))
+
 (defun f64-pin (name)
   "(name ir-digest source-digest-simd source-digest-scalar): SHA-256 of the
 printed IR and ugen fingerprints of synthdef NAME, as the hash input prints
-them, and of its emitted source with *COMPILER-VERSION* \"0.17.0\", with and
-without SIMD."
+them, and of its emitted source (SOURCE-BEFORE-IMAGE-SIZE) with
+*COMPILER-VERSION* \"0.17.0\", with and without SIMD."
   (flet ((source (simd)
            (let ((nami:*compiler-version* "0.17.0")
                  (nami:*simd* simd))
-             (nami::sha-256-hex (at::emitted-source name)))))
+             (nami::sha-256-hex (source-before-image-size name)))))
     (list (symbol-name name)
           (f64-ir-digest (nami:synthdef-ir name)
                          (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name)))
@@ -1041,7 +1734,7 @@ ugens' names, with the old names."
                                     (fingerprints-before-lf-names
                                      (nami::%synthdef-ugen-fingerprints (nami::find-synthdef name))))
                      (loop for nami:*simd* in '(t nil)
-                           collect (nami::sha-256-hex (before-lf-names (at::emitted-source name))))))
+                           collect (nami::sha-256-hex (before-lf-names (source-before-image-size name))))))
             "~A" name)))))
 
 (defparameter *f64-pins-before-arrays*
@@ -1117,7 +1810,7 @@ parameter event mapped back to their form before EVENT_PARAM gained a count."
                            (source-before-arrays
                             (source-before-rate-ranges
                              name (source-before-clamping
-                                   (before-lf-names (at::emitted-source name)))))))))
+                                   (before-lf-names (source-before-image-size name)))))))))
                  (is string= want-simd (old t) "~A (SIMD)" want-name)
                  (is string= want-scalar (old nil) "~A (scalar)" want-name))))))
 
@@ -1361,7 +2054,7 @@ no CLAMP_PARAM."
         (let ((want (assoc (before-lf-names (symbol-name name)) *f64-pins-before-clamping* :test #'string=))
               (today (nami:synthdef-ir name)))
           (flet ((sources ()
-                   (loop for nami:*simd* in '(t nil) collect (at::emitted-source name))))
+                   (loop for nami:*simd* in '(t nil) collect (source-before-image-size name))))
             (let ((today-sources (sources)))
               ;; No parameter of a pinned synthdef is clamped.
               (false (find :param-range today :key #'second))

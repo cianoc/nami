@@ -2880,12 +2880,11 @@ output."
       (am:start-synthdef-instance inst :args '(:cutoff 2000d0))
       (false (am:state-equals-image-p inst) "a changed cutoff left the image as it was"))))
 
-(define-test state-equals-image-refuses-delay-lines
-  ;; 3b2 Task 4 (S9): a synthdef with delay lines (a delay, or local
-  ;; feedback through a line) keeps them after the state, outside the image,
-  ;; so STATE-EQUALS-IMAGE-P refuses it with a HARNESS-ERROR naming the
-  ;; synthdef and plan 3b4, rather than answering wrongly. One without
-  ;; lines still compares.
+;;; STATE-EQUALS-IMAGE-P compares Synth_Desc.image_size bytes, the state
+;;; without its delay lines, with the image; every sample of a line (they
+;;; follow the state) must be 0.
+
+(define-test state-equals-image-delay-lines
   (at::with-scratch-synthdef-cache (cache)
     (unwind-protect
          (progn
@@ -2895,33 +2894,61 @@ output."
                                   '((out 0 (local-feedback (y :delay 5) (+ (%input 0) (* 0.5d0 y)))))
                                   :internal t)
            (nami::define-synthdef 'sei-plain '((g 1d0)) '((out 0 (z1 (* g (%input 0))))) :internal t)
-           (dolist (name '(sei-delay sei-lfb))
-             (let ((lib (am:open-synthdef-library (nami:build-synthdef name :block-size 64)
-                                                  :block-size 64)))
-               (unwind-protect
-                    (am:with-synthdef-instance (inst lib)
-                      (am:start-synthdef-instance inst)
-                      (let ((c (handler-case (progn (am:state-equals-image-p inst) nil)
-                                 (am:harness-error (e) e))))
-                        (true c "~S: no harness-error" name)
-                        (when c
-                          (let ((m (princ-to-string c)))
-                            (true (and (search (string-downcase (symbol-name name)) m)
-                                       (search "delay lines" m) (search "3b4" m))
-                                  "~A" m)))))
-                 (am:close-synthdef-library lib))))
-           (let ((lib (am:open-synthdef-library (nami:build-synthdef 'sei-plain :block-size 64)
-                                                :block-size 64)))
+           (let ((noise (am:white-noise 1000 :seed 3)))
+             (dolist (name '(sei-delay sei-lfb sei-plain))
+               (let ((lib (am:open-synthdef-library (nami:build-synthdef name :block-size 64)
+                                                    :block-size 64)))
+                 (unwind-protect
+                      (am:with-synthdef-instance (inst lib)
+                        (true (am:state-equals-image-p inst) "~S: prepare is not the image" name)
+                        (am:start-synthdef-instance inst)
+                        (true (am:state-equals-image-p inst) "~S: start changed the state" name)
+                        (am:render-synthdef-instance inst :frames 1000 :inputs (list noise))
+                        (false (am:state-equals-image-p inst) "~S: rendering left the state at the image" name)
+                        (am:reset-synthdef-instance inst)
+                        (true (am:state-equals-image-p inst) "~S: reset did not restore the image" name))
+                   (am:close-synthdef-library lib)))))
+           ;; Only the line differs: after as many samples as the line holds its
+           ;; position is back at 0 (so silence leaves the state at the image),
+           ;; and an impulse is still in it.
+           (let ((lib (am:open-synthdef-library (nami:build-synthdef 'sei-delay :block-size 64)
+                                                :block-size 64))
+                 (len (nami::delay-line-length :n 1d-3 48000)))
              (unwind-protect
-                  (am:with-synthdef-instance (inst lib)
-                    (am:start-synthdef-instance inst)
-                    (true (am:state-equals-image-p inst) "start changed the state")
-                    (am:render-synthdef-instance inst :frames 64 :inputs (list (make-array 64 :element-type 'double-float :initial-element 1d0)))
-                    (false (am:state-equals-image-p inst) "rendering left the state at the image")
-                    (am:reset-synthdef-instance inst)
-                    (true (am:state-equals-image-p inst) "reset did not restore the image"))
+                  (loop for (input same) in (list (list (make-array len :element-type 'double-float
+                                                                        :initial-element 0d0)
+                                                        t)
+                                                  (list (am:impulse len) nil)
+                                                  ;; The line's last sample.
+                                                  (list (am:impulse len :at (1- len)) nil))
+                        do (am:with-synthdef-instance (inst lib)
+                             (am:start-synthdef-instance inst)
+                             (am:render-synthdef-instance inst :frames len :inputs (list input))
+                             (is eq same (am:state-equals-image-p inst))
+                             (am:reset-synthdef-instance inst)
+                             (true (am:state-equals-image-p inst) "reset did not clear the line")))
                (am:close-synthdef-library lib))))
       (dolist (name '(sei-delay sei-lfb sei-plain)) (remhash name nami::*synthdefs*)))))
+
+(define-test sample-time-limit
+  ;; :SAMPLE-TIME stops at 2^62: near 2^63 the counter could wrap in a render.
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (let ((top (expt 2 62)))
+           (nami::define-synthdef 'time-limit '() '((out 0 (f64 (- (sample-time) 4611686018427387904)))) :internal t)
+           (is equalp (list (vector 0d0 1d0 2d0)) (am:run-synthdef 'time-limit :frames 3 :sample-time top))
+           (let ((lib (am:open-synthdef-library (nami:build-synthdef 'time-limit :block-size 64)
+                                                :block-size 64)))
+             (unwind-protect
+                  (dolist (bad (list (1+ top) (1- (expt 2 63)) -1))
+                    (fail (am:run-synthdef lib :frames 3 :sample-time bad) 'type-error)
+                    (am:with-synthdef-instance (inst lib)
+                      (fail (am:start-synthdef-instance inst :sample-time bad) 'type-error)))
+               (am:close-synthdef-library lib)))
+           (let ((message (handler-case (am:run-synthdef 'time-limit :frames 3 :sample-time (1+ top))
+                            (type-error (c) (princ-to-string c)))))
+             (true (and (search "SAMPLE-TIME" message) (search "2^62" message)) "~A" message)))
+      (remhash 'time-limit nami::*synthdefs*))))
 
 (define-test start-args-equal-defaults
   (with-test-tone-library (lib 64)
@@ -3593,6 +3620,183 @@ channel by channel; returns the SIMD outputs."
   (let ((nami:*simd* simd))
     (at::proc-text (at::emitted-source name) "segment")))
 
+;;; SIMD across channels beside a delay line, a runtime loop or a local-feedback.
+;;; The line or the loop itself is emitted as in any other region, channel by
+;;; channel, and the rest of its region is vectors, with the bits of the :simd nil
+;;; build: but only when the region is wide because of a vector inside one channel,
+;;; at least 32 wide, as a saw's 32 samples to come are, not because it has many
+;;; channels (SIMD-REGION-P). The tests are in delay-tests.lisp and loops-tests.lisp;
+;;; those that compare bits force the rule on narrower vectors (WITH-NARROW-SIMD),
+;;; which put every size of lane group beside each of the three.
+
+(defvar *narrow-simd-caches* 0 "How many WITH-NARROW-SIMD has made in this process.")
+
+(defun narrow-simd-cache (n)
+  "The cache directory of this process's Nth WITH-NARROW-SIMD."
+  (merge-pathnames (format nil "build/test-narrow-simd-~D-~D/" (cffi:foreign-funcall "getpid" :int) n)
+                   (nami:repository-root)))
+
+(defun call-with-narrow-simd (function)
+  (let* ((cache (narrow-simd-cache (incf *narrow-simd-caches*)))
+         (nami:*synthdef-cache-directory* cache))
+    (assert (null (nami::live-servers)) () "WITH-NARROW-SIMD while a server is running.")
+    (assert (not (sb-int:encapsulated-p 'nami::simd-region-p 'narrow-simd)) () "WITH-NARROW-SIMD inside another.")
+    ;; Left by an earlier process that had this one's pid and was killed.
+    (uiop:delete-directory-tree cache :validate t :if-does-not-exist :ignore)
+    (unwind-protect
+         (progn
+           (sb-int:encapsulate 'nami::simd-region-p 'narrow-simd
+                               (lambda (rule region)
+                                 (funcall rule (if (and (getf region :inner)
+                                                        (eq nami:*synthdef-cache-directory* cache))
+                                                   (list* :width (max 4096 (getf region :width)) region)
+                                                   region))))
+           (multiple-value-prog1 (funcall function)
+             (assert (null (nami::live-servers)) () "WITH-NARROW-SIMD left a server running.")))
+      (sb-int:unencapsulate 'nami::simd-region-p 'narrow-simd)
+      (uiop:delete-directory-tree cache :validate t :if-does-not-exist :ignore))))
+
+(defmacro with-narrow-simd (&body body)
+  "BODY, in which a vector inside one channel makes its region SIMD beside a delay
+line, a runtime loop or a local-feedback whatever its width, as one at least 32 wide
+does. The compiler has no option for this: its rule, SIMD-REGION-P, is wrapped
+meanwhile. The hash doesn't cover it, so BODY has a synthdef cache of its own, deleted
+afterwards, in a directory that no other use has, as a library once opened can stay
+known by its path; and only code for that cache is forced, in any thread. A server
+knows libraries by hash alone, so none may be running, before or after."
+  `(call-with-narrow-simd (lambda () ,@body)))
+
+(defun define-inside-ugen (name width body &optional params)
+  "Defines the ugen NAME, whose value is BODY, a form of X, a list of WIDTH inputs
+of one channel each, and of PARAMS, ((symbol default) ...); and the internal
+synthdef NAME, one call of it on audio inputs 0 to WIDTH - 1. So the state that
+BODY keeps, WIDTH wide, is inside one channel. Returns NAME."
+  (let ((inputs (loop for k below width collect (intern (format nil "X~D" k) '#:nami-engine/measure-tests)))
+        (names (mapcar #'first params)))
+    (eval `(nami:defugen ,name (,@inputs ,@names) (let ((x (list ,@inputs))) ,body)))
+    (nami::define-synthdef name params
+      `((out 0 (,name ,@(loop for k below width collect `(%input ,k)) ,@names))) :internal t)
+    name))
+
+(defmacro with-inside-ugens (&body body)
+  "BODY, with the ugen INSIDE-MOD, after which it and the ugens that BODY defines are
+gone."
+  `(let ((known (loop for name being the hash-keys of nami::*ugens* collect name)))
+     (unwind-protect
+          (progn
+            ;; An i32 state with mod and /, both of negative numbers too.
+            (eval '(nami:defugen inside-mod (x)
+                    (state (h 0 :type i32))
+                    (setf h (mod (+ (* 3 h) (i32 (* x 32767))) -1009))
+                    (/ (f64 (/ h 7)) 145)))
+            ,@body)
+       (dolist (name (loop for name being the hash-keys of nami::*ugens* collect name))
+         (unless (member name known :test #'string=) (remhash name nami::*ugens*))))))
+
+(defun state-in-vectors-p (segment)
+  (or (search "_prev := f64x" segment) (search "_prev := i32x" segment)))
+
+(defun vector-state-p (name)
+  "True when NAME's :simd t code, as emitted here and now, keeps state in vectors
+across channels."
+  (state-in-vectors-p (segment-text name t)))
+
+(defun built-vector-state-p (name block-size &optional (simd t))
+  "True when the code of the library that runs NAME for BLOCK-SIZE, built with :simd
+SIMD, maybe in another thread and in a batch, keeps state in vectors across channels:
+what a test that compares the library's output has to ask, not VECTOR-STATE-P."
+  (multiple-value-bind (library hash) (nami:build-synthdef name :block-size block-size :simd simd)
+    (let* ((source (uiop:read-file-string (make-pathname :name "synth" :type "odin" :defaults library)))
+           ;; Its descriptor names its procs, whose prefix is that of its place in the batch.
+           (process "	process       = ")
+           (start (+ (length process)
+                     (search process source :start2 (search (format nil "	name          = ~S," hash) source))))
+           (prefix (subseq source start (search "process," source :start2 start))))
+      (state-in-vectors-p (at::proc-text source (format nil "~Asegment" prefix))))))
+
+(defun scalar-source-p (name)
+  "True when NAME's :simd t source is its :simd nil source."
+  (flet ((source (simd) (let ((nami:*simd* simd)) (at::emitted-source name))))
+    (string= (source t) (source nil))))
+
+(defun region-shapes (name)
+  (mapcar (lambda (r) (list (getf r :kind) (getf r :width))) (nami:synthdef-regions name)))
+
+(defun check-simd-rule (key beside)
+  "Checks which regions with BESIDE in them, a form of V, a value, are SIMD. KEY is
+the key of FIND-REGIONS for what BESIDE is."
+  (flet ((define (value)
+           (nami::define-synthdef 'simd-rule '() `((out 0 (let ((v ,value)) ,beside))) :internal t))
+         (pitches (n) `(list ,@(loop for c below n collect (+ 110 (* 17 c)))))
+         (inputs (n) `(list ,@(loop for c below n collect `(%input ,c)))))
+    ;; A vector inside each channel, at any number of channels.
+    (loop for (ugen . args) in '((saw) (pulse 1/3))
+          do (dolist (n '(1 2 4 8))
+               (define `(,ugen ,(pitches n) ,@args))
+               (true (every (lambda (r) (and (getf r key) (getf r :inner))) (nami:synthdef-regions 'simd-rule))
+                     "~A at ~D: ~S" ugen n (nami:synthdef-regions 'simd-rule))
+               (true (search "f64x4{s." (segment-text 'simd-rule t)) "~A at ~D: no vectors" ugen n)))
+    (with-inside-ugens
+      (dolist (n '(2 3 4 5 8 31 32 40))
+        (let ((name (define-inside-ugen (numbered-name 'simd-rule n) n `(let ((v (onepole x 900))) ,beside))))
+          (is equal `((:per-sample ,n)) (region-shapes name))
+          (true (getf (first (nami:synthdef-regions name)) :inner) "~D inside a channel" n)
+          (cond ((>= n 32) (true (vector-state-p name) "~D inside a channel: no vectors" n))
+                (t (true (scalar-source-p name) "~D inside a channel: not the scalar code" n)
+                   (with-narrow-simd
+                     (true (vector-state-p name) "~D inside a channel, forced: no vectors" n)))))))
+    ;; 8 wide inside each of 4 channels, 32 in all: the scalar code.
+    (with-inside-ugens
+      (eval '(nami:defugen simd-rule-eight (x) (mix (onepole (* x (list 1 2 3 4 5 6 7 8)) 900))))
+      (define `(simd-rule-eight ,(inputs 4)))
+      (let ((regions (nami:synthdef-regions 'simd-rule)))
+        (true (every (lambda (r) (getf r :inner)) regions) "8 in each of 4 channels: ~S" regions)
+        (is = 8 (reduce #'max regions :key (lambda (r) (getf r :width)))))
+      (true (scalar-source-p 'simd-rule) "8 in each of 4 channels: not the scalar code"))
+    ;; Many channels alone: the scalar code, also at a saw's width.
+    (dolist (n '(2 4 8 32))
+      (define `(lpf ,(inputs n) (+ 900 (* 300 ,(inputs n)))))
+      (is equal `((:per-sample ,n)) (region-shapes 'simd-rule))
+      (true (scalar-source-p 'simd-rule) "lpf at ~D: not the scalar code" n))))
+
+(defun saw-and-pulse-cases (base beside &optional params)
+  "Cases for CHECK-SIMD-EXACT, their names from BASE: a saw and a pulse, V in BESIDE."
+  (loop for (what value) in '(("saw" (saw (+ 400 (* 100 x)))) ("pulse" (pulse (+ 400 (* 100 x)) 1/3)))
+        for i from 0
+        collect (list (define-inside-ugen (numbered-name base i) 1 `(let ((v ,value)) ,beside) params)
+                      1 what 32)))
+
+(defun check-simd-exact (cases inputs &key (runs '(())))
+  "Checks CASES, ((name width what [region-width]) ...), synthdefs of
+DEFINE-INSIDE-UGEN: that each is one region of its width, or REGION-WIDTH, that the
+libraries run are vectors with SIMD (if narrower than 32, call it in WITH-NARROW-SIMD)
+and not without, and that its outputs on the first of INPUTS are bit-equal with SIMD and without, in blocks of 1 and 64
+samples, with each of RUNS, more arguments of RUN-SYNTHDEF."
+  (dolist (block-size '(1 64))
+    (dolist (simd '(t nil))
+      (let ((nami:*simd* simd))
+        (nami:build-synthdefs (mapcar #'first cases) :block-size block-size :split t))))
+  (loop for (name w what region-width) in cases
+        do (is equal `((:per-sample ,(or region-width w))) (region-shapes name) "~A, width ~D" what w)
+           (dolist (block-size '(1 64))
+             (true (built-vector-state-p name block-size) "~A, width ~D, block size ~D: no vectors" what w block-size)
+             (false (built-vector-state-p name block-size nil) "~A, width ~D, block size ~D: vectors without SIMD"
+                    what w block-size))
+           (dolist (args runs)
+             (flet ((run (block-size simd)
+                      (apply #'am:run-synthdef name :frames (length (first inputs)) :inputs (subseq inputs 0 w)
+                                                    :block-size block-size :simd simd args)))
+               (let ((want (run 64 nil)))
+                 (is = w (length want))
+                 (true (every (lambda (c) (find-if-not #'zerop c)) want) "~A, width ~D, ~S: silent" what w args)
+                 (loop for (block-size simd) in '((64 t) (1 t) (1 nil))
+                       do (loop for got in (run block-size simd)
+                                for c in want
+                                for k from 0
+                                do (false (first-mismatch got c)
+                                          "~A, width ~D, channel ~D, ~S: block size ~D, ~:[scalar~;SIMD~]"
+                                          what w k args block-size simd))))))))
+
 (defun lpf-reference (x freq q)
   "LPF's Lisp reference over X at 48 kHz, FREQ and Q constant."
   (let ((ref (funcall (getf (nami:ugen-metadata 'lpf) :reference) 48000d0))
@@ -3955,3 +4159,97 @@ FTZ off: normal ~,3F, decaying ~,3F ns/sample, ratio ~,3F (max ns/block decaying
       (is eql (am:alias-energy d 48000 1234.5d0) (am:alias-energy scaled 48000 1234.5d0)))
     (fail (am:fft-real #(1 :x 0 0)) am:harness-error)
     (fail (am:dc-offset (list 1 "a")) am:measurement-error)))
+
+;;; Stability checks (LOAD-CHECK), as LOAD computes them: the harness opens no
+;;; library with a synthdef whose check fails at its rate.
+
+(defun load-check-failure (name &optional (sample-rate 48000))
+  "The message of the check that fails when synthdef NAME is opened at SAMPLE-RATE,
+or NIL when it opens."
+  (multiple-value-bind (library hash) (nami:build-synthdef name :block-size 64)
+    (let ((prefix (format nil "open-synthdef-library: ~A: " hash)))
+      (handler-case
+          (progn (am:close-synthdef-library
+                  (am:open-synthdef-library library :block-size 64 :sample-rate sample-rate))
+                 nil)
+        (am:harness-error (e)
+          (let ((text (princ-to-string e)))
+            (is eql 0 (search prefix text) "~A" text)
+            (subseq text (length prefix))))))))
+
+(defun checks-failure (&rest body)
+  "LOAD-CHECK-FAILURE of a synthdef with the forms BODY."
+  (nami::define-synthdef 'lc-harness '((x 1d0)) body)
+  (unwind-protect (load-check-failure 'lc-harness)
+    (remhash 'lc-harness nami::*synthdefs*)))
+
+(define-test load-check-harness
+  (at::with-scratch-synthdef-cache (cache)
+    (at::with-checked-string ()
+      (is equal "dx 0.01 is below the minimum 0.0154195" (load-check-failure 'at::checked-string 22050))
+      (false (load-check-failure 'at::checked-string 48000))
+      (let ((out (first (am:run-synthdef 'at::checked-string :frames 4800))))
+        (true (some #'plusp out))
+        (true (every (lambda (y) (< (abs y) 10)) out))))))
+
+(define-test load-check-order
+  (at::with-scratch-synthdef-cache (cache)
+    ;; The first to fail, in the order written, wherever the others are.
+    (is equal "second" (checks-failure '(load-check 1 "first") '(load-check 0 "second") '(out 0 x)
+                                       '(load-check 0 "third")))
+    (is equal "2 a" (checks-failure '(load-check 0 "~A a" 2) '(load-check 0 "~A b" 1) '(out 0 x)))
+    (is equal "1 b" (checks-failure '(load-check 0 "~A b" 1) '(load-check 0 "~A a" 2) '(out 0 x)))
+    ;; 0, -0 and NaN fail; every other number holds, infinity too.
+    (loop for (test holds) in '((1 t) (0 nil) (-0d0 nil) (1/2 t) (-1 t) (1d-300 t) ((i64 0) nil) ((i64 -3) t)
+                                ((/ 0 (- (sample-rate) (sample-rate))) nil)
+                                ((sqrt -1) nil)
+                                ((/ 1 (- (sample-rate) (sample-rate))) t)
+                                ((< 1 2) t) ((< 2 1) nil))
+          do (is equal (if holds nil "failed") (checks-failure `(load-check ,test "failed") '(out 0 x))
+                 "test ~S" test))
+    ;; Arguments: numbers of every kind, eight of them.
+    (is equal "1 -2.5 0.333333 48000 NaN 7 1e+20 8"
+        (checks-failure '(load-check 0 "~A ~A ~A ~A ~A ~A ~A ~A" 1 -2.5d0 1/3 (sample-rate) (sqrt -1) (i32 7)
+                                       1d20 8)
+                        '(out 0 x)))))
+
+(define-test load-check-ugens
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (progn
+           (eval '(nami:defugen lc-inner (x (limit :default 2))
+                   (load-check (< limit 5) "limit ~A is not below 5" limit)
+                   (+ x limit)))
+           (eval '(nami:defugen lc-outer (x top) (load-check (< top 100) "top ~A" top) (lc-inner x (* 2 top))))
+           (false (checks-failure '(out 0 (lc-inner x))))
+           (is equal "limit 6 is not below 5" (checks-failure '(out 0 (list (lc-inner x) (lc-inner x 6)))))
+           (is equal "limit 8 is not below 5" (checks-failure '(out 0 (lc-outer x 4))))
+           (is equal "top 100" (checks-failure '(out 0 (lc-outer x 100))))
+           ;; The channel that fails, in ugens and in a synthdef's own check.
+           (is equal "limit 7 is not below 5" (checks-failure '(out 0 (lc-inner x (list 1 7 9)))))
+           (is equal "limit 9 is not below 5" (checks-failure '(out 0 (lc-inner (list x x) (list 1 9)))))
+           (is equal "b 20" (checks-failure '(load-check (list 1 0) "b ~A" (list 10 20 30)) '(out 0 x)))
+           (is equal "b 10" (checks-failure '(load-check (< (* (list 1 2) (sample-rate)) 50000) "b ~A" 10)
+                                            '(out 0 x)))
+           ;; A branch that is not taken has no checks.
+           (false (checks-failure '(out 0 (let () (when nil (load-check 0 "never")) x)))))
+      (remhash "LC-INNER" nami::*ugens*)
+      (remhash "LC-OUTER" nami::*ugens*))))
+
+(define-test load-check-leaves-output
+  ;; A check that holds changes no sample, with or without other work in LOAD.
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (flet ((outputs (check signal)
+                  (nami::define-synthdef 'lc-same '((freq 441)) `(,@check (out 0 ,signal)))
+                  (am:run-synthdef 'lc-same :frames 1000)))
+           (dolist (signal '(freq (lpf (lf-saw freq) 1000 1)))
+             (is equalp (outputs '() signal)
+                 (outputs '((load-check 1 "plain") (load-check (< (/ 340 (sample-rate)) 1) "~A" (sample-rate)))
+                          signal))))
+      (remhash 'lc-same nami::*synthdefs*))))
+
+(define-test load-check-message-text
+  (at::with-scratch-synthdef-cache (cache)
+    (dolist (text (at::load-check-hard-texts))
+      (is equal text (checks-failure `(load-check 0 ,(at::tilde-doubled text)) '(out 0 x))))))

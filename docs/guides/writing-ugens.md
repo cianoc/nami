@@ -5,9 +5,11 @@ the compiled code must match bit for bit, run the contract tests every ugen
 should pass, and measure its frequency response, distortion, aliasing,
 intermodulation, zipper noise and cost. You will then turn it into a cascade
 of a variable number of stages with a state array and a `loop`, write a comb
-filter on a delay line, excite it with noise that repeats from a seed, and see
-where to keep such ugens in a system of your own. Last, you play two of them
-through the engine and listen.
+filter on a delay line, model a diode clipper with an equation solver, see how
+such a solver can get stuck and how to prevent it, excite the comb with noise
+that repeats from a seed, model a string with a check that refuses sample rates
+it can't run at, and see where to keep such ugens in a system of your own. Last,
+you play two of them through the engine and listen.
 
 The guide assumes you have read [the getting-started
 tutorial](engine-getting-started.md), or at least know what `defsynth` and
@@ -549,6 +551,26 @@ On an Apple M-series Mac it is about 6 ns. The number depends on the
 machine and its load, so compare costs with each other rather than with a
 fixed figure, as the next section does.
 
+On two or more channels a ugen like this one is computed in SIMD lanes. That
+isn't always faster: at 2 to 4 channels, code of your own that is mostly
+division, such as a bitcrusher on integers, can be slower than without SIMD.
+`measure:simd-gain` measures it both ways, `:width` channels wide; the `:ratio`
+in its result is above 1 where SIMD is faster:
+
+```lisp no-run
+(measure:simd-gain '(my-lowpass :freq 1000) :width 2)
+```
+
+Where SIMD loses, turn it off: `(build-synthdef 'my-synth :simd nil)` builds a
+synth without it, and `play` uses that build when `*simd*` is bound to `nil`
+around the call, as in `(let ((*simd* nil)) (play 'my-synth))`. The output is the
+same, bit for bit, so only the cost changes.
+
+Next to a delay line, a runtime loop or a `local-feedback`, having many channels
+isn't enough: what is computed together with one of these uses SIMD lanes only when
+it is wide because of a vector at least 32 wide inside one channel, such as the 32
+samples that `saw` keeps for each of its channels.
+
 ## A cascade of stages: a state array and a loop
 
 Putting one-pole stages in series steepens the slope by 6 dB/octave per
@@ -870,6 +892,217 @@ tests:
 => (:PASSED :PASSED)
 ```
 
+## A diode clipper: `solve-newton`
+
+The clipping stage of a distortion pedal can be as small as a resistor and two
+diodes. The signal, u volts, goes through the resistor r to the output, v volts,
+and from there the two diodes, one facing each way, lead to ground. At a low
+voltage a diode lets almost no current through; above about half a volt it lets
+through so much that v hardly rises any further. The current that arrives through
+the resistor, (u − v)/r, is the current that the diodes take, which is
+Is (e^(v/vt) − e^(−v/vt)). Is and vt are numbers that describe the diode, a tiny
+current and a small voltage. Written as an equation:
+
+    v − u + r Is (e^(v/vt) − e^(−v/vt)) = 0
+
+v is both inside and outside the exponentials, so this can't be turned into a
+formula for v. `solve-newton` finds v instead, at every sample, by Newton's
+method. You give it the left side of the equation as a function of v, and a value
+to start from. It takes the slope of the function there, moves v to where a
+straight line with that slope would reach 0, and does the same again from the new
+v. The compiler works out the slope. The solver stops after a step smaller than
+1e-9, or after 8 steps; the options `:tolerance` and `:max-iterations` change
+that.
+
+```lisp
+(defugen my-clipper (in (drive :range (1/10 100) :default 10))
+  :description "IN times DRIVE volts, clipped by a resistor and two diodes."
+  (let* ((u (* drive in))
+         (vt 0.04568d0)
+         (k (* 2200 2.52d-9))           ; r times Is
+         (q (/ (abs u) (* 2 k)))
+         (start (* (select (< u 0) -1 1)
+                   (min (abs u) (* vt (log (+ q (sqrt (+ (* q q) 1)))))))))
+    (solve-newton (lambda (v)
+                    (+ (- v u) (* k (- (exp (/ v vt)) (exp (- (/ v vt)))))))
+                  start)))
+=> MY-CLIPPER
+```
+
+Here r is 2200 ohms, Is 2.52e-9 amperes and vt 0.04568 volts.
+
+`start` is the smaller of two estimates of v, with the sign of u. The first is u
+itself, which is nearly right for a quiet signal, when the diodes take almost
+nothing. The second is what v would be if the current were u/r rather than
+(u − v)/r, which is nearly right for a loud one. It is vt asinh(u / (2 r Is)); the
+synth language has no asinh, so it is written with `log` and `sqrt`. Both lie
+beyond the answer, never short of it, and from that side every step comes closer
+without passing it. For 60,000 voltages from 0.0001 to 100, 6 steps were always
+enough.
+
+Starting from 0 looks simpler, but at 10 V it fails:
+
+```lisp
+(defugen my-clipper-from-0 (u)
+  :description "MY-CLIPPER's equation for U volts, solved from 0."
+  (let* ((vt 0.04568d0)
+         (k (* 2200 2.52d-9)))
+    (solve-newton (lambda (v)
+                    (+ (- v u) (* k (- (exp (/ v vt)) (exp (- (/ v vt)))))))
+                  0)))
+=> MY-CLIPPER-FROM-0
+(defun volts (spec u)
+  "The output of SPEC for an input of U, to two decimals."
+  (format nil "~,2F" (aref (measure:ugen-output spec 1 :inputs (list (measure:dc 1 u))) 0)))
+=> VOLTS
+(list (volts '(my-clipper-from-0) 10) (volts '(my-clipper :drive 1) 10))
+=> ("9.68" "0.65")
+```
+
+At 0 the diodes take almost nothing, so the first step goes nearly all the way to
+10 V. There the exponential is so steep that each further step takes off only
+about vt, 0.05 V. It would need 211 steps, and after 8 it has reached 9.68 V.
+Nothing warns you: `solve-newton` gives the last v, whether that is the answer or
+not. To check a start, raise `:max-iterations` to 64, its highest value, and see
+whether the output changes.
+
+The clipper can't get stuck, as the ugen in the next section can. It works out its
+start afresh from each sample's input and keeps nothing from the sample before, so
+one bad sample can't spoil the next.
+
+The reference takes the same steps in Lisp. It has to write out the slope that the
+compiler finds, in the compiler's order: the slope of e^(v/vt) is e^(v/vt) times
+1/vt, which can differ in the last bit from e^(v/vt) divided by vt.
+
+```lisp
+(defun clip-in-lisp (u)
+  "The output of MY-CLIPPER for U volts."
+  (let* ((vt 0.04568d0)
+         (k (* 2200 2.52d-9))
+         (q (/ (abs u) (* 2 k)))
+         (v (* (if (< u 0) -1 1)
+               (min (abs u) (* vt (log (+ q (sqrt (+ (* q q) 1)))))))))
+    (loop repeat 8
+          do (let* ((up (exp (/ v vt)))
+                    (down (exp (- (/ v vt))))
+                    (f (+ (- v u) (* k (- up down))))
+                    (slope (+ 1 (* k (+ (* up (/ 1 vt)) (* down (/ 1 vt))))))
+                    (step (/ f slope)))
+               (decf v step)
+               (when (< (abs step) 1d-9)
+                 (return))))
+    v))
+=> CLIP-IN-LISP
+```
+
+`solve-newton` has one more rule: it stops before a step that would make v infinite
+or NaN. That doesn't happen at the voltages of the reference check, so the function
+leaves it out. Now define the ugen again, with the reference, and test it:
+
+```lisp
+(defugen my-clipper (in (drive :range (1/10 100) :default 10))
+  :description "IN times DRIVE volts, clipped by a resistor and two diodes."
+  :reference (lambda (sample-rate)
+               (declare (ignore sample-rate))
+               (lambda (inputs)
+                 (clip-in-lisp (* (second inputs) (first inputs)))))
+  (let* ((u (* drive in))
+         (vt 0.04568d0)
+         (k (* 2200 2.52d-9))           ; r times Is
+         (q (/ (abs u) (* 2 k)))
+         (start (* (select (< u 0) -1 1)
+                   (min (abs u) (* vt (log (+ q (sqrt (+ (* q q) 1)))))))))
+    (solve-newton (lambda (v)
+                    (+ (- v u) (* k (- (exp (/ v vt)) (exp (- (/ v vt)))))))
+                  start)))
+=> MY-CLIPPER
+(measure:define-contract-tests :ugens (my-clipper))
+=> 1
+(parachute:status (parachute:test 'contract/my-clipper :report 'parachute:quiet))
+=> :PASSED
+```
+
+Now measure what the clipper adds to a sine. It has no state, so there is no
+start-up to skip:
+
+```lisp
+(defun clipped-sine (drive)
+  (measure:ugen-output `(my-clipper :drive ,drive) 8192 :inputs (list (sine 8192 1234.5d0))))
+=> CLIPPED-SINE
+(< (measure:thd (clipped-sine 1/10) 48000 1234.5d0)
+   (measure:thd (clipped-sine 10) 48000 1234.5d0))
+=> T
+(< (measure:sweep-alias-energy '(my-clipper :drive 1/10) :input :in)
+   (measure:sweep-alias-energy '(my-clipper :drive 10) :input :in))
+=> T
+```
+
+On an Apple M-series Mac the sine's THD is about −84 dB at 0.1 V, −15 dB at 1 V
+and −9 dB at 10 V: `drive` takes it from clean to a wave with flat tops. The sweep
+reads about −97, −27 and −17 dB at the same voltages, so driven hard the clipper
+aliases a lot. Oversampling is again the usual cure.
+
+The solver isn't cheap. On the same Mac the clipper costs about 120 ns per sample
+of noise, some twenty times as much as `my-lowpass`.
+
+## An equation solver that holds its last answer
+
+Not every equation has a start as easy to work out as the clipper's. The last
+sample's answer, kept in a state variable, is often a good one, as long as the
+signal changes little from one sample to the next. This ugen starts from it to
+find the x for which e^(p·x) = y, which is log(y)/p:
+
+```lisp
+(defugen held-log (y p)
+  :description "log(Y) / P, by Newton's method from the last answer."
+  (state (last 0))
+  (setf last (solve-newton (lambda (x) (- (exp (* p x)) y)) last))
+  last)
+=> HELD-LOG
+```
+
+Run it on y = 3, with p = 1 except for ten samples of p = 1/1000. The
+answer is log(3), 1.10, before and after them, and 1098.61 during them:
+
+```lisp
+(defun held-log-run (spec)
+  "The output of SPEC at samples 99, 109 and 4799; P is 1/1000 from 100 to 109."
+  (let ((p (measure:dc 4800 1)))
+    (fill p 1d-3 :start 100 :end 110)
+    (let ((out (measure:ugen-output spec 4800 :inputs (list (measure:dc 4800 3) p))))
+      (mapcar (lambda (n) (format nil "~,2F" (aref out n))) '(99 109 4799)))))
+=> HELD-LOG-RUN
+(held-log-run '(held-log))
+=> ("1.10" "1098.61" "1098.61")
+```
+
+It never comes back. With p = 1 again, the next sample starts from 1098.61,
+where `exp` overflows. The step isn't a number, so `solve-newton` keeps x as
+it was, and every later sample starts from the same place. A start held in
+state, with `exp` in the equation, can stick like this at a finite, wrong
+value for good, and nothing in the output marks it as wrong. It takes only
+a few samples at which the derivative is close to 0 (for a vector, at which
+its matrix is close to singular), because one step can then be huge.
+
+So clamp a held start:
+
+```lisp
+(defugen held-log-clamped (y p)
+  :description "HELD-LOG, starting from no further than 10 from 0."
+  (state (last 0))
+  (setf last (solve-newton (lambda (x) (- (exp (* p x)) y)) (max -10 (min 10 last))))
+  last)
+=> HELD-LOG-CLAMPED
+(held-log-run '(held-log-clamped))
+=> ("1.10" "1098.61" "1.10")
+```
+
+The clamp limits the start, not the answer, which still reaches 1098.61.
+Choose limits a little wider than the answers you usually expect, and small
+enough that `exp` can't overflow there: e^x does so above about 709. A
+clamped start can still stick where the slope at the clamp is almost 0, so
+put the clamp where f still has a clear slope.
+
 ## Noise and seeds
 
 A comb rings when something excites it. Noise contains every frequency, so
@@ -958,6 +1191,88 @@ scheduled for a later time keeps the seed it was given. `play` takes a
 (server-seed)
 (play 'two-noises :seed 7)
 ```
+
+## A string, and a check that it is stable
+
+Some models only work at some sample rates. This string is cut into 20
+segments of `dx` metres, and each sample moves every point by what its
+neighbours did in the sample before:
+
+```lisp
+(defugen my-string (in (c :default 340) (dx :default 1/100))
+  :description "A string fixed at both ends, 20 segments of DX m, its waves at C m/s."
+  (state (u #(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+         (old #(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+  (load-check (< (* c (/ 1 (sample-rate))) dx)
+              "dx ~A is below the minimum ~A" dx (/ c (sample-rate)))
+  (let* ((k (/ c (* dx (sample-rate))))
+         (k2 (* k k)))
+    ;; The next sample of each point, in OLD.
+    (loop for i from 1 to 19
+          do (setf (aref old i)
+                   (- (+ (* 2 (- 1 k2) (aref u i))
+                         (* k2 (+ (aref u (- i 1)) (aref u (+ i 1)))))
+                      (aref old i))))
+    (setf (aref old 4) (+ (aref old 4) in))
+    ;; Swap: U is the newer again.
+    (loop for i from 1 to 19
+          do (let ((new (aref old i)))
+               (setf (aref old i) (aref u i))
+               (setf (aref u i) new)))
+    (aref u 13)))
+=> MY-STRING
+```
+
+In one sample a wave must cross less than one segment. If it crosses more,
+the output grows until it overflows.
+
+`load-check` states that limit. It runs once, when a synth that uses the ugen is
+loaded, and nothing of it is left in the code that makes the sound. When the
+test is false (0, or NaN) the load is refused, with your message: each `~A` is
+replaced by the next argument, and `~~` gives a tilde.
+
+This synth plucks the string with a 1 at its first sample. At 48 kHz a wave
+crosses 7 mm in a sample, and the string rings:
+
+```lisp
+(defsynth plucked-string ()
+  (out 0 (my-string (< (node-elapsed :samples) 1))))
+=> PLUCKED-STRING
+(< 0 (reduce #'max (first (measure:run-synthdef 'plucked-string :frames 4800))) 10)
+=> T
+```
+
+At 22.05 kHz it would cross 15 mm, so the harness doesn't open it:
+
+```lisp
+(handler-case (measure:run-synthdef 'plucked-string :frames 4800 :sample-rate 22050)
+  (measure:harness-error (c)
+    (and (search "dx 0.01 is below the minimum 0.0154195" (princ-to-string c)) t)))
+=> T
+```
+
+In the engine, `play` signals `stability-check-failed`, which holds the
+message and the sample rate. No node starts. If you redefine a synth while it
+plays and the new version fails its check, the old version goes on playing.
+
+A check can use only what is known when the synth is loaded: numbers,
+`(sample-rate)` and values computed from them. A ugen's check may read its
+inputs, and then every call must give those inputs such values. A parameter is
+a compile error:
+
+```lisp
+(handler-case (defsynth loose-string ((dx 1/100))
+                (out 0 (my-string (< (node-elapsed :samples) 1) :dx dx)))
+  (synth-compile-error (c)
+    (and (search "Input DX of MY-STRING" (synth-compile-error-message c)) t)))
+=> T
+```
+
+The contract tests drive a ugen's inputs with parameters and signals, so they
+can't run one whose check reads an ordinary input. Nor can `measure:ugen-output`
+and the measurements, which drive it in the same way, even when you give that
+input a number. Make such an input literal, as
+`(dx :one-of (1/100 1/50) :default 1/100)`, and they all can.
 
 ## Keep your ugens in a system of your own
 

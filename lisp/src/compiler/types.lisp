@@ -29,7 +29,18 @@
 ;;;; The emitted code never divides by 0 or, for a signed type, by -1 (where
 ;;;; x86 traps on MIN / -1), never shifts by the width or more, and never
 ;;;; converts an out-of-range float or a NaN to an integer (undefined in
-;;;; LLVM): the helpers EMIT-INTEGER-HELPERS writes test those cases first.
+;;;; LLVM): the helpers EMIT-INTEGER-HELPERS writes test those cases first, or
+;;;; in vectors replace those lanes' operands, and their results afterwards.
+;;;; On amd64 as on arm64, no result then depends on what the hardware does
+;;;; in those cases.
+;;;;
+;;;; In SIMD code a division, mod or rem of 8 to 32 bits goes through f64
+;;;; vectors (neither architecture divides integer vectors). That is exact:
+;;;; for |a| and |b| up to 2^32, a quotient a/b that isn't an integer is at
+;;;; least 1/|b| away from the next one, and rounding to f64 moves it by at
+;;;; most 2^-53 |a/b|, which is less; so truncating gives the same integer.
+;;;; 64-bit division and remainders, and shifts by a computed amount, run the
+;;;; scalar helper on each lane.
 ;;;;
 ;;;; Combining (D2, spec "Numeric types"): an integer literal, or a variable
 ;;;; bound to one by LET or LET*, takes the type of the integer operand it
@@ -85,11 +96,12 @@ a string (\"I32\"), or NIL."
 
 (defun node-operand-ids (op operands)
   "The node ids among OPERANDS of a node (op . operands) computed from its
-operands: all of them, but the element of :convert and the bit count of
-:wrap-bits, which are literals."
+operands: all of them, but the element of :convert, the bit count of
+:wrap-bits and the message of :load-check, which are literals."
   (case op
     (:convert (list (second operands)))
     (:wrap-bits (list (first operands)))
+    (:load-check (cons (first operands) (nthcdr 2 operands)))
     ;; Loops (loops.lisp): the literal max, reduction op, test NIL and
     ;; carry width are not node ids.
     (:loop (list (first operands)))
@@ -97,6 +109,8 @@ operands: all of them, but the element of :convert and the bit count of
     (:loop-collect (append (remove nil (subseq operands 0 3)) (nthcdr 3 operands)))
     (:loop-elt (list (first operands)))
     (:loop-carry (list (first operands) (second operands)))
+    ;; SOLVE-NEWTON (newton.lisp): the number of elements is a literal.
+    (:loop-newton (list* (first operands) (second operands) (nthcdr 3 operands)))
     ;; Delay lines (delays.lisp): the kind and maximum are literals.
     (:delay (list (second operands) (third operands)))
     ;; local-feedback's variable (delays.lisp): its width and delay are literals.
@@ -107,17 +121,18 @@ operands: all of them, but the element of :convert and the bit count of
 
 (defun node-element (op operands element-of)
   "The element type of the node (OP . OPERANDS), ELEMENT-OF giving that of
-an operand id; NIL for :out and :param-range. A state variable (:fb-var w init) has its
+an operand id; NIL for :out, :param-range and :load-check. A state variable (:fb-var w init) has its
 INIT's type; an fb form's variable, without init, is :f64."
   (flet ((of (id) (funcall element-of id)))
     (case op
       (:const (or (second operands) :f64))
-      ((:param :param-elt :input :sample-rate) :f64)
+      ((:param :param-elt :input :sample-rate :node-elapsed) :f64)
+      (:sample-time :i64)
       (:param-len :i64)
       (:rng-seed :u64)
       ;; An array input's length placeholder is (:arg i 1 :i64).
       (:arg (or (third operands) :f64))
-      ((:out :param-range :param-default) nil)
+      ((:out :param-range :param-default :load-check) nil)
       (:convert (first operands))
       ((:< :<= :> :>= := :/= :floor :sqrt :sin :cos :tan :exp :log) :f64)
       (:if (of (second operands)))
@@ -126,7 +141,7 @@ INIT's type; an fb form's variable, without init, is :f64."
       ((:loop :loop-len) :i64)
       (:loop-reduce (of (third operands)))
       ((:loop-collect :loop-carry) (of (second operands)))
-      (:loop-do :f64)
+      ((:loop-do :loop-newton) :f64)
       ((:loop-elt :loop-next :loop-final) (of (first operands)))
       (:param-at :f64)
       (:array-at (of (second operands)))
@@ -389,55 +404,142 @@ EMIT-HEADER)."
   "N (a power of two, or its negation, or 0) as an exact Odin f64 literal."
   (odin-f64 (coerce n 'double-float)))
 
-(defun emit-integer-helpers (stream elements)
-  "Writes the Odin types and helpers of the integer types ELEMENTS (see the
-file comment): the alias <t>_t, vectors of 2 and 4 lanes, opaque_<t> (see
-EMIT-HEADER),
-div_<t>, rem_<t>, mod_<t>, ash_<t> (the count an i64) and cvt_<t> (from
-f64)."
+(defvar *integer-helpers*)
+(setf (documentation '*integer-helpers* 'variable)
+      "The integer helpers that the code of a library calls: (name element lanes)
+each, LANES NIL for a scalar one. Bound to NIL before the code is emitted;
+INTEGER-HELPER-CALL adds to it, and EMIT-INTEGER-HELPERS writes those in it.")
+
+(defun integer-helper-name (name element lanes)
+  "The Odin name of the integer helper NAME (\"div\", \"cvt\", ...) of ELEMENT:
+div_i32, or for vectors of LANES lanes div_i32x4."
+  (format nil "~A_~A" name (if lanes (vector-type element lanes) (element-odin-type element))))
+
+(defun integer-helper-call (name element lanes &rest args)
+  "The Odin call of the integer helper NAME of ELEMENT, on vectors of LANES
+lanes or scalars (LANES NIL), over the operand expressions ARGS."
+  (pushnew (list name element lanes) *integer-helpers* :test #'equal)
+  (format nil "~A(~{~A~^, ~})" (integer-helper-name name element lanes) args))
+
+(defun emit-integer-helpers (stream elements helpers)
+  "Writes the Odin types of the integer types ELEMENTS, the alias <t>_t and
+vectors of 2 and 4 lanes, and those of their helpers that are in HELPERS (see
+*INTEGER-HELPERS*): opaque_<t> (see EMIT-HEADER), div_<t>, rem_<t>, mod_<t>,
+ash_<t> (the count an i64) and cvt_<t> (from f64); and of div, rem, mod (up to
+32 bits) and cvt the vector versions, div_<t>x4 and so on."
   ;; <type>_t aliases each integer type (and i64, the shift count's) for the
-  ;; procs of a synthdef, whose input locals i8, i16, i32 and i64 shadow the
-  ;; types' own names.
+  ;; procs of a synthdef, whose input locals i8, i16 and i32 (INPUT-LOCAL)
+  ;; shadow the types' own names.
   (when elements
     (dolist (e (if (member :i64 elements) elements (cons :i64 elements)))
       (format stream "~A_t :: ~A~%" (element-odin-type e) (element-odin-type e)))
     (terpri stream))
   (dolist (e elements)
-    (let* ((ty (element-odin-type e))
-           (bits (element-bits e))
-           (signed (element-signed-p e))
-           ;; The divisors the hardware never sees: 0, and -1 when signed.
-           (bad (if signed "b == 0 || b == -1" "b == 0")))
-      (dolist (lanes '(4 2))
-        (format stream "~A :: #simd[~D]~A~%~%" (vector-type e lanes) lanes ty))
-      (format stream "opaque_~A :: #force_inline proc \"contextless\" (x: ~A) -> ~A {~%" ty ty ty)
-      (format stream "	y := x~%	return intrinsics.volatile_load(&y)~%}~%~%")
-      ;; a / 0 = 0; a / -1 = -a, wrapping (MIN / -1 = MIN).
-      (format stream "div_~A :: #force_inline proc \"contextless\" (a, b: ~A) -> ~A {~%" ty ty ty)
-      (format stream "	d := ~A(1) if (~A) else b~%	q := a / d~%" ty bad)
-      (if signed
-          (format stream "	return ~A(0) if b == 0 else ((0 - a) if b == -1 else q)~%}~%~%" ty)
-          (format stream "	return ~A(0) if b == 0 else q~%}~%~%" ty))
-      ;; rem: the sign of a; by 0 or -1, 0.
-      (format stream "rem_~A :: #force_inline proc \"contextless\" (a, b: ~A) -> ~A {~%" ty ty ty)
-      (format stream "	d := ~A(1) if (~A) else b~%	r := a % d~%	return ~A(0) if (~A) else r~%}~%~%"
-              ty bad ty bad)
-      ;; mod: the sign of b (r + d cannot overflow: r and d differ in sign).
-      (format stream "mod_~A :: #force_inline proc \"contextless\" (a, b: ~A) -> ~A {~%" ty ty ty)
-      (format stream "	d := ~A(1) if (~A) else b~%	r := a % d~%" ty bad)
-      (when signed
-        (format stream "	r = (r + d) if (r != 0 && ((r < 0) != (d < 0))) else r~%"))
-      (format stream "	return ~A(0) if (~A) else r~%}~%~%" ty bad)
-      ;; ash: left for n > 0, right for n < 0; the width or more gives 0
-      ;; (or the sign, shifting a signed value right).
-      (format stream "ash_~A :: #force_inline proc \"contextless\" (x: ~A, n: i64) -> ~A {~%" ty ty ty)
-      (format stream "	if n >= ~D {return 0}~%	if n >= 0 {return x << uint(n)}~%" bits)
-      (format stream "	if n <= -~D {return ~A}~%" bits (if signed (format nil "x >> ~D" (1- bits)) "0"))
-      (format stream "	return x >> uint(-n)~%}~%~%")
-      ;; From f64: NaN 0, saturated, truncated toward zero. Every bound is a
-      ;; power of two (or 0), exact in f64; the cast sees only values that fit.
-      (format stream "cvt_~A :: #force_inline proc \"contextless\" (x: f64) -> ~A {~%" ty ty)
-      (format stream "	if x != x {return 0}~%")
-      (format stream "	if x >= ~A {return ~A}~%" (odin-f64-bound (1+ (element-max e))) (odin-integer (element-max e) e))
-      (format stream "	if x < ~A {return ~A}~%" (odin-f64-bound (element-min e)) (odin-integer (element-min e) e))
-      (format stream "	return ~A(x)~%}~%~%" ty))))
+    (dolist (lanes '(4 2))
+      (format stream "~A :: #simd[~D]~A~%~%" (vector-type e lanes) lanes (element-odin-type e)))
+    (dolist (lanes '(nil 4 2))
+      (dolist (name '("opaque" "div" "rem" "mod" "ash" "cvt"))
+        (when (member (list name e lanes) helpers :test #'equal)
+          (if lanes
+              (emit-vector-integer-helper stream name e lanes)
+              (emit-scalar-integer-helper stream name e)))))))
+
+(defun emit-scalar-integer-helper (stream name element)
+  "Writes the helper NAME of the integer type ELEMENT (see EMIT-INTEGER-HELPERS)."
+  (let* ((ty (element-odin-type element))
+         (bits (element-bits element))
+         (signed (element-signed-p element))
+         ;; The divisors the hardware never sees: 0, and -1 when signed.
+         (bad (if signed "b == 0 || b == -1" "b == 0")))
+    (flet ((begin (parameters)
+             (format stream "~A :: #force_inline proc \"contextless\" (~A) -> ~A {~%"
+                     (integer-helper-name name element nil) parameters ty))
+           (operands () (format nil "a, b: ~A" ty)))
+      (cond
+        ((string= name "opaque")
+         (begin (format nil "x: ~A" ty))
+         (format stream "	y := x~%	return intrinsics.volatile_load(&y)~%}~%~%"))
+        ;; a / 0 = 0; a / -1 = -a, wrapping (MIN / -1 = MIN).
+        ((string= name "div")
+         (begin (operands))
+         (format stream "	d := ~A(1) if (~A) else b~%	q := a / d~%" ty bad)
+         (if signed
+             (format stream "	return ~A(0) if b == 0 else ((0 - a) if b == -1 else q)~%}~%~%" ty)
+             (format stream "	return ~A(0) if b == 0 else q~%}~%~%" ty)))
+        ;; rem: the sign of a; by 0 or -1, 0.
+        ((string= name "rem")
+         (begin (operands))
+         (format stream "	d := ~A(1) if (~A) else b~%	r := a % d~%	return ~A(0) if (~A) else r~%}~%~%"
+                 ty bad ty bad))
+        ;; mod: the sign of b (r + d cannot overflow: r and d differ in sign).
+        ((string= name "mod")
+         (begin (operands))
+         (format stream "	d := ~A(1) if (~A) else b~%	r := a % d~%" ty bad)
+         (when signed
+           (format stream "	r = (r + d) if (r != 0 && ((r < 0) != (d < 0))) else r~%"))
+         (format stream "	return ~A(0) if (~A) else r~%}~%~%" ty bad))
+        ;; ash: left for n > 0, right for n < 0; the width or more gives 0
+        ;; (or the sign, shifting a signed value right).
+        ((string= name "ash")
+         (begin (format nil "x: ~A, n: i64" ty))
+         (format stream "	if n >= ~D {return 0}~%	if n >= 0 {return x << uint(n)}~%" bits)
+         (format stream "	if n <= -~D {return ~A}~%" bits (if signed (format nil "x >> ~D" (1- bits)) "0"))
+         (format stream "	return x >> uint(-n)~%}~%~%"))
+        ;; From f64: NaN 0, saturated, truncated toward zero. Every bound is a
+        ;; power of two (or 0), exact in f64; the cast sees only values that fit.
+        (t
+         (begin "x: f64")
+         (format stream "	if x != x {return 0}~%")
+         (format stream "	if x >= ~A {return ~A}~%" (odin-f64-bound (1+ (element-max element)))
+                 (odin-integer (element-max element) element))
+         (format stream "	if x < ~A {return ~A}~%" (odin-f64-bound (element-min element))
+                 (odin-integer (element-min element) element))
+         (format stream "	return ~A(x)~%}~%~%" ty))))))
+
+(defun emit-vector-integer-helper (stream name element lanes)
+  "Writes the helper NAME (div, rem, mod or cvt) of the integer type ELEMENT on
+vectors of LANES lanes, in every lane the scalar helper's result: selects take
+the place of its tests."
+  (let ((type (vector-type element lanes))
+        (floats (vector-type :f64 lanes))
+        (signed (element-signed-p element)))
+    (flet ((line (control &rest args)
+             (format stream "	~?~%" control args))
+           (begin (parameters)
+             (format stream "~A :: #force_inline proc \"contextless\" (~A) -> ~A {~%"
+                     (integer-helper-name name element lanes) parameters type)))
+      (cond
+        ((string= name "cvt")
+         ;; The cast sees only values that fit, and 0 for the others.
+         (begin (format nil "x: ~A" floats))
+         (line "high := intrinsics.simd_lanes_ge(x, ~A(~A))" floats (odin-f64-bound (1+ (element-max element))))
+         (line "low := intrinsics.simd_lanes_lt(x, ~A(~A))" floats (odin-f64-bound (element-min element)))
+         (line "nan := intrinsics.simd_lanes_ne(x, x)")
+         (line "y := cast(~A)intrinsics.simd_select(high | low | nan, ~A(0), x)" type floats)
+         (line "y = intrinsics.simd_select(low, ~A(~D), y)" type (element-min element))
+         (line "return intrinsics.simd_select(high, ~A(~D), y)" type (element-max element)))
+        (t
+         ;; The quotient q by d, b with 1 in the place of 0 and -1, computed in
+         ;; f64 (see the file comment): it always fits the type.
+         (begin (format nil "a, b: ~A" type))
+         (line "zero := intrinsics.simd_lanes_eq(b, ~A(0))" type)
+         (when signed
+           (line "minus := intrinsics.simd_lanes_eq(b, ~A(-1))" type))
+         (line "d := intrinsics.simd_select(zero~:[~; | minus~], ~A(1), b)" signed type)
+         (line "q := cast(~A)((cast(~A)a) / (cast(~A)d))" type floats floats)
+         (cond ((string= name "div")
+                (when signed
+                  (line "q = intrinsics.simd_select(minus, ~A(0) - a, q)" type))
+                (line "return intrinsics.simd_select(zero, ~A(0), q)" type))
+               ;; By 0 and -1, d is 1 and r 0.
+               ((string= name "rem")
+                (line "return a - q * d"))
+               ((not signed)            ; mod
+                (line "return a - q * d"))
+               (t
+                ;; Where r isn't 0 and its sign isn't d's: r + d.
+                (line "r := a - q * d")
+                (line "differ := intrinsics.simd_lanes_ne(r, ~A(0)) & intrinsics.simd_lanes_lt(r ~~ d, ~A(0))"
+                      type type)
+                (line "return intrinsics.simd_select(differ, r + d, r)")))))
+      (format stream "}~%~%"))))

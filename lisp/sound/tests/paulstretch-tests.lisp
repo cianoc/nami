@@ -510,24 +510,30 @@ insensitive to frame-to-frame random phase decorrelation."
          (n-tiny (floor sr 20)) ;; 0.05 s -> 10 s at 200x
          (s-tiny (make-sound-from-arrays (subseq arr-short 0 n-tiny) :sample-rate sr :format :f64)))
 
-    ;; 3b-1: Whole == piece at 20x, 50x (0.25s source) and 200x (0.05s source -> 10s)
-    (dolist (meth '(:paulstretch :nessstretch))
-      (dolist (spec (list (list s-short 20.0d0)
-                          (list s-short 50.0d0)
-                          (list s-tiny 200.0d0)))
-        (destructuring-bind (src ratio) spec
-          (let* ((maker (lambda ()
-                          (if (eq meth :paulstretch)
-                              (time-stretch src ratio :method :paulstretch :fft-size 8192 :seed 19)
-                              (time-stretch src ratio :method :nessstretch
-                                            :min-fft-size 512 :max-fft-size 16384 :seed 19))))
-                 (len (sound-frames (funcall maker)))
-                 (mid (floor len 2)))
-            (%assert-slices-match-whole
-             maker
-             (list (cons 0 8000)
-                   (cons mid (+ mid 8000))
-                   (cons (- len 8000) len)))))))
+    ;; 3b-1: Whole == piece at 20x, 50x (0.25s source) and 200x (0.05s source -> 10s).
+    ;; Run in a joined worker thread so the 10 s whole buffer (3.84 MB) is never pinned
+    ;; on the main thread's stack across the 3b-2 heap baseline GC.
+    (bt2:join-thread
+     (bt2:make-thread
+      (lambda ()
+        (dolist (meth '(:paulstretch :nessstretch))
+          (dolist (spec (list (list s-short 20.0d0)
+                              (list s-short 50.0d0)
+                              (list s-tiny 200.0d0)))
+            (destructuring-bind (src ratio) spec
+              (let* ((maker (lambda ()
+                              (if (eq meth :paulstretch)
+                                  (time-stretch src ratio :method :paulstretch :fft-size 8192 :seed 19)
+                                  (time-stretch src ratio :method :nessstretch
+                                                :min-fft-size 512 :max-fft-size 16384 :seed 19))))
+                     (len (sound-frames (funcall maker)))
+                     (mid (floor len 2)))
+                (%assert-slices-match-whole
+                 maker
+                 (list (cons 0 8000)
+                       (cons mid (+ mid 8000))
+                       (cons (- len 8000) len))))))))
+      :name "section-3b-1-slices"))
 
     ;; 3b-2 & 3b-3: 1-second pull time and live memory at 20x vs 200x (ratio invariance).
     ;; Run each pull inside a fresh joined thread so conservative stack scanning on Linux

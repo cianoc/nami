@@ -1569,7 +1569,7 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                       (when (> err-ms max-err) (setf max-err err-ms))))))))))
       (format t "~&; PV N=4096 explicit hit-list (0/3/10ms/end): worst-lvl=~,2F dB max-err=~,2F ms~%"
               worst-lvl max-err)
-      (true (>= worst-lvl -1.5d0))
+      (true (>= worst-lvl -0.5d0))
       (true (<= max-err 2.5d0)))
 
     ;; 3. Sub-half default hop scaling & 0.49x vs 0.51x continuity at :fft-size 4096
@@ -1612,5 +1612,5 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
              (cents-diff (abs (* 1200.0d0 (log (/ (%estimate-offbin-freq (subseq v49 4000 (- (length v49) 4000)) sr 997.0d0)
                                                   (%estimate-offbin-freq (subseq v51 4000 (- (length v51) 4000)) sr 997.0d0)) 2.0d0)))))
         (format t "~&; Continuity N=4096 0.49x vs 0.51x: lvl-diff=~,4F dB pitch-diff=~,4F c~%" lvl-diff cents-diff)
-        (true (<= lvl-diff 0.05d0))
+        (true (<= lvl-diff 0.01d0))
         (true (<= cents-diff 0.02d0))))))

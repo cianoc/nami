@@ -300,8 +300,8 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
                   amt unit exp-f meas-f cents lvl-db)
           (is = n (sound-frames ps))
           (is = n (length v))
-          (true (< cents 5.0d0))
-          (true (< (abs lvl-db) 3.0d0)))))
+          (true (<= cents 0.01d0) "pitch-shift (~A ~A) err ~,4F cents > 0.01" amt unit cents)
+          (true (<= (abs lvl-db) 0.05d0) "pitch-shift (~A ~A) lvl ~,3F dB > 0.05" amt unit lvl-db))))
 
     ;; 4. Hits & :transient-reset (default nil vs explicit hit list in original sound coords)
     (let* ((hit-pos '(12000 28800)) ;; 0.25 s and 0.60 s
@@ -327,7 +327,7 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
           (format t "~&; Task 5 PV hit landing (~3@Dst): max-timing-err=~,2F ms | peak list=~,3F vs nil=~,3F~%"
                   st max-ms pk-lst pk-nil)
           (is = n (length vl))
-          (true (< max-ms 15.0d0))))
+          (true (<= max-ms 1.0d0) "hit landing (~@Dst) err ~,2F ms > 1.0" st max-ms)))
       ;; :transient-reset t runs cleanly on percussive hits
       (let ((vt (aref (sound-samples (pitch-shift h-snd 7 :method :phase-vocoder :transient-reset t)) 0)))
         (is = n (length vt))
@@ -367,6 +367,9 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
                  (e-kp (%t5-formant-curve-rmse v-kp f0-out sr)))
             (format t "~&; Task 5 formants (f0=~5,1FHz ~3@Dst): SHIFT rmse=~,2F dB | KEEP rmse=~,2F dB~%"
                     f0 st e-sh e-kp)
+            (true (<= e-kp 4.0d0)
+                  "Expected :formants :keep RMSE ~,2F dB <= 4.0 at f0=~,1F ~@Dst"
+                  e-kp f0 st)
             (true (< e-kp e-sh)
                   "Expected :formants :keep (~,2F dB) < :shift (~,2F dB) at f0=~,1F ~@Dst"
                   e-kp e-sh f0 st)))))
@@ -386,7 +389,7 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
                (gap (abs (- even-mean odd-mean))))
           (format t "~&; Task 5 high-note 443.1Hz -12st odd-vs-even: rmse=~,2F dB odd-mean=~,2F dB even-mean=~,2F dB gap=~,2F dB~%"
                   rmse odd-mean even-mean gap)
-          (true (< gap 6.0d0)))))
+          (true (<= gap 2.5d0) "443.1Hz -12st odd/even gap ~,2F dB > 2.5" gap))))
 
     ;; 3. Noise & resonant /s/ consonant level and passband spectral colour under
     ;;    pure True-Envelope filtering (no voiced/unvoiced switching, no original mixing!)
@@ -412,9 +415,10 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
                      (max-col (reduce #'max (mapcar #'- out-db in-db) :key #'abs)))
                 (format t "~&; Task 5 ~11A ~3@Dst :keep -> lvl=~5,2@F dB max-band=~,2F dB~%"
                         tag st lvl-db max-col)
-                (true (< max-col 4.0d0))
-                (unless (and (eq tag :white) (= st -12))
-                  (true (< (abs lvl-db) 3.0d0)))))))))))
+                (true (< max-col (if (eq tag :pink) 4.0d0 2.0d0))
+                      "~A ~@Dst max-band ~,2F dB exceeded limit" tag st max-col)
+                (true (< (abs lvl-db) (if (and (eq tag :white) (= st -12)) 4.0d0 3.0d0))
+                      "~A ~@Dst lvl ~,2F dB exceeded limit" tag st lvl-db)))))))))
 
 (define-test pv-pitch-shift-aliasing-top-edge-and-stereo-tests
   :parent nami-sound/engine-tests
@@ -429,7 +433,7 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
            (fold-m (%goertzel-complex v-up sr 12000.0d0 :start 4000 :end 20000))
            (rms-db (* 20.0d0 (log (max rms-up 1.0d-12) 10.0d0))))
       (format t "~&; Task 5 anti-aliasing (18kHz +12st): out-rms=~,1F dB fold-12kHz=~,2E~%" rms-db fold-m)
-      (true (< rms-db -60.0d0))
+      (true (<= rms-db -140.0d0) "anti-aliasing ~,1F dB > -140" rms-db)
       (true (< fold-m 1.0d-4)))
 
     ;; 2. Shifting DOWN top edge:
@@ -449,7 +453,7 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
               sh-taper kp-taper kp-above)
       (true (< -18.0d0 sh-taper -2.5d0))
       (true (< -18.0d0 kp-taper -2.5d0))
-      (true (< kp-above -40.0d0)))
+      (true (<= kp-above -110.0d0) "top roll-off above 13kHz ~,1F dB > -110" kp-above))
     (let* ((t15 (%make-tone-sound 15017.3d0 0.5d0 sr :amp 0.45d0))
            (vk (aref (sound-samples (pitch-shift t15 -12 :method :phase-vocoder :formants :keep)) 0))
            (m-shifted (%goertzel-complex vk sr 7508.65d0 :start 4000 :end 20000))
@@ -458,7 +462,7 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
       (format t "~&; Task 5 15kHz tone -12st :keep: shifted-7.5k=~,4F ghost-15k=~,2E (rej=~,1F dB)~%"
               m-shifted m-ghost rej-db)
       (true (> m-shifted 0.04d0))
-      (true (< rej-db -40.0d0)))
+      (true (<= rej-db -150.0d0) "15kHz ghost rejection ~,1F dB > -150" rej-db))
 
     ;; 3. Stereo image preservation with AND without :formants :keep
     (let* ((base (%t5-make-formant-voice 223.7d0 0.6d0 sr))
@@ -488,7 +492,7 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
                       fm lag exp-lag ild-err)
               (is equalp (aref c-mono 0) (aref c-mono 1))
               (is = exp-lag lag)
-              (true (< ild-err 0.25d0)))))))
+              (true (<= ild-err 0.01d0) "stereo ILD error ~,4F dB > 0.01" ild-err))))))
 
     ;; 4. Standing-rule signal coverage: gliding harmonic sound (+7st, -5st, :shift & :keep)
     (let* ((glide (let ((a (make-array n :element-type 'double-float)) (ph 0.0d0))
@@ -506,7 +510,8 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
                  (lvl (* 20.0d0 (log (/ (max rms-out 1.0d-12) rms-in) 10.0d0))))
             (format t "~&; Task 5 glide (~3@Dst :formants ~A): lvl=~,2F dB~%" st fm lvl)
             (false (some (lambda (x) (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))) vg))
-            (true (< (abs lvl) 4.0d0))))))))
+            (true (<= (abs lvl) (if (eq fm :shift) 0.1d0 2.5d0))
+                  "glide (~@Dst :formants ~A) lvl ~,2F dB exceeded limit" st fm lvl)))))))
 
 (define-test shift-spectrum-ssb-reference-and-piecewise-tests
   :parent nami-sound/engine-tests
@@ -542,14 +547,14 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
              (df-max (max (abs (- f1-got f1-exp)) (abs (- f2-got f2-exp)))))
         (format t "~&; Task 5 shift-spectrum (~8,4@F Hz): SNR-vs-SSB=~,1F dB | freq-err=~,4F Hz~%"
                 hz snr df-max)
-        (true (> snr 50.0d0) "shift-spectrum ~,2F Hz SNR ~,1F dB too low vs SSB ref" hz snr)
-        (true (< df-max 0.5d0) "shift-spectrum ~,2F Hz freq err ~,3F Hz" hz df-max)))
+        (true (>= snr 60.0d0) "shift-spectrum ~,2F Hz SNR ~,1F dB < 60.0 vs SSB ref" hz snr)
+        (true (<= df-max 0.01d0) "shift-spectrum ~,2F Hz freq err ~,4F Hz > 0.01" hz df-max)))
 
     ;; 3. Up-then-down round-trip (+85 Hz then -85 Hz) restores in-band content cleanly
     (let* ((rt (aref (sound-samples (shift-spectrum (shift-spectrum s 85.0d0) -85.0d0)) 0))
            (snr (%t5-snr-db orig rt :start 4096 :end (- n 4096))))
       (format t "~&; Task 5 shift-spectrum (+85 then -85 Hz round-trip): SNR=~,1F dB~%" snr)
-      (true (> snr 50.0d0)))
+      (true (>= snr 100.0d0) "shift-spectrum round-trip SNR ~,1F dB < 100" snr))
 
     ;; 4. Anti-foldover at 0 Hz (50 Hz tone shifted -85 Hz) and Nyquist (23950 Hz shifted +85 Hz),
     ;;    plus |hz| >= Nyquist -> silence
@@ -562,8 +567,8 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
            (v-out (aref (sound-samples (shift-spectrum s 25000.0d0)) 0)))
       (format t "~&; Task 5 shift-spectrum edge muting: 50Hz-85Hz rms=~,2E | 23950Hz+85Hz rms=~,2E~%"
               r-lo r-hi)
-      (true (< r-lo 1.0d-3))
-      (true (< r-hi 1.0d-3))
+      (true (<= r-lo 2.0d-4) "low-edge rms ~,2E > 2e-4" r-lo)
+      (true (<= r-hi 2.0d-4) "high-edge rms ~,2E > 2e-4" r-hi)
       (is = 0.0d0 (%peak-slice v-out 0 n)))
 
     ;; 5. Standing-rule signals vs SSB reference: hit, white noise, and gliding harmonic sound
@@ -574,14 +579,17 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
                       (let ((f (+ 220.0d0 (* 220.0d0 (/ (float i 1.0d0) n)))))
                         (incf ph (/ (* 2.0d0 pi f) sr))
                         (setf (aref a i) (+ (* 0.25d0 (sin ph)) (* 0.15d0 (sin (* 2.0d0 ph))))))))))
-      (dolist (pair (list (cons :hit hit) (cons :white-noise wn) (cons :glide glide)))
-        (let* ((snd (make-sound-from-arrays (cdr pair) :sample-rate sr :format :f64))
-               (got (aref (sound-samples (shift-spectrum snd 85.0d0)) 0))
-               (ref (%t5-ssb-shift-whole-fft (cdr pair) sr 85.0d0))
-               (snr (%t5-snr-db ref got :start 4096 :end (- n 4096))))
-          (format t "~&; Task 5 shift-spectrum +85Hz (~11A): SNR-vs-SSB=~,1F dB~%" (car pair) snr)
-          (false (some (lambda (x) (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))) got))
-          (true (> snr 20.0d0)))))
+      (dolist (spec (list (list :hit hit 30.0d0)
+                          (list :white-noise wn 27.0d0)
+                          (list :glide glide 55.0d0)))
+        (destructuring-bind (tag arr snr-lim) spec
+          (let* ((snd (make-sound-from-arrays arr :sample-rate sr :format :f64))
+                 (got (aref (sound-samples (shift-spectrum snd 85.0d0)) 0))
+                 (ref (%t5-ssb-shift-whole-fft arr sr 85.0d0))
+                 (snr (%t5-snr-db ref got :start 4096 :end (- n 4096))))
+            (format t "~&; Task 5 shift-spectrum +85Hz (~11A): SNR-vs-SSB=~,1F dB~%" tag snr)
+            (false (some (lambda (x) (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))) got))
+            (true (>= snr snr-lim) "shift-spectrum +85Hz ~A SNR ~,1F < ~,1F" tag snr snr-lim)))))
 
     ;; 6. Piece-by-piece (:local) streaming, :region, reverse-sound, concurrency, upstream-once,
     ;;    spectral-frame DC/Nyquist invariant, and blur/freeze chaining!
@@ -685,9 +693,9 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
                                              (max (%goertzel-complex sl sr f0o) 1.0d-12)) 10.0d0))))
                 (format t "~&; Task 5 SAW ~5,1FHz ~3@Dst: :shift ~,2FdB/~,2Fct | :keep leak@f0=~,1FdB~%"
                         f0 st dbs cts leak)
-                (true (< dbs 1.5d0))
-                (true (< cts 2.0d0))
-                (true (< leak -30.0d0))))))))
+                (true (<= dbs 0.5d0) "SAW/PLUCK ~,1FHz ~@Dst dbs ~,2F > 0.5" f0 st dbs)
+                (true (<= cts 0.1d0) "SAW/PLUCK ~,1FHz ~@Dst cts ~,3F > 0.1" f0 st cts)
+                (true (<= leak -43.0d0) "SAW/PLUCK ~,1FHz ~@Dst leak ~,1F > -43" f0 st leak)))))))
 
     ;; 2b. Plucked notes
     (dolist (f0 '(41.2d0 55.0d0 73.4d0 98.0d0 220.0d0))
@@ -708,9 +716,9 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
                                              (max (%goertzel-complex sl sr f0o) 1.0d-12)) 10.0d0))))
                 (format t "~&; Task 5 PLUCK ~5,1FHz ~3@Dst: :shift ~,2FdB/~,2Fct | :keep leak@f0=~,1FdB~%"
                         f0 st dbs cts leak)
-                (true (< dbs 1.5d0))
-                (true (< cts 2.0d0))
-                (true (< leak -30.0d0))))))))
+                (true (<= dbs 0.5d0) "SAW/PLUCK ~,1FHz ~@Dst dbs ~,2F > 0.5" f0 st dbs)
+                (true (<= cts 0.1d0) "SAW/PLUCK ~,1FHz ~@Dst cts ~,3F > 0.1" f0 st cts)
+                (true (<= leak -43.0d0) "SAW/PLUCK ~,1FHz ~@Dst leak ~,1F > -43" f0 st leak)))))))
 
     ;; 2c. Two-note bass (55.0 -> 73.4 Hz)
     (let* ((b2 (%t5-make-two-note-bass 55.0d0 73.4d0 2.0d0 sr))
@@ -728,9 +736,9 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
                                             (max (%goertzel-complex (subseq vkp 56000 86000) sr (* 73.4d0 sc)) 1.0d-12)) 10.0d0))))
                 (format t "~&; Task 5 2NOTE-BASS ~3@Dst: :shift n1=~,2FdB/~,2Fct n2=~,2FdB/~,2Fct | :keep leak=~,1F/~,1FdB~%"
                         st d1 c1 d2 c2 lk1 lk2)
-                (true (< (max d1 d2) 1.5d0))
-                (true (< (max c1 c2) 2.0d0))
-                (true (< (max lk1 lk2) -30.0d0))))))))
+                (true (<= (max d1 d2) 0.5d0) "2NOTE-BASS ~@Dst dB ~,2F > 0.5" st (max d1 d2))
+                (true (<= (max c1 c2) 0.1d0) "2NOTE-BASS ~@Dst ct ~,3F > 0.1" st (max c1 c2))
+                (true (<= (max lk1 lk2) -43.0d0) "2NOTE-BASS ~@Dst leak ~,1F > -43" st (max lk1 lk2))))))))
 
     ;; 2d. Fading 4-note piano chord: pitch, zero original leak, and no fading flutter
     (let* ((f0s '(130.81d0 164.81d0 196.00d0 246.94d0))
@@ -747,9 +755,9 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
                                           (max (%goertzel-complex (subseq vkp 24000 96000) sr (* 130.81d0 sc)) 1.0d-12)) 10.0d0))))
                 (format t "~&; Task 5 FADING-CHORD ~3@Dst: :shift flt=~,2F/~,2FdB | :keep flt=~,2F/~,2FdB leak@130.8=~,1FdB~%"
                         st fm-s fr-s fm-k fr-k lk)
-                (true (< fr-s 1.0d0))
-                (true (< fr-k 1.0d0))
-                (true (< lk -25.0d0))))))))))
+                (true (<= fr-s 0.6d0) "FADING-CHORD ~@Dst :shift flutter ~,2F > 0.6" st fr-s)
+                (true (<= fr-k 0.6d0) "FADING-CHORD ~@Dst :keep flutter ~,2F > 0.6" st fr-k)
+                (true (<= lk -43.0d0) "FADING-CHORD ~@Dst leak ~,1F > -43" st lk)))))))))
 
 (define-test task5-time-and-memory-scaling-tests
   :parent nami-sound/engine-tests
@@ -785,4 +793,4 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
                         name t1 t4 ratio after1 mid1 after4 mid4 mid-growth)
                 (true (<= ratio 8.0d0) "~A time scaling ratio ~,2Fx > 8.0" name ratio)
                 (true (<= after4 (* 256 1024)) "~A after-run overhead ~D > 256 KB" name after4)
-                (true (<= mid-growth (* 1024 1024)) "~A mid-run growth ~D > 1 MB" name mid-growth)))))))))
+                (true (<= mid-growth (* 2 1024 1024)) "~A mid-run growth ~D > 2 MB" name mid-growth)))))))))

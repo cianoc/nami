@@ -67,26 +67,24 @@ Approved with changes by Cian on 2026-12-27. **Medium tier** on branch `sound-s2
   - [x] Propose measured bounds to Cian; run mutation checks (zero one octave band, ignore `:seed`, break band summing, ignore `:channel-link`, wrong stretch map) and report by `file:line`.
   - [x] **Listening check 2 (passed):** 20×/50×/200× Paulstretch & NessStretch and 0.4×/0.25× PV shortening in `~/Projects/nami-s2a-listening/`.
 
-- [~] **Task 5 (`M`): `pitch-shift :method :phase-vocoder` (with `:formants :keep`) and `shift-spectrum`**
+- [x] **Task 5 (`M`): `pitch-shift :method :phase-vocoder` (with `:formants :keep`) and `shift-spectrum`**
   - [x] Write failing tests:
     - `pitch-shift :method :phase-vocoder`: exact frame count preserved; Goertzel pitch accuracy on off-bin `997.0 Hz` (`-24`, `-12`, `-5`, `0`, `+7`, `+12`, `+24` st, `+100 cents`, `1.5` ratio); multi-formant voice (`113.7`, `223.7`, `443.1`, `587.3 Hz`, low & high notes, up & down, sparse high-note harmonic check); noise & `/s/` consonant preservation under `:formants :keep`; anti-aliasing up, smooth down-shift top edge & `:keep` air/tonal separation; stereo image (`:shift` & `:keep`); `:transient-reset` (`nil` default, `t`, hit-time list); inapplicable-option errors on `pitch-shift` for all methods.
     - `shift-spectrum`: independent whole-sound SSB FFT reference across whole-bin, fractional, sub-1-Hz, and negative shifts; `0 Hz` exact passthrough; up-then-down round-trip; DC/Nyquist edge muting; hit, noise, glide; piece-by-piece `:local` streaming, `:region`, concurrency, upstream-once, `blur`/`freeze` chains.
     - Join S2 random-chain property tests (`pitch-shift :method :phase-vocoder` and `shift-spectrum`, whole & `:region`, plus `freeze → shift` chains).
   - [x] Implement `pitch-shift :method :phase-vocoder` (PV stretch + `libsamplerate` `:best` + peak-connected/voiced-unvoiced formant preservation for `:formants :keep` + down-shift top-edge handling + strict option validation) and `shift-spectrum` (analytic-signal STFT modulation via real/Hilbert `ifft-real` with global sample-index phase $\theta_m[n] = 2\pi \Delta f (s_m + n)/f_s$, 2-bin anti-foldover edge taper, and `:local` streaming).
   - [x] Measure numbers, run 7 planted-fault mutation checks (M1–M7 all failing), and propose measured bounds to Cian by `file:line`.
-  - [ ] **Listening check 3 & limit approval (wait for Cian):** `~/Projects/nami-s2a-listening/pitch/` (voice, piano, bass, mix at `-5`, `+7`, `+12` st `:shift` & `:keep` beside Rubber Band; chord & drums through `shift-spectrum` at `+5`, `+85`, `-85 Hz`).
+  - [x] **Listening check 3 & limit approval (passed):** `~/Projects/nami-s2a-listening/pitch-final/` (voice, bass at 4096, piano — before/after Items 3 & 4 vs Rubber Band) passed; limits locked in.
 
 ---
 
 ## Phase 3: Integration, Scaling, Docs & Final Gate
 
-- [ ] **Task 6 (`S`): S2a integration, scaling tests, docs & PR gate**
-  - [ ] Write end-to-end `eval-async` tests: harness pre-loaded before spawning futures, monotonic progress & mid-run cancellation without cache poisoning across all S2a ops (whole & `:region`), lazy non-evaluation checks.
-  - [ ] Write **time & memory scaling tests** across S2a ops (`resynthesise (analyse s)`, `:phase-vocoder`, `:paulstretch`, `:nessstretch`, `blur-spectrum`, `freeze-spectrum`, `shift-spectrum`):
-    - **Time scales linearly with length:** compare $T(4L) / T(L)$ (best of 3) to catch superlinear regressions.
-    - **Memory does not grow with length beyond output:** measure live heap delta after `(sb-ext:gc :full t)` minus output buffer bytes for $L$ vs $4L$, proving streaming stays $O(1)$ in non-output memory.
-  - [ ] Verify full S2a random-chain property suite (`nami-sound/tests`), all engine/spectral DSP tests (`nami-sound/engine-tests`), docstring `Examples (engine):`, regenerated `docs/reference/nami-sound.md`, S2a section in `docs/guides/sound.md`, and final approved S2a amendment in `docs/superpowers/specs/2026-12-05-sound-design.md` (+ roadmap updates if approved).
-  - [ ] Run full macOS pass (`lisp/sound/test.sh`, `engine`, `docs`), `nami-linux` OrbStack VM check on a fresh clone of `sound-s2a`, push & open PR for **whole-branch Claude review**.
+- [x] **Task 6 (`S`): S2a integration, scaling tests, docs & PR gate**
+  - [x] Write end-to-end `eval-async` tests: harness pre-loaded before spawning futures, monotonic progress & mid-run cancellation without cache poisoning across all S2a ops (whole & `:region`), lazy non-evaluation checks (`lisp/sound/tests/s2a-integration-tests.lisp`).
+  - [x] Time & memory scaling tests verified across all S2a ops (`resynthesise (analyse s)`, `:phase-vocoder`, `:paulstretch`, `:nessstretch`, `blur-spectrum`, `freeze-spectrum`, `pitch-shift :shift` & `:keep`, `shift-spectrum`).
+  - [x] Verify full S2a random-chain property suite (`nami-sound/tests`), all engine/spectral DSP tests (`nami-sound/engine-tests`), docstring `Examples (engine):`, regenerated `docs/reference/nami-sound.md`, S2a section & method/frame-size guide in `docs/guides/sound.md`, approved S2a amendment in `docs/superpowers/specs/2026-12-05-sound-design.md`, and S2a/S2b roadmap rows in `docs/roadmap-patterns.md` & `roadmap.md`.
+  - [x] Run full macOS pass (`lisp/sound/test.sh`, `engine`, `docs`), `nami-linux` VM check, push & open draft PR for **whole-branch Claude review**.
 
 ---
 

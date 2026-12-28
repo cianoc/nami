@@ -122,10 +122,12 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
    Filters, EQ, compressors, reverbs and mastering chains are written as synthdefs and used this way.
 2. **Whole-buffer processes** in Lisp, operating on typed arrays (see "Families").
 3. **Spectral processes:**
-   - `(analyse s :size :hop :window)` returns a spectral object: frames of magnitudes and phases, using the engine's FFT and windows through the harness. It is a cached analysis of that version.
-   - Spectral operations transform frames freely, including non-causally (looking ahead and behind).
-   - `(resynthesise spec)` returns a sound.
-   - Import and export of SDIF and PVOC-EX follow the engine's spectral buffer formats once they exist.
+   - `(analyse s :size :hop :window)` returns an immutable, lazy `spectral` object that streams STFT frames on demand through `nami-engine/measure` (`fft-real`, `ifft-real`, `window`) rather than keeping the whole spectrogram in memory; queried frame blocks are cached under `*cache-budget-mb*`.
+   - Spectral transformations (`blur-spectrum`, `freeze-spectrum`, `shift-spectrum`) accept either a `spectral` object (returning a new lazy `spectral` so chains fuse without intermediate IFFT/FFT round-trips) or a `sound` (returning a lazy `sound` with `:region` and `:crossfade`).
+   - `(resynthesise spec)` rebuilds a `sound` by symmetric WOLA with full-overlap zero-padded boundaries, reconstructing unmodified sounds (including empty and short sounds) within floating-point precision and rejecting weak-overlap window/hop pairs.
+   - Spectral stretching (`:phase-vocoder`, `:paulstretch`, `:nessstretch`) and pitch-shifting (`:phase-vocoder`) extend `time-stretch` and `pitch-shift` via `:method` (keeping `:rubberband` default; inapplicable options signal `sound-error`). The phase vocoder uses identity phase locking and inter-channel phase-difference preservation by default, with optional bin-selective rising-energy attack resets (`:transient-reset t` for percussion or an explicit list of hit times). Random phases are seeded.
+   - Annotations follow the existing segment maps: in-place spectral ops keep regions, marks, labels and loops in place; spectral stretches scale them; `freeze-spectrum` drops regions, marks and labels and drops loops with one warning. All spectral ops drop PCM exactness.
+   - Import and export of SDIF and PVOC-EX wait for the engine's spectral buffer formats.
 
 ### Families, in the user's order of priority
 
@@ -195,7 +197,8 @@ Why: these processes either need the whole sound (reverse, normalise, spectral t
 |---|---|
 | **S1a. Sound core: versions, I/O, regions, editing, envelopes, analysis & audition** | Versions and pull-based lazy evaluation (with segment maps, LRU cache, `sound-future`), named sounds (`defsound`), selections/regions/marks/labels, `libsndfile` I/O with TPDF dither on bit-depth reduction, editing, channels, basic levels/fades/silence, envelopes, analysis (`stat`, peak overviews, onsets), auditioning (macOS `afplay` / write-WAV restart until 3c), stream processes through the harness and offline render |
 | **S1b. Mastering basics, SRC, stretch & pitch** | EBU R128 loudness and 4× oversampled true-peak, true-peak look-ahead limiter, noise-shaped dither, sample-rate conversion (`libsamplerate` interim + crude methods), length and pitch changes (Rubber Band offline + characterful bad methods) |
-| **S2. Sound: spectral** | Spectral analysis objects, the spectral families above |
+| **S2a. Sound: spectral core, blur, freeze, stretch & pitch** | Lazy `spectral` analysis/resynthesis (`analyse`, `resynthesise`, `spectral-frame`), `blur-spectrum`, `freeze-spectrum`, `shift-spectrum`, `time-stretch` (`:phase-vocoder`, `:paulstretch`, `:nessstretch`), `pitch-shift` (`:phase-vocoder`, `:formants :keep`) |
+| **S2b. Sound: spectral morph, averaging, tracing & editing** | Cross-synthesis, morphing, spectral averaging, partial tracing, spectral filtering/gating/editing, and two-sound provenance |
 | **S3. Wavesets, granular, radical** | As listed |
 | *Later* | The visual editor, building on goal 6 |
 

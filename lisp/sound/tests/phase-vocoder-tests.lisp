@@ -992,13 +992,13 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
   (measure:load-harness-library)
   (let* ((sr 48000)
          (n 24000))
-    ;; Item 2: Hits near the start when shortening (0.5x and 0.25x) stay on time (<= 2.0 ms
-    ;; when output hit >= 375 samples; extreme < 300-sample edges measured and checked for 1 hit).
-    (dolist (case-spec '((0.5d0 ((600 nil) (1000 t) (1500 t) (1900 t) (3000 t)))
-                         (0.25d0 ((1000 nil) (1500 t) (1900 t) (3000 t)))))
+    ;; Item 2: Hits near the start when shortening (0.5x and 0.25x) stay on time:
+    ;; <= 2.0 ms for standard positions, <= 3.0 ms for the two extreme < 300-out-sample positions.
+    (dolist (case-spec '((0.5d0 ((600 3.0d0) (1000 2.0d0) (1500 2.0d0) (1900 2.0d0) (3000 2.0d0)))
+                         (0.25d0 ((1000 3.0d0) (1500 2.0d0) (1900 2.0d0) (3000 2.0d0)))))
       (destructuring-bind (ratio positions) case-spec
         (dolist (pspec positions)
-          (destructuring-bind (pos strict-p) pspec
+          (destructuring-bind (pos tlim) pspec
             (let* ((arr (%make-decaying-burst-array n pos :seed (+ 11000 pos)))
                    (s (make-sound-from-arrays arr :sample-rate sr :format :f64))
                    (v (aref (sound-samples (time-stretch s ratio :method :phase-vocoder)) 0)))
@@ -1006,11 +1006,12 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                 (declare (ignore ocnt))
                 (multiple-value-bind (cnt loudest) (%count-envelope-hits v sr)
                   (let ((err-ms (* 1000.0d0 (/ (- loudest (* ratio orig-loudest)) (float sr 1.0d0)))))
-                    (format t "~&; Edge shorten (pos=~D ~,2Fx): hits=~D err=~,2F ms~%" pos ratio cnt err-ms)
+                    (format t "~&; Edge shorten (pos=~D ~,2Fx): hits=~D err=~,2F ms (lim <= ~,1F ms)~%"
+                            pos ratio cnt err-ms tlim)
                     (is = 1 cnt)
-                    (when strict-p
-                      (true (<= (abs err-ms) 2.0d0)
-                            "Shorten pos=~D ~,2Fx timing err ~,2F ms > 2.0 ms" pos ratio err-ms))))))))))
+                    (true (<= (abs err-ms) tlim)
+                          "Shorten pos=~D ~,2Fx timing err ~,2F ms > ~,1F ms"
+                          pos ratio err-ms tlim)))))))))
 
     ;; Item 6: Hits 2-6 ms from start (150 = 3.1 ms, 300 = 6.25 ms) are localized where they are,
     ;;         NOT snapped to sample 0, and land on time at 1.5x.
@@ -1345,4 +1346,7 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                (db-no (* 20.0d0 (log (/ m-no 0.5d0) 10.0d0))))
           (format t "~&; Item 10 measure (997Hz ~,1Fx hop=~D): identity=~,2F dB, none=~,2F dB~%"
                   ratio hop db-id db-no)
-          (true (<= (abs db-id) 0.01d0)))))))
+          (true (<= (abs db-id) 0.01d0))
+          (when (= ratio 0.5d0)
+            (true (<= (abs db-no) 2.5d0)
+                  ":none 0.5x hop=~D level error ~,2F dB exceeded 2.5 dB" hop db-no)))))))

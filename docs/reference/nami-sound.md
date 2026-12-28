@@ -2365,17 +2365,17 @@ METHOD selects the algorithm:
   Hop limits: :PHASE-LOCKING :NONE requires HOP <= FFT-SIZE/4; :IDENTITY allows
   up to FFT-SIZE/2, though hops above FFT-SIZE/4 degrade moving pitches (glides
   and vibrato); :RECT at HOP = FFT-SIZE is refused. With :PHASE-LOCKING :NONE,
-  steady tones can lose level across abrupt starts or onsets due to vertical
-  phase incoherence between adjacent bins; :IDENTITY avoids this.
+  steady tones can lose level (e.g. ~6 dB at 2x) across abrupt starts or onsets
+  because unlocked adjacent bins drift out of phase; :IDENTITY avoids this.
   Timing: with :TRANSIENT-RESET T, a multi-band SuperFlux detector (85 ms Hann
-  window resolving tones down to 25 Hz and dense rolls down to ~60 ms, purely
-  local loudness normalization, ms time constants across 8-96 kHz) places
-  detected hits into short 1:1 zones so hits land on time while audio between
-  hits may shift by up to |RATIO - 1| times the zone length. Zones shrink or
-  drop at both ends and between dense hits so local stretch/compression never
-  exceeds 2.5x the requested RATIO (avoiding frozen holds or cut-off endings).
-  :TRANSIENT-RESET NIL gives a straight stretch. Regions, marks, labels, and
-  loops always follow the straight time-scaled map.
+  window resolving tones down to 25 Hz; hits closer than about 60 ms are not
+  separated; purely local loudness normalization; ms time constants across
+  8-96 kHz) places detected hits into short 1:1 zones so hits land on time
+  while audio between hits may shift by up to |RATIO - 1| times the zone length.
+  Zones shrink or drop at both ends and between dense hits so local
+  stretch/compression never exceeds 2.5x the requested RATIO (avoiding frozen
+  holds or cut-off endings). :TRANSIENT-RESET NIL gives a straight stretch.
+  Regions, marks, labels, and loops always follow the straight time-scaled map.
   Stereo: :CHANNEL-LINK T preserves inter-channel phase differences across
   channels but pulls detuned channels toward each other; :CHANNEL-LINK NIL
   avoids this while still sharing one transient time map so channels do not

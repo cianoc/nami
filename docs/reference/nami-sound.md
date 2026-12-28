@@ -186,7 +186,7 @@ Examples:
 
 ### blur-spectrum
 
-`(input duration &key (channel-link t) (seed 20261220) (fft-size 2048 fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+`(input duration &key (channel-link t) (seed 20261220) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
 
 Blurs INPUT in time over DURATION (any time spec accepted by TIME->FRAMES)
 by averaging RMS magnitudes and power-weighted instantaneous frequencies across
@@ -198,6 +198,10 @@ in decaying tails and 0 dB steady-tone level), while transients and noise bins
 smoothly transition to deterministic seeded random phases (from :SEED, default
 20261220) so hits smear cleanly without hop-rate repetition and noise stays
 free of steady tones.
+
+When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 85 ms
+(2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with :HOP FFT-SIZE/4;
+notes below about 50 Hz need a larger :FFT-SIZE for clean partial separation.
 
 Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped by
 :REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION,
@@ -689,7 +693,7 @@ Examples:
 
 ### freeze-spectrum
 
-`(input &key (at 0) (duration nil) (span 0) (phase :coherent) (seed 20261220) (channel-link t) (fft-size 2048 fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+`(input &key (at 0) (duration nil) (span 0) (phase :coherent) (seed 20261220) (channel-link t) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
 
 Freezes the spectrum of INPUT at time AT (any time spec accepted by
 TIME->FRAMES, default 0) for DURATION (defaults to INPUT's duration).
@@ -706,6 +710,10 @@ over a small time span around AT.
   across all bins for a diffuse texture.
 :CHANNEL-LINK T (default) preserves inter-channel phase differences across
 channels in both :COHERENT and :RANDOM modes.
+
+When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 85 ms
+(2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with :HOP FFT-SIZE/4;
+notes below about 50 Hz need a larger :FFT-SIZE for clean partial separation.
 
 Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped by
 :REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL with
@@ -1375,19 +1383,22 @@ version. METHOD selects the algorithm:
 - :PHASE-VOCODER — Nami's phase vocoder time-stretch followed by libsamplerate
   :BEST resampling back to exact duration (:FORMANTS :SHIFT or :KEEP,
   :FFT-SIZE defaults to the power of two nearest 85 ms — 2048 at 22.05 kHz,
-  4096 at 44.1/48 kHz, 8192 at 96 kHz; :HOP defaults to FFT-SIZE/4 and scales
-  down below -12 semitones to keep input hop <= FFT-SIZE/2 when :HOP is omitted;
-  :WINDOW default :HANN, :PHASE-LOCKING :IDENTITY or :NONE, :TRANSIENT-RESET
-  default NIL, T for percussive auto-detection, or a list of hit times in the
-  original sound, :CHANNEL-LINK T or NIL).
+  4096 at 44.1/48 kHz, 8192 at 96 kHz; use 2048 for voice and percussion, 4096
+  for bass and piano, and a larger :FFT-SIZE for notes below about 50 Hz;
+  :HOP defaults to FFT-SIZE/4 and scales down below -12 semitones to keep input
+  hop <= FFT-SIZE/2 when :HOP is omitted; :WINDOW default :HANN,
+  :PHASE-LOCKING :IDENTITY or :NONE, :TRANSIENT-RESET default NIL, T for
+  percussive auto-detection, or a list of hit times in the original sound,
+  :CHANNEL-LINK T or NIL).
   Shifting up anti-aliases cleanly via sinc resampling without foldback.
   Shifting down rolls off smoothly over the top 15% below Nyquist*ratio instead
   of leaving a brick-wall silence cliff (and does not refill above the cutoff
   from the original). With :FORMANTS :KEEP, the shifted sound is filtered by the
   temporally smoothed ratio of original to shifted Röbel & Rodet (2005) true
   envelopes (never mixing original audio back in). :FORMANTS :KEEP suits single
-  voices and solo instruments; for piano and full mixes, :METHOD :RUBBERBAND is
-  recommended. A shift of 0 returns the input almost unchanged.
+  voices and solo instruments; at large shifts of a full mix or piano it can
+  sound weak, so :METHOD :RUBBERBAND is recommended there. A shift of 0 returns
+  the input almost unchanged.
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — block drop/repeat stretch + zero-order resample (:BLOCK-SIZE);
@@ -2491,11 +2502,13 @@ METHOD selects the algorithm:
   slightly from later ones);
 - :PHASE-VOCODER — streaming STFT phase vocoder using the engine's FFT/IFFT and
   windows (:FFT-SIZE defaults to the power of two nearest 85 ms — 2048 at
-  22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz; :HOP defaults to FFT-SIZE/4
-  when RATIO >= 0.5 and scales to round(RATIO * FFT-SIZE/2) when RATIO < 0.5 so
-  input steps stay <= FFT-SIZE/2 and short hits are not skipped; :WINDOW default
-  :HANN, :PHASE-LOCKING :IDENTITY [default] or :NONE, :TRANSIENT-RESET NIL
-  [default], T, or a list of hit times, :CHANNEL-LINK T [default] or NIL).
+  22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz; use 2048 for voice and
+  percussion, 4096 for bass and piano, and a larger :FFT-SIZE for notes below
+  about 50 Hz; :HOP defaults to FFT-SIZE/4 when RATIO >= 0.5 and scales to
+  round(RATIO * FFT-SIZE/2) when RATIO < 0.5 so input steps stay <= FFT-SIZE/2
+  and short hits are not skipped; :WINDOW default :HANN, :PHASE-LOCKING
+  :IDENTITY [default] or :NONE, :TRANSIENT-RESET NIL [default], T, or a list of
+  hit times, :CHANNEL-LINK T [default] or NIL).
   Hop limits: :PHASE-LOCKING :NONE requires HOP <= FFT-SIZE/4; :IDENTITY allows
   up to FFT-SIZE/2, though hops above FFT-SIZE/4 degrade moving pitches (glides
   and vibrato); :RECT at HOP = FFT-SIZE is refused. An explicit :HOP is always

@@ -25,10 +25,18 @@
 
 ;;; Shared helpers
 
-(defun %resolve-spectral-input (input who fft-size fft-size-p hop hop-p window window-p region)
+(defun %default-spectral-fft-size (sample-rate)
+  "Returns the power of two nearest 85 ms at SAMPLE-RATE
+(2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz)."
+  (let ((target (max 64.0d0 (* 0.085d0 (float sample-rate 1.0d0)))))
+    (max 64 (min 65536 (ash 1 (round (log target 2.0d0)))))))
+
+(defun %resolve-spectral-input (input who fft-size fft-size-p hop hop-p window window-p region
+                                &key (default-by-time nil))
   "Validates polymorphic INPUT (SOUND or SPECTRAL) for WHO.
 When INPUT is SPECTRAL, signals SOUND-ERROR if SOUND-only options (:REGION,
-:FFT-SIZE, :HOP, :WINDOW) were supplied.
+:FFT-SIZE, :HOP, :WINDOW) were supplied. When DEFAULT-BY-TIME is true and
+:FFT-SIZE was omitted on a SOUND, chooses the power of two nearest 85 ms.
 Returns (VALUES PARENT-SPECTRAL RETURN-SOUND-P)."
   (cond
     ((spectralp input)
@@ -41,10 +49,14 @@ Returns (VALUES PARENT-SPECTRAL RETURN-SOUND-P)."
                                who)))
      (values input nil))
     ((soundp input)
-     (let ((eff-hop (or hop (if (and (integerp fft-size) (>= fft-size 4))
-                                (floor fft-size 4)
-                                (max 1 (if (integerp fft-size) (floor fft-size 2) 1))))))
-       (values (analyse input :size fft-size :hop eff-hop :window window) t)))
+     (let* ((eff-size (cond
+                        (fft-size-p fft-size)
+                        (default-by-time (%default-spectral-fft-size (sound-rate input)))
+                        (t (or fft-size 2048))))
+            (eff-hop (or hop (if (and (integerp eff-size) (>= eff-size 4))
+                                 (floor eff-size 4)
+                                 (max 1 (if (integerp eff-size) (floor eff-size 2) 1))))))
+       (values (analyse input :size eff-size :hop eff-hop :window window) t)))
     (t
      (error 'sound-error
             :message (format nil "~A: expected a SOUND or SPECTRAL, got ~S." who input)))))
@@ -775,7 +787,7 @@ traversed block so repeated or forward queries do not replay from frame 0."
 
 (defun blur-spectrum (input duration &key (channel-link t)
                                           (seed 20261220)
-                                          (fft-size 2048 fft-size-p)
+                                          (fft-size nil fft-size-p)
                                           (hop nil hop-p)
                                           (window :hann window-p)
                                           region (crossfade *default-crossfade*))
@@ -789,6 +801,10 @@ in decaying tails and 0 dB steady-tone level), while transients and noise bins
 smoothly transition to deterministic seeded random phases (from :SEED, default
 20261220) so hits smear cleanly without hop-rate repetition and noise stays
 free of steady tones.
+
+When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 85 ms
+(2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with :HOP FFT-SIZE/4;
+notes below about 50 Hz need a larger :FFT-SIZE for clean partial separation.
 
 Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped by
 :REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION,
@@ -808,20 +824,22 @@ Examples (engine):
     (error 'sound-error
            :message (format nil "blur-spectrum: :SEED must be an integer, got ~S." seed)))
   (when (and (soundp input) region)
-    (return-from blur-spectrum
-      (apply-to-region
-       input region
-       (lambda (sub)
-         (blur-spectrum sub duration
-                        :channel-link channel-link
-                        :seed seed
-                        :fft-size fft-size
-                        :hop (or hop (floor fft-size 4))
-                        :window window))
-       :crossfade crossfade)))
+    (let ((eff-size (if fft-size-p fft-size (%default-spectral-fft-size (sound-rate input)))))
+      (return-from blur-spectrum
+        (apply-to-region
+         input region
+         (lambda (sub)
+           (blur-spectrum sub duration
+                          :channel-link channel-link
+                          :seed seed
+                          :fft-size eff-size
+                          :hop (or hop (floor eff-size 4))
+                          :window window))
+         :crossfade crossfade))))
   (multiple-value-bind (parent return-sound-p)
       (%resolve-spectral-input input "blur-spectrum"
-                               fft-size fft-size-p hop hop-p window window-p region)
+                               fft-size fft-size-p hop hop-p window window-p region
+                               :default-by-time t)
     (let* ((sr (spectral-rate parent))
            (dur-frames (handler-case (time->frames duration sr)
                          (error (e)
@@ -1183,7 +1201,7 @@ bins get low alpha so they resynthesise with seeded random phases."
                                    (phase :coherent)
                                    (seed 20261220)
                                    (channel-link t)
-                                   (fft-size 2048 fft-size-p)
+                                   (fft-size nil fft-size-p)
                                    (hop nil hop-p)
                                    (window :hann window-p)
                                    region (crossfade *default-crossfade*))
@@ -1202,6 +1220,10 @@ over a small time span around AT.
   across all bins for a diffuse texture.
 :CHANNEL-LINK T (default) preserves inter-channel phase differences across
 channels in both :COHERENT and :RANDOM modes.
+
+When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 85 ms
+(2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with :HOP FFT-SIZE/4;
+notes below about 50 Hz need a larger :FFT-SIZE for clean partial separation.
 
 Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped by
 :REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL with
@@ -1226,24 +1248,26 @@ Examples (engine):
     (error 'sound-error
            :message (format nil "freeze-spectrum: :SEED must be an integer, got ~S." seed)))
   (when (and (soundp input) region)
-    (return-from freeze-spectrum
-      (apply-to-region
-       input region
-       (lambda (sub)
-         (freeze-spectrum sub
-                          :at at
-                          :duration duration
-                          :span span
-                          :phase phase
-                          :seed seed
-                          :channel-link channel-link
-                          :fft-size fft-size
-                          :hop (or hop (floor fft-size 4))
-                          :window window))
-       :crossfade crossfade)))
+    (let ((eff-size (if fft-size-p fft-size (%default-spectral-fft-size (sound-rate input)))))
+      (return-from freeze-spectrum
+        (apply-to-region
+         input region
+         (lambda (sub)
+           (freeze-spectrum sub
+                            :at at
+                            :duration duration
+                            :span span
+                            :phase phase
+                            :seed seed
+                            :channel-link channel-link
+                            :fft-size eff-size
+                            :hop (or hop (floor eff-size 4))
+                            :window window))
+         :crossfade crossfade))))
   (multiple-value-bind (parent return-sound-p)
       (%resolve-spectral-input input "freeze-spectrum"
-                               fft-size fft-size-p hop hop-p window window-p region)
+                               fft-size fft-size-p hop hop-p window window-p region
+                               :default-by-time t)
     (let* ((sr (spectral-rate parent))
            (in-frames (spectral-audio-frames parent))
            (at-frames (handler-case (time->frames at sr)

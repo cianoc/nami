@@ -499,6 +499,96 @@ NaN 0, then clamped to [0, MAX]."
             (is equal '(3d0 0d0 6d0) (list (at 9 99) (at 9 120) (at 9 199)))
             (is = 3d0 (at 10 99))))))))
 
+;;; A runtime reduction whose WHEN test and term have different widths, in a
+;;; ugen called with several channels: each channel uses its own test. The
+;;; widened call must equal one call per channel, bit for bit, and the values
+;;; written here.
+
+(defparameter *when-width-cases*
+  ;; (name inputs body v-5 v1 v-3/2): the last sample's value for A = -5, 1
+  ;; and -3/2, with N = 3. A third input is the array #(-2 0 2 4 -1 3 1 5).
+  '(;; The test wider than the term (the first is the roadmap's example).
+    (sum-t (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> a 0) sum 1)) 0 3 0)
+    (max-t (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> (+ a i) 0) maximize (- 10 i))) 0 10 8)
+    (min-t (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> (+ a i) 0) minimize (+ i 1))) 0 1 3)
+    ;; The term wider than the test.
+    (sum-v (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> i 0) sum (* a (+ i 1)))) -25 5 -15/2)
+    (max-v (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> i 0) maximize (* a (+ i 1)))) -10 3 -3)
+    (min-v (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> i 0) minimize (* a (+ i 1)))) -15 2 -9/2)
+    ;; Both as wide.
+    (sum-b (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> (+ a i) 0) sum (* a (+ i 1)))) 0 6 -9/2)
+    (max-b (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> (+ a i) 0) maximize (* a (+ i 1)))) 0 3 -9/2)
+    (min-b (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> (+ a i) 0) minimize (* a (+ i 1)))) 0 1 -9/2)
+    ;; A test on an array's elements: a literal array's, and an array input's.
+    (sum-x (a (n :expand nil))
+     ((let ((v #(-2 0 2 4 -1 3 1 5))) (loop for x across v for i below (i64 n) :max 8 when (> x a) sum 1))) 3 1 2)
+    (min-x (a (n :expand nil))
+     ((let ((v #(-2 0 2 4 -1 3 1 5))) (loop for x across v for i below (i64 n) :max 8 when (> x a) minimize x)))
+     -2 2 0)
+    (max-x (a (n :expand nil) (xs :type (array :max 8)))
+     ((loop for x across xs for i below (i64 n) :max 8 when (< x a) maximize x)) 0 0 -2)
+    ;; Into a delay line, in a local-feedback, and a test that reads the feedback.
+    (sum-d (a (n :expand nil))
+     ((delay-n (loop for i below (i64 n) :max 8 when (> a 0) sum 1) (/ 3 (sample-rate)) :max 1/100)) 0 3 0)
+    (sum-l (a (n :expand nil))
+     ((local-feedback (y :delay 2) (+ (* y 1/2) (loop for i below (i64 n) :max 8 when (> a 0) sum 1))))
+     0 765/128 0)
+    (sum-f (a (n :expand nil))
+     ((local-feedback (y :delay 2) (+ (* y 1/2) (loop for i below (i64 n) :max 8 when (> (+ a y) 0) sum 1))))
+     0 765/128 0)
+    ;; State: a ugen in the test, and the sum added up.
+    (sum-u (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> (onepole a 1000) 0) sum 1)) 0 3 0)
+    (sum-s (a (n :expand nil))
+     ((state (s 0)) (setf s (+ s (loop for i below (i64 n) :max 8 when (> a 0) sum 1))) s) 0 48 0)))
+
+(define-test loop-when-widths
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((frames 16)
+          (widths '((p q) (p q r) (p q r q) (p q r q r)))
+          (names (loop for (name) in *when-width-cases*
+                       collect (intern (format nil "WW-~A" name) :nami-engine/measure-tests)))
+          (arrays (loop for (nil inputs) in *when-width-cases*
+                        collect (when (cddr inputs) '(#(-2 0 2 4 -1 3 1 5))))))
+      (unwind-protect
+           (progn
+             (loop for name in names
+                   for (nil inputs body) in *when-width-cases*
+                   do (nami::register-ugen name inputs body))
+             (nami::define-synthdef 'loop-ww-alone '((p -5) (q 1) (r -3/2) (n 3))
+               `((out 0 (list ,@(loop for u in names
+                                      for more in arrays
+                                      append (loop for c in '(p q r) collect `(,u ,c n ,@more)))))))
+             ;; Two to five channels: every split into SIMD lanes.
+             (nami::define-synthdef 'loop-ww-wide '((p -5) (q 1) (r -3/2) (n 3))
+               `((out 0 (list ,@(loop for u in names
+                                      for more in arrays
+                                      append (loop for channels in widths
+                                                   append (loop for k below (length channels)
+                                                                collect `(chan (,u (list ,@channels) n ,@more)
+                                                                               ,k))))))))
+             ;; Three iterations (the scalar tail), and seven (a vector of four, and the tail).
+             (dolist (n '(3d0 7d0))
+               (flet ((outputs (name simd)
+                        (am:run-synthdef name :frames frames :simd simd :args (list :n n))))
+                 (let ((want (outputs 'loop-ww-alone nil)))
+                   (when (= n 3)
+                     (is equalp
+                         (loop for (nil nil nil . values) in *when-width-cases*
+                               append (mapcar (lambda (v) (float v 1d0)) values))
+                         (mapcar (lambda (v) (aref v (1- frames))) want)))
+                   (dolist (simd '(t nil))
+                     (let ((got (outputs 'loop-ww-wide simd)))
+                       (loop for u in names
+                             for alone = want then (nthcdr 3 alone)
+                             do (dolist (channels widths)
+                                  (dolist (c channels)
+                                    (false (first-mismatch (pop got) (nth (position c '(p q r)) alone))
+                                           "~A, A = ~A of ~D, n = ~A ~:[scalar~;SIMD~]"
+                                           u c (length channels) n simd))))
+                       (is = 0 (length got))))))))
+        (dolist (name names)
+          (remhash (symbol-name name) nami::*ugens*))))))
+
 ;;; A FROM count beyond the i64 range saturates instead of wrapping to a
 ;;; negative count: it runs the maximum.
 

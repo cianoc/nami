@@ -360,7 +360,10 @@ operand id; NIL for :out, :param-range and :load-check."
     ((:out :param-range :param-default :load-check) nil)
     ;; Loops (loops.lisp).
     ((:loop :loop-collect :loop-do :loop-newton :loop-elt :loop-len :param-at :array-at) 1)
-    (:loop-reduce (funcall width-of (third operands)))
+    ;; The widest of its term and its WHEN test: each channel folds its own term
+    ;; where its own test holds. (What else its body reads does not widen it.)
+    (:loop-reduce (max (funcall width-of (third operands))
+                       (if (fourth operands) (funcall width-of (fourth operands)) 1)))
     (:loop-carry (third operands))
     ((:loop-next :loop-final) (funcall width-of (first operands)))
     (t (reduce #'max (node-operand-ids op operands) :key width-of :initial-value 1))))

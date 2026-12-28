@@ -102,11 +102,12 @@ one build. It is one job of the build queue (see BUILD-SYNTHDEFS) and runs in
 the calling thread, at low priority and on one thread; a failure signals
 SYNTH-BUILD-ERROR with Odin's output. SIMD (default *SIMD*, which is T)
 true emits SIMD code: a per-sample region of N >= 2 channels computes them
-in #simd[W]f64 lanes, and stateless regions are vectorised across time
-(when *VECTORIZE-ACROSS-TIME*); NIL emits every channel as scalar code. It
-is part of the hash, so the two builds are cached apart; the output is the
-same, bit for bit. Reads the build environment first (see
-REFRESH-BUILD-ENVIRONMENT).
+in #simd[W]f64 lanes (one with a delay line, a runtime loop or a local-feedback
+only for a vector at least 32 wide inside one channel, see SYNTHDEF-REGIONS), and
+stateless regions are vectorised across time (when *VECTORIZE-ACROSS-TIME*); NIL emits
+every channel as scalar code. It is part of the hash, so the two builds are
+cached apart; the output is the same, bit for bit. Reads the build environment
+first (see REFRESH-BUILD-ENVIRONMENT).
 
 Examples:
 
@@ -173,7 +174,7 @@ Decodes one reply message (a vector of octets) into a plist:
 
 KIND is one of :BAD-MESSAGE :PROTOCOL-VERSION :LOAD-FAILED :UNKNOWN-SYNTHDEF
 :UNKNOWN-NODE :BAD-PARAM :NOT-OFFLINE :IO-ERROR :INVALID-ARGUMENT
-:ARRAY-POOL-FULL. Signals MALFORMED-MESSAGE.
+:ARRAY-POOL-FULL :LOAD-CHECK-FAILED. Signals MALFORMED-MESSAGE.
 
 Examples:
 
@@ -535,11 +536,12 @@ members (sent as its index), an array a vector of at most its :max reals
 its parameter's range is sent unchanged, and the synth clamps it unless the
 parameter is :CLAMP NIL (see DEFSYNTH). If the LOAD fails, no node is started
 and nothing more is sent: it signals SYNTHDEF-LOAD-REFUSED if the engine
-rejected the LOAD, else the timeout (FUTURE-TIMEOUT) or connection error
-(ENGINE-GONE, ...). Either way no loaded version is recorded for the synthdef
-on SERVER, so the next PLAY sends the LOAD again: a node started by PLAY never
-runs a version the client has not successfully loaded on that server. Signals
-an error when no server is running.
+rejected the LOAD (STABILITY-CHECK-FAILED, a kind of it, if one of the
+synthdef's stability checks failed at the server's sample rate), else the
+timeout (FUTURE-TIMEOUT) or connection error (ENGINE-GONE, ...). Either way no
+loaded version is recorded for the synthdef on SERVER, so the next PLAY sends
+the LOAD again: a node started by PLAY never runs a version the client has not
+successfully loaded on that server. Signals an error when no server is running.
 
 SEED, an (unsigned-byte 64), is the node's random seed, used as it is;
 with NIL (the default) the engine derives it from the global seed (see
@@ -717,7 +719,8 @@ value of the node lies within them and none is NaN; in a body that uses
 plist naming why it is not: (:param name) for a parameter with no range,
 (:input k), (:state ugen) for a ugen's state, (:feedback form),
 (:division form) for a division by a range holding 0, (:function f form)
-for sqrt, log or tan outside their bounded domain, or (:overflow form).
+for sqrt, log or tan outside their bounded domain, (:overflow form), or
+(:newton form) for the value of a SOLVE-NEWTON.
 FORM is the source form that made the node.
 
 Examples:
@@ -1258,7 +1261,8 @@ Examples:
 `(name block-size)`
 
 The content hash of synthdef NAME built for BLOCK-SIZE: lowercase hex
-SHA-256 of its graph IR, the fingerprint (version, inputs and body) of every
+SHA-256 of its graph IR, which of its state is a vector inside one channel (as
+that of saw and pulse is), the fingerprint (version, inputs and body) of every
 ugen it inlines, *COMPILER-VERSION*,
 *VECTORIZE-ACROSS-TIME*, *SIMD* (the :simd build option), the ABI version, the Odin
 version, the flags file, the block size and the target. The name is not
@@ -1378,8 +1382,12 @@ when its only state is that of local-feedback forms, else :vector; W is its
 widest node's width. Each region is emitted as one fused loop; a :vector
 region is vectorised across time (see *VECTORIZE-ACROSS-TIME*), a :chunked
 one too, in chunks of at most the local-feedback's delay, and a :per-sample
-region of width 2 or more across its channels (see *SIMD*). A region with
-a local-feedback has :CHUNKS T beside the others.
+region of width 2 or more across its channels (see *SIMD*). A region with a
+delay line has :DELAY T beside the others, one with a runtime loop :LOOP T and one
+with a local-feedback :CHUNKS T: these are computed across their channels only
+when they also have :INNER T, that is, when W is the width of a vector that a ugen
+keeps inside one channel, as SAW does, rather than the number of channels, and W is
+at least 32.
 
 Examples:
 
@@ -1609,7 +1617,8 @@ An array parameter, (name :type (array :max n [:element type]) :default
 current length is the length of the vector last sent.
 The BODY forms are
 (OUT bus signal), BUS a literal integer: the signal's channels go to
-consecutive channels from BUS. Signals are numbers, parameter names,
+consecutive channels from BUS; and stability checks, (LOAD-CHECK test message
+argument ...) (below). Signals are numbers, parameter names,
 ugen calls such as (SAW freq), (SIN-OSC freq), (PULSE freq width), (LPF in
 freq q), (HPF in freq q), (BPF in freq q) and (ONEPOLE in freq) (see
 ugen-library.lisp; inputs by position, then by keyword, as (LPF x :q 2), a
@@ -1648,6 +1657,29 @@ parameter, a signal or (sample-rate) is a compile error too; SELECT chooses by
 those. When no form is chosen, or a cond clause that has only a condition,
 there is no value, a compile error where one is used, and so is an ecase
 without a match.
+
+Time: (sample-time) is the engine's sample counter, an i64;
+(session-seconds) is the same time in seconds. (node-elapsed), or
+(node-elapsed :seconds), is the time since the node's start, and (node-elapsed
+:samples) the same in samples. Both count from the exact, sub-sample start: a
+node started at sample 1000.25 reads 0.75 samples at sample 1001. At its first
+sample, which can lie just before the exact start, it reads 0. A node asked to
+start at a time already past starts late, on a whole sample, and counts from
+there, not from the time asked for. The units :beats and :bars are a compile
+error until plan 5.
+
+Stability checks: (load-check test message argument ...) runs once, when the
+synthdef is loaded at the engine's sample rate, and refuses the load if TEST is 0
+or NaN: PLAY signals STABILITY-CHECK-FAILED, and the version loaded before keeps
+playing. Use it where a model works only at some sample rates. MESSAGE is a literal
+string, in which ~A stands for the next argument and ~~ for a tilde; it takes no
+other directive, and at most 8 arguments. TEST and the arguments may use only
+numbers, (sample-rate) and values computed from them; anything else, such as a
+parameter or the time, is a compile error. Checks run in the order written, and
+the first to fail is reported. A check has no value: it is a form of the body
+beside OUT, or a form before the last in the body of a LET or of a ugen, where it
+runs whether or not the ugen's value is used. Equal checks, as of a ugen called
+twice, run once; a multichannel test or argument makes one check per channel.
 
 Numeric types: signals are f64 unless converted with (i8 x), (i16 x),
 (i32 x), (i64 x), (u8 x), (u16 x), (u32 x), (u64 x) or back with (f64 x).
@@ -1709,8 +1741,50 @@ expands; so is an array parameter's name. An array is taken only by LET
 and LET* bindings, (aref a i) (I an integer literal or integer value,
 clamped to [0, length - 1]; 0 for an empty array), (length a) (an i64),
 (channels a) (a flat signal of its maximum's channels, 0 past the current
-length) and ugen inputs declared :type (array :max n); anywhere else it
-is a compile error.
+length), LOOP's ACROSS, ugen inputs declared :type (array :max n) and, when it
+is a vector, the operators below; anywhere else it is a compile error.
+
+Vectors and matrices: a vector is an array whose length is a constant from 2 to
+8: (vec a b ...), of any one-channel values, a vector literal or a state array
+of that length, or a COLLECT that always gives that many; an array parameter or
+array input is not one. (mat (a b) (c d)) is a matrix of 1 to 8 rows and
+columns, given row by row. + - * / work element by element on operands of one
+shape, or with one-channel numbers. (aref v i) and (mref m i j), I and J
+literals from 0, take an element; (identity-mat n), N a literal, is the N by N
+identity matrix; (dot u v) is the sum of the products of two vectors; (mat* a b)
+multiplies the matrix A by a matrix or a vector; (transpose m) swaps rows and
+columns; (solve m v) is the vector X for which (mat* m x) is V, by Gaussian
+elimination with partial pivoting. Sums run left to right, row by row. A
+singular matrix has no single answer: SOLVE gives infinite or NaN values, or,
+when rounding hides that it is singular, finite ones, which may be very large or
+look ordinary. Shapes that do not agree are a compile error, and so is a matrix
+anywhere but in a LET binding and these operators. The elements have one type,
+by the rules of LIST; SOLVE computes in f64.
+
+Equations: (solve-newton (lambda (x) form ...) x0) finds the X for which the
+last form is 0, by Newton's method from X0, a number (each channel on its own) or
+a vector (the form then gives a vector of its length). Options:
+:MAX-ITERATIONS, a literal from 1 to 64 (default 8); :TOLERANCE, a one-channel
+value (default 1d-9); and :DERIVATIVE, (lambda (x) form ...), which replaces the
+derivative that the compiler works out: a number, or for a vector the matrix whose
+element I J is the derivative of the form's element I by X's element J. Where a
+slope jumps, the compiler takes the argument's own for ABS at 0, and the second
+argument's for MIN and MAX of equal ones. One
+iteration computes the form, its derivative and the step, the form divided by the
+derivative (SOLVE for a vector). If the step would make an element of X infinite
+or NaN it stops, and X stays as it was; otherwise it subtracts the step from X, and
+stops if every element of the step is below the tolerance. The value is the last X, in f64,
+converged or not: nothing tells the two apart, so choose X0 near the answer. Where
+the derivative is close to 0, or its matrix close to singular, a step can be huge.
+So if X0 is the last answer, kept in a state variable, clamp it, as in (max -10
+(min 10 last)). Without the clamp, when the form has an EXP in it, X can stick at a
+finite, wrong value for good: from a huge start the EXP can overflow at every later
+sample, and then no step is taken again. The function may use any value from outside it,
+but has no memory: Z1, FB, LOCAL-FEEDBACK, SETF, delays, random numbers and ugens
+with any of these in it are compile errors. So are an integer operation on X
+without :DERIVATIVE, a derivative that is 0 whatever X is, and a SOLVE-NEWTON in
+the body of a runtime LOOP or in the function of another, when it depends on that
+one's variable. Its range is unbounded: a delay time made from it needs :MAX.
 
 The definition is compiled to the graph IR when the DEFSYNTH form is
 evaluated (anything else in the body is a SYNTH-COMPILE-ERROR then);
@@ -1742,6 +1816,47 @@ Examples:
 (handler-case (defsynth doc-no-if ((x 1)) (out 0 (if (> x 0) 1 2)))
   (synth-compile-error (c) (synth-compile-error-message c)))
 => "The condition (> X 0) of IF must be known when the body compiles, but it depends on X, which is known only as the synth runs. SELECT chooses per sample, computing every value: (SELECT c a b)."
+(defsynth doc-fade ((freq 220) (seconds 2))
+  (out 0 (* (min 1 (/ (node-elapsed) seconds)) (saw freq))))
+=> DOC-FADE
+(handler-case (defsynth doc-beats () (out 0 (node-elapsed :beats)))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "The unit :BEATS of NODE-ELAPSED arrives with plan 5 (clocks); for now it is :SECONDS or :SAMPLES."
+(defsynth doc-mix-matrix ((angle 3/10))
+  (out 0 (let* ((c (cos angle)) (s (sin angle))
+                (rotation (mat (c (- s)) (s c))))
+           (channels (mat* rotation (vec (saw 220) (saw 331)))))))
+(synthdef-num-outputs 'doc-mix-matrix)
+=> 2
+(defsynth doc-solve ((r 2))
+  (out 0 (let ((x (solve (mat (r 1) (1 3)) (vec 5 10)))) (dot x #(1/10 1/10)))))
+=> DOC-SOLVE
+(handler-case (defsynth doc-shapes ((x 1)) (out 0 (dot (vec x 1) #(1 2 3))))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "DOT takes two vectors of one length, not a vector of 2 and a vector of 3."
+(defsynth doc-clipper ((drive 4))
+  (out 0 (let ((u (* drive (sin-osc 220))))
+           (solve-newton (lambda (v) (+ (- v u) (* 1/100 (- (exp (* 4 v)) (exp (* -4 v))))))
+                         (max -1 (min 1 u))))))
+=> DOC-CLIPPER
+(defsynth doc-newton-vector ((r 2))
+  (out 0 (channels (solve-newton (lambda (v)
+                                   (let ((x (aref v 0)) (y (aref v 1)))
+                                     (vec (- (+ (* x x) (* y y)) (* r r)) (- (* x y) 1))))
+                                 (vec r 1/2)))))
+(synthdef-num-outputs 'doc-newton-vector)
+=> 2
+(handler-case (defsynth doc-newton-memory ((x 1))
+                (out 0 (solve-newton (lambda (v) (- v (z1 x))) 0)))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "The function of SOLVE-NEWTON has no memory (state, delays, feedback, random numbers), but Z1 does: compute it outside the function, and use its value there."
+(defsynth doc-string-step ()
+  (load-check (< (/ 340 (sample-rate)) 1/100) "~A m is too long a step" (/ 340 (sample-rate)))
+  (out 0 (/ 340 (sample-rate))))
+=> DOC-STRING-STEP
+(handler-case (defsynth doc-bad-check ((freq 220)) (load-check (> freq 0) "no") (out 0 freq))
+  (synth-compile-error (c) (synth-compile-error-message c)))
+=> "The test (> FREQ 0) of LOAD-CHECK is not known when the synthdef is loaded: it may use only numbers, (sample-rate) and values computed from them."
 (defsynth doc-crush ((x 1/3)) (out 0 (/ (f64 (i16 (* x 32767))) 32767)))
 => DOC-CRUSH
 (handler-case (defsynth doc-mixed ((x 1) (y 2)) (out 0 (+ (i32 x) (u8 y))))
@@ -1874,8 +1989,14 @@ variable is converted). A state array, (var #(init ...)) (with
 element, read as an array of their current values (AREF, LENGTH,
 CHANNELS) and set an element at a time with (setf (aref var i) expr), I
 clamped to the array's indices like AREF's; a literal I sets one element,
-any other sets the element it selects. SETF of state is also allowed in
-the forms of a LOOP's DO (docs/spec.md, Arrays and loops). The value of
+any other sets the element it selects. (setf var vector) sets the whole array
+from a vector (see DEFSYNTH) or another array of its length, every element of
+which is computed before any is set. SETF of state is also allowed in
+the forms of a LOOP's DO (docs/spec.md, Arrays and loops). A stability check,
+(load-check test message argument ...) (see DEFSYNTH), goes before the last form,
+after STATE. It may read the ugen's inputs; then each call must give those only
+numbers, (sample-rate) and values computed from them, else it is a compile error
+naming the input. The value of
 the last form is the ugen's output. Its inputs are f64. A ugen may call the ugens defined before it,
 but not itself, nor one that calls it, directly or through others. The body is compiled when the DEFUGEN
 form is evaluated (an error then is a SYNTH-COMPILE-ERROR naming the ugen)
@@ -1995,6 +2116,12 @@ Examples:
     (setf pos (mod (+ pos 1) 4))
     y))
 => DOC-DELAY4
+(defugen doc-resonator (in)
+  :description "A two-variable linear system: x becomes A x + B in; the output is C x."
+  (state (x #(0 0)))
+  (setf x (+ (mat* (mat (9/10 -1/5) (1/5 9/10)) x) (* #(1 0) in)))
+  (dot x #(1 1/2)))
+=> DOC-RESONATOR
 (defugen doc-ducker (in (key :align nil) (time :range (1/1000 1/100) :default 1/200))
   :description "IN, turned down by KEY, which arrives TIME seconds late."
   (* in (- 1 (min 1 (abs (delay-l key time :max 1/100))))))
@@ -2132,9 +2259,10 @@ Examples:
 
 Returns the kind of the ENGINE-ERROR C, a keyword: :BAD-MESSAGE,
 :PROTOCOL-VERSION, :LOAD-FAILED, :UNKNOWN-SYNTHDEF, :UNKNOWN-NODE,
-:BAD-PARAM, :NOT-OFFLINE, :IO-ERROR, :INVALID-ARGUMENT or :ARRAY-POOL-FULL
+:BAD-PARAM, :NOT-OFFLINE, :IO-ERROR, :INVALID-ARGUMENT, :ARRAY-POOL-FULL
 (a SET-PARAM whose array values do not fit in the engine's array pool; see
-BOOT's :ARRAY-POOL).
+BOOT's :ARRAY-POOL) or :LOAD-CHECK-FAILED (a synthdef's stability check failed
+when it was loaded; ENGINE-ERROR-NODE-ID is then the index of its LOAD entry).
 
 Examples:
 
@@ -2164,7 +2292,8 @@ Examples (engine):
 `(condition)`
 
 Returns the node ID the ENGINE-ERROR C concerns, or 0 when it concerns
-no node.
+no node. For the kind :LOAD-CHECK-FAILED it is no node ID but the index, from 0,
+of the LOAD entry whose synthdef's stability check failed.
 
 Examples (engine):
 
@@ -2363,6 +2492,41 @@ Examples:
 (propagation-load-failed-ugen
  (make-condition 'propagation-load-failed :ugen 'doc-twice :failures '()))
 => DOC-TWICE
+```
+
+### stability-check-failed-message
+
+`(condition)`
+
+Returns the message of the stability check that failed, a string, from the
+STABILITY-CHECK-FAILED condition C: the check's control string with its arguments,
+a whole number below 1e15 as an integer and any other with 6 significant digits.
+
+Examples:
+
+```lisp
+(stability-check-failed-message
+ (make-condition 'stability-check-failed :synthdef 'tone :kind :load-check-failed
+                                         :check-message "dx 0.01 is too small"
+                                         :sample-rate 22050d0))
+=> "dx 0.01 is too small"
+```
+
+### stability-check-failed-sample-rate
+
+`(condition)`
+
+Returns the sample rate in Hz at which the stability check failed, the
+server's, a double-float, from the STABILITY-CHECK-FAILED condition C.
+
+Examples:
+
+```lisp
+(stability-check-failed-sample-rate
+ (make-condition 'stability-check-failed :synthdef 'tone :kind :load-check-failed
+                                         :check-message "dx 0.01 is too small"
+                                         :sample-rate 22050d0))
+=> 22050.0d0
 ```
 
 ### synth-build-error-command
@@ -2810,6 +2974,9 @@ computed and the source emitted, in the same thread. True (the default):
 a :per-sample region of width N >= 2 computes its values and state in
 #simd[W]f64 lanes (SIMD across channels; see EMIT-SYNTHDEF-BODY), and
 :vector regions are vectorised across time when *VECTORIZE-ACROSS-TIME*.
+A region with a delay line, a runtime loop or a local-feedback is computed in
+lanes only when it is wide because of a vector at least 32 wide inside one
+channel, as SAW's is, not because of its many channels (see SYNTHDEF-REGIONS).
 NIL: no SIMD at all; every channel is scalar code. Part of the synthdef
 hash.
 
@@ -2883,13 +3050,14 @@ HELLO, and the engine refuses a client whose version differs from its own
 (an ENGINE-ERROR of kind :PROTOCOL-VERSION naming both). Version 6 (array
 parameters) gave each parameter of NEW_NODE and SET_PARAM a count of
 values; version 7 (random seeds) added SET_SEED and an optional seed to
-NEW_NODE.
+NEW_NODE; version 8 (stability checks) added the error kind
+:LOAD-CHECK-FAILED.
 
 Examples:
 
 ```lisp
 +protocol-version+
-=> 7
+=> 8
 ```
 
 ## Conditions
@@ -2948,7 +3116,8 @@ Examples:
 
 An ERROR reply from the engine, signalled by AWAIT on the
 command's future. ENGINE-ERROR-KIND is the error kind (a keyword, see
-DECODE-REPLY), ENGINE-ERROR-NODE-ID the node it concerns (0 for none) and
+DECODE-REPLY), ENGINE-ERROR-NODE-ID the node it concerns (0 for none; for
+:LOAD-CHECK-FAILED no node, but the index of a LOAD's entry) and
 ENGINE-ERROR-MESSAGE the engine's text.
 
 Examples (engine):
@@ -3156,6 +3325,33 @@ Examples:
   (defsynth doc-half () (out 0 0.5))
   (synthdef-ir 'doc-half))
 => ((0 :CONST 0.5d0) (1 :OUT 0 0))
+```
+
+### stability-check-failed
+
+Signalled by PLAY when a stability check of the synthdef, a
+LOAD-CHECK in its body or in a ugen it uses (see DEFSYNTH), fails at the engine's
+sample rate. It is a SYNTHDEF-LOAD-REFUSED: no node was started, the engine still
+holds the version it held before under that name (if any), whose nodes keep
+playing, and the next PLAY tries again. STABILITY-CHECK-FAILED-MESSAGE and
+-SAMPLE-RATE read the check's message and the rate, SYNTHDEF-LOAD-REFUSED-SYNTHDEF
+the synthdef's name. A ugen or parameter type whose redefinition makes a check fail
+gives it as a failure of the warning PROPAGATION-LOAD-FAILED. When one LOAD holds
+several synthdefs, the condition names the first whose check failed, and its
+ENGINE-ERROR-MESSAGE lists the others.
+
+Examples (engine):
+
+```lisp
+(defsynth doc-strict ()
+  (load-check (< (sample-rate) 40000) "~A Hz is too high" (sample-rate))
+  (out 0 0))
+(boot :driver :null)
+(handler-case (play 'doc-strict)
+  (stability-check-failed (c)
+    (list (synthdef-load-refused-synthdef c) (stability-check-failed-message c))))
+=> (DOC-STRICT "48000 Hz is too high")
+(quit)
 ```
 
 ### synth-build-error

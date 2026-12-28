@@ -23,6 +23,10 @@
 ;;;;   (id :if c a b)                   (select c a b): a where c /= 0 (NaN included) else b, per
 ;;;;                                    sample; both are computed (see *EXPRESSION-OPERATORS*)
 ;;;;   (id :sample-rate)                the sample rate
+;;;;   (id :sample-time)                the engine's sample counter at this sample, an i64
+;;;;   (id :node-elapsed)               the samples since the node's exact start, 0 at its first
+;;;;                                    sample (state, once per synthdef: the start, kept by
+;;;;                                    PROCESS; see emit.lisp)
 ;;;;   (id :pack a b ...)               a width-N value whose channels are the width-1 nodes
 ;;;;                                    a, b, ... (N of them, N >= 2)
 ;;;;   (id :chan a k)                   channel K (a literal) of the node A, of width > 1
@@ -32,6 +36,11 @@
 ;;;;                                    and comes after the body's nodes
 ;;;;   (id :param-default index lo hi)  the same for a parameter that is not clamped, but whose
 ;;;;                                    default is held between LO and HI, in LOAD
+;;;;   (id :load-check test control arg ...)  a stability check (load-check): LOAD refuses the
+;;;;                                    synthdef when TEST is 0 or NaN, with the message that
+;;;;                                    CONTROL, a literal string, makes of the ARGs. The test
+;;;;                                    and the ARGs are one-channel f64 constants or init-rate
+;;;;                                    nodes. It has no value, and is live for its effect
 ;;;;   (id :out bus value ...)          BUS is a literal integer; the values are node ids,
 ;;;;                                    each writing as many consecutive channels as its width;
 ;;;;                                    every one is f64 (an integer value is converted first)
@@ -80,8 +89,8 @@
 ;;;; element type (:f64 or an integer type, NODE-ELEMENT in types.lisp, the
 ;;;; same on every channel) and a layout, reserved for channel layouts
 ;;;; (spec, Spatial audio) and always NIL. The width follows from the node
-;;;; (NODE-WIDTH): 1 for :const, :param,
-;;;; :input, :sample-rate and :chan; N for a :pack of N; otherwise the widest
+;;;; (NODE-WIDTH): 1 for :const, :param, :input, :sample-rate, :sample-time,
+;;;; :node-elapsed and :chan; N for a :pack of N; otherwise the widest
 ;;;; of the operands. An expanded operation is ONE node of width N whose
 ;;;; operands are width N or width 1 (used on every channel), not N nodes: an
 ;;;; operand of another width is repacked to width N first, by a :pack of its
@@ -210,17 +219,24 @@ Examples:
 (defvar *let-literals* '())             ; (binding . number): GRAPH-PARAMS entries of LET variables and literal inputs that are numbers
 (defvar *let-known* '())                ; (binding . known): GRAPH-PARAMS entries of LET-bound known forms (conditions.lisp) and literal inputs
 (defvar *value-dropped* nil)            ; true while compiling a form whose value nothing uses (COMPILE-FORMS)
-(defvar *array-allowed* nil)            ; true while compiling a form whose value may be an array (COMPILE-VALUE)
+(defvar *array-allowed* nil)            ; true while compiling a form whose value may be an array, :MATRIX
+                                        ; when it may be a matrix too (COMPILE-VALUE)
+(defvar *newton-function* '())          ; the :loop ids of the SOLVE-NEWTONs whose function or derivative
+                                        ; is being compiled, which have no memory (newton.lisp), the
+                                        ; innermost first
 (defvar *setf-log* nil)                 ; NIL, or a cons whose car collects the state bindings SETF sets
 
 (declaim (ftype function node-element node-operand-ids typed-flat-call unify-operands
                 convert-node value-to-f64 literal-number literal-integer literal-integers written-number
                 written-number-advice integer-operator-p
                 compile-integer-form chosen-value-advice) ; types.lisp
-         (ftype function state-array-p state-array-value) ; defugen.lisp
+         (ftype function matrix-value-p matrix-error elementwise-op linalg-operator-p
+                compile-linalg-form compile-operand) ; linalg.lisp
+         (ftype function compile-solve-newton memory-error newton-in-loop-error) ; newton.lisp
+         (ftype function state-array-p state-array-value constant-or-init-p) ; defugen.lisp
          (ftype function width-decides-p known-p known-as-signal-error conditional-form-p chosen-form
                 compile-conditional compile-let-value) ; conditions.lisp
-         (notinline state-array-p known-p)
+         (notinline state-array-p known-p matrix-value-p)
          (ftype function compile-loop) ; loops.lisp
          (ftype function delay-kind-of compile-delay-call compile-delay-line
                 resolve-delay-maxima compile-local-feedback check-local-feedback)) ; delays.lisp
@@ -240,7 +256,9 @@ width may change with that input's."
                                 (destructuring-bind (op &rest operands) (rest (graph-node graph id))
                                   (case op
                                     ((:arg :const) (member id *narrow-args*))
-                                    ((:sample-rate :param :param-elt :param-len :input :fb-var :lfb-var :rng-seed) nil)
+                                    ((:sample-rate :sample-time :node-elapsed :param :param-elt :param-len :input
+                                      :fb-var :lfb-var :rng-seed)
+                                     nil)
                                     (:chan (walk (first operands)))
                                     (t (some #'walk (node-operand-ids op operands)))))))))
                   (value (v) (if (listp v) (some #'value v) (walk v))))
@@ -331,23 +349,28 @@ recorded for the style warning."
 
 (defun node-width (op operands width-of)
   "The width of the node (id OP . OPERANDS), WIDTH-OF giving the width of an
-operand id; NIL for :out and :param-range."
+operand id; NIL for :out, :param-range and :load-check."
   (case op
-    ((:const :param :param-elt :param-len :input :sample-rate :rng-seed :chan) 1)
+    ((:const :param :param-elt :param-len :input :sample-rate :sample-time :node-elapsed :rng-seed
+      :chan)
+     1)
     (:pack (length operands))
     ((:fb-var :lfb-var) (first operands))
     (:arg (second operands))
-    ((:out :param-range :param-default) nil)
+    ((:out :param-range :param-default :load-check) nil)
     ;; Loops (loops.lisp).
-    ((:loop :loop-collect :loop-do :loop-elt :loop-len :param-at :array-at) 1)
-    (:loop-reduce (funcall width-of (third operands)))
+    ((:loop :loop-collect :loop-do :loop-newton :loop-elt :loop-len :param-at :array-at) 1)
+    ;; The widest of its term and its WHEN test: each channel folds its own term
+    ;; where its own test holds. (What else its body reads does not widen it.)
+    (:loop-reduce (max (funcall width-of (third operands))
+                       (if (fourth operands) (funcall width-of (fourth operands)) 1)))
     (:loop-carry (third operands))
     ((:loop-next :loop-final) (funcall width-of (first operands)))
     (t (reduce #'max (node-operand-ids op operands) :key width-of :initial-value 1))))
 
 (defun ir-value-types (ir)
-  "A vector of the VALUE-TYPE of each node of IR, by id (NIL for :out and
-:param-range): its width and element type."
+  "A vector of the VALUE-TYPE of each node of IR, by id (NIL for :out,
+:param-range and :load-check): its width and element type."
   (let ((widths (make-array (length ir)))
         (elements (make-array (length ir))))
     (dolist (node ir)
@@ -364,20 +387,25 @@ operand id; NIL for :out and :param-range."
   (elements (make-array 16 :adjustable t :fill-pointer 0))  ; by id (NODE-ELEMENT)
   (table (make-hash-table :test 'equal))
   (params '())                          ; ((symbol . value) ...)
-  ;; For range analysis (ranges.lisp); none of it changes the IR.
+  ;; For range analysis (ranges.lisp) and, INNER, for the choice of SIMD
+  ;; (SIMD-REGION-P); none of it changes the IR.
   (forms (make-hash-table))             ; id -> the form that first created the node
   (declared (make-hash-table))          ; id -> (lo hi arg-ids): the output of a call of a
                                         ; ugen with an :output-range, on those arguments
   (owners (make-hash-table))            ; :fb-var id -> the symbol of the ugen whose state it is
+  (inner (make-hash-table))             ; :fb-var id -> T: a vector inside one channel, as wide
+                                        ; in every call (TEMPLATE-INNER)
   (random-calls 0)                      ; random calls numbered so far (COMPILE-RANDOM-BITS)
   ;; While checking a ugen's body at its definition: the ids of the nodes that
   ;; stand for what a conditional chooses in a call (STAND-IN-P).
   (stand-ins '()))
 
 (defun graph-range-notes (graph)
-  "What range analysis needs to know about GRAPH beyond its IR: a plist
-(:forms :declared :owners) of its tables (see the GRAPH structure)."
-  (list :forms (graph-forms graph) :declared (graph-declared graph) :owners (graph-owners graph)))
+  "What range analysis and LOWER-TO-LOOP-IR need to know about GRAPH beyond its
+IR: a plist (:forms :declared :owners :inner) of its tables (see the GRAPH
+structure)."
+  (list :forms (graph-forms graph) :declared (graph-declared graph) :owners (graph-owners graph)
+        :inner (graph-inner graph)))
 
 (defun note-stand-in (graph id)
   (push id (graph-stand-ins graph)))
@@ -508,12 +536,13 @@ NIL; compile errors name FORM. An f64 divisor channel that is the constant
 
 (defun fold-op (graph form op values literals)
   "VALUES combined left to right by the binary op OP: (op (op v0 v1) v2)
-...; LITERALS as for APPLY-OP."
+...; LITERALS as for APPLY-OP. Vectors and matrices combine element by element
+(ELEMENTWISE-OP)."
   (let ((acc (first values))
         (literal (first literals)))
     (loop for v in (rest values)
           for l in (rest literals)
-          do (setf acc (apply-op graph op (list acc v) :form form :literals (list literal l))
+          do (setf acc (elementwise-op graph op (list acc v) :form form :literals (list literal l))
                    literal nil))
     acc))
 
@@ -543,6 +572,7 @@ elements of a nested value summed left to right, expanding."
               (graph-forms new) (copy-table (graph-forms graph) (make-hash-table))
               (graph-declared new) (copy-table (graph-declared graph) (make-hash-table))
               (graph-owners new) (copy-table (graph-owners graph) (make-hash-table))
+              (graph-inner new) (copy-table (graph-inner graph) (make-hash-table))
               (graph-random-calls new) (graph-random-calls graph)
               (graph-stand-ins new) (graph-stand-ins graph))
         new))))
@@ -559,8 +589,10 @@ elements of a nested value summed left to right, expanding."
 ;;; every element a constant), an array parameter (params.lisp), or a ugen
 ;;; input declared :type (array :max n) (defugen.lisp). It is not a signal:
 ;;; it never expands, and only LET (and LET*) bindings, AREF, LENGTH,
-;;; CHANNELS and array ugen inputs take one; anywhere else it is a compile
-;;; error. Its elements at or past the current length are 0.
+;;; CHANNELS, LOOP's ACROSS, array ugen inputs and SETF of a state array take
+;;; one, and + - * / and linear algebra when its length is a constant from 2 to
+;;; 8: a vector (linalg.lisp). Anywhere else it is a compile error. Its elements
+;;; at or past the current length are 0.
 ;;;
 ;;;   (aref a i)    element I, I an integer literal or an integer value,
 ;;;                 clamped to [0, length - 1]; 0 when A is empty. A literal
@@ -598,9 +630,10 @@ literal: here f64), its length a constant i64."
                        its length with (LENGTH a) or its elements as channels with (CHANNELS a), ~
                        or pass it to a ugen input declared :type (array :max n)." form))
 
-(defun compile-value (graph form)
-  "As COMPILE-EXPRESSION, but FORM's value may be an ARRAY-VALUE."
-  (let ((*array-allowed* t))
+(defun compile-value (graph form &optional (allowed t))
+  "As COMPILE-EXPRESSION, but FORM's value may be an ARRAY-VALUE, or with ALLOWED
+:MATRIX a MATRIX-VALUE (linalg.lisp) too."
+  (let ((*array-allowed* allowed))
     (compile-expression graph form)))
 
 (defun value-array (graph value)
@@ -728,12 +761,12 @@ as an i64 (INDEX-TO-I64)."
 
 (defun compile-expression (graph form)
   "Adds FORM's nodes to GRAPH; returns its value: a node id, or a nested
-value (a list of values; see the file comment), or an ARRAY-VALUE when
-*ARRAY-ALLOWED* is true (COMPILE-VALUE). SETF is allowed in FORM itself
-only when *STATEMENT* is true (and then in the body of a LET there), never
-in its arguments; an array likewise only in FORM itself (and the last form
-of a LET body there). NIL for a conditional that chooses no form, which is
-allowed only when *VALUE-DROPPED* is true."
+value (a list of values; see the file comment), or an ARRAY-VALUE or a
+MATRIX-VALUE when *ARRAY-ALLOWED* lets it (COMPILE-VALUE). SETF is allowed in
+FORM itself only when *STATEMENT* is true (and then in the body of a LET there),
+never in its arguments; an array or a matrix likewise only in FORM itself (and
+the last form of a LET body there). NIL for a conditional that chooses no form and for a
+LOAD-CHECK, which are allowed only when *VALUE-DROPPED* is true."
   (let ((statement *statement*)
         (allowed *array-allowed*)
         (dropped *value-dropped*)
@@ -746,19 +779,22 @@ allowed only when *VALUE-DROPPED* is true."
       (note-choice narrow)
       (when (and (array-value-p value) (not allowed))
         (array-error form))
+      (when (and (matrix-value-p value) (not (eq allowed :matrix)))
+        (matrix-error form))
       (note-forms graph start form)
       value)))
 
 (defun compile-forms (graph forms statement &optional array-allowed dropped)
-  "Compiles FORMS in order, as a body; returns the last one's value, an array
-only when ARRAY-ALLOWED. They are statements (SETF is allowed in them) when
-STATEMENT is true. Only the last one's value is used, or none when DROPPED."
+  "Compiles FORMS in order, as a body; returns the last one's value, an array or
+a matrix only when ARRAY-ALLOWED lets it (*ARRAY-ALLOWED*). They are statements
+(SETF is allowed in them) when STATEMENT is true. Only the last one's value is
+used, or none when DROPPED."
   (let ((value nil)
         (narrow nil))
     (loop for (form . more) on forms
           do (multiple-value-setq (value narrow)
                (let ((*statement* statement)
-                     (*array-allowed* (and array-allowed (null more)))
+                     (*array-allowed* (and (null more) array-allowed))
                      (*value-dropped* (or dropped (and more t))))
                  (call-noting-choice (lambda () (compile-expression graph form))))))
     (note-choice narrow)
@@ -792,30 +828,33 @@ STATEMENT is true. Only the last one's value is used, or none when DROPPED."
             (args (cdr form))
             (name (symbol-name op)))
        (cond
+         ((and *newton-function*
+               (member name '("Z1" "FB" "LOCAL-FEEDBACK" "SETF" "%DELAY-LINE" "%RANDOM-BITS") :test #'string=))
+          (memory-error form name))
          ((or (string= name "+") (string= name "*"))
           (when (null args)
             (compile-error form "~A needs at least one argument." name))
-          (let ((values (mapcar (lambda (a) (compile-expression graph a)) args))
+          (let ((values (mapcar (lambda (a) (compile-operand graph form name a)) args))
                 (kop (if (string= name "+") :+ :*)))
             (fold-op graph form kop values (literal-integers graph args))))
          ((string= name "-")
           (when (null args)
             (compile-error form "- needs at least one argument."))
-          (let ((values (mapcar (lambda (a) (compile-expression graph a)) args)))
+          (let ((values (mapcar (lambda (a) (compile-operand graph form name a)) args)))
             (if (rest values)
                 (fold-op graph form :- values (literal-integers graph args))
-                (apply-op graph :neg values :form form))))
+                (elementwise-op graph :neg values :form form))))
          ((string= name "/")
           (unless (<= 1 (length args) 2)
             (compile-error form "/ takes 1 or 2 arguments, got ~D." (length args)))
-          (let ((values (mapcar (lambda (a) (compile-expression graph a)) args))
+          (let ((values (mapcar (lambda (a) (compile-operand graph form name a)) args))
                 (literals (literal-integers graph args)))
             ;; (/ x) is 1 / x: the numerator is the constant 1d0, or the
             ;; integer 1 of x's type.
             (when (null (rest values))
               (setf values (list (const-node graph 1d0) (first values))
                     literals (list 1 (first literals))))
-            (apply-op graph :/ values :form form :literals literals)))
+            (elementwise-op graph :/ values :form form :literals literals)))
          ((or (string= name "LET") (string= name "LET*"))
           (compile-let graph form (string= name "LET*") statement array-allowed dropped))
          ((conditional-form-p form)
@@ -826,6 +865,8 @@ STATEMENT is true. Only the last one's value is used, or none when DROPPED."
           (compile-select-nth graph form))
          ((string= name "LENGTH")
           (compile-length graph form))
+         ((member name '("SAMPLE-TIME" "SESSION-SECONDS" "NODE-ELAPSED") :test #'string=)
+          (compile-time-value graph form name args))
          ((string= name "CHANNELS")
           (unless (= (length args) 1)
             (compile-error form "CHANNELS takes 1 argument, got ~D." (length args)))
@@ -833,10 +874,18 @@ STATEMENT is true. Only the last one's value is used, or none when DROPPED."
             (unless (array-value-elements array)
               (compile-error form "CHANNELS of an empty array has no channels."))
             (list-value graph (array-value-elements array) :form form)))
+         ((linalg-operator-p name)
+          (compile-linalg-form graph form name args))
+         ((string= name "SOLVE-NEWTON")
+          (compile-solve-newton graph form))
          ((string= name "SETF")
-          (compile-setf graph form statement))
+          (let ((value (compile-setf graph form statement)))
+            ;; Nothing uses the array that a whole state array is set to.
+            (if (and dropped (array-value-p value)) nil value)))
          ((string= name "LOOP")
           (compile-loop graph form statement))
+         ((string= name "LOAD-CHECK")
+          (compile-load-check graph form dropped))
          ((string= name "STATE")
           (compile-error form "STATE is only valid as the first form of a DEFUGEN body."))
          ((find name *expression-operators* :key #'first :test #'string=)
@@ -887,6 +936,102 @@ STATEMENT is true. Only the last one's value is used, or none when DROPPED."
           (compile-error form "Unknown operator ~S.~:[~; A ugen can call only the ugens ~
                                defined before it.~]"
                          op (string= *graph-kind* "ugen"))))))))
+
+;;; Time values (spec, "Time inside synths").
+
+(defun compile-time-value (graph form name args)
+  "The value of FORM, a call of NAME (a string) on ARGS: (sample-time), an i64;
+(session-seconds), it over the sample rate; or (node-elapsed [unit]), UNIT the
+keyword :SECONDS (the default) or :SAMPLES."
+  (flet ((node (op &rest operands) (add-node graph op operands)))
+    (if (string= name "NODE-ELAPSED")
+        (let ((unit (if args (first args) :seconds)))
+          ;; Before the count: those units will take arguments of their own.
+          (when (member unit '(:beats :bars))
+            (compile-error form "The unit ~S of NODE-ELAPSED arrives with plan 5 (clocks); for now it ~
+                                 is :SECONDS or :SAMPLES." unit))
+          (when (rest args)
+            (compile-error form "NODE-ELAPSED takes at most 1 argument, got ~D." (length args)))
+          (case unit
+            (:samples (node :node-elapsed))
+            (:seconds (node :/ (node :node-elapsed) (node :sample-rate)))
+            (t (compile-error form "The unit of NODE-ELAPSED must be :SECONDS or :SAMPLES, not ~S." unit))))
+        (progn
+          (when args
+            (compile-error form "~A takes 0 arguments, got ~D." name (length args)))
+          (if (string= name "SAMPLE-TIME")
+              (node :sample-time)
+              (node :/ (convert-node graph (node :sample-time) :f64) (node :sample-rate)))))))
+
+;;; Stability checks (spec, "Stability checks").
+
+(defconstant +max-check-arguments+ 8
+  "The most arguments of a LOAD-CHECK: abi.MAX_CHECK_ARGS.")
+
+(defun check-message-arguments (form control)
+  "The number of ~A directives in CONTROL, the message of FORM, a LOAD-CHECK; a
+compile error for one that is neither ~A nor ~~."
+  (let ((count 0)
+        (start 0))
+    (loop
+      (let ((tilde (position #\~ control :start start)))
+        (unless tilde (return count))
+        (case (and (< (1+ tilde) (length control)) (char control (1+ tilde)))
+          (#\A (incf count))
+          (#\~)
+          (t (compile-error form "The message of LOAD-CHECK takes the directives ~~A and ~~~~ only, not ~S."
+                            (subseq control tilde (min (+ tilde 2) (length control))))))
+        (setf start (+ tilde 2))))))
+
+(defun add-load-checks (graph test control args)
+  "Adds a :load-check node per channel of the flat f64 values TEST and ARGS,
+the narrower ones wrapping; one equal to an earlier check is that check. Returns
+their ids."
+  (loop for k below (reduce #'max (cons test args) :key (lambda (v) (graph-width graph v)))
+        collect (flet ((channel (v) (value-channel graph v (mod k (graph-width graph v)))))
+                  (add-node graph :load-check (list* (channel test) control (mapcar #'channel args))))))
+
+(defun compile-load-check (graph form dropped)
+  "Compiles FORM, (load-check test control arg ...), a statement: its value must
+be DROPPED. The test and the arguments expand like a call's. Returns NIL."
+  (unless dropped
+    (compile-error form "LOAD-CHECK has no value: it is a form of a DEFSYNTH's body, or one before the last ~
+                         in the body of a DEFUGEN or a LET, not ~S as a value." form))
+  (destructuring-bind (&optional (test nil test-p) (control nil control-p) &rest args
+                       &aux (*print-pretty* nil))
+      (rest form)
+    (unless (and test-p control-p)
+      (compile-error form "LOAD-CHECK takes a test, a message and the message's arguments, as in ~
+                           (LOAD-CHECK (< c dx) \"~~A is not below ~~A\" c dx)."))
+    (unless (stringp control)
+      (compile-error form "The message of LOAD-CHECK must be a literal string, not ~S." control))
+    (when (find (code-char 0) control)
+      (compile-error form "The message of LOAD-CHECK cannot hold a null character."))
+    (when (> (length args) +max-check-arguments+)
+      (compile-error form "LOAD-CHECK takes at most ~D arguments after its message, got ~D."
+                     +max-check-arguments+ (length args)))
+    (let ((directives (check-message-arguments form control)))
+      (unless (= directives (length args))
+        (compile-error form "The message of LOAD-CHECK has ~D ~~A, but ~D argument~:P follow~:*~[~;s~:;~] it."
+                       directives (length args))))
+    (flet ((value (what x)
+             (let ((value (compile-expression graph x)))
+               (labels ((load-known-p (v)
+                          (if (consp v) (every #'load-known-p v) (constant-or-init-p graph v :inputs t))))
+                 (unless (load-known-p value)
+                   (compile-error form "The ~A ~S of LOAD-CHECK is not known when the synthdef is loaded: it ~
+                                        may use only numbers, (sample-rate) and values computed from ~
+                                        them~:[~;, and the ugen's inputs~]."
+                                  what x (string= *graph-kind* "ugen"))))
+               (value-to-f64 graph value))))
+      (let ((values (cons (value "test" test)
+                          (mapcar (lambda (x) (value "argument" x)) args))))
+        (expand-call graph values (mapcar (constantly t) values)
+                     (lambda (flat)
+                       (add-load-checks graph (first flat) control (rest flat))
+                       nil)             ; no value
+                     :form form)
+        nil))))
 
 ;;; Random numbers (spec, "Random numbers"; ugen-library-random.lisp).
 
@@ -1073,9 +1218,10 @@ the id of the last body form. A variable names the node of its value, so
 no node is created for the binding itself. let values see the names bound
 outside; let* values see the earlier bindings too. The body forms are
 statements (SETF is allowed in them) when STATEMENT is true. A value may
-be an array; the last body form's may be one when ARRAY-ALLOWED, and may be
-missing (NIL) when DROPPED (see COMPILE-FORMS). A variable whose value
-conditions can compute is known to them (COMPILE-LET-VALUE, conditions.lisp)."
+be an array or a matrix; the last body form's may be one when ARRAY-ALLOWED
+lets it (*ARRAY-ALLOWED*), and may be missing (NIL) when DROPPED (see
+COMPILE-FORMS). A variable whose value conditions can compute is known to them
+(COMPILE-LET-VALUE, conditions.lisp)."
   (let ((operator (symbol-name (car form))))
     (unless (and (cdr form) (proper-list-p (second form)))
       (compile-error form "~A needs a list of (name value) bindings." operator))
@@ -1116,6 +1262,9 @@ conditions can compute is known to them (COMPILE-LET-VALUE, conditions.lisp)."
         (prog1 (compile-forms graph (cddr form) statement array-allowed dropped)
           (setf (graph-params graph) outer))))))
 
+(defun load-check-form-p (form)
+  (and (consp form) (symbolp (car form)) (string= (symbol-name (car form)) "LOAD-CHECK")))
+
 (defun compile-out (graph form)
   "Adds the top-level FORM, which must be (out bus value); returns the number
 of channels. The value must be flat; its WIDTH channels go to consecutive
@@ -1123,7 +1272,8 @@ channels from BUS. (out bus (list a b ...)) of width-1 values writes a, b,
 ... with no :pack node."
   (unless (and (consp form) (proper-list-p form) (symbolp (car form))
                (string= (symbol-name (car form)) "OUT"))
-    (compile-error form "A top-level body form must be (OUT bus signal), not ~S." form))
+    (compile-error form "A top-level body form must be (OUT bus signal) or (LOAD-CHECK test message ~
+                         argument ...), not ~S." form))
   (unless (= (length form) 3)
     (compile-error form "OUT takes 2 arguments (a bus and a signal or a (LIST ...)), got ~D."
                    (1- (length form))))
@@ -1215,10 +1365,12 @@ if it has one. INTERNAL allows the internal op (%INPUT k)."
            (params (parse-params params))
            (graph (start-graph params-forms params param-ranges))
            (num-outputs 0))
-      (unless (and (proper-list-p body) body)
+      (unless (and (proper-list-p body) (notevery #'load-check-form-p body))
         (compile-error body "The body needs at least one (OUT bus signal) form."))
       (dolist (form body)
-        (incf num-outputs (compile-out graph form)))
+        (if (load-check-form-p form)
+            (let ((*value-dropped* t)) (compile-expression graph form))
+            (incf num-outputs (compile-out graph form))))
       ;; Delay lines take their maxima from the whole synthdef's ranges.
       (resolve-delay-maxima graph)
       (check-local-feedback graph)

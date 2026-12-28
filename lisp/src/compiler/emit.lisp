@@ -1,6 +1,6 @@
 (in-package #:nami)
 
-;;;; Loop IR -> Odin source for one synthdef library (synthdef ABI v5, see
+;;;; Loop IR -> Odin source for one synthdef library (synthdef ABI v6, see
 ;;;; engine/abi/abi.odin). Every exported proc is "c" and every helper
 ;;;; "contextless": nothing touches Odin's context or allocates.
 ;;;;
@@ -12,7 +12,10 @@
 ;;;;            (clamped: a range can follow the sample rate),
 ;;;;            UPDATE run for every parameter, and the state of z1, fb and
 ;;;;            ugen state variables (0 unless the loop IR gives an initial
-;;;;            value).
+;;;;            value). Last, it runs the stability checks (:load-check) in
+;;;;            order: the first whose test is 0 or NaN sets the check fields
+;;;;            of Load_Env and returns, and the loader refuses the synthdef.
+;;;;            Without checks nothing is written for them.
 ;;;;   PREPARE  copies the image into the instance (RESET does the same), and
 ;;;;            clears the delay lines, which follow the State in the
 ;;;;            instance (state_size adds them; see delays.lisp).
@@ -27,6 +30,15 @@
 ;;;; has to be (:param-default). Without either the code is what it was before
 ;;;; parameters were clamped.
 ;;;;
+;;;; Time values: (sample-time) at frame i is ctx.sample_time + i, and
+;;;; (node-elapsed) is that less the node's exact start, kept in the state
+;;;; fields start_sample and start_frac (only when SEGMENT reads it). PROCESS
+;;;; sets them in the node's first call, the only one whose ctx has the start,
+;;;; and start_set with them; the three are 0 in the image, so RESET clears
+;;;; them. The counters are subtracted as integers and only then the fraction,
+;;;; so nothing is lost however late the node starts. At the node's first
+;;;; sample the difference is -start_frac, and the value 0.
+;;;;
 ;;;; UPDATE recomputes the block values, kept in the state, after an event for
 ;;;; a parameter they depend on; PROCESS splits
 ;;;; the block at each parameter event (the event's frac is ignored in this
@@ -40,7 +52,8 @@
 ;;;; :per-sample one. A region with a local-feedback (delays.lisp) runs in
 ;;;; chunks of at most d samples (EMIT-CHUNKED-REGION): a :chunked one four
 ;;;; samples at a time within a chunk, then a scalar tail; any other one
-;;;; sample by sample. Its lines follow the State with the delay lines.
+;;;; sample by sample, across its channels when it is a SIMD region (below).
+;;;; Its lines follow the State with the delay lines.
 ;;;;
 ;;;; A :per-sample region of width N >= 2 is, when *SIMD*, a loop over
 ;;;; samples in which each of its nodes of width N is computed across its
@@ -60,6 +73,14 @@
 ;;;; code's operations, in its order, so the result is bit-equal to the
 ;;;; :simd nil build's (the contract tests check it).
 ;;;;
+;;;; A region with a delay line, a runtime loop or a local-feedback is such a
+;;;; loop only when it is wide because of a vector at least 32 wide inside one
+;;;; channel, as a saw's 32 samples to come are, not because it has many
+;;;; channels (SIMD-REGION-P); else its channels are scalar code. In one that is, the
+;;;; line, the loop (LOOP-LINES) or the local-feedback's line is the code it
+;;;; is in any other region, channel by channel: what it reads is read from
+;;;; the lanes, and its results are packed where a vector reads them.
+;;;;
 ;;;; Every node's value is the local n<id>, except in UPDATE, which reads
 ;;;; parameters as s.p[index] and block values as s.n<id>. A node of width N
 ;;;; is N scalar computations, one per channel, its channel k named n<id>c<k>
@@ -71,12 +92,13 @@
 ;;;;
 ;;;; Integer types (types.lisp): a node of an integer type is a local, field
 ;;;; or vector of that type (i32, #simd[4]i32 as i32x4, ...); the header then
-;;;; holds the helpers EMIT-INTEGER-HELPERS writes (division, remainders,
-;;;; shifts, conversion from f64, opaque_<type>). In vectors, + - * and the
-;;;; bitwise operations on operands of the node's type are vector
-;;;; operations; every other integer operation, and every conversion, is the
-;;;; scalar code's on each lane. An all-f64 synthdef emits the code it did
-;;;; before.
+;;;; holds those helpers EMIT-INTEGER-HELPERS writes that the code calls
+;;;; (division, remainders, shifts, conversion from f64, opaque_<type>). In
+;;;; vectors, an integer operation or conversion is a vector operation or a
+;;;; vector helper (VECTOR-INTEGER-EXPRESSION-CODE) with the scalar code's
+;;;; result in every lane; only 64-bit division and remainders, and shifts by
+;;;; a computed amount, are the scalar code's on each lane. An all-f64
+;;;; synthdef emits the code it did before.
 ;;;;
 ;;;; In LOAD the copies, and the parameter defaults written into the image,
 ;;;; also go through opaque(), a volatile read, so that LLVM cannot fold an
@@ -157,9 +179,9 @@ or an operand is an integer (types.lisp)."
       ;; 0 - a wraps: -MIN is MIN.
       (:neg (format nil "(0 - ~A)" a))
       (:abs (if (element-signed-p element) (format nil "(~A if ~A >= 0 else 0 - ~A)" a a a) a))
-      (:/ (format nil "div_~A(~A, ~A)" ty a b))
-      (:mod (format nil "mod_~A(~A, ~A)" ty a b))
-      (:rem (format nil "rem_~A(~A, ~A)" ty a b))
+      (:/ (integer-helper-call "div" element nil a b))
+      (:mod (integer-helper-call "mod" element nil a b))
+      (:rem (integer-helper-call "rem" element nil a b))
       (:min (format nil "(~A if ~A < ~A else ~A)" a a b b))
       (:max (format nil "(~A if ~A > ~A else ~A)" a a b b))
       ((:< :<= :> :>= := :/= :if) (expression-code op args))
@@ -170,10 +192,10 @@ or an operand is an integer (types.lisp)."
       ;; The count as an i64; an unsigned one first clamped to 64, so that
       ;; it stays positive.
       (:ash (let ((count (second elements)))
-              (format nil "ash_~A(~A, ~A)" ty a
-                      (if (element-signed-p count)
-                          (format nil "i64_t(~A)" b)
-                          (format nil "i64_t(min(~A, ~A))" b (odin-integer 64 count))))))
+              (integer-helper-call "ash" element nil a
+                                   (if (element-signed-p count)
+                                       (format nil "i64_t(~A)" b)
+                                       (format nil "i64_t(min(~A, ~A))" b (odin-integer 64 count))))))
       (:wrap-bits
        (let ((n (second operands))
              (bits (element-bits element)))
@@ -183,7 +205,7 @@ or an operand is an integer (types.lisp)."
                (t (format nil "(~A & ~A)" a (odin-integer (1- (ash 1 n)) element))))))
       (:convert
        (let ((from (first elements)))
-         (cond ((eq from :f64) (format nil "cvt_~A(~A)" ty a))
+         (cond ((eq from :f64) (integer-helper-call "cvt" element nil a))
                ((eq element :f64) (format nil "f64(~A)" a))
                ;; Signed to unsigned: through opaque_<type>, so that LLVM
                ;; sees no sign extension under the unsigned value. This
@@ -198,31 +220,86 @@ or an operand is an integer (types.lisp)."
                ;; Still needed? After an Odin (so LLVM) upgrade, delete
                ;; this clause, so the conversion is the plain <type>_t(a)
                ;; below without opaque_<type>'s volatile load, and run the
-               ;; test int-signed-to-unsigned (lisp/tests/types-tests.lisp)
-               ;; on Linux. If it passes, the workaround can go; see
+               ;; tests int-signed-to-unsigned and
+               ;; int-signed-to-unsigned-lanes (lisp/tests/types-tests.lisp)
+               ;; on Linux. If both pass, the workaround can go; see
                ;; "Upgrading Odin" in the README.
                ((and (element-signed-p from) (not (element-signed-p element)))
-                (format nil "opaque_~A(~A_t(~A))" ty ty a))
+                (integer-helper-call "opaque" element nil (format nil "~A_t(~A)" ty a)))
                ;; Through the alias <type>_t: the input locals i8, i16,
                ;; ... of SEGMENT would shadow the type's own name.
                (t (format nil "~A_t(~A)" ty a))))))))
+
+(defun vector-integer-expression-code (op operands args element elements lanes shift)
+  "INTEGER-EXPRESSION-CODE on vectors of LANES (2 or 4) lanes, or NIL when the
+operation has no vector code: 64-bit /, mod and rem, and ash unless SHIFT, its
+count when that is a literal, is given."
+  (destructuring-bind (a &optional b c) args
+    (let ((type (vector-type element lanes))
+          (bits (element-bits element))
+          (signed (element-signed-p element)))
+      (labels ((choose (test yes no)
+                 (format nil "intrinsics.simd_select(~A, ~A, ~A)" test yes no))
+               (compare (cmp x y)
+                 (format nil "intrinsics.simd_lanes_~A(~A, ~A)" cmp x y))
+               (shifted (direction x n)
+                 ;; By N, from 0 to the width less 1. Right is arithmetic for a
+                 ;; signed type, logical for an unsigned one, as Odin's >>.
+                 (format nil "intrinsics.simd_~A(~A, (#simd[~D]u~D)(~D))" direction x lanes bits n))
+               (constant (n)
+                 (format nil "~A(~D)" type n)))
+        (ecase op
+          ((:+ :- :* :logand :logior :logxor :lognot)
+           (integer-expression-code op operands args element elements))
+          (:neg (format nil "(~A - ~A)" (constant 0) a))
+          (:abs (if signed
+                    (choose (compare "ge" a (constant 0)) a (format nil "~A - ~A" (constant 0) a))
+                    a))
+          (:min (choose (compare "lt" a b) a b))
+          (:max (choose (compare "gt" a b) a b))
+          ;; The lanes compared are integers, the 1 or 0 is f64.
+          ((:< :<= :> :>= := :/=) (vector-expression-code op args lanes))
+          (:if (choose (compare "ne" a (format nil "~A(0)" (vector-type (first elements) lanes))) b c))
+          ((:/ :mod :rem)
+           (when (<= bits 32)
+             (integer-helper-call (ecase op (:/ "div") (:mod "mod") (:rem "rem")) element lanes a b)))
+          (:ash
+           (cond ((null shift) nil)
+                 ((>= shift bits) (constant 0))
+                 ((>= shift 0) (shifted "shl" a shift))
+                 ((> shift (- bits)) (shifted "shr" a (- shift)))
+                 (signed (shifted "shr" a (1- bits)))
+                 (t (constant 0))))
+          (:wrap-bits
+           (let ((n (second operands)))
+             (cond ((>= n bits) a)
+                   (signed (shifted "shr" (shifted "shl" a (- bits n)) (- bits n)))
+                   (t (format nil "(~A & ~A)" a (constant (1- (ash 1 n))))))))
+          ;; Signed to unsigned needs no opaque_<type> here: LLVM 20's bug is
+          ;; in turning scalar code into vectors.
+          (:convert (if (eq (first elements) :f64)
+                        (integer-helper-call "cvt" element lanes a)
+                        (format nil "(cast(~A)~A)" type a))))))))
 
 (defun typed-expression (lir id args &key lanes)
   "The Odin expression of the computed node ID of LIR over the operand
 expressions ARGS (one per NODE-OPERAND-IDS): f64, or vectors of LANES lanes
 when LANES. An f64 node of f64 operands is NODE-EXPRESSION's. An integer
-node is, on vectors, the vector operation for + - * logand logior logxor
-lognot on operands of its type, and otherwise its scalar expression on each
-lane (simd_extract), so every lane is exactly the scalar code's."
+node is, on vectors, VECTOR-INTEGER-EXPRESSION-CODE's, or, where that has
+none, its scalar expression on each lane (simd_extract); every lane is
+exactly the scalar code's."
   (destructuring-bind (op &rest operands) (rest (loop-ir-node lir id))
     (let ((element (loop-ir-element lir id))
           (elements (mapcar (lambda (o) (loop-ir-element lir o)) (node-operand-ids op operands))))
       (cond ((and (eq element :f64) (every (lambda (e) (eq e :f64)) elements))
              (node-expression op args :lanes lanes))
-            ((or (not lanes)
-                 (and (member op '(:+ :- :* :logand :logior :logxor :lognot))
-                      (every (lambda (e) (eq e element)) elements)))
+            ((not lanes)
              (integer-expression-code op operands args element elements))
+            ((vector-integer-expression-code
+              op operands args element elements lanes
+              (when (eq op :ash)
+                (let ((count (loop-ir-node lir (second operands))))
+                  (when (eq (second count) :const) (third count))))))
             (t
              (format nil "~A{~{~A~^, ~}}" (vector-type element lanes)
                      (loop for lane below lanes
@@ -232,12 +309,41 @@ lane (simd_extract), so every lane is exactly the scalar code's."
                                             args)
                                     element elements))))))))
 
+(defun input-local (k)
+  "SEGMENT's local for the samples of audio input K: i<k>, but in64 for input
+64, because SEGMENT calls the type i64 by its name. It never does so with i8,
+i16 and i32, which inputs 8, 16 and 32 hide (see EMIT-INTEGER-HELPERS)."
+  (if (= k 64) "in64" (format nil "i~D" k)))
+
+(defun time-node-lines (base op lanes)
+  "The lines of the node BASE of OP, :sample-time or :node-elapsed, at sample i
+or, with LANES (4), at the samples from i. SEGMENT declares time0, elapsed0 and
+start_frac. Sums are of ints, as i is."
+  (flet ((at-samples (from element)
+           (let ((type (scalar-odin-type element)))
+             (if lanes
+                 (format nil "~A{~{~A(~A + i~@[ + ~D~])~^, ~}}" (vector-type element lanes)
+                         (loop for lane below lanes append (list type from (and (plusp lane) lane))))
+                 (format nil "~A(~A + i)" type from)))))
+    (ecase op
+      (:sample-time
+       (list (format nil "~A := ~A" base (at-samples "time0" :i64))))
+      (:node-elapsed
+       (let ((type (and lanes (lane-type lanes))))
+         (list (format nil "~A := ~A - ~:[start_frac~;~:*~A(start_frac)~]" base
+                       (at-samples "elapsed0" :f64) type)
+               (if lanes
+                   (format nil "~A = intrinsics.simd_select(intrinsics.simd_lanes_gt(~A, ~A(0)), ~A, ~A(0))"
+                           base base type base type)
+                   (format nil "~A = ~A if ~A > 0 else 0" base base base))))))))
+
 (defun scalar-node-lines (lir id k ref)
   "The per-sample lines of channel K of the :sample node ID, one sample at
 index i, with operands (FUNCALL REF operand-id channel)."
   (destructuring-bind (op &rest operands) (rest (loop-ir-node lir id))
     (let ((base (channel-base lir id k)))
-      (cond ((eq op :input) (list (format nil "~A := i~D[i]" base (first operands))))
+      (cond ((eq op :input) (list (format nil "~A := ~A[i]" base (input-local (first operands)))))
+            ((member op '(:sample-time :node-elapsed)) (time-node-lines base op nil))
             ;; z1: the value kept from the last sample, then keep this one's.
             ((eq op :z1) (list (format nil "~A := ~A_prev" base base)
                                (format nil "~A_prev = ~A" base (funcall ref (first operands) k))))
@@ -271,7 +377,8 @@ channel)."
     (let ((base (channel-base lir id k)))
       (case op
         (:input
-         (list (format nil "~A := intrinsics.unaligned_load((^f64x4)(&i~D[i]))" base (first operands))))
+         (list (format nil "~A := intrinsics.unaligned_load((^f64x4)(&~A[i]))" base (input-local (first operands)))))
+        ((:sample-time :node-elapsed) (time-node-lines base op 4))
         ;; local-feedback, in a chunk: four samples of the line, which no
         ;; sample of the chunk wrote, then the four values stored there.
         (:lfb-var
@@ -361,7 +468,8 @@ seconds at most, in the order the reference computes them (delays.lisp)."
 ;;; the scalar one bit for bit; nothing folded gives 0. COLLECT stores into
 ;;; s.nR_arr and its count into s.nR_len. A loop with carried state (DO)
 ;;; runs scalar, one iteration at a time. The count is clamped here, always,
-;;; so no iteration reads past the arrays.
+;;; so no iteration reads past the arrays. A SOLVE-NEWTON's loop is written by
+;;; NEWTON-LINES instead.
 
 (defun loop-simd-p (lir r)
   "True when the runtime loop that R runs is emitted with SIMD across
@@ -392,7 +500,7 @@ ELEMENT, as the expression ops compute it."
 (defun loop-value-expression (lir id k)
   "The Odin expression of channel K of the node ID that reads a runtime
 loop's result: COLLECT's element (0 at or past its length), its length,
-or a DO's carried variable after the loop."
+or, after the loop, a DO's carried variable or an element of a SOLVE-NEWTON's x."
   (destructuring-bind (op &rest operands) (rest (loop-ir-node lir id))
     (ecase op
       (:loop-elt (format nil "(s.n~D_arr[~D] if ~D < s.n~D_len else 0)"
@@ -400,11 +508,66 @@ or a DO's carried variable after the loop."
       (:loop-len (format nil "s.n~D_len" (first operands)))
       (:loop-final (channel-base lir (first operands) k)))))
 
+(defun newton-lines (lir r ref)
+  "The lines of the SOLVE-NEWTON that node R runs (newton.lisp), REF as for
+LOOP-LINES. Each channel in turn, x's elements being the carries' locals:
+
+  <x> := <x0>
+  for nR_j := 0; nR_j < max; nR_j += 1 {
+    <what the steps are computed from, on this channel>
+    nR_s<e> := <step>                          one per element of x
+    nR_x<e> := <x> - nR_s<e>
+    if !(abs(nR_x0) <= <the largest f64> && ...) {break}
+    <x> = nR_x<e>
+    if abs(nR_s0) < <tolerance> && ... {break}
+  }"
+  (let* ((node (loop-ir-node lir r))
+         (l (loop-run-loop node))
+         (carries (newton-carries node))
+         (steps (newton-steps node))
+         (name (format nil "n~D" r))
+         (lines '()))
+    (labels ((line (indent control &rest args)
+               (push (format nil "~A~?" (make-string indent :initial-element #\Tab) control args) lines))
+             (value (id k)
+               (multiple-value-bind (id k) (resolve-channel lir id k)
+                 (if (loop-ir-member-p lir id l) (channel-base lir id k) (funcall ref id k))))
+             (every-element (letter control &rest args)
+               (format nil "~{~A~^ && ~}"
+                       (loop for e below (length steps)
+                             collect (format nil "abs(~A_~A~D) ~?" name letter e control args)))))
+      (dotimes (lane (loop-ir-width lir (first carries)))
+        (dolist (c carries)
+          (line 0 "~A := ~A" (channel-base lir c lane) (funcall ref (fourth (loop-ir-node lir c)) lane)))
+        (line 0 "for ~A_j := 0; ~A_j < ~D; ~A_j += 1 {" name name (loop-ir-loop-max lir l) name)
+        (loop for (id k) in (loop-lane (loop-ir-nodes lir) (loop-ir-members lir) l
+                                       (lambda (id) (loop-ir-width lir id)) steps lane)
+              for (op . operands) = (rest (loop-ir-node lir id))
+              unless (eq op :loop-carry)
+                do (line 1 "~A := ~A" (channel-base lir id k)
+                         (typed-expression lir id (mapcar (lambda (o) (value o k)) (node-operand-ids op operands)))))
+        (loop for step in steps
+              for e from 0
+              do (line 1 "~A_s~D := ~A" name e (value step lane)))
+        (loop for c in carries
+              for e from 0
+              do (line 1 "~A_x~D := ~A - ~A_s~D" name e (channel-base lir c lane) name e))
+        ;; False for a NaN too; so is it after a step that is infinite or NaN.
+        (line 1 "if !(~A) {break}" (every-element "x" "<= ~A" (odin-f64 most-positive-double-float)))
+        (loop for c in carries
+              for e from 0
+              do (line 1 "~A = ~A_x~D" (channel-base lir c lane) name e))
+        (line 1 "if ~A {break}" (every-element "s" "< ~A" (funcall ref (fourth node) lane)))
+        (line 0 "}")))
+    (nreverse lines)))
+
 (defun loop-lines (lir r ref assign)
   "The lines of the runtime loop that node R runs (see above). (FUNCALL REF
 id k) is channel K of a node outside the loop, as the phase reads it;
 (FUNCALL ASSIGN k expression) the line storing channel K of a reduction's
 result."
+  (when (eq (second (loop-ir-node lir r)) :loop-newton)
+    (return-from loop-lines (newton-lines lir r ref)))
   (let* ((node (loop-ir-node lir r))
          (op (second node))
          (l (loop-run-loop node))
@@ -558,6 +721,13 @@ result."
           (:loop-do)))
       (nreverse lines))))
 
+(defun scalar-lines (lir id ref)
+  "The per-sample lines of the :sample node ID on every channel, REF as for
+SCALAR-NODE-LINES: a runtime loop, once for all its channels, or the node's own."
+  (if (loop-run-op-p (second (loop-ir-node lir id)))
+      (loop-lines lir id ref (lambda (k value) (format nil "~A := ~A" (channel-base lir id k) value)))
+      (loop for k below (loop-ir-width lir id) append (scalar-node-lines lir id k ref))))
+
 ;;; SIMD across channels (see the file comment).
 
 (defun lane-groups (n)
@@ -579,20 +749,34 @@ code. One group of 2 lanes for N = 2, of 4 for N = 3 or 4; above, groups of
   "True when :vector regions are emitted vectorised across time."
   (and *simd* *vectorize-across-time* t))
 
+(defconstant +simd-inner-width+ 32
+  "SIMD-REGION-P's least width of a vector inside one channel: that of saw and pulse,
+which were timed. Narrower code of the same kind was often slower than scalar code.")
+
 (defun simd-region-p (region)
-  "True when REGION is emitted with SIMD across channels (never a region
-that runs a runtime loop: its loops are SIMD across iterations instead; nor
-one with a delay line, whose lines are scalar code; nor one with a
-local-feedback, which runs in chunks, EMIT-CHUNKED-REGION)."
+  "True when REGION is emitted with SIMD across channels. The one place that
+decides it: a rule on what is in a region goes here. A region with a delay line, a
+runtime loop or a local-feedback is only when it is wide because of a vector inside
+one channel (:inner, FIND-REGIONS), at least 32 wide (+SIMD-INNER-WIDTH+), as a saw's
+32 samples to come are, not because it has many channels: the line or the loop itself
+is emitted as in any other region (SIMD-NODE-P), and carrying values between it and
+the vectors costs more than a few channels gain. The output is the same bits either
+way."
   (and *simd* (eq (region-kind region) :per-sample) (>= (getf region :width) 2)
-       (not (getf region :loop)) (not (getf region :delay)) (not (getf region :chunks))))
+       (or (and (getf region :inner) (>= (getf region :width) +simd-inner-width+))
+           (not (or (getf region :delay) (getf region :loop) (getf region :chunks))))))
 
 (defun simd-node-p (lir region id)
   "True when node ID of the SIMD region REGION is computed in vectors: it
-has the region's width (an :input is one channel)."
-  (and (= (loop-ir-width lir id) (getf region :width))
-       (not (eq (second (loop-ir-node lir id)) :input))))
-
+has the region's width (an :input or a time value is one channel) and is not a
+delay line or a local-feedback's, whose channels each read their own place in
+memory, nor a runtime loop or a value read from its result, which are locals per
+channel (LOOP-LINES)."
+  (let ((op (second (loop-ir-node lir id))))
+    (and (= (loop-ir-width lir id) (getf region :width))
+         (not (member op '(:input :delay :lfb-var :lfb)))
+         (not (loop-run-op-p op))
+         (not (loop-value-op-p op)))))
 
 (defun emit-lines (stream indent lines)
   (dolist (line lines)
@@ -649,12 +833,12 @@ lanes in runtime loops run SIMD across iterations (LOOP-SIMD-P)."
   (loop for (e) in *element-types*
         when (some (lambda (l) (member e l)) lists) collect e))
 
-(defun emit-header (stream libm-functions &optional vector-libm-functions integer-elements)
+(defun emit-header (stream &key libm-functions vector-libm-functions integer-elements integer-helpers)
   "The package clause, the import and the libm declarations of LIBM-FUNCTIONS
 (names, as LIBM-FUNCTIONS-USED gives them), the vector versions of
 VECTOR-LIBM-FUNCTIONS (((name lanes) ...), as VECTOR-LIBM-FUNCTIONS gives
-them), and the types and helpers of the integer types INTEGER-ELEMENTS
-(EMIT-INTEGER-HELPERS; none for an all-f64 library)."
+them), and the types of the integer types INTEGER-ELEMENTS and the helpers
+INTEGER-HELPERS (EMIT-INTEGER-HELPERS; none for an all-f64 library)."
   (format stream "// Generated by the Nami Lisp compiler ~A. Do not edit.~%" *compiler-version*)
   (format stream "package synth~%~%")
   (format stream "import \"engine:abi\"~%import \"base:intrinsics\"~%~%")
@@ -689,7 +873,7 @@ them), and the types and helpers of the integer types INTEGER-ELEMENTS
               (lane-type lanes) lanes (if (string= op "min") "|" "&") lanes)
       (format stream "	return intrinsics.simd_select(intrinsics.simd_lanes_~A(a, b), a, intrinsics.simd_select(intrinsics.simd_lanes_~A(b, a), b, ties))~%}~%~%"
               (if (string= op "min") "lt" "gt") (if (string= op "min") "lt" "gt"))))
-  (emit-integer-helpers stream integer-elements)
+  (emit-integer-helpers stream integer-elements integer-helpers)
   (when libm-functions
     (format stream "foreign import libm \"system:m\"~%~%")
     (format stream "@(default_calling_convention = \"c\")~%foreign libm {~%")
@@ -705,12 +889,12 @@ them), and the types and helpers of the integer types INTEGER-ELEMENTS
                (format stream "	y = intrinsics.simd_replace(y, ~D, m_~A(intrinsics.simd_extract(x, ~D)))~%" lane f lane))
              (format stream "	return y~%}~%~%"))))
 
-(defun emit-simd-region (stream lir region outputs local)
-  "Writes the SIMD region REGION (see the file comment) to STREAM, inside a
-block of SEGMENT: vectors packed once, the state loaded, the loop over
-[from, to) and the state stored. OUTPUTS are its output channels, (channel
-node-id node-channel); (FUNCALL LOCAL id k) is the scalar name of channel K
-of node ID outside the region."
+(defun simd-region-lines (lir region outputs local)
+  "The code of the SIMD region REGION (see the file comment), as lists of lines
+(values before body after): BEFORE its loop, the vectors packed once and the
+state loaded; BODY, the sample at index i; AFTER the loop, the state stored.
+OUTPUTS are its output channels, (channel node-id node-channel); (FUNCALL LOCAL
+id k) is the scalar name of channel K of node ID outside the region."
   (let* ((width (getf region :width))
          (groups (lane-groups width))
          (nodes (region-nodes region))
@@ -781,14 +965,14 @@ of node ID outside the region."
                                            append (if (= lanes 1)
                                                       (scalar-node-lines lir id start #'sref)
                                                       (vector-lines id g)))
-                                     (loop for k below (loop-ir-width lir id)
-                                           append (scalar-node-lines lir id k #'sref))))
+                                     (scalar-lines lir id #'sref)))
                     (loop for (c id k) in outputs
                           collect (format nil "o~D[i] = ~A" c (sref id k)))))
-             ;; The state: (load-line . store-lines) per variable.
+             ;; The state: (load-line . store-lines) per variable. A delay
+             ;; line's is its write positions, a local-feedback's its lines'.
              (state
                (loop for id in nodes
-                     when (member (second (loop-ir-node lir id)) '(:z1 :fb-var))
+                     when (member (second (loop-ir-node lir id)) '(:z1 :fb-var :delay :lfb-var))
                        append (if (gethash id simd)
                                   (loop for (start size lanes) in groups
                                         for g from 0
@@ -811,15 +995,23 @@ of node ID outside the region."
                                   (loop for f in (node-state-fields lir id)
                                         collect (list (format nil "~A := s.~A" f f)
                                                       (format nil "s.~A = ~A" f f)))))))
-        (emit-lines stream 1 (list "{"))
-        (emit-lines stream 2 (loop for (name . literal) in (reverse hoisted)
-                                   collect (format nil "~A := ~A" name literal)))
-        (emit-lines stream 2 (mapcar #'first state))
-        (emit-lines stream 2 (list "for i in from ..< to {"))
-        (emit-lines stream 3 body)
-        (emit-lines stream 2 (list "}"))
-        (emit-lines stream 2 (loop for entry in state append (rest entry)))
-        (emit-lines stream 1 (list "}"))))))
+        (values (append (loop for (name . literal) in (reverse hoisted)
+                              collect (format nil "~A := ~A" name literal))
+                        (mapcar #'first state))
+                body
+                (loop for entry in state append (rest entry)))))))
+
+(defun emit-simd-region (stream lir region outputs local)
+  "Writes the SIMD region REGION to STREAM, inside a block of SEGMENT, as one loop
+over [from, to). OUTPUTS and LOCAL are SIMD-REGION-LINES's."
+  (multiple-value-bind (before body after) (simd-region-lines lir region outputs local)
+    (emit-lines stream 1 (list "{"))
+    (emit-lines stream 2 before)
+    (emit-lines stream 2 (list "for i in from ..< to {"))
+    (emit-lines stream 3 body)
+    (emit-lines stream 2 (list "}"))
+    (emit-lines stream 2 after)
+    (emit-lines stream 1 (list "}"))))
 
 (defun emit-descriptor-table (stream descriptor-variables)
   "The exported synth_descriptors listing DESCRIPTOR-VARIABLES (names)."
@@ -828,16 +1020,36 @@ of node ID outside the region."
   (format stream "@(export)~%synth_descriptors :: proc \"c\" (count: ^int) -> [^]^abi.Synth_Desc {~%")
   (format stream "	count^ = len(descs)~%	return raw_data(descs[:])~%}~%~%"))
 
+(defun emit-library (stream loop-irs write-bodies)
+  "Writes the Odin source of a library holding the synthdefs of LOOP-IRS to
+STREAM: the header, the bodies and the descriptor table. (FUNCALL
+WRITE-BODIES s) writes the bodies (EMIT-SYNTHDEF-BODY) to the stream s and
+returns the names of their descriptor variables, in order. It runs first,
+since the header holds the integer helpers that the bodies call."
+  (let* ((*integer-helpers* '())
+         (descriptors '())
+         (bodies (with-output-to-string (s)
+                   (setf descriptors (funcall write-bodies s)))))
+    (emit-header stream
+                 :libm-functions (sort (remove-duplicates
+                                        (loop for lir in loop-irs
+                                              append (libm-functions-used (loop-ir-ir lir)))
+                                        :test #'string=)
+                                       #'string<)
+                 :vector-libm-functions (merge-vector-libm-functions (mapcar #'vector-libm-functions loop-irs))
+                 :integer-elements (merge-integer-elements (mapcar #'loop-ir-integer-elements loop-irs))
+                 :integer-helpers *integer-helpers*)
+    (write-string bodies stream)
+    (emit-descriptor-table stream descriptors)))
 
 (defun emit-synthdef (stream &key name loop-ir num-outputs hash block-size)
   "Writes the Odin source of a library holding synthdef NAME (a string),
 whose LOOP-IR is LOWER-TO-LOOP-IR's, to STREAM. HASH is the 64-digit hex
 content hash."
-  (emit-header stream (libm-functions-used (loop-ir-ir loop-ir)) (vector-libm-functions loop-ir)
-               (loop-ir-integer-elements loop-ir))
-  (let ((descriptor (emit-synthdef-body stream :name name :loop-ir loop-ir :num-outputs num-outputs
-                                               :hash hash :block-size block-size)))
-    (emit-descriptor-table stream (list descriptor))))
+  (emit-library stream (list loop-ir)
+                (lambda (s)
+                  (list (emit-synthdef-body s :name name :loop-ir loop-ir :num-outputs num-outputs
+                                              :hash hash :block-size block-size)))))
 
 (defun param-state-ref (node)
   "Where the :param, :param-elt or :param-len NODE reads its value in the
@@ -851,8 +1063,7 @@ state s: s.p[i], or array parameter i's s.a<i>[k] and s.a<i>_len."
   "Writes synthdef NAME's code from its LOOP-IR, package-level names
 starting with PREFIX (a valid Odin identifier start, \"\" for a library of
 one), and returns the name of its descriptor variable. HASH is the 64-digit
-hex content hash. EMIT-HEADER and EMIT-DESCRIPTOR-TABLE write the rest of a
-library."
+hex content hash. EMIT-LIBRARY writes the rest of a library."
   (let* ((lir loop-ir)
          (ir (loop-ir-ir lir))
          (rates (loop-ir-rates lir))
@@ -897,7 +1108,9 @@ library."
          ;; :block one as long as the block.
          (feedback-lines (loop for (base id d) in (loop-ir-feedback-lines lir)
                                collect (list base id (if (eq d :block) block-size d))))
-         (lines (or delay-lines feedback-lines)))
+         (lines (or delay-lines feedback-lines))
+         ;; The node's start, in the state (see the file comment).
+         (elapsed (loop-ir-reads-op-p lir :node-elapsed)))
     (labels ((out (control &rest args)
                (apply #'format stream (substitute-prefix control prefix) args))
              (bound (id)
@@ -922,7 +1135,8 @@ library."
                    (let ((element (loop-ir-element lir i)))
                      (cond ((not opaque) (out "	n~D := $c~D~%" i i))
                            ((eq element :f64) (out "	n~D := opaque($c~D)~%" i i))
-                           (t (out "	n~D := opaque_~A($c~D)~%" i (element-odin-type element) i)))))))
+                           (t (out "	n~D := ~A~%" i
+                                   (integer-helper-call "opaque" element nil (format nil "~Ac~D" prefix i)))))))))
              (emit-step (step ref indent)
                ;; A LOAD or UPDATE step: its lines on every channel, with
                ;; operands (FUNCALL REF id channel).
@@ -992,6 +1206,9 @@ library."
                     index max index index))
       (dolist (f state-fields) (out "	~A: ~A,~%" f (element-odin-type (loop-ir-field-element lir f))))
       (loop for (f type) in (loop-ir-loop-fields lir) do (out "	~A: ~A,~%" f type))
+      (when elapsed
+        (out "	start_sample: i64, // the node's start, set in its first process call~%")
+        (out "	start_frac: f64,~%	start_set: bool,~%"))
       ;; Layout rule: the image is Shared's first field, at offset 0, so the
       ;; harness (ah_state_equals_image) finds it at the start of shared.
       (out "}~%~%$Shared :: struct {~%	image: $State, // the initial state; first, at offset 0~%	sample_rate: f64,~%")
@@ -1026,6 +1243,7 @@ library."
       (out "	start         = $start,~%")
       (out "	process       = $process,~%")
       (out "	reset         = $reset,~%")
+      (out "	image_size    = size_of($State),~%") ; without the delay lines, which follow the State
       (out "}~%~%")
       ;; Lifecycle
       (cond
@@ -1070,8 +1288,11 @@ library."
               do (out "	sh.~A_off = delay_off~%" base)
                  (out "	delay_off += ~D~%" length))
         (out "	sh.delay_total = delay_off~%"))
-      (emit-constant-locals (sort (remove-duplicates (append (reads-of (loop-ir-load lir))
-                                                             (mapcar #'second initial-values)))
+      (emit-constant-locals (sort (remove-duplicates
+                                   (append (reads-of (loop-ir-load lir))
+                                           (mapcar #'second initial-values)
+                                           (loop for id in (loop-ir-checks lir)
+                                                 append (resolved-reads lir (node-inputs (loop-ir-node lir id))))))
                                   #'<)
                             :opaque t)
       (dolist (step (loop-ir-load lir)) (emit-step step local 1))
@@ -1099,6 +1320,17 @@ library."
                    (out "	for j in 0 ..< ~D {sh.image.~A[j] = ~A}~%" length f (channel-base lir id k))
                    (out "	sh.image.~A = ~A~%" f (channel-base lir id k))))
       (out "	$update(&sh.image, sh, -1)~%")
+      (dolist (check (loop-ir-checks lir))
+        (destructuring-bind (test control &rest args) (cddr (loop-ir-node lir check))
+          (let ((value (funcall local test 0)))
+            (out "	if ~A == 0 || ~A != ~A { // 0 or NaN~%" value value value))
+          (out "		env.failed = true~%")
+          (out "		env.check_control = ~A~%" (odin-string-literal control))
+          (out "		env.num_check_args = ~D~%" (length args))
+          (loop for arg in args
+                for i from 0
+                do (out "		env.check_args[~D] = ~A~%" i (funcall local arg 0)))
+          (out "		return~%	}~%")))
       (out "}~%~%")
 
       (if lines
@@ -1223,7 +1455,13 @@ library."
       (loop for c below num-outputs
             do (out "	o~D := ctx.outputs[~D]~%" c c))
       (dolist (k (sort (mapcar #'third inputs) #'<))
-        (out "	i~D := ctx.inputs[~D]~%" k k))
+        (out "	~A := ctx.inputs[~D]~%" (input-local k) k))
+      ;; The sample counter and the node's elapsed samples at frame 0.
+      (when (loop-ir-reads-op-p lir :sample-time)
+        (out "	time0 := int(ctx.sample_time)~%"))
+      (when elapsed
+        (out "	elapsed0 := int(ctx.sample_time - s.start_sample)~%")
+        (out "	start_frac := s.start_frac~%"))
       ;; Values from the slower phases, read by the loops.
       (dolist (i (sort (loop-ir-segment-reads lir) #'<))
         (let ((node (loop-ir-node lir i)))
@@ -1284,13 +1522,7 @@ library."
                    ;; HEADER, then REGION's nodes and outputs, one sample at a time.
                    (emit-lines stream indent (list header))
                    (dolist (id (region-nodes region))
-                     (if (loop-run-op-p (second (loop-ir-node lir id)))
-                         (emit-lines stream (1+ indent)
-                                     (loop-lines lir id local
-                                                 (lambda (k value)
-                                                   (format nil "~A := ~A" (channel-base lir id k) value))))
-                         (dotimes (k (loop-ir-width lir id))
-                           (emit-lines stream (1+ indent) (scalar-node-lines lir id k local)))))
+                     (emit-lines stream (1+ indent) (scalar-lines lir id local)))
                    (loop for (c id k) in (region-outputs region)
                          do (emit-lines stream (1+ indent)
                                         (list (format nil "o~D[i] = ~A" c (channel-base lir id k)))))
@@ -1304,7 +1536,8 @@ library."
                    ;; it; line l's sample for i is <base>_buf[i + n<l>_q].
                    ;; Within a chunk, a :chunked region runs four samples
                    ;; at a time (when vectorising across time), then one at
-                   ;; a time; any other region one at a time.
+                   ;; a time; any other region one at a time, on vectors
+                   ;; across its channels when it is a SIMD region.
                    (let* ((vars (remove-if-not (lambda (id) (eq (second (loop-ir-node lir id)) :lfb-var))
                                                (region-nodes region)))
                           (vector (and (vectorize-across-time-p) (eq (region-kind region) :chunked)))
@@ -1315,11 +1548,19 @@ library."
                                    (setf outer o)
                                    lines)))
                           (length-of (lambda (id)
-                                       (third (find id feedback-lines :key #'second)))))
+                                       (third (find id feedback-lines :key #'second))))
+                          (simd (simd-region-p region))
+                          (before (append (loop for f in state collect (format nil "~A := s.~A" f f))
+                                          (loop for (base . element) in (reverse outer)
+                                                collect (format nil "b_~A := ~A(~A)" base
+                                                                (vector-type element 4) base))))
+                          (body '())
+                          (after (loop for f in state collect (format nil "s.~A = ~A" f f))))
+                     (when simd
+                       (setf (values before body after)
+                             (simd-region-lines lir region (region-outputs region) local)))
                      (out "	{~%")
-                     (dolist (f state) (out "		~A := s.~A~%" f f))
-                     (loop for (base . element) in (reverse outer)
-                           do (out "		b_~A := ~A(~A)~%" base (vector-type element 4) base))
+                     (emit-lines stream 2 before)
                      (out "		i := from~%")
                      (out "		for i < to {~%")
                      (out "			e := to~%")
@@ -1331,12 +1572,15 @@ library."
                        (out "			for ; i + 4 <= e; i += 4 {~%")
                        (emit-lines stream 4 vector-lines)
                        (out "			}~%"))
-                     (emit-scalar-loop region 3 "for ; i < e; i += 1 {")
+                     (cond (simd (emit-lines stream 3 (list "for ; i < e; i += 1 {"))
+                                 (emit-lines stream 4 body)
+                                 (emit-lines stream 3 (list "}")))
+                           (t (emit-scalar-loop region 3 "for ; i < e; i += 1 {")))
                      (dolist (l vars)
                        (out "			n~D_pos = i64(i + n~D_q)~%" l l)
                        (out "			if n~D_pos == ~D {n~D_pos = 0}~%" l (funcall length-of l) l))
                      (out "		}~%")
-                     (dolist (f state) (out "		s.~A = ~A~%" f f))
+                     (emit-lines stream 2 after)
                      (out "	}~%"))))
           (dolist (region regions)
             (let ((state (loop for id in (region-nodes region) append (node-state-fields lir id))))
@@ -1376,6 +1620,12 @@ library."
       (out "$process :: proc \"c\" (state: rawptr, shared: rawptr, ctx: ^abi.Process_Ctx) {~%")
       (out "	s := (^$State)(state)~%")
       (out "	sh := (^$Shared)(shared)~%")
+      (when elapsed
+        (out "	if !s.start_set { // the node's first call: ctx has its exact start~%")
+        (out "		s.start_sample = ctx.sample_time + i64(ctx.start)~%")
+        (out "		s.start_frac = ctx.start_frac~%")
+        (out "		s.start_set = true~%")
+        (out "	}~%"))
       (out "	end := ctx.start + ctx.frames~%")
       (out "	pos := ctx.start~%")
       (when params

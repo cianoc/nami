@@ -57,8 +57,8 @@
   (fail (nami:encode-command :load-synthdef 3 '()))
   (fail (nami:encode-command :load-synthdef 3 '(("/a.dylib" "x")))))
 
-(define-test protocol-version-7
-  (is = 7 nami:+protocol-version+))
+(define-test protocol-version-8
+  (is = 8 nami:+protocol-version+))
 
 (define-test protocol-v6
   ;; NEW_NODE: an array parameter is a vector, its entry index, count, then the
@@ -254,6 +254,16 @@
                     #x00 #x00))))
     (is equal '(:type :error :request-id 9 :kind :array-pool-full :node-id 3 :message "") r)))
 
+(define-test decode-load-check-failed-error
+  ;; Kind 11 (v8): the node field is the index of the failing LOAD entry. The
+  ;; engine's vector (engine/core/protocol_test.odin).
+  (let ((r (nami:decode-reply
+            (octets #x1f #x00 #x00 #x00 #x66 #x00 #x00 #x00 #x09 #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                    #x0b #x00
+                    #x02 #x00 #x00 #x00 #x00 #x00 #x00 #x00
+                    #x03 #x00 #x62 #x61 #x64))))
+    (is equal '(:type :error :request-id 9 :kind :load-check-failed :node-id 2 :message "bad") r)))
+
 (define-test decode-late
   (is equal '(:type :late :request-id 0 :node-id #x0001000000000002 :late-by 37)
       (nami:decode-reply
@@ -274,9 +284,9 @@
                                  #x02 #x00 #x00 #x00 #x00 #x00 #x01 #x00
                                  #x25 #x00 #x00 #x00 #x00 #x00 #x00))
       'nami:malformed-message)
-  ;; ERROR with kind 11 (out of range).
+  ;; ERROR with kind 12 (out of range).
   (fail (nami:decode-reply (octets #x1c #x00 #x00 #x00 #x66 #x00 #x00 #x00 #x01 #x00 #x00 #x00 #x00 #x00 #x00 #x00
-                                 #x0b #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00))
+                                 #x0c #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00))
       'nami:malformed-message)
   ;; Unknown reply type.
   (fail (nami:decode-reply (octets #x10 #x00 #x00 #x00 #x01 #x00 #x00 #x00 #x07 #x00 #x00 #x00 #x00 #x00 #x00 #x00))

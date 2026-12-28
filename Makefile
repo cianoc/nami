@@ -89,9 +89,10 @@ client:
 	$(ODIN) build client -build-mode:dll $(COLLECTION) $(SHARED_LIB_FLAGS) -out:build/libnami_client.$(EXT)
 
 # Offline synthdef harness (harness/harness.odin), loaded by the Lisp system nami-engine/measure.
+# -o:speed because its FFT and windows are used on long inputs; bounds checks stay on.
 harness: fpenv
 	@mkdir -p build
-	$(ODIN) build harness -build-mode:dll $(COLLECTION) $(SHARED_LIB_FLAGS) -out:build/libnami_harness.$(EXT)
+	$(ODIN) build harness -build-mode:dll -o:speed $(COLLECTION) $(SHARED_LIB_FLAGS) -out:build/libnami_harness.$(EXT)
 
 fixtures: $(FIXTURE_LIBS)
 

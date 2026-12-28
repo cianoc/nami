@@ -130,6 +130,108 @@ NaN 0, then clamped to [0, MAX]."
                  (false (first-mismatch s (ref-harmonics 1500 (* k 110d0) (constantly 13)))
                         "width ~D channel ~D: reference" width k))))))
 
+;;; SIMD across channels beside a runtime loop (CHECK-SIMD-RULE and CHECK-SIMD-EXACT,
+;;; measure-tests.lisp): the loop is emitted as in any other region, reading a
+;;; channel's value from its lane, and its result is packed where a vector reads it.
+
+(define-test loop-region-simd
+  ;; SOLVE-NEWTON's loop, which is not SIMD across its iterations, so that the scalar
+  ;; source is all of the :simd nil build's.
+  (check-simd-rule :loop '(solve-newton (lambda (x) (- (+ x (exp x)) v)) 0))
+  ;; A sum is, in either region: 4 terms at a time.
+  (loop for (vectors value) in '((nil (lpf (list (%input 0) (%input 1)) 900)) (t (saw (list 110 220))))
+        do (nami::define-synthdef 'loop-beside '((n 4))
+             `((out 0 (let ((v ,value)) (+ v (loop for i below n :max 8 sum (/ v (+ 1 (f64 i)))))))) :internal t)
+           (true (search "_j + 4 <= " (segment-text 'loop-beside t)))
+           (is eq vectors (and (vector-state-p 'loop-beside) t))))
+
+(define-test loop-simd-exact
+  (with-inside-ugens
+    (with-narrow-simd
+      (eval '(nami:defugen loop-test-cascade (in b (stages :expand nil))
+              ;; A DO loop that carries state.
+              (state (z #(0 0 0 0 0 0)) (y 0))
+              (setf y in)
+              (loop for i below stages :max 6
+                    do (setf y (+ (* (- 1 b) y) (* b (aref z i)))) (setf (aref z i) y))
+              y))
+      (eval '(nami:defugen loop-test-clipper (u)
+              ;; A diode clipper: my-clipper of docs/guides/writing-ugens.md, without its drive.
+              (let* ((vt 0.04568d0)
+                     (k (* 2200 2.52d-9))
+                     (q (/ (abs u) (* 2 k)))
+                     (start (* (select (< u 0) -1 1)
+                               (min (abs u) (* vt (log (+ q (sqrt (+ (* q q) 1)))))))))
+                (solve-newton (lambda (v) (+ (- v u) (* k (- (exp (/ v vt)) (exp (- (/ v vt)))))))
+                              start))))
+      (eval '(nami:defugen loop-test-held (u)
+              ;; The start is the last solution, held in state.
+              (state (last 0))
+              (setf last (solve-newton (lambda (v) (- (+ v (exp v)) u)) (max -4 (min 4 last))))
+              last))
+      (eval '(nami:defugen loop-test-pair (u)
+              ;; Two unknowns.
+              (dot (solve-newton (lambda (v)
+                                   (let ((a (aref v 0)) (b (aref v 1)))
+                                     (vec (- (+ (* a a) (* b b)) (+ 1 (abs u))) (- a (* 2 b)))))
+                                 (vec 2 0.6d0))
+                   (vec 1 10))))
+      (labels ((cases (params bodies)
+                 (loop for w in '(2 3 4 5 7 8)
+                       append (loop for (what body) in bodies
+                                    for i from 0
+                                    ;; :KS, a factor per channel.
+                                    for ks = `(list ,@(loop for k below w collect (/ (+ 3 (* 2 k)) 7)))
+                                    collect (list (define-inside-ugen (numbered-name (if params 'loop-simd 'newton-simd) w i)
+                                                    w (subst ks :ks body) params)
+                                                  w what))))
+               (check-counts (cases)
+                 ;; Counts of 0, 1, the maximum, one more than the lanes, above the maximum, and
+                 ;; changed by events off the multiples of 4.
+                 (check-simd-exact cases (inputs)
+                                   :runs '((:args (:n 0)) (:args (:n 1)) (:args (:n 6)) (:args (:n 5)) (:args (:n 9))
+                                           (:args (:n 2) :events ((101 :n 6) (330 :n 1)) :start-offset 181/4))))
+               (inputs () (loop for seed from 1 to 8 collect (noise-input 600 seed))))
+        ;; In a cache that isn't WITH-NARROW-SIMD's, so by the normal rule.
+        (at::with-scratch-synthdef-cache (cache)
+          (check-counts
+           (saw-and-pulse-cases 'loop-simd-saw '(+ v (loop for i below n :max 6 sum (/ v (+ 1 (f64 i)))))
+                                '((n 6)))))
+        (check-counts
+         (cases '((n 6))
+                '(("a sum of each channel's terms, its result on that channel"
+                   (let ((v (onepole x 900)))
+                     (onepole (* v (+ 1 (loop for i below n :max 6 sum (/ v (+ 1 (f64 i)))))) 700)))
+                  ("a sum fed back to the channel its terms read"
+                   (fb (y) (+ x (* 1/8 (loop for i below n :max 6 sum (/ y (+ 1 (f64 i))))))))
+                  ("a sum with state per iteration"
+                   (+ (onepole x 900) (loop for i below n :max 6 sum (* 1/9 (sin-osc (* 300 :ks (+ 1 (f64 i))))))))
+                  ("maximize when"
+                   (let ((v (onepole x 900)))
+                     (+ v (onepole (loop for i below n :max 6 when (> (* v (+ 1 (f64 i))) 1/50)
+                                         maximize (* v (+ 1 (f64 i))))
+                                   700))))
+                  ("one collect for all channels"
+                   (let ((c (loop for i below n :max 6 collect (sin-osc (* 100 (+ 1 (f64 i)))))))
+                     (onepole (* :ks x (+ 1 (aref c 0) (aref c 2) (f64 (length c)))) 700)))
+                  ("do, carrying state" (onepole (+ x (loop-test-cascade (onepole x 900) (* 1/9 :ks) n)) 700))
+                  ("an integer sum"
+                   (onepole (+ x (* 1/900 (f64 (loop for i below n :max 6
+                                                     sum (logand (i64 (* 1000 (onepole x 900))) (+ i 21))))))
+                            700))
+                  ("integer state"
+                   (let ((v (inside-mod x))) (+ v (loop for i below n :max 6 sum (/ v (+ 1 (f64 i)))))))
+                  ("a sum, then a delay line"
+                   (let ((v (onepole x 900)))
+                     (delay-l (+ v (loop for i below n :max 6 sum (/ v (+ 1 (f64 i))))) 1/301 :max 1/50))))))
+        (check-simd-exact
+         (cases '()
+                '(("a clipper" (onepole (loop-test-clipper (* 10 (onepole x 900))) 700))
+                  ("a clipper fed back" (fb (y) (loop-test-clipper (* 9 :ks (- x (* 1/2 y))))))
+                  ("a solution held in state" (* :ks (loop-test-held (onepole x 900))))
+                  ("two unknowns" (onepole (loop-test-pair (onepole x 900)) 700))))
+         (inputs))))))
+
 ;;; A ranged count with no :max: the range's upper bound is the maximum,
 ;;; and a value above it, which :CLAMP NIL lets in, is clamped to it at run time.
 
@@ -396,6 +498,388 @@ NaN 0, then clamped to [0, MAX]."
             ;; f is 1, then 0 (no term: 0), then 2.
             (is equal '(3d0 0d0 6d0) (list (at 9 99) (at 9 120) (at 9 199)))
             (is = 3d0 (at 10 99))))))))
+
+;;; A runtime reduction whose WHEN test and term have different widths, in a
+;;; ugen called with several channels: each channel uses its own test. The
+;;; widened call must equal one call per channel, bit for bit, and the values
+;;; written here.
+
+(defparameter *when-width-cases*
+  ;; (name inputs body v-5 v1 v-3/2): the last sample's value for A = -5, 1
+  ;; and -3/2, with N = 3. A third input is the array #(-2 0 2 4 -1 3 1 5).
+  '(;; The test wider than the term (the first is the roadmap's example).
+    (sum-t (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> a 0) sum 1)) 0 3 0)
+    (max-t (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> (+ a i) 0) maximize (- 10 i))) 0 10 8)
+    (min-t (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> (+ a i) 0) minimize (+ i 1))) 0 1 3)
+    ;; The term wider than the test.
+    (sum-v (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> i 0) sum (* a (+ i 1)))) -25 5 -15/2)
+    (max-v (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> i 0) maximize (* a (+ i 1)))) -10 3 -3)
+    (min-v (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> i 0) minimize (* a (+ i 1)))) -15 2 -9/2)
+    ;; Both as wide.
+    (sum-b (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> (+ a i) 0) sum (* a (+ i 1)))) 0 6 -9/2)
+    (max-b (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> (+ a i) 0) maximize (* a (+ i 1)))) 0 3 -9/2)
+    (min-b (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> (+ a i) 0) minimize (* a (+ i 1)))) 0 1 -9/2)
+    ;; A test on an array's elements: a literal array's, and an array input's.
+    (sum-x (a (n :expand nil))
+     ((let ((v #(-2 0 2 4 -1 3 1 5))) (loop for x across v for i below (i64 n) :max 8 when (> x a) sum 1))) 3 1 2)
+    (min-x (a (n :expand nil))
+     ((let ((v #(-2 0 2 4 -1 3 1 5))) (loop for x across v for i below (i64 n) :max 8 when (> x a) minimize x)))
+     -2 2 0)
+    (max-x (a (n :expand nil) (xs :type (array :max 8)))
+     ((loop for x across xs for i below (i64 n) :max 8 when (< x a) maximize x)) 0 0 -2)
+    ;; Into a delay line, in a local-feedback, and a test that reads the feedback.
+    (sum-d (a (n :expand nil))
+     ((delay-n (loop for i below (i64 n) :max 8 when (> a 0) sum 1) (/ 3 (sample-rate)) :max 1/100)) 0 3 0)
+    (sum-l (a (n :expand nil))
+     ((local-feedback (y :delay 2) (+ (* y 1/2) (loop for i below (i64 n) :max 8 when (> a 0) sum 1))))
+     0 765/128 0)
+    (sum-f (a (n :expand nil))
+     ((local-feedback (y :delay 2) (+ (* y 1/2) (loop for i below (i64 n) :max 8 when (> (+ a y) 0) sum 1))))
+     0 765/128 0)
+    ;; State: a ugen in the test, and the sum added up.
+    (sum-u (a (n :expand nil)) ((loop for i below (i64 n) :max 8 when (> (onepole a 1000) 0) sum 1)) 0 3 0)
+    (sum-s (a (n :expand nil))
+     ((state (s 0)) (setf s (+ s (loop for i below (i64 n) :max 8 when (> a 0) sum 1))) s) 0 48 0)))
+
+(define-test loop-when-widths
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((frames 16)
+          (widths '((p q) (p q r) (p q r q) (p q r q r)))
+          (names (loop for (name) in *when-width-cases*
+                       collect (intern (format nil "WW-~A" name) :nami-engine/measure-tests)))
+          (arrays (loop for (nil inputs) in *when-width-cases*
+                        collect (when (cddr inputs) '(#(-2 0 2 4 -1 3 1 5))))))
+      (unwind-protect
+           (progn
+             (loop for name in names
+                   for (nil inputs body) in *when-width-cases*
+                   do (nami::register-ugen name inputs body))
+             (nami::define-synthdef 'loop-ww-alone '((p -5) (q 1) (r -3/2) (n 3))
+               `((out 0 (list ,@(loop for u in names
+                                      for more in arrays
+                                      append (loop for c in '(p q r) collect `(,u ,c n ,@more)))))))
+             ;; Two to five channels: every split into SIMD lanes.
+             (nami::define-synthdef 'loop-ww-wide '((p -5) (q 1) (r -3/2) (n 3))
+               `((out 0 (list ,@(loop for u in names
+                                      for more in arrays
+                                      append (loop for channels in widths
+                                                   append (loop for k below (length channels)
+                                                                collect `(chan (,u (list ,@channels) n ,@more)
+                                                                               ,k))))))))
+             ;; Three iterations (the scalar tail), and seven (a vector of four, and the tail).
+             (dolist (n '(3d0 7d0))
+               (flet ((outputs (name simd)
+                        (am:run-synthdef name :frames frames :simd simd :args (list :n n))))
+                 (let ((want (outputs 'loop-ww-alone nil)))
+                   (when (= n 3)
+                     (is equalp
+                         (loop for (nil nil nil . values) in *when-width-cases*
+                               append (mapcar (lambda (v) (float v 1d0)) values))
+                         (mapcar (lambda (v) (aref v (1- frames))) want)))
+                   (dolist (simd '(t nil))
+                     (let ((got (outputs 'loop-ww-wide simd)))
+                       (loop for u in names
+                             for alone = want then (nthcdr 3 alone)
+                             do (dolist (channels widths)
+                                  (dolist (c channels)
+                                    (false (first-mismatch (pop got) (nth (position c '(p q r)) alone))
+                                           "~A, A = ~A of ~D, n = ~A ~:[scalar~;SIMD~]"
+                                           u c (length channels) n simd))))
+                       (is = 0 (length got))))))))
+        (dolist (name names)
+          (remhash (symbol-name name) nami::*ugens*))))))
+
+;;; WHEN with DO: where the test is 0 the state variables keep their values, for
+;;; runtime and constant counts, with one channel and several.
+
+(defparameter *do-when-cases*
+  ;; (name inputs body v-5 v1 v-3/2): the value after 4 samples for A = -5, 1 and
+  ;; -3/2, with N = 3.
+  '((run (a (n :expand nil))
+     ((state (s 0)) (loop for i below (i64 n) :max 8 when (> a 0) do (setf s (+ s 1))) s) 0 12 0)
+    (iter (a (n :expand nil))
+     ((state (s 0)) (loop for i below (i64 n) :max 8 when (> (+ a i) 0) do (setf s (+ s i 1))) s) 0 24 12)
+    ;; Constant counts: 0 + 1 + 2 where A + I > 0.
+    (const (a (n :expand nil))
+     ((state (s 0)) (loop for i below 3 when (> (+ a i) 0) do (setf s (+ s i 1))) (+ s (* 0 n))) 0 24 12)
+    ;; The test sees what the iterations before it set: S stops at 2 or more.
+    (reads (a (n :expand nil))
+     ((state (s 0)) (loop for i below (i64 n) :max 8 when (< s 2) do (setf s (+ s a))) s) -60 2 -18)
+    (creads (a (n :expand nil))
+     ((state (s 0)) (loop for i below 3 when (< s 2) do (setf s (+ s a))) (+ s (* 0 n))) -60 2 -18)
+    ;; Its own setting of S does not change the test: both are set, or neither.
+    (both (a (n :expand nil))
+     ((state (s 0) (r 0))
+      (loop for i below (i64 n) :max 8 when (< s 1) do (setf s (+ s a)) (setf r (+ r 1)))
+      (+ (* 100 r) s))
+     1140 101 1182)
+    ;; An element of a state array, by a literal and a computed index.
+    (array (a (n :expand nil))
+     ((state (s #(0 0 0)))
+      (loop for i below (i64 n) :max 8 when (> (+ a i) 0) do (setf (aref s i) (+ (aref s i) 1)))
+      (+ (aref s 0) (* 10 (aref s 1)) (* 100 (aref s 2))))
+     0 444 400)
+    ;; An integer state variable, and a test that is an integer.
+    (int (a (n :expand nil))
+     ((state (s 0 :type i32)) (loop for i below (i64 n) :max 8 when (mod i 2) do (setf s (+ s 1))) (+ s (* 0 a)))
+     4 4 4)
+    ;; A test on an array's elements.
+    (across (a (n :expand nil))
+     ((state (s 0))
+      (let ((v #(-2 0 2))) (loop for x across v for i below (i64 n) :max 3 when (> x a) do (setf s (+ s x))))
+      s)
+     0 8 8)))
+
+(define-test loop-do-when
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((names (loop for (name) in *do-when-cases*
+                       collect (intern (format nil "DW-~A" name) :nami-engine/measure-tests)))
+          (channels '(p q r p q)))      ; four lanes, and one channel alone
+      (unwind-protect
+           (progn
+             (loop for name in names
+                   for (nil inputs body) in *do-when-cases*
+                   do (nami::register-ugen name inputs body))
+             (nami::define-synthdef 'loop-dw '((p -5) (q 1) (r -3/2) (n 3))
+               `((out 0 (list ,@(loop for u in names
+                                      append (loop for c in '(p q r) collect `(,u ,c n))
+                                      append (loop for k below (length channels)
+                                                   collect `(chan (,u (list ,@channels) n) ,k)))))))
+             (dolist (simd '(t nil))
+               (let ((outs (am:run-synthdef 'loop-dw :frames 4 :simd simd)))
+                 (loop for name in names
+                       for (nil nil nil . values) in *do-when-cases*
+                       do (loop for c in (append '(p q r) channels)
+                                do (is = (nth (position c '(p q r)) values) (aref (pop outs) 3)
+                                       "~A, A = ~A ~:[scalar~;SIMD~]" name c simd)))))
+             ;; A test with several channels: a state variable has one.
+             (nami::register-ugen 'dw-wide '((xs :expand nil))
+                                  '((state (s 0)) (loop for i below 3 when (> xs i) do (setf s (+ s 1))) s))
+             (nami::register-ugen 'dw-wide-n '((xs :expand nil) (n :expand nil))
+                                  '((state (s 0))
+                                    (loop for i below n :max 3 when (> xs i) do (setf s (+ s 1)))
+                                    s))
+             (is eq nil (loop-compile-message '((x 1) (n 2)) '((out 0 (+ (dw-wide x) (dw-wide-n x n))))))
+             (loop for call in '((dw-wide (list x 2 3)) (dw-wide-n (list x 2 3) n))
+                   for loop in '("(LOOP FOR I BELOW 3 WHEN (> XS I) DO (SETF S (+ S 1)))"
+                                 "(LOOP FOR I BELOW N :MAX 3 WHEN (> XS I) DO (SETF S (+ S 1)))")
+                   do (let ((m (loop-compile-message '((x 1) (n 2)) `((out 0 ,call)))))
+                        (true (and m (search "3 channels" m) (search loop m) (search ":EXPAND NIL" m)
+                                   (search "CHAN" m))
+                              "~S" m))))
+        (dolist (name (list* 'dw-wide 'dw-wide-n names))
+          (remhash (symbol-name name) nami::*ugens*))))))
+
+;;; A call of several channels of a ugen whose runtime loop collects, or goes
+;;; across, values that differ by channel: each channel is as a call of its own
+;;; (ONCE-PER-CHANNEL-P, defugen.lisp), bit for bit, state and delays included.
+
+(defparameter *per-channel-cases*
+  ;; (name inputs body . more): called as (name a b n . more), A expanding to the
+  ;; channels and B, two channels wide, to theirs.
+  '(;; COLLECT: the test, the term, both, a constant count, the length alone.
+    (test ((let ((c (loop for i below (i64 n) :max 6 when (> (+ a i) 0) collect (+ i 1))))
+             (+ (aref c 1) (* 100 (length c))))))
+    (term ((let ((c (loop for i below (i64 n) :max 6 collect (* a (+ i 1))))) (aref c 2))))
+    (both ((let ((c (loop for i below (i64 n) :max 6 when (> (+ a i) b) collect (* a (+ i b)))))
+             (mix (channels c)))))
+    (const ((aref (loop for i below 5 when (> (+ a i) 0) collect (+ i 1)) 0)))
+    (len ((f64 (length (loop for i below 5 when (> (+ a i) 0) collect i)))))
+    ;; State in the body, beside the loop, and in a delay, a feedback and a DO after it.
+    (state ((state (s 0))
+            (let ((c (loop for i below (i64 n) :max 6 when (> (sin-osc (* 50 (+ i 1))) (* a 1/10))
+                           collect (onepole (* a (+ i 1)) 500))))
+              (setf s (+ (* 1/2 s) (aref c 1)))
+              s)))
+    (delay ((let ((c (loop for i below (i64 n) :max 6 collect (* a (+ i 1)))))
+              (+ (delay-n (aref c 1) (/ 70 (sample-rate)) :max 1/100)
+                 (delay-l (aref c 2) (/ (+ 20 a) (sample-rate)) :max 1/100)))))
+    (local ((local-feedback (y :delay 3)
+              (let ((c (loop for i below (i64 n) :max 6 when (> (+ a i) y) collect (+ i (* 1/2 y)))))
+                (+ (* 1/4 a) (aref c 0))))))
+    (do ((state (s 0))
+         (let ((c (loop for i below (i64 n) :max 6 when (> (+ a i) 0) collect (+ a i)))
+               (v (vec a (* 2 a) (- a) b)))
+           (loop for x across v for i below (i64 n) :max 4
+                 when (< x (aref c 0)) do (setf s (+ (* 1/2 s) x i)))
+           s)))
+    ;; ACROSS elements of the call's: in the term, the test, with a delay and state, a
+    ;; state array.
+    (across ((let ((v (vec a (* 2 a) (- a) b))) (loop for x across v for i below (i64 n) :max 4 sum (* x i)))))
+    (across-t ((let ((v (vec a (* 2 a) (- a) b)))
+                 (loop for x across v for i below (i64 n) :max 4 when (> x 0) maximize i))))
+    (across-d ((let ((v (vec (delay-n a (/ 3 (sample-rate)) :max 1/100) (onepole a 500) b)))
+                 (loop for x across v for i below (i64 n) :max 3 sum (onepole x 900)))))
+    (across-s ((state (s #(0 0 0)))
+               (setf (aref s 0) a)
+               (setf (aref s 1) (+ (* 1/2 (aref s 1)) b))
+               (loop for x across s for i below (i64 n) :max 3 when (> x 0) sum x)))
+    ;; What the call shares: an input declared :EXPAND NIL, an array and a literal input.
+    (shared ((let ((c (loop for x across xs when (> x (* a (chan ys 1))) collect (+ x (chan ys 0)))))
+               (+ (aref c 0) (if (eq mode :len) (length c) 0))))
+            #(-3 0 2 5) (list a1 2) :mode :len)
+    ;; Nested: a ugen that collects, called by one that does not, twice removed.
+    (nested ((+ b (pc-mid (* 2 a) n))))))
+
+(defun define-per-channel-ugens (names)
+  (eval '(nami:defugen pc-leaf (a (n :expand nil))
+          (let ((c (loop for i below (i64 n) :max 6 when (> (+ a i) 0) collect (onepole (+ a i) 700))))
+            (+ (aref c 0) (length c)))))
+  (eval '(nami:defugen pc-mid (a (n :expand nil)) (* 1/2 (pc-leaf (+ a 1) n))))
+  (loop for name in names
+        for (nil body . more) in *per-channel-cases*
+        do (nami::register-ugen name (append '(a b (n :expand nil))
+                                             (when more
+                                               '((xs :type (array :max 4)) (ys :expand nil)
+                                                 (mode :one-of (:len :plain)))))
+                                body)))
+
+(defun remove-per-channel-ugens (names)
+  (dolist (name (list* 'pc-leaf 'pc-mid names))
+    (remhash (symbol-name name) nami::*ugens*)))
+
+(define-test loop-once-per-channel
+  (at::with-scratch-synthdef-cache (cache)
+    (let* ((frames 200)
+           (names (loop for (name) in *per-channel-cases*
+                        collect (intern (format nil "PC-~A" name) :nami-engine/measure-tests)))
+           (params '((p -5) (q 1) (r -3/2) (n 4)))
+           ;; Audio rate, but for one channel that is a parameter alone.
+           (channels '((+ p (* 6 (sin-osc 700))) (+ q (sin-osc 300)) r (+ r (* 2 (sin-osc 900)))
+                       (* q (sin-osc 1100)))))
+      (flet ((call (name more a b)
+               `(,name ,a ,b n ,@(subst 'p 'a1 more))))
+        (unwind-protect
+             (progn
+               (define-per-channel-ugens names)
+               ;; Three ugens per synthdef.
+               (loop with groups = (loop for i below (length names) by 3 collect i)
+                     for from in groups
+                     for alone = (intern (format nil "PC-ALONE-~D" from) :nami-engine/measure-tests)
+                     for wide = (intern (format nil "PC-WIDE-~D" from) :nami-engine/measure-tests)
+                     for cases = (loop for name in (nthcdr from names)
+                                       for (nil nil . more) in (nthcdr from *per-channel-cases*)
+                                       repeat 3 collect (cons name more))
+                     do (nami::define-synthdef alone params
+                          `((out 0 (list ,@(loop for (name . more) in cases
+                                                 append (loop for a in channels
+                                                              for k from 0
+                                                              collect (call name more a (if (evenp k) 'q 'r))))))))
+                        (nami::define-synthdef wide params
+                          `((out 0 (list ,@(loop for (name . more) in cases
+                                                 append (loop for w from 2 to 5
+                                                              append (loop for k below w
+                                                                           collect `(chan ,(call name more
+                                                                                                 `(list ,@(subseq channels 0 w))
+                                                                                                 '(list q r))
+                                                                                          ,k))))))))
+                        (dolist (n '(4 6))
+                          (let ((want (am:run-synthdef alone :frames frames :simd nil :args (list :n n))))
+                            (dolist (simd '(t nil))
+                              (let ((got (am:run-synthdef wide :frames frames :simd simd :args (list :n n))))
+                                (loop for (name) in cases
+                                      for its = want then (nthcdr 5 its)
+                                      ;; Not all the same: the channels are told apart.
+                                      do (isnt equalp (first its) (second its) "~A" name)
+                                         (loop for w from 2 to 5
+                                               do (dotimes (k w)
+                                                    (false (first-mismatch (pop got) (nth k its))
+                                                           "~A, channel ~D of ~D, n = ~D ~:[scalar~;SIMD~]"
+                                                           name k w n simd))))
+                                (is = 0 (length got))))))))
+          (remove-per-channel-ugens names))))))
+
+;;; Random ugens beside such a loop: each channel draws numbers of its own, as in
+;;; any ugen called with several channels, and a seed repeats them.
+
+(define-test loop-once-per-channel-random
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((ugens '(pcr-plain pcr-term pcr-test pcr-across pcr-outer)))
+      (unwind-protect
+           (progn
+             (nami::register-ugen 'pcr-plain '(a) '((+ a (white-noise))))
+             (nami::register-ugen 'pcr-term '(a)
+                                  '((let* ((w (white-noise))
+                                           (c (loop for i below 4 when (> i 0) collect (+ (* a i) w))))
+                                      (aref c 0))))
+             (nami::register-ugen 'pcr-test '(a)
+                                  '((let* ((w (white-noise))
+                                           (c (loop for i below 4 when (> w (/ i 4)) collect a)))
+                                      (+ w (length c)))))
+             (nami::register-ugen 'pcr-across '(a (n :expand nil))
+                                  '((let ((v (vec a (white-noise) (rand-bipolar))))
+                                      (loop for x across v for i below (i64 n) :max 3 sum x))))
+             (nami::register-ugen 'pcr-outer '(a) '((* 1/2 (pcr-term (+ a (white-noise))))))
+             (loop for name in ugens
+                   for more = (when (eq name 'pcr-across) '(n))
+                   do (nami::define-synthdef 'pcr-wide '((p 1) (n 3))
+                        `((out 0 (,name (list p p p p p) ,@more))))
+                      (nami::define-synthdef 'pcr-alone '((p 1) (n 3))
+                        `((out 0 (list ,@(loop repeat 5 collect `(,name p ,@more))))))
+                      (flet ((run (synthdef seed simd)
+                               (am:run-synthdef synthdef :frames 300 :seed seed :simd simd)))
+                        (let ((wide (run 'pcr-wide 7 t)))
+                          ;; The same input on every channel, and no two outputs alike.
+                          (loop for (y . others) on wide
+                                do (true (notany (lambda (z) (equalp y z)) others) "~A: two channels alike" name))
+                          (is equalp wide (run 'pcr-alone 7 nil) "~A: one call per channel" name)
+                          (is equalp wide (run 'pcr-wide 7 t) "~A: the seed repeats it" name)
+                          (is equalp wide (run 'pcr-wide 7 nil) "~A: scalar" name)
+                          (loop for y in wide
+                                for z in (run 'pcr-wide 8 t)
+                                do (isnt equalp y z "~A: another seed" name))))))
+        (dolist (name ugens)
+          (remhash (symbol-name name) nami::*ugens*))))))
+
+;;; Redefining a ugen, live, into one that must be inlined once per channel, and
+;;; back: a synthdef that calls it with several channels through another ugen follows.
+
+(define-test loop-once-per-channel-redefinition
+  (at::with-propagation-scratch (:ugens (pcd-inner pcd-outer) :synthdefs (pcd))
+    (at::with-scratch-synthdef-cache (cache)
+      (flet ((outs ()
+               (mapcar (lambda (v) (aref v 0)) (am:run-synthdef 'pcd :frames 1))))
+        (eval '(nami:defugen pcd-inner (a) (* 2 a)))
+        (eval '(nami:defugen pcd-outer (a) (+ 1 (pcd-inner a))))
+        (nami::define-synthdef 'pcd '((p 1) (q 2) (r 3)) '((out 0 (pcd-outer (list p q r)))))
+        (is equal '(3d0 5d0 7d0) (outs))
+        (let ((hash (nami:synthdef-hash 'pcd 64)))
+          (eval '(nami:defugen pcd-inner (a)
+                  (aref (loop for i below 4 when (>= i a) collect (* 10 i)) 0)))
+          (isnt string= hash (nami:synthdef-hash 'pcd 64))
+          (is equal '(11d0 21d0 31d0) (outs))
+          (eval '(nami:defugen pcd-inner (a) (* 2 a)))
+          (is string= hash (nami:synthdef-hash 'pcd 64))
+          (is equal '(3d0 5d0 7d0) (outs)))))))
+
+;;; Every other ugen is widened as before: one node per operation, however many
+;;; channels, also when its loop collects what all channels share.
+
+(define-test loop-once-per-channel-only
+  (at::with-scratch-synthdef-cache (cache)
+    (flet ((loops (name &rest args)
+             (nami::define-synthdef 'pco '((p 1) (q 2) (r 3) (n 3)) `((out 0 (,name ,@args))))
+             (count :loop (nami:synthdef-ir 'pco) :key #'second)))
+      (unwind-protect
+           (progn
+             ;; A reduction, and a DO.
+             (nami::register-ugen 'pco-sum '(a (n :expand nil))
+                                  '((loop for i below (i64 n) :max 4 when (> a i) sum (* a i))))
+             (is = 1 (loops 'pco-sum '(list p q r) 'n))
+             (nami::register-ugen 'pco-do '(a (n :expand nil))
+                                  '((state (s 0)) (loop for i below (i64 n) :max 4 when (> a i) do (setf s a)) s))
+             (is = 1 (loops 'pco-do '(list p q r) 'n))
+             ;; COLLECT and ACROSS of B, one channel in the call or several.
+             (nami::register-ugen 'pco-collect '(a b)
+                                  '((* a (aref (loop for i below 4 when (> i b) collect (* i b)) 0))))
+             (is = 1 (loops 'pco-collect '(list p q r) 'q))
+             (is = 3 (loops 'pco-collect 'p '(list p q r)))
+             (nami::register-ugen 'pco-across '(a b (n :expand nil))
+                                  '((* a (loop for x across (vec b 1 2) for i below (i64 n) :max 3 sum x))))
+             (is = 1 (loops 'pco-across '(list p q r) 'q 'n))
+             (is = 3 (loops 'pco-across 'p '(list p q r) 'n)))
+        (dolist (name '("PCO-SUM" "PCO-DO" "PCO-COLLECT" "PCO-ACROSS"))
+          (remhash name nami::*ugens*))))))
 
 ;;; A FROM count beyond the i64 range saturates instead of wrapping to a
 ;;; negative count: it runs the maximum.

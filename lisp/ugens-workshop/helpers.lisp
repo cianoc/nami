@@ -51,7 +51,7 @@ Examples:
 (measure:ugen-output '(freq-clamp) 3 :inputs (list (map '(vector double-float) (lambda (x) (float x 1d0)) '(-5 1000 30000))))
 => #(0.0d0 1000.0d0 23520.0d0)")
 
-(defugen hz->pole ((freq :range (0 24000) :default 1000 :units "Hz"))
+(defugen hz->pole ((freq :range (0 (:nyquist 1)) :default 1000 :units "Hz"))
   :description "The pole exp(-2π FREQ / sr) of a one-pole lowpass at FREQ."
   (exp (/ (* -2 pi freq) (sample-rate))))
 

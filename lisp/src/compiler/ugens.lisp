@@ -14,7 +14,7 @@
 ;;;; functions SBCL's TAN, SIN, ... call for a double, so references can match
 ;;;; bit for bit.
 
-(defparameter *compiler-version* "0.30.0"
+(defparameter *compiler-version* "0.41.0"
   "The version of the defsynth compiler, a string; part of every synthdef
 hash, so a new compiler rebuilds every synthdef.
 
@@ -41,6 +41,9 @@ computed and the source emitted, in the same thread. True (the default):
 a :per-sample region of width N >= 2 computes its values and state in
 #simd[W]f64 lanes (SIMD across channels; see EMIT-SYNTHDEF-BODY), and
 :vector regions are vectorised across time when *VECTORIZE-ACROSS-TIME*.
+A region with a delay line, a runtime loop or a local-feedback is computed in
+lanes only when it is wide because of a vector at least 32 wide inside one
+channel, as SAW's is, not because of its many channels (see SYNTHDEF-REGIONS).
 NIL: no SIMD at all; every channel is scalar code. Part of the synthdef
 hash.
 
@@ -102,6 +105,10 @@ digits becomes _, and a leading digit gets a s_ prefix."
             "F64" "I8" "I16" "I32" "I64" "U8" "U16" "U32" "U64"
             ;; Arrays (graph.lisp) and their IR ops.
             "AREF" "LENGTH" "CHANNELS" "PARAM-ELT" "PARAM-LEN" "PARAM-RANGE"
+            ;; Vectors and matrices (linalg.lisp).
+            "VEC" "MAT" "MREF" "IDENTITY-MAT" "DOT" "MAT*" "TRANSPOSE" "SOLVE"
+            ;; SOLVE-NEWTON (newton.lisp) and its IR op.
+            "SOLVE-NEWTON" "LOOP-NEWTON"
             ;; Loops (loops.lisp) and their IR ops.
             "LOOP" "LOOP-REDUCE" "LOOP-COLLECT" "LOOP-DO" "LOOP-ELT" "LOOP-LEN" "LOOP-CARRY"
             "LOOP-NEXT" "LOOP-FINAL" "PARAM-AT" "ARRAY-AT"
@@ -111,6 +118,10 @@ digits becomes _, and a leading digit gets a s_ prefix."
             "LOCAL-FEEDBACK" "LFB-VAR" "LFB"
             ;; SELECT-NTH (graph.lisp).
             "SELECT-NTH"
+            ;; Time values (graph.lisp).
+            "SAMPLE-TIME" "SESSION-SECONDS" "NODE-ELAPSED"
+            ;; Stability checks (graph.lisp) and their IR op.
+            "LOAD-CHECK"
             ;; The forms that choose as the body compiles (conditions.lisp).
             "IF" "WHEN" "UNLESS" "COND" "CASE" "ECASE"
             ;; The operators of their conditions that are none here otherwise.
@@ -182,8 +193,13 @@ Examples:
   (ugens '() :read-only t)              ; names of the ugens it inlines, transitively
   (calls '() :read-only t)              ; names of the ugens the body itself calls, inlined or not
   (held-defaults '() :read-only t)      ; *HELD-DEFAULTS* of its body and the ugens it inlines
-  (declared '() :read-only t))          ; (id lo hi arg-ids): the outputs of calls in it of ugens
+  (checks '() :read-only t)             ; (id . form): its :load-check nodes and the LOAD-CHECK
+                                        ; form of each, its own or an inlined ugen's
+  (declared '() :read-only t)           ; (id lo hi arg-ids): the outputs of calls in it of ugens
                                         ; with an :output-range, for range analysis (ranges.lisp)
+  (inner '() :read-only t))             ; ids of its state variables wider than one channel whose
+                                        ; width is a ugen's own, not that of a value given to it:
+                                        ; for the choice of SIMD (SIMD-REGION-P)
 
 (defvar *ugens* (make-hash-table :test 'equal :synchronized t)
   "Ugens by symbol name. Operators in a body are matched by symbol name, so

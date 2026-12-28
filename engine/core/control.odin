@@ -378,19 +378,24 @@ post_to_rt :: proc(c: ^Control, m: Rt_Msg) -> bool {
 // Validation opens each library once (a path named by several entries, or a
 // hash loaded already, is not loaded twice); the defs it newly loads are
 // registered at once, and unloaded again if any entry fails, so a failed LOAD
-// leaves nothing bound and nothing loaded. The reply is one invalid_argument
-// error naming every failing entry. Library defs no entry names stay unbound
-// and are unloaded again.
+// leaves nothing bound and nothing loaded. The reply is one error. When any
+// entry names a def whose stability check failed, it is load_check_failed: the
+// node field is the index of the first such entry, and the message is that
+// check's, then the other failing entries. Otherwise it is invalid_argument,
+// naming every failing entry. Library defs no entry names stay unbound and are
+// unloaded again; a failed check of theirs is no error.
 @(private = "file")
 control_load_entries :: proc(c: ^Control, rid: u64, cmd: Cmd_Load_Synthdef) {
 	Opened :: struct {
-		defs: [dynamic]^Loaded_Def,
-		err:  string, // "" when the library opened
+		defs:   [dynamic]^Loaded_Def,
+		failed: [dynamic]Failed_Check,
+		err:    string, // "" when the library opened
 	}
 	opened: map[string]Opened // keyed by entry path (borrowed from the message)
 	defer {
-		for _, o in opened {
+		for _, &o in opened {
 			delete(o.defs)
+			delete_failed_checks(&o.failed)
 			delete(o.err)
 		}
 		delete(opened)
@@ -405,6 +410,8 @@ control_load_entries :: proc(c: ^Control, rid: u64, cmd: Cmd_Load_Synthdef) {
 	strings.builder_init(&problems)
 	defer strings.builder_destroy(&problems)
 	failed := 0
+	check_entry := -1 // the first entry whose def's stability check failed
+	check_message := "" // that check's (borrowed from opened)
 
 	pos := 0
 	for i in 0 ..< int(cmd.count) {
@@ -418,7 +425,7 @@ control_load_entries :: proc(c: ^Control, rid: u64, cmd: Cmd_Load_Synthdef) {
 		if e.path not_in opened {
 			o: Opened
 			defs: [dynamic]^Loaded_Def
-			err, msg := load_library(e.path, &c.load_env, &defs, c.by_hash)
+			err, msg := load_library(e.path, &c.load_env, &defs, &o.failed, c.by_hash)
 			if err != .None {
 				o.err = msg
 				delete(defs)
@@ -441,6 +448,7 @@ control_load_entries :: proc(c: ^Control, rid: u64, cmd: Cmd_Load_Synthdef) {
 		}
 		o := opened[e.path]
 		reason := ""
+		check_failed := false
 		found: ^Loaded_Def
 		if o.err != "" {
 			reason = o.err
@@ -453,14 +461,30 @@ control_load_entries :: proc(c: ^Control, rid: u64, cmd: Cmd_Load_Synthdef) {
 					break
 				}
 			}
-			if found == nil {reason = "the library has no such descriptor"}
+			if found == nil {
+				reason = "the library has no such descriptor"
+				for f in o.failed {
+					if f.name == e.descriptor {
+						reason = f.message
+						check_failed = true
+						break
+					}
+				}
+			}
 		}
-		if reason != "" {
+		if check_failed || reason != "" {
 			failed += 1
-			fmt.sbprintf(
-				&problems, "\n  entry %d (path %q, descriptor %q, name %q): %s",
-				i, e.path, e.descriptor, e.display_name, reason,
-			)
+			if check_failed && check_entry < 0 {
+				check_entry = i
+				check_message = reason
+			} else {
+				// The client finds these lines by their start, "\n  entry N (path " (FAILED-CHECK-MESSAGE,
+				// lisp/src/nodes.lisp): change both together.
+				fmt.sbprintf(
+					&problems, "\n  entry %d (path %q, descriptor %q, name %q): %s",
+					i, e.path, e.descriptor, e.display_name, reason,
+				)
+			}
 		}
 		append(&bound, found)
 		append(&names, e.display_name)
@@ -468,6 +492,12 @@ control_load_entries :: proc(c: ^Control, rid: u64, cmd: Cmd_Load_Synthdef) {
 
 	if failed > 0 {
 		for d in new_defs {unload_if_unused(c, d)}
+		if check_entry >= 0 {
+			reply_error(c, rid, .load_check_failed, u64(check_entry), fmt.aprintf(
+				"%s%s", check_message, strings.to_string(problems),
+			))
+			return
+		}
 		reply_error(c, rid, .invalid_argument, 0, fmt.aprintf(
 			"LOAD_SYNTHDEF: %d of %d entries failed, nothing was bound:%s", failed, cmd.count, strings.to_string(problems),
 		))

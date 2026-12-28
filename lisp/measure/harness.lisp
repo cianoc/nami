@@ -62,7 +62,7 @@ Examples:
 (defparameter +harness-exports+
   '("ah_open" "ah_block_size" "ah_close" "ah_num_defs" "ah_def_info" "ah_new" "ah_start" "ah_run" "ah_ifft_real"
     "ah_set_ftz" "ah_ftz_enabled" "ah_free" "ah_last_error" "ah_now_ns" "ah_fft_real" "ah_window_fill"
-    "ah_reset" "ah_state_equals_image" "ah_run_timed" "ah_run_grouped"))
+    "ah_set_time" "ah_reset" "ah_state_equals_image" "ah_run_timed" "ah_run_grouped"))
 
 (defun load-harness-library ()
   "Loads the harness library from *HARNESS-LIBRARY-PATH* (once; again if the
@@ -331,8 +331,10 @@ Without it, or with a name that has no synthdef under the hash (which is no erro
 the hash alone tells: the warning names the one synthdef that was hashed as it, or,
 when several were, names none and is only of defaults that all of them declare.
 Returns a HARNESS-LIBRARY. Signals HARNESS-ERROR for a missing or invalid
-BLOCK-SIZE or SAMPLE-RATE, a library the harness cannot open, or one without a
-synthdef of HASH.
+BLOCK-SIZE or SAMPLE-RATE, a library the harness cannot open, one without a
+synthdef of HASH, or one holding a synthdef, chosen or not, with a stability check
+(LOAD-CHECK, see NAMI:DEFSYNTH) that fails at SAMPLE-RATE: the error then has that
+synthdef's hash and the check's message.
 
 Examples:
 (nami:defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
@@ -630,7 +632,9 @@ Examples:
      (unwind-protect (progn ,@body)
        (free-synthdef-instance ,var))))
 
-(defun %start-instance (inst arg-list offset frac &optional (seed 0))
+(defun %start-instance (inst arg-list offset frac &optional (seed 0) (sample-time 0))
+  (check-status (ah-call "ah_set_time" :pointer (live-instance-pointer inst) :int64 sample-time :int32)
+                "run-synthdef: ah_set_time")
   (let ((nargs (length arg-list))
         (nvals (reduce #'+ arg-list :key (lambda (a) (length (cdr a))))))
     (cffi:with-foreign-objects ((idx :uint16 (max nargs 1)) (counts :uint16 (max nargs 1))
@@ -761,9 +765,16 @@ and the wall time of the call."
            (check-status status "run grouped: ah_run_grouped")))))
     (values out-vectors group-ns elapsed)))
 
-(defun start-synthdef-instance (inst &key args (start-offset 0) (seed 0))
-  "Runs `start` on INST with ARGS, START-OFFSET and SEED, as RUN-SYNTHDEF's,
-and returns INST.
+(defun check-sample-time (sample-time)
+  "Signals a TYPE-ERROR unless SAMPLE-TIME is one ah_set_time takes: up to 2^62,
+so that no render reaches 2^63, where the engine's counter would wrap."
+  (check-type sample-time (integer 0 #.(expt 2 62)) "an integer from 0 to 2^62"))
+
+(defun start-synthdef-instance (inst &key args (start-offset 0) (seed 0) (sample-time 0))
+  "Runs `start` on INST with ARGS, START-OFFSET, SEED and SAMPLE-TIME, as
+RUN-SYNTHDEF's, and returns INST. SAMPLE-TIME is the engine's sample counter at
+the first frame INST renders, an integer from 0 to 2^62 (default 0; anything else
+is a TYPE-ERROR); later calls of RENDER-SYNTHDEF-INSTANCE count on from there.
 
 Examples:
 (nami:defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
@@ -772,11 +783,21 @@ Examples:
   (unwind-protect (with-synthdef-instance (inst lib)
                     (eq inst (start-synthdef-instance inst :args '(:amp 1))))
     (close-synthdef-library lib)))
-=> T"
+=> T
+(nami:defsynth doc-clock () (out 0 (sample-time)))
+(let ((lib (open-synthdef-library (nami:build-synthdef 'doc-clock :block-size 64)
+                                  :block-size 64)))
+  (unwind-protect (with-synthdef-instance (inst lib)
+                    (start-synthdef-instance inst :sample-time 1000)
+                    (list (render-synthdef-instance inst :frames 2)
+                          (render-synthdef-instance inst :frames 2)))
+    (close-synthdef-library lib)))
+=> ((#(1000.0d0 1001.0d0)) (#(1002.0d0 1003.0d0)))"
   (check-type seed (unsigned-byte 64))
+  (check-sample-time sample-time)
   (multiple-value-bind (arg-list offset frac)
       (parse-start-args (synthdef-instance-info inst) args start-offset "start-synthdef-instance")
-    (%start-instance inst arg-list offset frac seed))
+    (%start-instance inst arg-list offset frac seed sample-time))
   inst)
 
 (defun render-synthdef-instance (inst &key frames inputs events
@@ -821,29 +842,11 @@ Examples:
   (check-status (ah-call "ah_reset" :pointer (live-instance-pointer inst) :int32) "ah_reset")
   inst)
 
-(defun delay-lines-synthdef (name block-size)
-  "The registered synthdef (a symbol) that has delay lines, a delay (:DELAY)
-or local feedback through a line (:LFB-VAR) in its IR, and whose hash at
-BLOCK-SIZE is NAME (the name a compiler-built library gives it), or NIL.
-A line's samples follow the state, outside the initial state image."
-  (loop for symbol being the hash-keys of nami::*synthdefs*
-        when (and (symbolp symbol)
-                  (some (lambda (node) (member (second node) '(:delay :lfb-var)))
-                        (nami:synthdef-ir symbol))
-                  ;; A synthdef whose hash cannot be computed built no library.
-                  (equal (ignore-errors (nami:synthdef-hash symbol block-size)) name))
-          return symbol))
-
 (defun state-equals-image-p (inst)
-  "Test-only: true when INST's state bytes equal its synthdef's initial
-state image (compiler-built synthdefs keep it at the start of Shared).
-Signals HARNESS-ERROR, naming the synthdef, when it has delay lines (a delay,
-or local feedback through a line, read from the IR of the registered
-synthdef whose hash the library names): their samples follow the state,
-outside the image, so the comparison would be wrong. A library built before
-its synthdef was redefined is not recognised, as its hash is no longer a
-registered synthdef's: with delay lines, the result is then wrong, or a
-HARNESS-ERROR that does not name the synthdef. Plan 3b4 covers delay lines.
+  "Test-only: true when INST's state is its synthdef's initial state: its
+bytes equal the initial state image (compiler-built synthdefs keep it at the
+start of Shared), and every sample of its delay lines, which follow the state
+and are not in the image, is 0.
 
 Examples:
 (nami:defsynth doc-tone ((freq 440) (amp 1/4)) (out 0 (* amp (sin-osc freq))))
@@ -855,16 +858,8 @@ Examples:
                     (state-equals-image-p inst))
     (close-synthdef-library lib)))
 => NIL"
-  (let* ((pointer (live-instance-pointer inst))
-         (lib (synthdef-instance-lib inst))
-         (symbol (delay-lines-synthdef (synthdef-info-name (synthdef-instance-info inst))
-                                       (library-block-size lib))))
-    (when symbol
-      (harness-error "state-equals-image-p: synthdef ~(~S~) has delay lines, which lie outside ~
-                      the initial state image; comparing them is not supported until plan 3b4."
-                     symbol))
-    (= 1 (check-status (ah-call "ah_state_equals_image" :pointer pointer :int32)
-                       "ah_state_equals_image"))))
+  (= 1 (check-status (ah-call "ah_state_equals_image" :pointer (live-instance-pointer inst) :int32)
+                     "ah_state_equals_image")))
 
 (defvar *sample-rate* 48000
   "The sample rate measurements of ugens run at unless given :SAMPLE-RATE,
@@ -888,6 +883,7 @@ Examples:
 
 (defun run-synthdef (lib &rest keys &key def frames inputs args events (start-offset 0)
                                         (block-size nil block-size-p) (ftz t) (seed 0)
+                                        (sample-time 0)
                                         (simd t simd-p) (sample-rate *sample-rate* sample-rate-p))
   "Runs synthdef DEF of LIB (an index; default: the one
 OPEN-SYNTHDEF-LIBRARY's :HASH chose, or the only one) for FRAMES frames and returns its
@@ -919,6 +915,11 @@ SEED, an (unsigned-byte 64) (default 0; anything else is a TYPE-ERROR), is
 the node's random seed, as PLAY's :SEED: random call K of the synthdef
 draws the numbers of (WHITE-NOISE n :SEED (+ SEED K)).
 
+SAMPLE-TIME, an integer from 0 to 2^62 (default 0; anything else is a
+TYPE-ERROR), is the engine's sample counter at the first frame, what
+(SAMPLE-TIME) reads there; START-OFFSET counts from it, so :SAMPLE-TIME 1000
+:START-OFFSET 1/4 starts the node at sample 1000.25.
+
 FTZ (default T) runs the synthdef with flush-to-zero, as the engine does
 (arm64 FPCR.FZ; x86-64 FTZ and DAZ): subnormal results and inputs are zero. The
 harness sets the mode for the duration of ah_start and ah_run and restores the
@@ -936,9 +937,13 @@ Examples:
 => (#(0.0d0 0.0d0 0.0d0 0.25d0))
 (nami:defsynth doc-noise () (out 0 (white-noise)))
 (equalp (run-synthdef 'doc-noise :frames 100 :seed 7) (list (white-noise 100 :seed 7)))
-=> T"
+=> T
+(nami:defsynth doc-since () (out 0 (list (sample-time) (node-elapsed :samples))))
+(run-synthdef 'doc-since :frames 3 :sample-time 1000 :start-offset 1/4)
+=> (#(1000.0d0 1001.0d0 1002.0d0) #(0.0d0 0.75d0 1.75d0))"
   (declare (ignore def frames inputs args events start-offset ftz))
   (check-type seed (unsigned-byte 64))
+  (check-sample-time sample-time)
   (if (typep lib 'harness-library)
       (progn
         (when simd-p
@@ -965,7 +970,7 @@ Examples:
         unless (member k keys) append (list k v)))
 
 (defun %run-synthdef (lib &key (def (library-default-def lib)) frames inputs args events (start-offset 0)
-                            (block-size (library-block-size lib)) (ftz t) (seed 0))
+                            (block-size (library-block-size lib)) (ftz t) (seed 0) (sample-time 0))
   "RUN-SYNTHDEF on the harness library LIB."
   (let ((info (library-def-info lib def "run-synthdef")))
     ;; Every check before any foreign call.
@@ -973,7 +978,7 @@ Examples:
         (parse-run lib info frames inputs events block-size "run-synthdef")
       (multiple-value-bind (arg-list offset frac) (parse-start-args info args start-offset "run-synthdef")
         (with-synthdef-instance (inst lib :def def :ftz ftz)
-          (%start-instance inst arg-list offset frac seed)
+          (%start-instance inst arg-list offset frac seed sample-time)
           (%render-instance inst frames block-size in-vectors event-list))))))
 
 ;;; Analysis

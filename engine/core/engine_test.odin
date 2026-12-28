@@ -15,7 +15,9 @@ Fixture_Defs :: struct {
 
 load_fixture_defs :: proc(t: ^testing.T) -> (f: Fixture_Defs, ok: bool) {
 	env := test_env()
-	err, msg := load_library(fixture_path("fixture"), &env, &f.all)
+	failed: [dynamic]Failed_Check
+	defer delete_failed_checks(&failed)
+	err, msg := load_library(fixture_path("fixture"), &env, &f.all, &failed)
 	defer delete(msg)
 	if !testing.expect_value(t, err, Load_Error.None) {return}
 	for d in f.all {

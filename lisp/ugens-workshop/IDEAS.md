@@ -6,7 +6,7 @@ When a plan provides a prerequisite listed here, that plan's last task adds the 
 
 ## Open
 
-Nothing: plan 3b2 provided what the last three needed, and no idea was waiting for plan 3b3.
+Nothing: plan 3b2 provided what the last three needed, and no idea was waiting for plans 3b3 or 3b4.
 
 ## Done
 

@@ -29,7 +29,17 @@
 ;;;;                           of the call), of the variable's element type:
 ;;;;                           an integer literal takes it, an integer value
 ;;;;                           given to an f64 variable is converted, and any
-;;;;                           other mismatch is an error.
+;;;;                           other mismatch is an error. When VAR is a state
+;;;;                           array, EXPR is an array of its length, whose
+;;;;                           elements are all computed before one is set.
+;;;;
+;;;;   (load-check test message arg ...)  before the last form, as in a DEFSYNTH:
+;;;;                           a :load-check node. Its test and arguments may
+;;;;                           read the ugen's inputs; a call that gives one
+;;;;                           of those a value LOAD does not know is a
+;;;;                           compile error (CHECK-LOAD-CHECK-INPUTS).
+;;;;                           Checks are interned, so equal ones of several
+;;;;                           calls are one.
 ;;;;
 ;;;; The value of the last form is the ugen's output. A state variable is an
 ;;;; (:fb-var 1 init) node holding the value it had at the end of the last
@@ -45,7 +55,9 @@
 ;;;; expanding input (or on state that does) N channels wide, each state
 ;;;; variable among them N variables. When the template cannot be widened
 ;;;; that way (such a node, or the output, is wider than one channel in the
-;;;; template), it is inlined once per channel instead. Inputs declared
+;;;; template), it is inlined once per channel instead; so it is when a runtime
+;;;; loop in it collects, or goes across, values that differ between the
+;;;; channels of the call (ONCE-PER-CHANNEL-P). Inputs declared
 ;;;; :expand nil take no part: the template sees their whole value, and is
 ;;;; compiled (and cached) for each combination of their widths, at the call.
 ;;;; (length x) of such an input is therefore a constant of the template. An
@@ -95,7 +107,8 @@
 ;;;; (%random-bits) form, graph.lisp): then every call is inlined, and a
 ;;;; multichannel call once per channel, each with streams of its own.
 
-(declaim (ftype function propagate-change))  ; propagate.lisp
+(declaim (ftype function propagate-change)  ; propagate.lisp
+         (ftype function feedback-op-p newton-carries)) ; loop-ir.lisp
 
 (defstruct (state-binding (:constructor make-state-binding (name var value)))
   (name nil :read-only t)               ; the variable's symbol
@@ -142,6 +155,11 @@ template of UGEN-METADATA and of a ugen's fingerprint."
   "True when TEMPLATE draws random numbers: it has an :rng-seed node."
   (and (find :rng-seed (template-nodes template) :key #'second) t))
 
+(defun template-memory-p (template)
+  "True when TEMPLATE has state, a delay, feedback or random numbers."
+  (some (lambda (node) (or (feedback-op-p (second node)) (eq (second node) :rng-seed)))
+        (template-nodes template)))
+
 (defun ugen-random-p (ugen &optional (literals (ugen-base-literals ugen)))
   "True when UGEN draws random numbers, itself or through a ugen it calls, for
 LITERALS, the values of its literal inputs, at the widths of its definition or
@@ -154,8 +172,8 @@ there)."
 
 (defun template-dependence (nodes expands)
   "By id, whether each of NODES depends on an input that expands (EXPANDS,
-per input): through its operands, and, for a state or fb variable, through
-the value stored into it."
+per input): through its operands, and, for a state or fb variable or the x of a
+SOLVE-NEWTON, through the value stored into it."
   (let ((dependent (make-array (length nodes) :initial-element nil))
         (changed t))
     (flet ((mark (id)
@@ -167,17 +185,23 @@ the value stored into it."
                  (destructuring-bind (id op &rest operands) node
                    (when (case op
                            (:arg (nth (first operands) expands))
-                           ((:const :sample-rate :fb-var :lfb-var :rng-seed) nil)
+                           ((:const :sample-rate :sample-time :node-elapsed :fb-var :lfb-var :rng-seed)
+                            nil)
                            (:chan (aref dependent (first operands)))
                            (t (some (lambda (o) (aref dependent o)) (node-operand-ids op operands))))
                      (mark id))
                    (when (and (member op '(:fb :lfb :loop-next)) (aref dependent (second operands)))
-                     (mark (first operands)))))))
+                     (mark (first operands)))
+                   ;; The elements of a SOLVE-NEWTON's x stop together, so what
+                   ;; any part of it depends on, all of them do.
+                   (when (and (eq op :loop-newton) (aref dependent id))
+                     (mapc #'mark (newton-carries node)))))))
     dependent))
 
-(defun constant-or-init-p (graph id)
+(defun constant-or-init-p (graph id &key inputs)
   "True when node ID of GRAPH depends on nothing but constants and the
-sample rate (its rate class is :constant or :init). Each node is visited
+sample rate (its rate class is :constant or :init) and, with INPUTS, the inputs of
+the ugen being compiled, which a call may give such values. Each node is visited
 once."
   (let ((seen (make-hash-table)))
     (labels ((walk (id)
@@ -188,10 +212,11 @@ once."
                            (let ((node (graph-node graph id)))
                              (case (second node)
                                ((:const :sample-rate) t)
-                               ((:arg :param :param-elt :param-len :input :fb-var :z1 :fb
-                                 :loop :loop-reduce :loop-collect :loop-do :loop-elt :loop-len
+                               (:arg inputs)
+                               ((:param :param-elt :param-len :input :fb-var :z1 :fb
+                                 :loop :loop-reduce :loop-collect :loop-do :loop-newton :loop-elt :loop-len
                                  :loop-carry :loop-next :loop-final :param-at :delay :lfb-var :lfb
-                                 :rng-seed)
+                                 :rng-seed :sample-time :node-elapsed)
                                 nil)
                                (:chan (walk (third node)))
                                (t (every #'walk (node-operand-ids (second node) (cddr node)))))))))))
@@ -275,7 +300,8 @@ STATE-BINDINGs in order."
 
 (defun compile-setf (graph form statement)
   "(setf var value ...): each VAR, a state variable, takes VALUE (one
-channel), from here on and for the next sample. Returns the last value."
+channel), from here on and for the next sample; VAR may also be a state array
+(COMPILE-SETF-ARRAY) or an element of one. Returns the last value."
   (unless statement
     (compile-error form "SETF is only valid at the top level of a DEFUGEN body (or in the body ~
                          of a LET there, or a form that an IF or its like chooses there)."))
@@ -283,21 +309,25 @@ channel), from here on and for the next sample. Returns the last value."
     (compile-error form "SETF takes pairs of a state variable and a value."))
   (let ((last nil))
     (loop for (name value) on (rest form) by #'cddr
-          do (if (and (consp name) (symbolp (car name)) (string= (symbol-name (car name)) "AREF"))
-                 (setf last (compile-setf-element graph form name value))
-                 (let ((binding (cdr (assoc name (graph-params graph)))))
-                   (when (state-array-p binding)
-                     (compile-error form "~S is a state array: SETF sets one of its elements, as in ~
-                                          (SETF (AREF ~S i) x)." name name))
-                   (unless (state-binding-p binding)
-                     (compile-error form "~S is not a state variable: SETF sets only the variables of ~
-                                          the ugen's STATE form." name))
-                   (let ((v (setf-value graph form name value (graph-element graph (state-binding-var binding)))))
-                     (when *setf-log*
-                       (pushnew binding (car *setf-log*)))
-                     (setf (state-binding-value binding) v
-                           last v)))))
+          for binding = (and (symbolp name) (cdr (assoc name (graph-params graph))))
+          do (setf last
+                   (cond ((and (consp name) (symbolp (car name)) (string= (symbol-name (car name)) "AREF"))
+                          (compile-setf-element graph form name value))
+                         ((state-array-p binding)
+                          (compile-setf-array graph form binding value))
+                         ((state-binding-p binding)
+                          (set-state binding (setf-value graph form name value
+                                                         (graph-element graph (state-binding-var binding)))))
+                         (t (compile-error form "~S is not a state variable: SETF sets only the ~
+                                                 variables of the ugen's STATE form." name)))))
     last))
+
+(defun set-state (binding value)
+  "Makes the node VALUE the current value of the state variable of BINDING, and
+returns it."
+  (when *setf-log*
+    (pushnew binding (car *setf-log*)))
+  (setf (state-binding-value binding) value))
 
 (defun setf-value (graph form name value element)
   "The node of VALUE, given by SETF to state variable NAME of type ELEMENT:
@@ -306,16 +336,41 @@ to an f64 variable is converted)."
   (let ((v (compile-expression graph value)))
     (unless (flat-width-1-p graph v)
       (compile-error form "The value given to state variable ~S must be one channel." name))
-    ;; The variable's element type (types.lisp).
-    (if (eq (graph-element graph v) element)
-        v
-        (cond ((eq element :f64) (convert-node graph v :f64))
-              ((literal-integer graph value)
-               (integer-literal-node graph form (literal-integer graph value) element))
-              (t (compile-error form "The value given to state variable ~S is ~(~A~), not ~(~A~); ~
-                                      convert it, as in (~(~A~) x).~A"
-                                name (graph-element graph v) element element
-                                (chosen-value-advice graph (list v))))))))
+    (let ((literal (literal-integer graph value)))
+      (if (and literal (not (member element (list :f64 (graph-element graph v)))))
+          (integer-literal-node graph form literal element)
+          (state-element graph form name v element)))))
+
+(defun state-element (graph form name v element)
+  "The one-channel node V, given by SETF to state variable NAME, as its type
+ELEMENT (types.lisp): an integer given to an f64 variable is converted, and any
+other mismatch is a compile error."
+  (if (or (eq (graph-element graph v) element) (eq element :f64))
+      (convert-node graph v element)
+      (compile-error form "The value given to state variable ~S is ~(~A~), not ~(~A~); ~
+                           convert it, as in (~(~A~) x).~A"
+                     name (graph-element graph v) element element
+                     (chosen-value-advice graph (list v)))))
+
+(defun compile-setf-array (graph form array value)
+  "(setf s value): the state array ARRAY takes the elements of VALUE, an array of
+its length, a constant. They are nodes before any is set, so VALUE may read S.
+Returns VALUE's array."
+  (let* ((name (state-array-name array))
+         (bindings (state-array-bindings array))
+         (n (length bindings))
+         (v (compile-value graph value)))
+    (cond ((stand-in-p graph v) v)      ; a wider call chooses the array
+          ((and (array-value-p v) (eql (array-value-literal-length v) n))
+           (loop for binding in bindings
+                 for e in (loop for e in (array-value-elements v)
+                                collect (state-element graph form name e (state-array-element array)))
+                 do (set-state binding e))
+           v)
+          (t (shape-error graph form (shape-narrow-p v) (and (array-value-p v) v)
+                          "~S is a state array of ~D: SETF sets it from a vector of ~:*~D, or one element, as ~
+                           in (SETF (AREF ~S i) x), not from ~A."
+                          name n name (shape-text graph v))))))
 
 (defun compile-setf-element (graph form place value)
   "(setf (aref s i) value): element I of the state array S takes VALUE, I
@@ -333,23 +388,19 @@ where it is I and to itself elsewhere. Returns VALUE's node."
            (literal (literal-integer graph (third place)))
            (index (and (not literal) (compile-aref-index graph place)))
            (v (setf-value graph form (second place) value (state-array-element array))))
-      (flet ((set-element (binding value)
-               (when *setf-log*
-                 (pushnew binding (car *setf-log*)))
-               (setf (state-binding-value binding) value)))
-        (if literal
-            (set-element (nth (max 0 (min literal (1- n))) bindings) v)
-            (let ((k (add-node graph :max (list (add-node graph :const (list 0 :i64))
-                                                (add-node graph :min (list index (add-node graph :const
-                                                                                           (list (1- n) :i64))))))))
-              (loop for binding in bindings
-                    for j from 0
-                    do (set-element binding
-                                    (typed-flat-call graph form :if
-                                                     (list (add-node graph := (list k (add-node graph :const
-                                                                                                 (list j :i64))))
-                                                           v (state-binding-value binding))
-                                                     '(nil nil nil)))))))
+      (if literal
+          (set-state (nth (max 0 (min literal (1- n))) bindings) v)
+          (let ((k (add-node graph :max (list (add-node graph :const (list 0 :i64))
+                                              (add-node graph :min (list index (add-node graph :const
+                                                                                         (list (1- n) :i64))))))))
+            (loop for binding in bindings
+                  for j from 0
+                  do (set-state binding
+                                (typed-flat-call graph form :if
+                                                 (list (add-node graph := (list k (add-node graph :const
+                                                                                             (list j :i64))))
+                                                       v (state-binding-value binding))
+                                                 '(nil nil nil))))))
       v)))
 
 (defun bind-literal-input (graph input value)
@@ -382,6 +433,7 @@ template is not usable)."
          (*let-literals* '())
          (*internal-ops* nil)
          (*statement* nil)
+         (*newton-function* '())
          (*inlining* (cons name *inlining*))
          (*ugens-used* '())
          (*ugens-called* '())
@@ -432,14 +484,25 @@ template is not usable)."
           :nodes nodes :output value :expands expands :widths node-widths :dependent dependent
           :widenable (and (= (aref node-widths value) 1)
                           (loop for id below (length nodes)
-                                never (and (aref dependent id) (> (aref node-widths id) 1))))
+                                ;; (A :load-check has no width.)
+                                never (and (aref dependent id) (> (or (aref node-widths id) 1) 1))))
           :ugens (sort (copy-list *ugens-used*) #'string<)
           :calls (sort (copy-list *ugens-called*) #'string<)
           :held-defaults (reverse *held-defaults*)
+          :checks (loop for (id op) in nodes
+                        when (eq op :load-check)
+                          collect (cons id (gethash id (graph-forms graph))))
           :declared (loop for id being the hash-keys of (graph-declared graph)
                             using (hash-value declared)
                           collect (destructuring-bind (lo hi args) declared
-                                    (list id lo hi args))))
+                                    (list id lo hi args)))
+          ;; A state variable's width is the ugen's own when every input is one
+          ;; channel (a literal one, NIL, has none), or it is already that of a
+          ;; ugen the body calls.
+          :inner (loop with own = (every (lambda (w) (member w '(nil 1))) widths)
+                       for (id op width) in nodes
+                       when (and (eq op :fb-var) (> width 1) (or own (gethash id (graph-inner graph))))
+                         collect id))
          (reverse *single-floats*)
          (and *width-check* (car *width-check*)))))))
 
@@ -498,7 +561,7 @@ be widenable, and each expanding argument 1 or WIDTH wide). DELAY-MAX, a
 delay ugen's :MAX, is the maximum of a :delay node that has none
 (delays.lisp). Returns the value. Records for range analysis (ranges.lisp) that the state variables
 are UGEN's, and the declared output ranges of UGEN and of the ugens TEMPLATE
-calls."
+calls; and, for SIMD-REGION-P, which of them are vectors inside one channel."
   (let ((map (make-array (length (template-nodes template))))
         (dependent (template-dependent template))
         (calls '()))                    ; (template's random call . GRAPH's) pairs
@@ -508,7 +571,7 @@ calls."
           (setf (aref map id)
                 (case op
                   (:arg (nth (first operands) args))
-                  ((:const :sample-rate) (add-node graph op operands))
+                  ((:const :sample-rate :sample-time :node-elapsed) (add-node graph op operands))
                   ;; Each random call of TEMPLATE is a new one of GRAPH.
                   (:rng-seed
                    (destructuring-bind (call word) operands
@@ -524,6 +587,8 @@ calls."
                                                        (mapcar #'m (rest operands)))
                                                 :intern nil)))
                              (setf (gethash var (graph-owners graph)) (ugen-name ugen))
+                             (when (member id (template-inner template))
+                               (setf (gethash var (graph-inner graph)) t))
                              var))
                   ;; local-feedback's variable (delays.lisp): a new one, its
                   ;; delay kept.
@@ -545,6 +610,9 @@ calls."
                                                            (mapcar #'m (nthcdr 3 operands)))
                                            :intern nil))
                   ((:loop-do :loop-next :loop-final) (add-node graph op (mapcar #'m operands) :intern nil))
+                  (:loop-newton (destructuring-bind (l tolerance n &rest ids) operands
+                                  (add-node graph op (list* (m l) (m tolerance) n (mapcar #'m ids))
+                                            :intern nil)))
                   (:loop-elt (add-node graph op (list (m (first operands)) (second operands))))
                   (:loop-carry (add-node graph op (list (m (first operands)) (m (second operands))
                                                         (if (and width (aref dependent id))
@@ -554,6 +622,15 @@ calls."
                   ;; Literal operands (types.lisp) are kept.
                   (:convert (add-node graph op (list (first operands) (m (second operands)))))
                   (:wrap-bits (add-node graph op (list (m (first operands)) (second operands))))
+                  ;; A stability check, on each channel; its form names it in
+                  ;; the errors of a call (CHECK-LOAD-CHECK-INPUTS).
+                  (:load-check
+                   (destructuring-bind (test control &rest check-args) operands
+                     (dolist (check (add-load-checks graph (m test) control (mapcar #'m check-args)))
+                       (unless (nth-value 1 (gethash check (graph-forms graph)))
+                         (setf (gethash check (graph-forms graph))
+                               (cdr (assoc id (template-checks template)))))))
+                   nil)
                   ;; A delay line (delays.lisp): a new one, its literals kept.
                   (:delay (destructuring-bind (kind in time max) operands
                             (add-node graph op (list kind (m in) (m time) (or max delay-max))
@@ -567,6 +644,25 @@ calls."
           (setf (gethash value (graph-declared graph))
                 (list (first range) (second range) (remove nil args)))) ; not the literal inputs
         value))))
+
+(defun once-per-channel-p (graph template flat expands)
+  "True when a call of TEMPLATE on the flat values FLAT must inline it once per
+channel though it could be widened: one of its runtime loops collects, or goes
+ACROSS elements, that depend on an expanding input (EXPANDS, per value) given
+several channels here. Such a loop's array has one channel per element, so a
+widened loop would give every channel the first one's. (A loop's count may not
+differ by channel: CHECK-LOOP-COUNTS-ONE-CHANNEL. The other nodes of one channel
+that read a loop, :loop-do and :loop-newton, have their values in carries,
+which are widened.)"
+  (let ((nodes (template-nodes template)))
+    (flet ((array-op-p (op) (member op '(:loop-collect :array-at))))
+      (when (find-if #'array-op-p nodes :key #'second)
+        (let ((dependent (template-dependence
+                          nodes (loop for a in flat
+                                      for e in expands
+                                      collect (and e (> (graph-width graph a) 1))))))
+          (loop for (id op) in nodes
+                  thereis (and (array-op-p op) (aref dependent id))))))))
 
 (defun check-loop-counts-one-channel (graph ugen form template flat input-expands)
   "Signals a compile error, naming the input, when a runtime loop count in
@@ -593,6 +689,31 @@ runtime LOOP's count is one channel (spec, \"Arrays and loops\")."
                                           channel."
                                     (symbol-name (input-name input)) (symbol-name (ugen-name ugen))
                                     (graph-width graph arg) (symbol-name (ugen-name ugen)))))))))
+
+(defun check-load-check-inputs (graph ugen form template flat)
+  "Signals a compile error, naming the input and the check, when a LOAD-CHECK in
+TEMPLATE (UGEN's) reads an input whose value in FLAT, FORM's, is not known when
+the synthdef is loaded. (In a ugen's body, that body's own inputs may be: the
+calls of that ugen are checked in turn.)"
+  (when (template-checks template)
+    (loop with inputs = (ugen-inputs ugen)
+          with arrays = (remove-if-not #'input-array-max inputs)
+          for arg in flat
+          for i from 0
+          ;; After the inputs, the array inputs' lengths.
+          for input = (if (< i (length inputs)) (nth i inputs) (nth (- i (length inputs)) arrays))
+          when (and arg (not (constant-or-init-p graph arg :inputs t)))
+            do (let* ((dependent (template-dependence (template-nodes template)
+                                                      (loop for k to i collect (= k i))))
+                      (check (find-if (lambda (check) (aref dependent (car check)))
+                                      (template-checks template)))
+                      (*print-pretty* nil))
+                 (when check
+                   (compile-error form "Input ~A of ~A is read by a check that runs when the synthdef is ~
+                                        loaded, ~S, and this call gives it a value not known then: it may ~
+                                        use only numbers, (sample-rate) and values computed from them."
+                                  (symbol-name (input-name input)) (symbol-name (ugen-name ugen))
+                                  (cdr check)))))))
 
 (defun check-input-width (graph form ugen input value)
   "NIL when VALUE, the flat value FORM, a call of UGEN, gives INPUT, has the
@@ -638,16 +759,20 @@ share this one."
                (if (string= (synth-compile-error-kind e) "ugen")
                    (compile-error form "~A" (princ-to-string e))
                    (error e))))))
+    (when (and *newton-function* (template-memory-p template))
+      (memory-error form (symbol-name (ugen-name ugen))))
     (dolist (name (cons (symbol-name (ugen-name ugen)) (template-ugens template)))
       (pushnew name *ugens-used* :test #'string=))
     (mapc #'note-held-default (template-held-defaults template))
     (when (> width 1)
       (check-loop-counts-one-channel graph ugen form template flat input-expands))
+    (check-load-check-inputs graph ugen form template flat)
     (values
      (cond ((= width 1)
             (replay-template template graph flat nil ugen delay-max))
            ;; (A random ugen has one call, so one stream, per channel.)
-           ((and (template-widenable template) (not (template-random-p template)))
+           ((and (template-widenable template) (not (template-random-p template))
+                 (not (once-per-channel-p graph template flat expands)))
             (let ((value (replay-template template graph
                                           (loop for a in flat for e in expands
                                                 collect (if e (repack graph a width) a))
@@ -936,7 +1061,9 @@ the :MAX of a delay ugen's call (COMPILE-DELAY-CALL)."
                          (let ((key (list* :call name (append (and delay-max (list :max delay-max))
                                                               (and literals (list :literals literals))
                                                               flat))))
-                           (or (gethash key (graph-table graph))
+                           ;; (Not in a SOLVE-NEWTON's function, where the
+                           ;; same call outside doesn't excuse one with memory.)
+                           (or (and (not *newton-function*) (gethash key (graph-table graph)))
                                (multiple-value-bind (value random)
                                    (inline-ugen graph ugen form flat :delay-max delay-max
                                                                      :literals literals)
@@ -1259,8 +1386,14 @@ variable is converted). A state array, (var #(init ...)) (with
 element, read as an array of their current values (AREF, LENGTH,
 CHANNELS) and set an element at a time with (setf (aref var i) expr), I
 clamped to the array's indices like AREF's; a literal I sets one element,
-any other sets the element it selects. SETF of state is also allowed in
-the forms of a LOOP's DO (docs/spec.md, Arrays and loops). The value of
+any other sets the element it selects. (setf var vector) sets the whole array
+from a vector (see DEFSYNTH) or another array of its length, every element of
+which is computed before any is set. SETF of state is also allowed in
+the forms of a LOOP's DO (docs/spec.md, Arrays and loops). A stability check,
+(load-check test message argument ...) (see DEFSYNTH), goes before the last form,
+after STATE. It may read the ugen's inputs; then each call must give those only
+numbers, (sample-rate) and values computed from them, else it is a compile error
+naming the input. The value of
 the last form is the ugen's output. Its inputs are f64. A ugen may call the ugens defined before it,
 but not itself, nor one that calls it, directly or through others. The body is compiled when the DEFUGEN
 form is evaluated (an error then is a SYNTH-COMPILE-ERROR naming the ugen)
@@ -1378,6 +1511,12 @@ Examples:
     (setf pos (mod (+ pos 1) 4))
     y))
 => DOC-DELAY4
+(defugen doc-resonator (in)
+  :description \"A two-variable linear system: x becomes A x + B in; the output is C x.\"
+  (state (x #(0 0)))
+  (setf x (+ (mat* (mat (9/10 -1/5) (1/5 9/10)) x) (* #(1 0) in)))
+  (dot x #(1 1/2)))
+=> DOC-RESONATOR
 (defugen doc-ducker (in (key :align nil) (time :range (1/1000 1/100) :default 1/200))
   :description \"IN, turned down by KEY, which arrives TIME seconds late.\"
   (* in (- 1 (min 1 (abs (delay-l key time :max 1/100))))))

@@ -20,8 +20,9 @@
 ;;;; gives an array (graph.lisp) of the maximum's elements, one channel per
 ;;;; iteration, its length the number collected. DO evaluates its forms as
 ;;;; statements: SETF of the ugen's state variables or state-array elements
-;;;; (defugen.lisp), seen by the later iterations; its value is 0. Anything
-;;;; else is a compile error that lists the subset.
+;;;; (defugen.lisp), seen by the later iterations; where WHEN's test is 0 they
+;;;; keep their values. Its value is 0. Anything else is a compile error that
+;;;; lists the subset.
 ;;;;
 ;;;; A count is constant when every FOR clause's is a literal (or a literal
 ;;;; array's length), else runtime. A constant count N lowers to
@@ -67,6 +68,8 @@
 ;;;;                                iteration, then the value (:loop-next carry
 ;;;;                                value) stores), and (id :loop-final carry
 ;;;;                                run) after it
+;;;;   (id :loop-newton ...)        runs loop L for a SOLVE-NEWTON, whose x is
+;;;;                                its carries (newton.lisp)
 ;;;;   (id :param-at param index)   element INDEX (clamped) of the array
 ;;;;                                parameter whose :param node is PARAM
 ;;;;   (id :array-at index e0 ...)  element INDEX (clamped) of the elements E
@@ -354,6 +357,7 @@ no maximum, as a phrase."
     (:function (format nil "it depends on ~(~A~) outside its bounded domain, in ~S"
                        (second source) (third source)))
     (:overflow (format nil "it can overflow, in ~S" (second source)))
+    (:newton (format nil "it depends on a solution, which can be any number, of ~S" (second source)))
     (t (format nil "~S" source))))
 
 (defun loop-maximum (graph form spec clauses)
@@ -414,7 +418,7 @@ none."
       ((eq kind :do)
        (dotimes (k n)
          (call-with-loop-bindings graph (iteration-bindings graph clauses k)
-                                  (lambda () (compile-statements graph (loop-spec-forms spec) statement))))
+                                  (lambda () (compile-do-iteration graph form spec statement))))
        (const-node graph 0d0))
       ((zerop n)
        (if (eq kind :collect)
@@ -442,6 +446,29 @@ none."
 
 (defun compile-statements (graph forms statement)
   (compile-forms graph forms statement nil t))
+
+(defun compile-do-iteration (graph form spec statement)
+  "Compiles DO's forms, one iteration of the LOOP FORM. With WHEN, whose test sees
+the state as the iteration starts, each state variable they set keeps its value
+where the test is 0. (Every form is computed all the same, as SUM's term is, so
+the state of a ugen called in one advances on every iteration.)"
+  (let ((test (and (loop-spec-test spec) (compile-expression graph (loop-spec-test spec)))))
+    (unless (or (null test) (flat-width-1-p graph test))
+      (compile-error form "WHEN's test in ~A has ~:[several~;~:*~D~] channels, but DO sets state variables, ~
+                           which have one: give it one channel, as CHAN picks. For a state of its own in ~
+                           each channel, let the input that gives the test its channels expand (without ~
+                           :EXPAND NIL)."
+                     (let ((*print-pretty* nil)) (prin1-to-string form))
+                     (and (integerp test) (graph-width graph test))))
+    (let* ((state (and test (state-bindings-in-scope graph)))
+           (before (mapcar #'state-binding-value state)))
+      (compile-statements graph (loop-spec-forms spec) statement)
+      (loop for b in state
+            for old in before
+            for new = (state-binding-value b)
+            unless (eql new old)
+              do (setf (state-binding-value b)
+                       (typed-flat-call graph form :if (list test new old) '(nil nil nil)))))))
 
 (defun expanded-iterations (graph spec clauses n)
   "Each iteration's (test . term) from the body compiled once, every
@@ -552,6 +579,22 @@ comment)."
                            CHAN." what))
     v))
 
+(defun loop-in-newton-error (form)
+  "The compile error that a runtime loop depends on the x of a SOLVE-NEWTON."
+  (compile-error form "A runtime LOOP whose count or body depends on the variable of a SOLVE-NEWTON's ~
+                       function is not supported; give the loop a constant count."))
+
+(defun conflict-with-newton (nodes members conflict)
+  "How the node CONFLICT, which belongs to two loops (MEMBERS and CONFLICT are
+IR-LOOP-MEMBERS' values), involves a SOLVE-NEWTON whose function is being
+compiled: :START when its start depends on another loop, :VARIABLE when a runtime
+loop depends on its variable, NIL when neither does."
+  (destructuring-bind (op &rest operands) (rest (aref nodes conflict))
+    (cond ((and (eq op :loop-carry) (member (first operands) *newton-function*)) :start)
+          ((loop for id in (if (eq op :loop) (list (first operands)) (node-inputs (aref nodes conflict)))
+                   thereis (member (aref members id) *newton-function*))
+           :variable))))
+
 (defun runtime-loop-outer (graph form l &rest values)
   "What the runtime loop L reads from outside it: what its body reads, and
 those of VALUES (its term and WHEN test, or NIL) that do not depend on its
@@ -560,9 +603,20 @@ runtime loop's body."
   (let ((nodes (graph-nodes graph)))
     (multiple-value-bind (members conflict) (ir-loop-members nodes)
       (when conflict
-        (compile-error form "A runtime LOOP inside another runtime LOOP's body (its count or its ~
-                             body depends on the outer loop's iterations) is not supported; give ~
-                             the inner loop a constant count."))
+        (cond ((eq (conflict-with-newton nodes members conflict) :variable)
+               (loop-in-newton-error form))
+              ((eq (conflict-with-newton nodes members conflict) :start)
+               (newton-in-loop-error form))
+              ((loop for node across nodes
+                       thereis (and (eq (second node) :loop-newton)
+                                    (some (lambda (id) (eql (aref members id) l)) (node-inputs node))))
+               (compile-error form "A SOLVE-NEWTON inside a runtime LOOP's body (its start or its function ~
+                                    depends on the loop's iterations) is not supported; give the loop a ~
+                                    constant count."))
+              (t
+               (compile-error form "A runtime LOOP inside another runtime LOOP's body (its count or its ~
+                                    body depends on the outer loop's iterations) is not supported; give ~
+                                    the inner loop a constant count."))))
       (sort (remove-duplicates
              (append (loop-body-outer-reads members l nodes)
                      (remove-if (lambda (v) (or (null v) (eql (aref members v) l))) values)))
@@ -631,7 +685,7 @@ their last values after the loop. Returns 0."
                               (setf (state-binding-value b)
                                     (add-node graph :loop-carry (list l v (graph-width graph v)) :intern nil))))
                           carried)))
-    (call-with-loop-bindings graph bindings (lambda () (compile-statements graph forms statement)))
+    (call-with-loop-bindings graph bindings (lambda () (compile-do-iteration graph form spec statement)))
     (loop for b in carried
           for c in carries
           do (add-node graph :loop-next (list c (state-binding-value b)) :intern nil))

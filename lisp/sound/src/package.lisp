@@ -215,6 +215,7 @@
    ;; Spectral transforms (spectral-ops.lisp)
    #:blur-spectrum
    #:freeze-spectrum
+   #:shift-spectrum
    ;; Stream processes & auditioning (stream.lisp, audition.lisp)
    #:apply-synth
    #:render-sound

@@ -47,7 +47,7 @@ Approved with changes by Cian on 2026-12-27. **Medium tier** on branch `sound-s2
 
 ## Phase 2: Spectral Transformations & Stretch/Pitch Extensions
 
-- [~] **Task 3 (`M`): `blur-spectrum` and `freeze-spectrum`**
+- [x] **Task 3 (`M`): `blur-spectrum` and `freeze-spectrum`**
   - [x] Write failing tests:
     - `blur-spectrum`: sharp off-bin `997.0 Hz` tone burst followed by silence — verify time-domain energy extends into the silent tail AND **Goertzel pitch in the tail (after source goes silent) matches `997.0 Hz`** (proving magnitude-weighted frequency averaging + phase carry); Parseval energy check; `spectral-frame` checkpoint consistency (sequential vs cold random jump match bit-for-bit); polymorphic `sound`/`spectral` + `:region`; immutability.
     - `freeze-spectrum`: two-section sound (`437.3 Hz` then `1511.7 Hz`) — default coherent phase carry keeps exact pitch & steady RMS across 8 slices; `:phase :random` deterministic by `:seed` and differs across seeds; closed-form $O(1)$ `spectral-frame`; `:channel-link t` preserves IPD; polymorphic `sound`/`spectral` + `:region`; loop-loss warning emitted; spectral chain `analyse → blur → freeze → resynthesise` drops annotations and warns once on lost loops.
@@ -56,25 +56,25 @@ Approved with changes by Cian on 2026-12-27. **Medium tier** on branch `sound-s2
   - [x] Implement `blur-spectrum` (sliding ring buffer of RMS magnitudes + power-weighted instantaneous frequencies + cross-bin peak-locked phase carry + 64-frame checkpoints) and `freeze-spectrum` (default coherent phase carry + optional seeded `:phase :random`, internal `:synthetic` map-kind).
   - [x] **Measure actual cold-replay cost of `blur-spectrum`** via `spectral-frame` (3 s mono cold→f150: 57–97 ms, warm: 0.004 ms, ckpt-resume→f200: 23–31 ms; 10 s stereo cold→f900: 642.6 ms total, 246.6 ms / 38.4% raw FFT).
   - [x] Propose measured bounds to Cian; run mutation checks (unweighted frequency average detuning silent tail, broken checkpoint restore, ignore `:at`, ignore `:seed`, wrong segment map on `freeze` chain) and report by `file:line`.
-  - [ ] **Listening check 1 (wait for Cian):** `:phase-vocoder` stretch (`/tmp/nami-s2a-listen/`), `blur-spectrum` (0.1s & 0.5s), `freeze-spectrum` (coherent vs `:phase :random`, whole & `:region`) (`/tmp/nami-s2a-blur-freeze/`).
+  - [x] **Listening check 1 (passed):** `:phase-vocoder` stretch, `blur-spectrum`, `freeze-spectrum` in `~/Projects/nami-s2a-listening/`.
 
-- [~] **Task 4 (`M`): `time-stretch :method :paulstretch` and `:method :nessstretch`**
+- [x] **Task 4 (`M`): `time-stretch :method :paulstretch` and `:method :nessstretch`**
   - [x] Write failing tests:
     - Exact output frame counts at `0.5x`, `2.0x`, `4.0x`, `8.0x`; Goertzel preservation on off-bin `113.7 Hz + 3517.3 Hz`; seeded determinism; `:channel-link t` vs `nil` stereo correlation; DC/Nyquist zero-imaginary check; inapplicable-option errors for `:paulstretch` and `:nessstretch`.
     - Multi-resolution check: on low doublet (`113.7 Hz + 131.3 Hz`) + 5 ms `4500 Hz` click, `:nessstretch` resolves the low doublet while keeping the high click sharper in time than `:paulstretch`.
     - Join S2 random-chain property tests (`:paulstretch` & `:nessstretch`, whole & `:region`).
   - [x] Implement `:paulstretch` (large-window 50%-overlap WOLA, stateless SplitMix64 phases, `:channel-link`) and `:nessstretch` (multi-resolution octave-band parallel STFT stretcher from published ICMC description, band-limited & summed; record any design detail left open by the paper explicitly as our choice and never look at the NessStretch repositories) and wire strict option validation into `time-stretch`.
   - [x] Propose measured bounds to Cian; run mutation checks (zero one octave band, ignore `:seed`, break band summing, ignore `:channel-link`, wrong stretch map) and report by `file:line`.
-  - [ ] **Listening check 2 (wait for Cian):** 8× Paulstretch vs 8× NessStretch on vocal + bass + hi-hat.
+  - [x] **Listening check 2 (passed):** 20×/50×/200× Paulstretch & NessStretch and 0.4×/0.25× PV shortening in `~/Projects/nami-s2a-listening/`.
 
-- [ ] **Task 5 (`M`): `pitch-shift :method :phase-vocoder` (with `:formants :keep`) and `shift-spectrum`**
-  - [ ] Write failing tests:
-    - `pitch-shift :method :phase-vocoder`: exact frame count preserved; Goertzel pitch accuracy on off-bin `997.0 Hz` (`+7 st`, `-5 st`, `+100 cents`, `1.5` ratio); synthetic `211.3 Hz` harmonic complex with 1000 Hz formant shifted `+7 st` (`:formants :keep` holds formant centroid near 1000 Hz vs `:shift` moving toward ~1500 Hz); inapplicable-option errors on `pitch-shift` for all methods.
-    - `shift-spectrum`: **non-integer-bin shifts** (e.g. `+10.0 Hz`, `+120.0 Hz`, `-37.3 Hz` at `N = 2048, sr = 48000` where bin spacing is `23.4375 Hz`) on off-bin `437.3 Hz + 874.6 Hz` — Goertzel verifies exact shifted frequencies (`447.3 / 884.6`, `557.3 / 994.6`, `400.0 / 837.3`), inharmonic ratio, inter-frame phase continuity (clean steady envelope across hops, no hop-rate modulation), and DC/Nyquist edge muting without foldover; polymorphic `sound`/`spectral` + `:region`; chains cleanly with `blur`/`freeze`.
-    - Join S2 random-chain property tests (`pitch-shift :method :phase-vocoder` and `shift-spectrum`, whole & `:region`, plus `blur → freeze → shift` chains).
-  - [ ] Implement `pitch-shift :method :phase-vocoder` (PV stretch + `libsamplerate` `:best` + real-cepstrum liftering for `:formants :keep` + strict option validation) and `shift-spectrum` (analytic-signal STFT modulation via real/Hilbert `ifft-real` with global sample-index phase $\theta_m[n] = 2\pi \Delta f (s_m + n)/f_s$ and edge taper; document in `shift-spectrum`'s docstring what happens to content pushed below `0 Hz` or above Nyquist).
-  - [ ] Propose measured bounds to Cian; run mutation checks (disable cepstral envelope for `:keep`, round shift to integer bins, drop inter-frame phase term $\Delta\omega s_m$, disable Nyquist muting) and report by `file:line`.
-  - [ ] **Listening check 3 (wait for Cian):** Voice/instrument `+7 st` (`:phase-vocoder` `:shift` vs `:keep` vs `:rubberband`), and harmonic synth shifted `+10 Hz` & `+85 Hz` with `shift-spectrum`.
+- [~] **Task 5 (`M`): `pitch-shift :method :phase-vocoder` (with `:formants :keep`) and `shift-spectrum`**
+  - [x] Write failing tests:
+    - `pitch-shift :method :phase-vocoder`: exact frame count preserved; Goertzel pitch accuracy on off-bin `997.0 Hz` (`-24`, `-12`, `-5`, `0`, `+7`, `+12`, `+24` st, `+100 cents`, `1.5` ratio); multi-formant voice (`113.7`, `223.7`, `443.1`, `587.3 Hz`, low & high notes, up & down, sparse high-note harmonic check); noise & `/s/` consonant preservation under `:formants :keep`; anti-aliasing up, smooth down-shift top edge & `:keep` air/tonal separation; stereo image (`:shift` & `:keep`); `:transient-reset` (`nil` default, `t`, hit-time list); inapplicable-option errors on `pitch-shift` for all methods.
+    - `shift-spectrum`: independent whole-sound SSB FFT reference across whole-bin, fractional, sub-1-Hz, and negative shifts; `0 Hz` exact passthrough; up-then-down round-trip; DC/Nyquist edge muting; hit, noise, glide; piece-by-piece `:local` streaming, `:region`, concurrency, upstream-once, `blur`/`freeze` chains.
+    - Join S2 random-chain property tests (`pitch-shift :method :phase-vocoder` and `shift-spectrum`, whole & `:region`, plus `freeze → shift` chains).
+  - [x] Implement `pitch-shift :method :phase-vocoder` (PV stretch + `libsamplerate` `:best` + peak-connected/voiced-unvoiced formant preservation for `:formants :keep` + down-shift top-edge handling + strict option validation) and `shift-spectrum` (analytic-signal STFT modulation via real/Hilbert `ifft-real` with global sample-index phase $\theta_m[n] = 2\pi \Delta f (s_m + n)/f_s$, 2-bin anti-foldover edge taper, and `:local` streaming).
+  - [x] Measure numbers, run 7 planted-fault mutation checks (M1–M7 all failing), and propose measured bounds to Cian by `file:line`.
+  - [ ] **Listening check 3 & limit approval (wait for Cian):** `~/Projects/nami-s2a-listening/pitch/` (voice, piano, bass, mix at `-5`, `+7`, `+12` st `:shift` & `:keep` beside Rubber Band; chord & drums through `shift-spectrum` at `+5`, `+85`, `-85 Hz`).
 
 ---
 

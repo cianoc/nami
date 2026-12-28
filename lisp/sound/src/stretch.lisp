@@ -470,26 +470,55 @@ Examples (engine):
                :extra-metadata extra))))))
 
 (defun pitch-shift (sound amount &key (unit :semitones) (method :rubberband)
-                                      (formants :shift) (grain-size 0.05d0) (jitter 0.01d0)
-                                      (block-size 0.015d0) (seed 20261220)
+                                      (formants :shift formants-p)
+                                      (grain-size 0.05d0 grain-size-p)
+                                      (jitter 0.01d0 jitter-p)
+                                      (block-size 0.015d0 block-size-p)
+                                      (seed 20261220 seed-p)
+                                      (fft-size 2048 fft-size-p)
+                                      (hop nil hop-p)
+                                      (window :hann window-p)
+                                      (phase-locking :identity phase-locking-p)
+                                      (transient-reset nil transient-reset-p)
+                                      (channel-link t channel-link-p)
                                       region (crossfade *default-crossfade*))
   "Shifts the pitch of SOUND (or REGION) by AMOUNT in UNIT (:SEMITONES default,
 :CENTS, or :RATIO) without changing duration, returning a new lazy SOUND
 version. METHOD selects the algorithm:
 - :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback
-  (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
-  slightly from later ones);
+  (:FORMANTS :SHIFT or :KEEP);
+- :PHASE-VOCODER — Nami's phase vocoder time-stretch followed by libsamplerate
+  :BEST resampling back to exact duration (:FORMANTS :SHIFT or :KEEP,
+  :FFT-SIZE default 2048, :HOP default FFT-SIZE/4 — automatically scaled down
+  below -12 semitones to keep input hop <= FFT-SIZE/2 when :HOP is omitted,
+  :WINDOW default :HANN, :PHASE-LOCKING :IDENTITY or :NONE, :TRANSIENT-RESET
+  default NIL, T for percussive auto-detection, or a list of hit times in the
+  original sound, :CHANNEL-LINK T or NIL).
+  Shifting up anti-aliases cleanly via sinc resampling without foldback.
+  Shifting down rolls off smoothly over the top 15% below Nyquist*ratio instead
+  of leaving a brick-wall silence cliff; with :FORMANTS :KEEP, formant envelopes
+  are preserved (peak-connected on periodic notes so sparse high-note harmonics
+  follow formants rather than single partials, power-smoothed on noise and
+  consonants so their level and colour stay intact, and non-tonal high-frequency
+  air above Nyquist*ratio is crossfaded smoothly from the input). A shift of 0
+  returns the input almost unchanged.
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — block drop/repeat stretch + zero-order resample (:BLOCK-SIZE);
-- :ZERO-ORDER — zero-order pitch shift with no interpolation at all.
-FORMANTS is :SHIFT (default) or :KEEP (for :RUBBERBAND).
+- :ZERO-ORDER — zero-order pitch shift with no interpolation (:BLOCK-SIZE).
 
+Supplying an option that does not apply to the chosen METHOD signals SOUND-ERROR.
 Duration, regions, marks, labels, and loops stay in place. Exactness is dropped.
 
 Examples:
 (let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
        (ps (pitch-shift s 7 :unit :semitones)))
+  (sound-frames ps))
+=> 4800
+
+Examples (engine):
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (ps (pitch-shift s 7 :method :phase-vocoder :formants :keep)))
   (sound-frames ps))
 => 4800"
   (check-type sound sound)
@@ -499,52 +528,139 @@ Examples:
   (unless (member formants '(:shift :keep))
     (error 'sound-error
            :message (format nil "pitch-shift: FORMANTS must be :SHIFT or :KEEP, got ~S." formants)))
-  (unless (member method '(:rubberband :granular :ola :drop-repeat :zero-order))
+  (unless (member method '(:rubberband :phase-vocoder :granular :ola :drop-repeat :zero-order))
     (error 'sound-error
-           :message (format nil "Unknown pitch-shift method ~S; expected :RUBBERBAND, :GRANULAR, :OLA, :DROP-REPEAT, or :ZERO-ORDER."
+           :message (format nil "Unknown pitch-shift method ~S; expected :RUBBERBAND, :PHASE-VOCODER, :GRANULAR, :OLA, :DROP-REPEAT, or :ZERO-ORDER."
                             method)))
-  (let ((pitch-scale (%pitch-amount->ratio amount unit)))
+  (let ((supplied (list (cons :formants formants-p)
+                        (cons :grain-size grain-size-p)
+                        (cons :jitter jitter-p)
+                        (cons :block-size block-size-p)
+                        (cons :seed seed-p)
+                        (cons :fft-size fft-size-p)
+                        (cons :hop hop-p)
+                        (cons :window window-p)
+                        (cons :phase-locking phase-locking-p)
+                        (cons :transient-reset transient-reset-p)
+                        (cons :channel-link channel-link-p)))
+        (allowed (ecase method
+                   (:rubberband    '(:formants))
+                   (:phase-vocoder '(:formants :fft-size :hop :window :phase-locking
+                                     :transient-reset :channel-link))
+                   (:granular      '(:grain-size :jitter :seed))
+                   (:ola           '(:grain-size))
+                   (:drop-repeat   '(:block-size))
+                   (:zero-order    '(:block-size)))))
+    (%check-inapplicable-options "pitch-shift" method supplied allowed))
+  (let* ((pitch-scale (%pitch-amount->ratio amount unit))
+         (eff-hop (or hop
+                      (cond
+                        ((and (eq method :phase-vocoder)
+                              (integerp fft-size) (>= fft-size 4)
+                              (< pitch-scale 0.5d0))
+                         (let ((q4 (floor fft-size 4))
+                               (min-h (if (>= fft-size 256) 16 1)))
+                           (max min-h (min q4 (round (* (float pitch-scale 1.0d0)
+                                                        (floor fft-size 2)))))))
+                        ((and (integerp fft-size) (>= fft-size 4))
+                         (floor fft-size 4))
+                        (t
+                         (max 1 (if (integerp fft-size) (floor fft-size 2) 1)))))))
+    (when (eq method :phase-vocoder)
+      (when (or (< pitch-scale (/ 1.0d0 256.0d0)) (> pitch-scale 256.0d0))
+        (error 'sound-error
+               :message (format nil "pitch-shift: :PHASE-VOCODER ratio ~,6F is outside supported range [1/256, 256]."
+                                pitch-scale)))
+      (%validate-fft-size-and-hop fft-size eff-hop "pitch-shift")
+      (%validate-window-spec window)
+      (unless (member phase-locking '(:identity :none))
+        (error 'sound-error
+               :message (format nil "pitch-shift: :PHASE-LOCKING must be :IDENTITY or :NONE, got ~S."
+                                phase-locking)))
+      (when (and (eq window :rect) (= eff-hop fft-size))
+        (error 'sound-error
+               :message (format nil "pitch-shift: :PHASE-VOCODER refuses :WINDOW :RECT at :HOP ~D (= :FFT-SIZE); use :HOP <= ~D."
+                                eff-hop (floor fft-size 4))))
+      (if (eq phase-locking :none)
+          (when (> eff-hop (floor fft-size 4))
+            (error 'sound-error
+                   :message (format nil "pitch-shift: :PHASE-VOCODER with :PHASE-LOCKING :NONE requires :HOP <= ~D (FFT-SIZE/4), got ~D."
+                                    (floor fft-size 4) eff-hop)))
+          (when (> eff-hop (floor fft-size 2))
+            (error 'sound-error
+                   :message (format nil "pitch-shift: :PHASE-VOCODER with :PHASE-LOCKING :IDENTITY requires :HOP <= ~D (FFT-SIZE/2), got ~D."
+                                    (floor fft-size 2) eff-hop))))
+      (when (%ensure-harness-loaded :if-missing :ignore)
+        (%validate-wola-window-and-hop window fft-size eff-hop)))
     (if region
-        (apply-to-region sound region
-                         (lambda (sub)
-                           (pitch-shift sub amount :unit unit :method method
-                                                   :formants formants
-                                                   :grain-size grain-size :jitter jitter
-                                                   :block-size block-size :seed seed))
-                         :crossfade crossfade)
+        (apply-to-region
+         sound region
+         (lambda (sub)
+           (ecase method
+             (:rubberband    (pitch-shift sub amount :unit unit :method :rubberband :formants formants))
+             (:phase-vocoder (pitch-shift sub amount :unit unit :method :phase-vocoder
+                                                     :formants formants :fft-size fft-size
+                                                     :hop eff-hop :window window
+                                                     :phase-locking phase-locking
+                                                     :transient-reset transient-reset
+                                                     :channel-link channel-link))
+             (:granular      (pitch-shift sub amount :unit unit :method :granular
+                                                     :grain-size grain-size :jitter jitter :seed seed))
+             (:ola           (pitch-shift sub amount :unit unit :method :ola :grain-size grain-size))
+             (:drop-repeat   (pitch-shift sub amount :unit unit :method :drop-repeat :block-size block-size))
+             (:zero-order    (pitch-shift sub amount :unit unit :method :zero-order :block-size block-size))))
+         :crossfade crossfade)
         (let* ((frames (sound-frames sound))
                (sr (sound-rate sound))
+               (resolved-tr (when (eq method :phase-vocoder)
+                              (%resolve-transient-reset-spec transient-reset sound "pitch-shift")))
                (g-frames (max 16 (time->frames grain-size sr)))
                (j-frames (max 0 (time->frames jitter sr)))
                (b-frames (max 1 (time->frames block-size sr)))
                (engine (when (eq method :rubberband) (rubberband-engine-version)))
                (alg-name (ecase method
-                           (:rubberband  (if (eq engine :r3) "rubberband:r3" "rubberband:r2"))
-                           (:granular    "nami:granular")
-                           (:ola         "nami:ola")
-                           (:drop-repeat "nami:drop-repeat")
-                           (:zero-order  "nami:zero-order")))
-               (extra (if engine
-                          (list :pitch-algorithm alg-name :rubberband-engine engine :formants formants)
-                          (list :pitch-algorithm alg-name))))
+                           (:rubberband    (if (eq engine :r3) "rubberband:r3" "rubberband:r2"))
+                           (:phase-vocoder "nami:phase-vocoder")
+                           (:granular      "nami:granular")
+                           (:ola           "nami:ola")
+                           (:drop-repeat   "nami:drop-repeat")
+                           (:zero-order    "nami:zero-order")))
+               (extra (cond
+                        (engine
+                         (list :pitch-algorithm alg-name :rubberband-engine engine :formants formants))
+                        ((eq method :phase-vocoder)
+                         (list :pitch-algorithm alg-name :formants formants
+                               :fft-size fft-size :hop eff-hop :window window
+                               :phase-locking phase-locking
+                               :transient-reset (cond ((null resolved-tr) nil)
+                                                      ((eq resolved-tr t) t)
+                                                      (t :list))
+                               :channel-link (and channel-link t)))
+                        (t
+                         (list :pitch-algorithm alg-name)))))
           (make-whole-buffer-sound
            sound
            (list :pitch-shift (float amount 1.0d0) :unit unit :method method
                  :formants formants :algorithm alg-name)
            (identity-map sound)
            (lambda (parent cancel-check)
-             (let ((in (pull-frames parent 0 (sound-frames parent))))
-               (ecase method
-                 (:rubberband
-                  (%rubberband-process-channels in sr 1.0d0 pitch-scale frames
-                                                :formants formants :engine engine :cancel-check cancel-check))
-                 (:granular
-                  (%ola-or-granular-channels in frames g-frames j-frames pitch-scale seed cancel-check))
-                 (:ola
-                  (%ola-or-granular-channels in frames g-frames 0 pitch-scale seed cancel-check))
-                 (:drop-repeat
-                  (%zero-order-pitch-channels in pitch-scale frames b-frames cancel-check))
-                 (:zero-order
-                  (%zero-order-pitch-channels in pitch-scale frames (max 1 (floor b-frames 2)) cancel-check)))))
+             (case method
+               (:phase-vocoder
+                (%pv-pitch-shift-sound parent pitch-scale fft-size eff-hop window
+                                       phase-locking resolved-tr formants channel-link cancel-check))
+               (otherwise
+                (let ((in (pull-frames parent 0 (sound-frames parent))))
+                  (ecase method
+                    (:rubberband
+                     (%rubberband-process-channels in sr 1.0d0 pitch-scale frames
+                                                   :formants formants :engine engine :cancel-check cancel-check))
+                    (:granular
+                     (%ola-or-granular-channels in frames g-frames j-frames pitch-scale seed cancel-check))
+                    (:ola
+                     (%ola-or-granular-channels in frames g-frames 0 pitch-scale seed cancel-check))
+                    (:drop-repeat
+                     (%zero-order-pitch-channels in pitch-scale frames b-frames cancel-check))
+                    (:zero-order
+                     (%zero-order-pitch-channels in pitch-scale frames (max 1 (floor b-frames 2)) cancel-check)))))))
            :frames frames
            :extra-metadata extra)))))

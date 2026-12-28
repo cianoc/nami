@@ -1276,3 +1276,704 @@ Examples (engine):
         (if return-sound-p
             (resynthesise frozen)
             frozen)))))
+
+;;; ============================================================================
+;;; SHIFT-SPECTRUM (Analytic-signal STFT frequency shift in Hz, piece-by-piece)
+;;; ============================================================================
+
+(defun %shift-build-edge-gain (nbins sr fft-size hz)
+  "Builds anti-foldover bin gain vector G[0..NBINS-1] for linear frequency shift HZ.
+Mutes content that would be pushed below 0 Hz (HZ < 0) or above Nyquist (HZ > 0)
+with a smooth 2-bin raised-cosine taper just inside the boundary."
+  (let ((g (make-array nbins :element-type 'double-float :initial-element 1.0d0))
+        (delta (float hz 1.0d0))
+        (nyq (* 0.5d0 (float sr 1.0d0)))
+        (df (/ (float sr 1.0d0) (float fft-size 1.0d0)))
+        (last (1- nbins)))
+    (cond
+      ((= delta 0.0d0) g)
+      ((>= (abs delta) nyq)
+       (fill g 0.0d0)
+       g)
+      ((> delta 0.0d0)
+       (let* ((f-cut (- nyq delta))
+              (taper (* 2.0d0 df))
+              (f-lo (max 0.0d0 (- f-cut taper))))
+         (dotimes (k nbins)
+           (let ((fk (* (float k 1.0d0) df)))
+             (setf (aref g k)
+                   (cond
+                     ((<= fk f-lo) 1.0d0)
+                     ((>= fk f-cut) 0.0d0)
+                     (t (* 0.5d0 (+ 1.0d0 (cos (* pi (/ (- fk f-lo)
+                                                        (max 1.0d-9 (- f-cut f-lo))))))))))))
+         (setf (aref g last) 0.0d0)
+         g))
+      (t
+       (let* ((f-cut (- delta))
+              (taper (* 2.0d0 df))
+              (f-hi (min nyq (+ f-cut taper))))
+         (dotimes (k nbins)
+           (let ((fk (* (float k 1.0d0) df)))
+             (setf (aref g k)
+                   (cond
+                     ((<= fk f-cut) 0.0d0)
+                     ((>= fk f-hi) 1.0d0)
+                     (t (* 0.5d0 (- 1.0d0 (cos (* pi (/ (- fk f-cut)
+                                                        (max 1.0d-9 (- f-hi f-cut))))))))))))
+         (setf (aref g 0) 0.0d0)
+         g)))))
+
+(defun %shift-modulate-frame (in-mag in-phase out-mag out-phase
+                              frame-idx fft-size hop sr delta edge-gain
+                              re im h-re h-im x-buf h-buf y-buf)
+  "Shifts one STFT frame's spectrum linearly by DELTA Hz using analytic-signal
+modulation with exact global sample-index phase theta_m[n] = 2*pi*DELTA*(s_m+n)/sr."
+  (declare (type (simple-array double-float (*))
+                 in-mag in-phase out-mag out-phase edge-gain
+                 re im h-re h-im x-buf h-buf y-buf)
+           (type fixnum frame-idx fft-size hop sr)
+           (type double-float delta)
+           (optimize (speed 3) (safety 1)))
+  (let* ((nbins (length in-mag))
+         (last (1- nbins))
+         (nyq (* 0.5d0 (float sr 1.0d0))))
+    (cond
+      ((= delta 0.0d0)
+       (replace out-mag in-mag)
+       (replace out-phase in-phase)
+       (%sanitize-dc-nyquist-polar out-mag out-phase nbins))
+      ((>= (abs delta) nyq)
+       (fill out-mag 0.0d0)
+       (fill out-phase 0.0d0))
+      (t
+       (%polar->cartesian in-mag in-phase re im nbins)
+       (dotimes (k nbins)
+         (let ((gk (aref edge-gain k)))
+           (setf (aref re k) (* (aref re k) gk)
+                 (aref im k) (* (aref im k) gk))))
+       (setf (aref im 0) 0.0d0
+             (aref im last) 0.0d0)
+       ;; Real signal x[n] via ifft-real
+       (nami-engine/measure:ifft-real re im x-buf)
+       ;; Discrete Hilbert transform h[n] = ifft-real(-i * X[k]) for 1 <= k < N/2
+       (setf (aref h-re 0) 0.0d0 (aref h-im 0) 0.0d0
+             (aref h-re last) 0.0d0 (aref h-im last) 0.0d0)
+       (loop for k from 1 below last
+             do (setf (aref h-re k) (aref im k)
+                      (aref h-im k) (- (aref re k))))
+       (nami-engine/measure:ifft-real h-re h-im h-buf)
+       ;; Modulate analytic signal z[n] = x[n] + i*h[n] by exp(i * 2*pi*delta*(s_m + n)/sr)
+       (let* ((s-m (%stft-frame-start frame-idx fft-size hop))
+              (two-pi (* 2.0d0 pi))
+              (inv-sr (/ 1.0d0 (float sr 1.0d0)))
+              (dtheta (* two-pi delta inv-sr))
+              ;; Wrap starting phase accurately via fractional cycles to avoid large-angle loss
+              (cycles (* delta (float s-m 1.0d0) inv-sr))
+              (frac-cycles (- cycles (ftruncate cycles)))
+              (theta0 (* two-pi frac-cycles)))
+         (declare (type double-float two-pi inv-sr dtheta cycles frac-cycles theta0))
+         (dotimes (n fft-size)
+           (let ((th (+ theta0 (* (float n 1.0d0) dtheta))))
+             (setf (aref y-buf n)
+                   (- (* (aref x-buf n) (cos th))
+                      (* (aref h-buf n) (sin th)))))))
+       (nami-engine/measure:fft-real y-buf re im)
+       (%cartesian->polar re im out-mag out-phase nbins)))))
+
+(defun %make-shifted-spectral (parent hz)
+  (let* ((nch (spectral-channels parent))
+         (nbins (spectral-bin-count parent))
+         (fft-size (spectral-fft-size parent))
+         (hop (spectral-hop parent))
+         (sr (spectral-rate parent))
+         (out-frames (spectral-audio-frames parent))
+         (mcount (spectral-frame-count parent))
+         (delta (float hz 1.0d0))
+         (edge-gain (%shift-build-edge-gain nbins sr fft-size delta))
+         (analyse-p (eq (spectral-stream-kind parent) :analyse))
+         (parent-frame-fn (spectral-frame-fn parent))
+         (stateless-p (or analyse-p parent-frame-fn))
+         (src-sound (spectral-source-sound parent)))
+    (%make-spectral
+     :source-sound src-sound
+     :parent parent
+     :operation (list :shift-spectrum delta)
+     :rate sr
+     :channels nch
+     :audio-frames out-frames
+     :fft-size fft-size
+     :hop hop
+     :window (spectral-window parent)
+     :frame-count mcount
+     :bin-count nbins
+     :format (spectral-format parent)
+     ;; In-place frequency shift preserves upstream map-kind (:identity or :synthetic)
+     :map-kind (spectral-map-kind parent)
+     :stream-kind :shift
+     :stream-maker
+     (lambda (cancel-check)
+       (let ((up (%make-spectral-stream parent cancel-check))
+             (in-m (allocate-f64-channels nch nbins))
+             (in-p (allocate-f64-channels nch nbins))
+             (re (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+             (im (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+             (h-re (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+             (h-im (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+             (x-buf (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
+             (h-buf (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
+             (y-buf (make-array fft-size :element-type 'double-float :initial-element 0.0d0)))
+         (lambda (frame-idx out-mags out-phases)
+           (funcall up frame-idx in-m in-p)
+           (dotimes (c nch)
+             (%shift-modulate-frame (aref in-m c) (aref in-p c)
+                                    (aref out-mags c) (aref out-phases c)
+                                    frame-idx fft-size hop sr delta edge-gain
+                                    re im h-re h-im x-buf h-buf y-buf)))))
+     ;; Stateless piece-by-piece frame-fn whenever upstream needs no earlier frames
+     ;; (:analyse, :freeze, or another stateless :shift), so RESYNTHESISE runs as :LOCAL!
+     :frame-fn
+     (when stateless-p
+       (lambda (channel frame-idx dst-mag dst-phase)
+         (let ((tmp-m (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+               (tmp-p (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+               (re (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+               (im (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+               (h-re (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+               (h-im (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+               (x-buf (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
+               (h-buf (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
+               (y-buf (make-array fft-size :element-type 'double-float :initial-element 0.0d0)))
+           (if parent-frame-fn
+               (funcall parent-frame-fn channel frame-idx tmp-m tmp-p)
+               ;; Analyse parent directly from source-sound for [s_m, s_m + N)
+               (multiple-value-bind (win-vec denom-ignored) (%ensure-spectral-window parent)
+                 (declare (ignore denom-ignored))
+                 (let* ((start (%stft-frame-start frame-idx fft-size hop))
+                        (total (sound-frames src-sound))
+                        (a (max 0 start))
+                        (b (min total (+ start fft-size)))
+                        (pulled (when (< a b) (pull-frames src-sound a b))))
+                   (fill x-buf 0.0d0)
+                   (when pulled
+                     (let ((src-ch (aref pulled channel))
+                           (lo (- a start))
+                           (hi (- b start)))
+                       (declare (type (simple-array double-float (*)) src-ch win-vec x-buf)
+                                (type fixnum lo hi))
+                       (loop for k from lo below hi
+                             for si from 0
+                             do (setf (aref x-buf k) (* (aref src-ch si) (aref win-vec k))))))
+                   (nami-engine/measure:fft-real x-buf re im)
+                   (%cartesian->polar re im tmp-m tmp-p nbins))))
+           (%shift-modulate-frame tmp-m tmp-p dst-mag dst-phase
+                                  frame-idx fft-size hop sr delta edge-gain
+                                  re im h-re h-im x-buf h-buf y-buf))))
+     :window-vec (spectral-window-vec parent)
+     :wola-denom-period (spectral-wola-denom-period parent))))
+
+(defun shift-spectrum (input hz &key (fft-size 2048 fft-size-p)
+                                     (hop nil hop-p)
+                                     (window :hann window-p)
+                                     region (crossfade *default-crossfade*))
+  "Shifts all frequencies of INPUT linearly by HZ Hz (positive shifts up,
+negative shifts down, producing an inharmonic frequency shift rather than a
+musical pitch transposition). Uses analytic-signal STFT modulation with exact
+global sample-index phase so fractional and sub-1-Hz shifts stay phase-continuous
+across frames without bin-quantization artifacts.
+
+Content pushed below 0 Hz (when HZ < 0) or above Nyquist (when HZ > 0) is
+smoothly attenuated to silence over a 2-bin boundary taper before modulation so
+it does not fold back (alias) into the audible band. A shift of 0 Hz returns
+the input unchanged; shifting up and then down by the same amount restores all
+content that was not pushed out of range.
+
+Needs no earlier frames: when applied to a SOUND, ANALYSE, FREEZE-SPECTRUM, or
+another SHIFT-SPECTRUM, resynthesis runs piece by piece as a :LOCAL chunked
+sound. Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped
+by :REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION,
+:FFT-SIZE, :HOP, and :WINDOW signal SOUND-ERROR on SPECTRAL input).
+
+Regions, marks, labels, and loops stay in place (or remain dropped if upstream
+was frozen). PCM exactness is dropped.
+
+Examples (engine):
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (sh (shift-spectrum s 85.0d0 :fft-size 64 :hop 16)))
+  (list (soundp sh) (sound-frames sh)))
+=> (T 4800)"
+  (unless (and (realp hz) (not (sb-ext:float-nan-p (float hz 1.0d0)))
+               (not (sb-ext:float-infinity-p (float hz 1.0d0))))
+    (error 'sound-error
+           :message (format nil "shift-spectrum: HZ must be a finite real number, got ~S." hz)))
+  (when (and (soundp input) region)
+    (return-from shift-spectrum
+      (apply-to-region
+       input region
+       (lambda (sub)
+         (shift-spectrum sub hz
+                         :fft-size fft-size
+                         :hop (or hop (floor fft-size 4))
+                         :window window))
+       :crossfade crossfade)))
+  (multiple-value-bind (parent return-sound-p)
+      (%resolve-spectral-input input "shift-spectrum"
+                               fft-size fft-size-p hop hop-p window window-p region)
+    (let ((shifted (%make-shifted-spectral parent hz)))
+      (if return-sound-p
+          (resynthesise shifted)
+          shifted))))
+
+;;; ============================================================================
+;;; PHASE-VOCODER PITCH SHIFT (with formant preservation & top-band handling)
+;;; ============================================================================
+
+(defun %pv-estimate-period-samples (mag nfft sr pow-buf im0-buf ac-buf)
+  "Returns (VALUES T0-SAMPLES AC-PEAK) if MAG is strongly periodic (autocorrelation
+dips below 0.25 then rises to a peak > 0.45 in [60..1400 Hz]), else (VALUES NIL 0.0d0).
+Requiring an initial dip prevents 1/f pink/brown noise from triggering periodic mode."
+  (declare (type (simple-array double-float (*)) mag pow-buf im0-buf ac-buf)
+           (type fixnum nfft sr))
+  (let* ((nbins (length mag))
+         (lag-min (max 16 (floor sr 1400)))
+         (lag-max (min (floor nfft 2) (ceiling sr 60))))
+    (when (<= lag-max (+ lag-min 2))
+      (return-from %pv-estimate-period-samples (values nil 0.0d0)))
+    (dotimes (k nbins)
+      (let ((mk (aref mag k)))
+        (setf (aref pow-buf k) (* mk mk))))
+    (setf (aref pow-buf 0) 0.0d0)
+    (fill im0-buf 0.0d0)
+    (nami-engine/measure:ifft-real pow-buf im0-buf ac-buf)
+    (let ((r0 (aref ac-buf 0)))
+      (when (<= r0 1.0d-24)
+        (return-from %pv-estimate-period-samples (values nil 0.0d0)))
+      (let ((inv-r0 (/ 1.0d0 r0))
+            (start-lag lag-min)
+            (saw-dip nil))
+        (loop for lag from 1 below lag-max
+              when (< (* (aref ac-buf lag) inv-r0) 0.25d0)
+                do (setf saw-dip t start-lag (max lag-min lag)) (return))
+        (unless saw-dip
+          (return-from %pv-estimate-period-samples (values nil 0.0d0)))
+        (let ((best-lag nil)
+              (best-val 0.0d0))
+          (loop for lag from (1+ start-lag) below (1- lag-max)
+                for v = (* (aref ac-buf lag) inv-r0)
+                when (and (> v 0.45d0)
+                          (>= v (* (aref ac-buf (1- lag)) inv-r0))
+                          (>= v (* (aref ac-buf (1+ lag)) inv-r0)))
+                  do (when (> v best-val) (setf best-val v best-lag lag)))
+          (when best-lag
+            (loop for lag from (1+ start-lag) below best-lag
+                  for v = (* (aref ac-buf lag) inv-r0)
+                  when (and (>= v (* 0.80d0 best-val))
+                            (>= v (* (aref ac-buf (1- lag)) inv-r0))
+                            (>= v (* (aref ac-buf (1+ lag)) inv-r0)))
+                    do (return-from %pv-estimate-period-samples (values lag v))))
+          (values best-lag best-val))))))
+
+(defun %pv-smooth-power-log-env (mag nfft q dst-env pow-buf im0-buf ac-buf im-out)
+  "Writes unbiased log-RMS spectral envelope 0.5*log(smooth(|X|^2)) into DST-ENV
+via non-negative Hann-liftered autocorrelation smoothing (zero Jensen bias on noise)."
+  (declare (type (simple-array double-float (*)) mag dst-env pow-buf im0-buf ac-buf im-out)
+           (type fixnum nfft q))
+  (let* ((nbins (length mag))
+         (max-m (loop for k below nbins maximize (aref mag k)))
+         (p-floor (max 1.0d-28 (* max-m max-m 1.0d-8))))
+    (dotimes (k nbins)
+      (let ((mk (aref mag k)))
+        (setf (aref pow-buf k) (max p-floor (* mk mk)))))
+    (fill im0-buf 0.0d0)
+    (nami-engine/measure:ifft-real pow-buf im0-buf ac-buf)
+    (let ((fq (float (max 1 q) 1.0d0)))
+      (dotimes (i nfft)
+        (let* ((dist (min i (- nfft i)))
+               (w (if (>= dist q)
+                      0.0d0
+                      (* 0.5d0 (+ 1.0d0 (cos (* pi (/ (float dist 1.0d0) fq))))))))
+          (setf (aref ac-buf i) (* (aref ac-buf i) w)))))
+    (nami-engine/measure:fft-real ac-buf dst-env im-out)
+    (dotimes (k nbins dst-env)
+      (setf (aref dst-env k) (* 0.5d0 (log (max p-floor (aref dst-env k))))))))
+
+(defun %pv-peak-envelope (mag nfft sr t0 dst-env cur-buf im0-buf cep-buf im-out)
+  "Estimates the smooth formant envelope of a tonal/periodic frame by detecting
+sidelobe-free harmonic peaks (parabolically refined, local max over +-0.4*f0_bins
+when T0 is known or +-3 bins for polyphonic chords), linearly interpolating across
+wide inter-harmonic gaps, and smoothing with a 2.4 ms cepstral low-pass.
+Returns T if >= 2 partials were found (multi-partial formant envelope written to
+DST-ENV), or NIL for a single pure tone (so single sines stay at 0 dB gain)."
+  (declare (type (simple-array double-float (*)) mag dst-env cur-buf im0-buf cep-buf im-out)
+           (type fixnum nfft sr))
+  (let* ((nbins (length mag))
+         (max-m (loop for k below nbins maximize (aref mag k)))
+         (floor-m (max 1.0d-14 (* max-m 1.0d-4)))
+         (pk-thr (max floor-m (* max-m 1.0d-3)))
+         (q-max (max 12 (min (floor nfft 4) (round (* 2.4d-3 (float sr 1.0d0))))))
+         (q-lo (max 4 (floor (* q-max 2) 3)))
+         (f0-bins (if t0 (/ (float nfft 1.0d0) (float (max 1 t0) 1.0d0)) 7.5d0))
+         (pk-rad (max 2 (min 32 (floor (* 0.40d0 f0-bins)))))
+         (pts '()))
+    (loop for k from pk-rad below (- nbins pk-rad)
+          for mk = (aref mag k)
+          when (and (> mk pk-thr)
+                    (>= mk (aref mag (1- k)))
+                    (> mk (aref mag (1+ k)))
+                    (loop for d from 2 to pk-rad
+                          always (and (>= mk (aref mag (- k d)))
+                                      (>= mk (aref mag (+ k d))))))
+            do (let* ((l0 (log (max (aref mag (1- k)) floor-m)))
+                      (l1 (log mk))
+                      (l2 (log (max (aref mag (1+ k)) floor-m)))
+                      (den (- (+ l0 l2) (* 2.0d0 l1)))
+                      (delta (if (< den -1.0d-12)
+                                 (max -0.5d0 (min 0.5d0 (/ (* 0.5d0 (- l0 l2)) den)))
+                                 0.0d0))
+                      (pk-v (+ l1 (* 0.25d0 (- l0 l2) (- delta)))))
+                 (push (cons (+ (float k 1.0d0) delta) pk-v) pts)))
+    (setf pts (nreverse pts))
+    (when (< (length pts) 2)
+      (return-from %pv-peak-envelope nil))
+    (let* ((k1 (caar pts))
+           (v1 (cdar pts))
+           (last-pt (car (last pts)))
+           (kl (car last-pt))
+           (vl (cdr last-pt)))
+      ;; Below first harmonic: gentle -12 dB/oct roll-off
+      (loop for k from 0 to (min (1- nbins) (floor k1))
+            do (setf (aref cur-buf k)
+                     (- v1 (* 1.4d0 (log (/ (max 1.0d0 k1) (float (max 1 k) 1.0d0)))))))
+      ;; Piecewise-linear interpolation across true harmonic peaks
+      (loop for (p1 p2) on pts
+            while p2
+            do (let* ((x1 (car p1)) (y1 (cdr p1))
+                      (x2 (car p2)) (y2 (cdr p2))
+                      (b1 (max 0 (ceiling x1)))
+                      (b2 (min (1- nbins) (floor x2)))
+                      (dx (max 1.0d-9 (- x2 x1))))
+                 (loop for k from b1 to b2
+                       for u = (/ (- (float k 1.0d0) x1) dx)
+                       do (setf (aref cur-buf k) (+ y1 (* u (- y2 y1)))))))
+      ;; Above last harmonic: gentle -12 dB/oct roll-off (avoids -80 dB cliff right next
+      ;; to the highest partial of band-limited sounds such as 3-harmonic glides!)
+      (loop for k from (min nbins (1+ (floor kl))) below nbins
+            do (setf (aref cur-buf k)
+                     (- vl (* 1.4d0 (log (/ (float k 1.0d0) (max 1.0d0 kl)))))))
+      ;; Smooth polygon corners with 2.4 ms cepstral low-pass
+      (fill im0-buf 0.0d0)
+      (nami-engine/measure:ifft-real cur-buf im0-buf cep-buf)
+      (let ((span (float (max 1 (- q-max q-lo)) 1.0d0)))
+        (loop for i from q-lo below nfft
+              do (let* ((dist (min i (- nfft i)))
+                        (w (cond
+                             ((< dist q-lo) 1.0d0)
+                             ((>= dist q-max) 0.0d0)
+                             (t (* 0.5d0 (+ 1.0d0 (cos (* pi (/ (float (- dist q-lo) 1.0d0) span)))))))))
+                   (setf (aref cep-buf i) (* (aref cep-buf i) w)))))
+      (nami-engine/measure:fft-real cep-buf dst-env im-out)
+      t)))
+
+(defun %pv-interp-env (env kf)
+  (declare (type (simple-array double-float (*)) env)
+           (type double-float kf))
+  (let* ((last (1- (length env)))
+         (clamped (max 0.0d0 (min (float last 1.0d0) kf)))
+         (k0 (min last (floor clamped)))
+         (k1 (min last (1+ k0)))
+         (frac (- clamped (float k0 1.0d0))))
+    (+ (aref env k0) (* frac (- (aref env k1) (aref env k0))))))
+
+(defun %pv-pitch-post-pass (orig shifted in-frames sr scale fft-size hop window
+                            formants channel-link cancel-check)
+  "Synchronized WOLA post-pass for :PHASE-VOCODER pitch shifting:
+- When FORMANTS is :KEEP: preserves vocal/instrumental formant envelopes using
+  sidelobe-free peak-connected envelopes on periodic frames (so high notes with
+  sparse harmonics follow the formants rather than individual harmonics) and
+  power-smoothed envelopes on aperiodic/noisy frames (so noise and consonants
+  keep exact level and colour). With :CHANNEL-LINK T, computes one shared joint
+  envelope across channels so stereo ILD/IPD stays locked.
+- When SCALE < 1 (shifting down): replaces the sharp brick-wall resampling cliff
+  at Nyquist*SCALE with a smooth raised-cosine roll-off over [0.85..1.0]*f_cut,
+  and with :FORMANTS :KEEP crossfades non-tonal original high-frequency air
+  above f_cut so noise and unvoiced consonants retain full brightness."
+  (multiple-value-bind (win-vec denom-period)
+      (%validate-wola-window-and-hop window fft-size hop)
+    (let* ((nch (length shifted))
+           (nbins (1+ (floor fft-size 2)))
+           (last-bin (1- nbins))
+           (mcount (%stft-frame-count in-frames fft-size hop))
+           (out (allocate-f64-channels nch in-frames))
+           (linked-p (and channel-link (> nch 1)))
+           (keep-p (eq formants :keep))
+           (down-p (< scale 1.0d0))
+           (inv-scale (/ 1.0d0 scale))
+           (df (/ (float sr 1.0d0) (float fft-size 1.0d0)))
+           (nyq (* 0.5d0 (float sr 1.0d0)))
+           (f-cut (* nyq (min 1.0d0 scale)))
+           (f-xlo (* 0.85d0 f-cut))
+           (q-noise (max 12 (min (floor fft-size 4) (round (* 2.0d-3 (float sr 1.0d0))))))
+           (two-pi-n (/ (* 2.0d0 pi) (float fft-size 1.0d0)))
+           (inv-hop (/ 1.0d0 (float hop 1.0d0)))
+           (init-r (mod (- fft-size hop) hop))
+           (m-total (float (max 1 mcount) 1.0d0))
+           ;; Per-channel buffers for synchronized frame processing
+           (re-o-ch (allocate-f64-channels nch nbins))
+           (im-o-ch (allocate-f64-channels nch nbins))
+           (re-s-ch (allocate-f64-channels nch nbins))
+           (im-s-ch (allocate-f64-channels nch nbins))
+           (mag-o-ch (allocate-f64-channels nch nbins))
+           (mag-s-ch (allocate-f64-channels nch nbins))
+           (ph-prev-ch (allocate-f64-channels nch nbins))
+           (om-o-ch (allocate-f64-channels nch nbins))
+           ;; Shared / scratch buffers
+           (buf (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
+           (syn (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
+           (j-mag-o (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+           (j-mag-s (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+           (j-om-o  (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+           (env-o-p (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+           (env-o-n (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+           (env-s-n (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+           (gain-vec (make-array nbins :element-type 'double-float :initial-element 1.0d0))
+           (alpha-vec (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+           (peaks (make-array nbins :element-type 'fixnum :initial-element 0))
+           (flanks (make-array 12 :element-type 'double-float :initial-element 0.0d0))
+           (owner (make-array nbins :element-type 'fixnum :initial-element -1))
+           (pow-buf (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+           (im0-buf (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+           (cep-buf (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
+           (im-out  (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+      (flet ((compute-gains-and-voicing (m-o m-s)
+               "Populates GAIN-VEC and returns VOICED-BLEND in [0, 1] (0 = purely unvoiced
+noise/consonant passed unshifted so level & colour never change; 1 = tonal/voiced
+pitched content with formant-envelope transfer)."
+               (let ((e-tot 0.0d0) (e-ton 0.0d0))
+                 (dotimes (k nbins)
+                   (let* ((mk (aref m-o k)) (p (* mk mk)))
+                     (incf e-tot p)
+                     (incf e-ton (* (aref alpha-vec k) p))))
+                 (multiple-value-bind (t0 ac-pk)
+                     (%pv-estimate-period-samples m-o fft-size sr pow-buf im0-buf cep-buf)
+                   (let* ((tonal-frac (if (> e-tot 1.0d-24) (/ e-ton e-tot) 0.0d0))
+                          (per-wt (if (null t0)
+                                      0.0d0
+                                      (cond ((>= ac-pk 0.60d0) 1.0d0)
+                                            ((<= ac-pk 0.45d0) 0.0d0)
+                                            (t (/ (- ac-pk 0.45d0) 0.15d0)))))
+                          (ton-wt (cond ((>= tonal-frac 0.45d0) 1.0d0)
+                                        ((<= tonal-frac 0.15d0) 0.0d0)
+                                        (t (/ (- tonal-frac 0.15d0) 0.30d0))))
+                          (voiced-blend (max per-wt ton-wt))
+                          (has-peak-env
+                            (when (plusp voiced-blend)
+                              (%pv-peak-envelope m-o fft-size sr t0 env-o-p pow-buf im0-buf cep-buf im-out)))
+                          (single-tone-p (and (> voiced-blend 0.5d0) (not has-peak-env))))
+                     (when (and (< voiced-blend 1.0d0) (not single-tone-p))
+                       (%pv-smooth-power-log-env m-o fft-size q-noise env-o-n pow-buf im0-buf cep-buf im-out)
+                       (%pv-smooth-power-log-env m-s fft-size q-noise env-s-n pow-buf im0-buf cep-buf im-out))
+                     (dotimes (k nbins)
+                       (let* ((fk (* (float k 1.0d0) df))
+                              (de-p (if has-peak-env
+                                        (- (aref env-o-p k) (%pv-interp-env env-o-p (* (float k 1.0d0) inv-scale)))
+                                        0.0d0))
+                              (de-n (if (or (>= voiced-blend 1.0d0) single-tone-p)
+                                        0.0d0
+                                        (- (aref env-o-n k) (aref env-s-n k))))
+                              (raw-de (cond
+                                        (single-tone-p 0.0d0)
+                                        ((and has-peak-env (>= voiced-blend 1.0d0)) de-p)
+                                        (has-peak-env (+ (* voiced-blend de-p) (* (- 1.0d0 voiced-blend) de-n)))
+                                        (t de-n)))
+                              (edge-w (cond
+                                        ((<= k 1) 0.0d0)
+                                        ((= k last-bin) 0.0d0)
+                                        ((>= fk f-cut) 0.0d0)
+                                        ((and down-p (> fk f-xlo))
+                                         (/ (- f-cut fk) (max 1.0d-9 (- f-cut f-xlo))))
+                                        (t 1.0d0)))
+                              (clamped (max -3.45d0 (min 2.76d0 (* raw-de edge-w)))))
+                         (setf (aref gain-vec k) (exp clamped))))
+                     voiced-blend)))))
+        (dotimes (m mcount)
+          (%check-cancel cancel-check)
+          (when (zerop (logand m 3))
+            (%report-progress (* 0.95d0 (/ (float m 1.0d0) m-total))))
+          (let* ((start (%stft-frame-start m fft-size hop))
+                 (lo (max 0 (- start)))
+                 (hi (min fft-size (- in-frames start))))
+            (when (< lo hi)
+              ;; 1. Forward FFTs for all channels of shifted (and orig when keep-p)
+              (dotimes (c nch)
+                (let ((ss (aref shifted c))
+                      (re-s (aref re-s-ch c))
+                      (im-s (aref im-s-ch c))
+                      (ms (aref mag-s-ch c)))
+                  (declare (type (simple-array double-float (*)) ss re-s im-s ms))
+                  (fill buf 0.0d0)
+                  (loop for k from lo below hi
+                        do (setf (aref buf k) (* (aref ss (+ start k)) (aref win-vec k))))
+                  (nami-engine/measure:fft-real buf re-s im-s)
+                  (when keep-p
+                    (dotimes (k nbins)
+                      (setf (aref ms k) (sqrt (+ (* (aref re-s k) (aref re-s k))
+                                                 (* (aref im-s k) (aref im-s k))))))))
+                (when keep-p
+                  (let ((so (aref orig c))
+                        (re-o (aref re-o-ch c))
+                        (im-o (aref im-o-ch c))
+                        (mo (aref mag-o-ch c))
+                        (pph (aref ph-prev-ch c))
+                        (omo (aref om-o-ch c)))
+                    (declare (type (simple-array double-float (*)) so re-o im-o mo pph omo))
+                    (fill buf 0.0d0)
+                    (loop for k from lo below hi
+                          do (setf (aref buf k) (* (aref so (+ start k)) (aref win-vec k))))
+                    (nami-engine/measure:fft-real buf re-o im-o)
+                    (dotimes (k nbins)
+                      (let* ((rk (aref re-o k))
+                             (ik (aref im-o k))
+                             (ph (if (and (= rk 0.0d0) (= ik 0.0d0)) 0.0d0 (atan ik rk)))
+                             (om-bin (* two-pi-n (float k 1.0d0))))
+                        (setf (aref mo k) (sqrt (+ (* rk rk) (* ik ik))))
+                        (setf (aref omo k)
+                              (if (or (zerop m) (zerop k) (= k last-bin))
+                                  om-bin
+                                  (+ om-bin (* inv-hop (%princarg (- ph (aref pph k) (* om-bin hop)))))))
+                        (setf (aref pph k) ph))))))
+              ;; 2. Compute formant gain & tonality/voicing (joint if linked-p, else per-channel)
+              (cond
+                ((and keep-p linked-p)
+                 (dotimes (k nbins)
+                   (let ((po 0.0d0) (ps 0.0d0) (acc 0.0d0))
+                     (dotimes (c nch)
+                       (let* ((mo (aref (the (simple-array double-float (*)) (aref mag-o-ch c)) k))
+                              (ms (aref (the (simple-array double-float (*)) (aref mag-s-ch c)) k))
+                              (p (* mo mo)))
+                         (incf po p)
+                         (incf ps (* ms ms))
+                         (incf acc (* p (aref (the (simple-array double-float (*)) (aref om-o-ch c)) k)))))
+                     (setf (aref j-mag-o k) (sqrt po)
+                           (aref j-mag-s k) (sqrt ps)
+                           (aref j-om-o k)
+                           (if (> po 1.0d-30)
+                               (/ acc po)
+                               (aref (the (simple-array double-float (*)) (aref om-o-ch 0)) k)))))
+                 (%compute-tonality-map j-mag-o j-om-o fft-size peaks flanks alpha-vec owner :skirt-max 2)
+                 (let* ((vb (compute-gains-and-voicing j-mag-o j-mag-s))
+                        (uv (- 1.0d0 vb)))
+                   (dotimes (c nch)
+                     (let ((re-s (aref re-s-ch c)) (im-s (aref im-s-ch c))
+                           (re-o (aref re-o-ch c)) (im-o (aref im-o-ch c)))
+                       (dotimes (k nbins)
+                         (let ((gk (aref gain-vec k)))
+                           (if down-p
+                               (let* ((fk (* (float k 1.0d0) df))
+                                      (u (cond ((<= fk f-xlo) 0.0d0)
+                                               ((>= fk f-cut) 1.0d0)
+                                               (t (/ (- fk f-xlo) (max 1.0d-9 (- f-cut f-xlo))))))
+                                      (w-sh (* vb (cos (* u 0.5d0 pi))))
+                                      (w-air (+ uv (* vb (sin (* u 0.5d0 pi)) (- 1.0d0 (aref alpha-vec k))))))
+                                 (setf (aref re-s k) (+ (* (aref re-s k) gk w-sh) (* (aref re-o k) w-air))
+                                       (aref im-s k) (+ (* (aref im-s k) gk w-sh) (* (aref im-o k) w-air))))
+                               (setf (aref re-s k) (+ (* (aref re-s k) gk vb) (* (aref re-o k) uv))
+                                     (aref im-s k) (+ (* (aref im-s k) gk vb) (* (aref im-o k) uv))))))
+                       (setf (aref im-s 0) 0.0d0 (aref im-s last-bin) 0.0d0)))))
+                (keep-p
+                 (dotimes (c nch)
+                   (let ((mo (aref mag-o-ch c)) (ms (aref mag-s-ch c))
+                         (re-s (aref re-s-ch c)) (im-s (aref im-s-ch c))
+                         (re-o (aref re-o-ch c)) (im-o (aref im-o-ch c)))
+                     (%compute-tonality-map mo (aref om-o-ch c) fft-size peaks flanks alpha-vec owner :skirt-max 2)
+                     (let* ((vb (compute-gains-and-voicing mo ms))
+                            (uv (- 1.0d0 vb)))
+                       (dotimes (k nbins)
+                         (let ((gk (aref gain-vec k)))
+                           (if down-p
+                               (let* ((fk (* (float k 1.0d0) df))
+                                      (u (cond ((<= fk f-xlo) 0.0d0)
+                                               ((>= fk f-cut) 1.0d0)
+                                               (t (/ (- fk f-xlo) (max 1.0d-9 (- f-cut f-xlo))))))
+                                      (w-sh (* vb (cos (* u 0.5d0 pi))))
+                                      (w-air (+ uv (* vb (sin (* u 0.5d0 pi)) (- 1.0d0 (aref alpha-vec k))))))
+                                 (setf (aref re-s k) (+ (* (aref re-s k) gk w-sh) (* (aref re-o k) w-air))
+                                       (aref im-s k) (+ (* (aref im-s k) gk w-sh) (* (aref im-o k) w-air))))
+                               (setf (aref re-s k) (+ (* (aref re-s k) gk vb) (* (aref re-o k) uv))
+                                     (aref im-s k) (+ (* (aref im-s k) gk vb) (* (aref im-o k) uv)))))))
+                     (setf (aref im-s 0) 0.0d0 (aref im-s last-bin) 0.0d0))))
+                (down-p
+                 ;; :formants :shift shifting DOWN: smooth raised-cosine roll-off over [0.85..1.0]*f_cut
+                 (dotimes (c nch)
+                   (let ((re-s (aref re-s-ch c)) (im-s (aref im-s-ch c)))
+                     (dotimes (k nbins)
+                       (let ((fk (* (float k 1.0d0) df)))
+                         (when (> fk f-xlo)
+                           (let ((w (if (>= fk f-cut)
+                                        0.0d0
+                                        (* 0.5d0 (+ 1.0d0 (cos (* pi (/ (- fk f-xlo)
+                                                                        (max 1.0d-9 (- f-cut f-xlo))))))))))
+                             (setf (aref re-s k) (* (aref re-s k) w)
+                                   (aref im-s k) (* (aref im-s k) w))))))
+                     (setf (aref im-s 0) 0.0d0 (aref im-s last-bin) 0.0d0)))))
+              ;; 3. Inverse FFT & WOLA accumulation
+              (dotimes (c nch)
+                (nami-engine/measure:ifft-real (aref re-s-ch c) (aref im-s-ch c) syn)
+                (let ((dst (aref out c)))
+                  (declare (type (simple-array double-float (*)) dst))
+                  (loop for k from lo below hi
+                        for idx = (+ start k)
+                        do (incf (aref dst idx) (* (aref syn k) (aref win-vec k))))))))))
+      ;; Normalize by periodic WOLA denominator
+      (dotimes (c nch)
+        (%check-cancel cancel-check)
+        (let ((dst (aref out c))
+              (r init-r))
+          (declare (type (simple-array double-float (*)) dst)
+                   (type fixnum r))
+          (dotimes (i in-frames)
+            (setf (aref dst i) (/ (aref dst i) (aref denom-period r)))
+            (incf r)
+            (when (= r hop) (setf r 0)))))
+      (%report-progress 1.0d0)
+      out)))
+
+(defun %pv-pitch-shift-sound (sound pitch-scale fft-size hop window phase-locking
+                              transient-reset formants channel-link cancel-check)
+  "Phase-vocoder pitch shift: PV time-stretch by PITCH-SCALE (with optional
+:TRANSIENT-RESET in original sound coordinates), high-quality libsamplerate
+:BEST resampling back to exact original frame count (preventing aliasing when
+shifting up), and synchronized WOLA formant preservation / smooth top roll-off."
+  (let* ((nch (sound-channels sound))
+         (in-frames (sound-frames sound))
+         (sr (sound-rate sound))
+         (scale (float pitch-scale 1.0d0)))
+    (when (or (zerop nch) (zerop in-frames))
+      (%report-progress 1.0d0)
+      (return-from %pv-pitch-shift-sound (allocate-f64-channels nch in-frames)))
+    (let* ((unity-p (= scale 1.0d0))
+           (need-post-p (and (not unity-p) (or (eq formants :keep) (< scale 1.0d0))))
+           (st-frames (if unity-p in-frames (max 1 (round (* in-frames (rational pitch-scale))))))
+           (outer-pf *current-progress-fn*)
+           (pv-hi (cond (unity-p 1.0d0) (need-post-p 0.60d0) (t 0.80d0)))
+           (stretched
+             (let ((*current-progress-fn* (%scale-progress-fn outer-pf 0.0d0 pv-hi)))
+               (%pv-stretch-sound sound st-frames fft-size hop window
+                                  phase-locking transient-reset channel-link cancel-check))))
+      (%check-cancel cancel-check)
+      (when unity-p
+        (%report-progress 1.0d0)
+        (return-from %pv-pitch-shift-sound stretched))
+      (let* ((rs-hi (if need-post-p 0.78d0 1.0d0))
+             (shifted
+               (let ((*current-progress-fn* (%scale-progress-fn outer-pf pv-hi rs-hi)))
+                 (%src-resample-channels stretched (/ 1.0d0 scale) in-frames
+                                         +src-sinc-best-quality+ cancel-check))))
+        (%check-cancel cancel-check)
+        (unless need-post-p
+          (%report-progress 1.0d0)
+          (return-from %pv-pitch-shift-sound shifted))
+        (let* ((orig (when (eq formants :keep)
+                       (pull-frames sound 0 in-frames :cancel-check-fn cancel-check)))
+               (*current-progress-fn* (%scale-progress-fn outer-pf rs-hi 1.0d0)))
+          (%pv-pitch-post-pass orig shifted in-frames sr scale fft-size hop window
+                               formants channel-link cancel-check))))))

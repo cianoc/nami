@@ -1365,20 +1365,34 @@ Examples:
 
 ### pitch-shift
 
-`(sound amount &key (unit :semitones) (method :rubberband) (formants :shift) (grain-size 0.05d0) (jitter 0.01d0) (block-size 0.015d0) (seed 20261220) region (crossfade *default-crossfade*))`
+`(sound amount &key (unit :semitones) (method :rubberband) (formants :shift formants-p) (grain-size 0.05d0 grain-size-p) (jitter 0.01d0 jitter-p) (block-size 0.015d0 block-size-p) (seed 20261220 seed-p) (fft-size 2048 fft-size-p) (hop nil hop-p) (window :hann window-p) (phase-locking :identity phase-locking-p) (transient-reset nil transient-reset-p) (channel-link t channel-link-p) region (crossfade *default-crossfade*))`
 
 Shifts the pitch of SOUND (or REGION) by AMOUNT in UNIT (:SEMITONES default,
 :CENTS, or :RATIO) without changing duration, returning a new lazy SOUND
 version. METHOD selects the algorithm:
 - :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback
-  (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
-  slightly from later ones);
+  (:FORMANTS :SHIFT or :KEEP);
+- :PHASE-VOCODER — Nami's phase vocoder time-stretch followed by libsamplerate
+  :BEST resampling back to exact duration (:FORMANTS :SHIFT or :KEEP,
+  :FFT-SIZE default 2048, :HOP default FFT-SIZE/4 — automatically scaled down
+  below -12 semitones to keep input hop <= FFT-SIZE/2 when :HOP is omitted,
+  :WINDOW default :HANN, :PHASE-LOCKING :IDENTITY or :NONE, :TRANSIENT-RESET
+  default NIL, T for percussive auto-detection, or a list of hit times in the
+  original sound, :CHANNEL-LINK T or NIL).
+  Shifting up anti-aliases cleanly via sinc resampling without foldback.
+  Shifting down rolls off smoothly over the top 15% below Nyquist*ratio instead
+  of leaving a brick-wall silence cliff; with :FORMANTS :KEEP, formant envelopes
+  are preserved (peak-connected on periodic notes so sparse high-note harmonics
+  follow formants rather than single partials, power-smoothed on noise and
+  consonants so their level and colour stay intact, and non-tonal high-frequency
+  air above Nyquist*ratio is crossfaded smoothly from the input). A shift of 0
+  returns the input almost unchanged.
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — block drop/repeat stretch + zero-order resample (:BLOCK-SIZE);
-- :ZERO-ORDER — zero-order pitch shift with no interpolation at all.
-FORMANTS is :SHIFT (default) or :KEEP (for :RUBBERBAND).
+- :ZERO-ORDER — zero-order pitch shift with no interpolation (:BLOCK-SIZE).
 
+Supplying an option that does not apply to the chosen METHOD signals SOUND-ERROR.
 Duration, regions, marks, labels, and loops stay in place. Exactness is dropped.
 
 Examples:
@@ -1386,6 +1400,15 @@ Examples:
 ```lisp
 (let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
        (ps (pitch-shift s 7 :unit :semitones)))
+  (sound-frames ps))
+=> 4800
+```
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (ps (pitch-shift s 7 :method :phase-vocoder :formants :keep)))
   (sound-frames ps))
 => 4800
 ```
@@ -1887,6 +1910,40 @@ Examples:
 ```lisp
 (selection-start (make-selection 10 20))
 => 10
+```
+
+### shift-spectrum
+
+`(input hz &key (fft-size 2048 fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+
+Shifts all frequencies of INPUT linearly by HZ Hz (positive shifts up,
+negative shifts down, producing an inharmonic frequency shift rather than a
+musical pitch transposition). Uses analytic-signal STFT modulation with exact
+global sample-index phase so fractional and sub-1-Hz shifts stay phase-continuous
+across frames without bin-quantization artifacts.
+
+Content pushed below 0 Hz (when HZ < 0) or above Nyquist (when HZ > 0) is
+smoothly attenuated to silence over a 2-bin boundary taper before modulation so
+it does not fold back (alias) into the audible band. A shift of 0 Hz returns
+the input unchanged; shifting up and then down by the same amount restores all
+content that was not pushed out of range.
+
+Needs no earlier frames: when applied to a SOUND, ANALYSE, FREEZE-SPECTRUM, or
+another SHIFT-SPECTRUM, resynthesis runs piece by piece as a :LOCAL chunked
+sound. Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped
+by :REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION,
+:FFT-SIZE, :HOP, and :WINDOW signal SOUND-ERROR on SPECTRAL input).
+
+Regions, marks, labels, and loops stay in place (or remain dropped if upstream
+was frozen). PCM exactness is dropped.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (sh (shift-spectrum s 85.0d0 :fft-size 64 :hop 16)))
+  (list (soundp sh) (sound-frames sh)))
+=> (T 4800)
 ```
 
 ### snapshot

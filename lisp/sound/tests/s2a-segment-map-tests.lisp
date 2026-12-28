@@ -102,7 +102,7 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                         (ref-edit (list ,@sources) (lambda ,sources ,model-form) :by-name ,by-name)
                       (return-from %random-real-s2a-step
                         (values new-s new-m lost warnings ,name ,drops-exact))))))
-      (case (random 15 rng)
+      (case (random 20 rng)
         (0 ;; resynthesise(analyse(s)) — in-place identity-map
          (edit :resynthesise (m)
                (resynthesise (analyse s :size 64 :hop 16 :window :hann))
@@ -226,7 +226,42 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                      (time-stretch s r :method :nessstretch :min-fft-size 64 :max-fft-size 256 :seed 14
                                        :region (span a b) :crossfade 0)
                      (ref-replace m a b (ref-scale (ref-slice m a b) out-sub))
-                     :by-name t)))))))))
+                     :by-name t)))))
+        (15 ;; pitch-shift :method :phase-vocoder whole-sound (in-place identity-map)
+         (let ((st (nth (random 5 rng) '(-12 -5 0 7 12))))
+           (edit :pv-pitch-shift (m)
+                 (pitch-shift s st :method :phase-vocoder :fft-size 64 :hop 16
+                                   :formants (if (zerop (random 2 rng)) :shift :keep))
+                 m)))
+        (16 ;; pitch-shift :method :phase-vocoder :region (in-place inside region)
+         (when (> n 4)
+           (edit :pv-pitch-shift-region (m)
+                 (pitch-shift s 7 :method :phase-vocoder :fft-size 64 :hop 16
+                                  :region (span a b) :crossfade 0)
+                 (ref-replace m a b (ref-slice m a b))
+                 :by-name t)))
+        (17 ;; shift-spectrum whole-sound (in-place identity-map)
+         (let ((hz (nth (random 4 rng) '(-85.0d0 -10.5d0 10.0d0 85.0d0))))
+           (edit :shift-spectrum (m)
+                 (shift-spectrum s hz :fft-size 64 :hop 16)
+                 m)))
+        (18 ;; shift-spectrum :region (in-place inside region)
+         (when (> n 4)
+           (edit :shift-spectrum-region (m)
+                 (shift-spectrum s 85.0d0 :fft-size 64 :hop 16 :region (span a b) :crossfade 0)
+                 (ref-replace m a b (ref-slice m a b))
+                 :by-name t)))
+        (19 ;; spectral chain: analyse -> blur -> freeze -> shift -> resynthesise (stays :synthetic)
+         (let ((out-n (if small (+ 30 (random 80 rng)) (max 10 (floor n 2)))))
+           (edit :spectral-chain-freeze-shift (m)
+                 (resynthesise
+                  (shift-spectrum
+                   (freeze-spectrum
+                    (blur-spectrum (analyse s :size 64 :hop 16) 0.005d0)
+                    :at (fr (random (max 1 n) rng))
+                    :duration (fr out-n))
+                   85.0d0))
+                 (ref-new out-n (ref-channels m)))))))))
 
 (define-test s2a-real-ops-reference-model-tests
   :parent nami-sound/tests
@@ -269,10 +304,80 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
     (true (> steps 1400))
     (dolist (op '(:resynthesise :pv-stretch :pv-stretch-region
                   :blur :blur-region :freeze :freeze-region :spectral-chain-freeze
-                  :paulstretch :paulstretch-region :nessstretch :nessstretch-region))
-      (true (> (gethash op op-counts 0) 40)
-            "Expected > 40 steps of ~S, got ~D" op (gethash op op-counts 0)))
+                  :paulstretch :paulstretch-region :nessstretch :nessstretch-region
+                  :pv-pitch-shift :pv-pitch-shift-region
+                  :shift-spectrum :shift-spectrum-region :spectral-chain-freeze-shift))
+      (true (> (gethash op op-counts 0) 30)
+            "Expected > 30 steps of ~S, got ~D" op (gethash op op-counts 0)))
     (clear-cache)))
+
+(define-test pitch-shift-and-shift-spectrum-option-validation-tests
+  :parent nami-sound/tests
+  (let* ((s (make-silence 0.05d0 :sample-rate 48000 :format :f64))
+         (sp (analyse s :size 64 :hop 16)))
+    ;; 1. pitch-shift inapplicable-option errors across all methods
+    (fail (pitch-shift s 7 :method :rubberband :fft-size 1024) sound-error)
+    (fail (pitch-shift s 7 :method :rubberband :hop 256) sound-error)
+    (fail (pitch-shift s 7 :method :rubberband :window :hann) sound-error)
+    (fail (pitch-shift s 7 :method :rubberband :phase-locking :identity) sound-error)
+    (fail (pitch-shift s 7 :method :rubberband :transient-reset t) sound-error)
+    (fail (pitch-shift s 7 :method :rubberband :channel-link nil) sound-error)
+    (fail (pitch-shift s 7 :method :rubberband :grain-size 0.04d0) sound-error)
+    (fail (pitch-shift s 7 :method :rubberband :block-size 0.02d0) sound-error)
+    (fail (pitch-shift s 7 :method :granular :formants :keep) sound-error)
+    (fail (pitch-shift s 7 :method :granular :fft-size 1024) sound-error)
+    (fail (pitch-shift s 7 :method :granular :block-size 0.02d0) sound-error)
+    (fail (pitch-shift s 7 :method :ola :jitter 0.01d0) sound-error)
+    (fail (pitch-shift s 7 :method :ola :formants :keep) sound-error)
+    (fail (pitch-shift s 7 :method :drop-repeat :grain-size 0.04d0) sound-error)
+    (fail (pitch-shift s 7 :method :drop-repeat :fft-size 1024) sound-error)
+    (fail (pitch-shift s 7 :method :zero-order :grain-size 0.04d0) sound-error)
+    (fail (pitch-shift s 7 :method :zero-order :formants :keep) sound-error)
+    (fail (pitch-shift s 7 :method :phase-vocoder :grain-size 0.04d0) sound-error)
+    (fail (pitch-shift s 7 :method :phase-vocoder :jitter 0.01d0) sound-error)
+    (fail (pitch-shift s 7 :method :phase-vocoder :block-size 0.02d0) sound-error)
+    (fail (pitch-shift s 7 :method :phase-vocoder :seed 42) sound-error)
+    ;; :phase-vocoder hop/window/phase-locking/transient-reset checks
+    (fail (pitch-shift s 7 :method :phase-vocoder :fft-size 1000) sound-error)
+    (fail (pitch-shift s 7 :method :phase-vocoder :phase-locking :bogus) sound-error)
+    (fail (pitch-shift s 7 :method :phase-vocoder :fft-size 1024 :hop 512 :phase-locking :none) sound-error)
+    (fail (pitch-shift s 7 :method :phase-vocoder :fft-size 1024 :hop 513 :phase-locking :identity) sound-error)
+    (fail (pitch-shift s 7 :method :phase-vocoder :fft-size 1024 :hop 1024 :window :rect) sound-error)
+    (fail (pitch-shift s 7 :method :phase-vocoder :transient-reset '(-0.01d0)) sound-error)
+    (fail (pitch-shift s 7 :method :phase-vocoder :transient-reset '(1.0d0)) sound-error)
+    (fail (pitch-shift s 7 :method :phase-vocoder :transient-reset :bogus) sound-error)
+    (fail (pitch-shift s 500 :unit :ratio :method :phase-vocoder) sound-error)
+    ;; Valid lazy construction & defaults (:rubberband stays default, :transient-reset defaults to nil)
+    (let ((pv-def (pitch-shift s 7 :method :phase-vocoder))
+          (pv-lst (pitch-shift s -24 :method :phase-vocoder :formants :keep
+                               :transient-reset '(0 0.01d0)))
+          (def (pitch-shift s 7)))
+      (is = 2400 (sound-frames pv-def))
+      (false (nami-sound::sound-whole-computed-p pv-def))
+      (is eq nil (getf (sound-metadata pv-def) :transient-reset))
+      (is eq :shift (getf (sound-metadata pv-def) :formants))
+      (is eq :list (getf (sound-metadata pv-lst) :transient-reset))
+      (is eq :keep (getf (sound-metadata pv-lst) :formants))
+      ;; Adaptive default hop below -12 st (0.25x -> hop 256 for N=2048)
+      (is = 256 (getf (sound-metadata pv-lst) :hop))
+      (is eq :rubberband (getf (cddr (sound-operation def)) :method)))
+    ;; 2. shift-spectrum validation, polymorphism, :local streaming, and map-kind
+    (let* ((sh-snd (shift-spectrum s 85.0d0 :fft-size 64 :hop 16))
+           (sh-sp  (shift-spectrum sp 85.0d0))
+           (fz-sp  (freeze-spectrum sp :at 0 :duration 0.05d0))
+           (fz-sh  (shift-spectrum fz-sp -40.0d0)))
+      (true (soundp sh-snd))
+      (is = 2400 (sound-frames sh-snd))
+      (is eq :local (nami-sound::sound-op-kind sh-snd))
+      (true (spectralp sh-sp))
+      (is eq :identity (nami-sound::spectral-map-kind sh-sp))
+      (is eq :synthetic (nami-sound::spectral-map-kind fz-sh))
+      (is eq :local (nami-sound::sound-op-kind (resynthesise fz-sh)))
+      (fail (shift-spectrum sp 85.0d0 :fft-size 64) sound-error)
+      (fail (shift-spectrum sp 85.0d0 :hop 16) sound-error)
+      (fail (shift-spectrum sp 85.0d0 :window :hann) sound-error)
+      (fail (shift-spectrum sp 85.0d0 :region '(0 0.01d0)) sound-error)
+      (fail (shift-spectrum s :bogus) sound-error))))
 
 (define-test blur-and-freeze-option-validation-and-annotations-tests
   :parent nami-sound/tests

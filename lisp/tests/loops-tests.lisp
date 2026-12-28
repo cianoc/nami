@@ -589,6 +589,87 @@ NaN 0, then clamped to [0, MAX]."
         (dolist (name names)
           (remhash (symbol-name name) nami::*ugens*))))))
 
+;;; WHEN with DO: where the test is 0 the state variables keep their values, for
+;;; runtime and constant counts, with one channel and several.
+
+(defparameter *do-when-cases*
+  ;; (name inputs body v-5 v1 v-3/2): the value after 4 samples for A = -5, 1 and
+  ;; -3/2, with N = 3.
+  '((run (a (n :expand nil))
+     ((state (s 0)) (loop for i below (i64 n) :max 8 when (> a 0) do (setf s (+ s 1))) s) 0 12 0)
+    (iter (a (n :expand nil))
+     ((state (s 0)) (loop for i below (i64 n) :max 8 when (> (+ a i) 0) do (setf s (+ s i 1))) s) 0 24 12)
+    ;; Constant counts: 0 + 1 + 2 where A + I > 0.
+    (const (a (n :expand nil))
+     ((state (s 0)) (loop for i below 3 when (> (+ a i) 0) do (setf s (+ s i 1))) (+ s (* 0 n))) 0 24 12)
+    ;; The test sees what the iterations before it set: S stops at 2 or more.
+    (reads (a (n :expand nil))
+     ((state (s 0)) (loop for i below (i64 n) :max 8 when (< s 2) do (setf s (+ s a))) s) -60 2 -18)
+    (creads (a (n :expand nil))
+     ((state (s 0)) (loop for i below 3 when (< s 2) do (setf s (+ s a))) (+ s (* 0 n))) -60 2 -18)
+    ;; Its own setting of S does not change the test: both are set, or neither.
+    (both (a (n :expand nil))
+     ((state (s 0) (r 0))
+      (loop for i below (i64 n) :max 8 when (< s 1) do (setf s (+ s a)) (setf r (+ r 1)))
+      (+ (* 100 r) s))
+     1140 101 1182)
+    ;; An element of a state array, by a literal and a computed index.
+    (array (a (n :expand nil))
+     ((state (s #(0 0 0)))
+      (loop for i below (i64 n) :max 8 when (> (+ a i) 0) do (setf (aref s i) (+ (aref s i) 1)))
+      (+ (aref s 0) (* 10 (aref s 1)) (* 100 (aref s 2))))
+     0 444 400)
+    ;; An integer state variable, and a test that is an integer.
+    (int (a (n :expand nil))
+     ((state (s 0 :type i32)) (loop for i below (i64 n) :max 8 when (mod i 2) do (setf s (+ s 1))) (+ s (* 0 a)))
+     4 4 4)
+    ;; A test on an array's elements.
+    (across (a (n :expand nil))
+     ((state (s 0))
+      (let ((v #(-2 0 2))) (loop for x across v for i below (i64 n) :max 3 when (> x a) do (setf s (+ s x))))
+      s)
+     0 8 8)))
+
+(define-test loop-do-when
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((names (loop for (name) in *do-when-cases*
+                       collect (intern (format nil "DW-~A" name) :nami-engine/measure-tests)))
+          (channels '(p q r p q)))      ; four lanes, and one channel alone
+      (unwind-protect
+           (progn
+             (loop for name in names
+                   for (nil inputs body) in *do-when-cases*
+                   do (nami::register-ugen name inputs body))
+             (nami::define-synthdef 'loop-dw '((p -5) (q 1) (r -3/2) (n 3))
+               `((out 0 (list ,@(loop for u in names
+                                      append (loop for c in '(p q r) collect `(,u ,c n))
+                                      append (loop for k below (length channels)
+                                                   collect `(chan (,u (list ,@channels) n) ,k)))))))
+             (dolist (simd '(t nil))
+               (let ((outs (am:run-synthdef 'loop-dw :frames 4 :simd simd)))
+                 (loop for name in names
+                       for (nil nil nil . values) in *do-when-cases*
+                       do (loop for c in (append '(p q r) channels)
+                                do (is = (nth (position c '(p q r)) values) (aref (pop outs) 3)
+                                       "~A, A = ~A ~:[scalar~;SIMD~]" name c simd)))))
+             ;; A test with several channels: a state variable has one.
+             (nami::register-ugen 'dw-wide '((xs :expand nil))
+                                  '((state (s 0)) (loop for i below 3 when (> xs i) do (setf s (+ s 1))) s))
+             (nami::register-ugen 'dw-wide-n '((xs :expand nil) (n :expand nil))
+                                  '((state (s 0))
+                                    (loop for i below n :max 3 when (> xs i) do (setf s (+ s 1)))
+                                    s))
+             (is eq nil (loop-compile-message '((x 1) (n 2)) '((out 0 (+ (dw-wide x) (dw-wide-n x n))))))
+             (loop for call in '((dw-wide (list x 2 3)) (dw-wide-n (list x 2 3) n))
+                   for loop in '("(LOOP FOR I BELOW 3 WHEN (> XS I) DO (SETF S (+ S 1)))"
+                                 "(LOOP FOR I BELOW N :MAX 3 WHEN (> XS I) DO (SETF S (+ S 1)))")
+                   do (let ((m (loop-compile-message '((x 1) (n 2)) `((out 0 ,call)))))
+                        (true (and m (search "3 channels" m) (search loop m) (search ":EXPAND NIL" m)
+                                   (search "CHAN" m))
+                              "~S" m))))
+        (dolist (name (list* 'dw-wide 'dw-wide-n names))
+          (remhash (symbol-name name) nami::*ugens*))))))
+
 ;;; A FROM count beyond the i64 range saturates instead of wrapping to a
 ;;; negative count: it runs the maximum.
 

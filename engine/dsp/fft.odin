@@ -9,6 +9,15 @@ valid_n :: proc "contextless" (n: int) -> bool {
 	return n >= 2 && n <= 1 << MAX_FFT_LOG2 && n & (n - 1) == 0
 }
 
+// The sine of a twiddle's angle. Never inlined: an optimised build would merge
+// the sin and cos calls of one angle into macOS's __sincos_stret, whose sine
+// differs from sin's in the last bit at some angles (1 of the 512 of size 1024),
+// so results would depend on the optimisation level.
+@(private)
+twiddle_sin :: #force_no_inline proc "contextless" (a: f64) -> f64 {
+	return math.sin(a)
+}
+
 // In-place iterative radix-2 complex FFT of m points held as separate re/im
 // slices. sign = -1 forward, +1 inverse (unscaled). Twiddles are computed
 // directly per stage index, so there is no recurrence error and no table.
@@ -31,7 +40,7 @@ cfft :: proc "contextless" (m: int, re, im: []f64, sign: f64) {
 		half := size >> 1
 		for k in 0 ..< half {
 			a := sign * 2 * math.PI * f64(k) / f64(size)
-			wr, wi := math.cos(a), math.sin(a)
+			wr, wi := math.cos(a), twiddle_sin(a)
 			for s := k; s < m; s += size {
 				u := s + half
 				tr := re[u] * wr - im[u] * wi
@@ -67,7 +76,7 @@ fft_real :: proc "contextless" (n: int, x: []f64, re: []f64, im: []f64, work: []
 		dr, di := 0.5 * (ar - br), 0.5 * (ai - bi)
 		or_, oi := di, -dr
 		a := -2 * math.PI * f64(k) / f64(n)
-		wr, wi := math.cos(a), math.sin(a)
+		wr, wi := math.cos(a), twiddle_sin(a)
 		re[k] = er + or_ * wr - oi * wi
 		im[k] = ei + or_ * wi + oi * wr
 	}
@@ -90,7 +99,7 @@ ifft_real :: proc "contextless" (n: int, re: []f64, im: []f64, x: []f64, work: [
 		er, ei := 0.5 * (ar + br), 0.5 * (ai + bi)
 		dr, di := 0.5 * (ar - br), 0.5 * (ai - bi)
 		a := 2 * math.PI * f64(k) / f64(n)
-		wr, wi := math.cos(a), math.sin(a)
+		wr, wi := math.cos(a), twiddle_sin(a)
 		or_ := dr * wr - di * wi
 		oi := dr * wi + di * wr
 		// Z = E + i*O

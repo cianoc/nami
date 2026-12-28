@@ -254,7 +254,35 @@ Hann-windowed DFT grid search + parabolic refinement (shares zero code with STFT
                       amp-dip-rst)
                 (true (<= ph-err-rst 0.02d0)
                       "Sustained 437.3 Hz tone phase jumped by ~,4F rad (> 0.02) across drum hit"
-                      ph-err-rst)))))))))
+                      ph-err-rst)))))
+        ;; 3. Sticky reset mask must clear between hits: 437.3 Hz tone starts abruptly at
+        ;;    hit 1 (0.20 s, marking its bins in reset-mask) then holds steady through a
+        ;;    high-freq drum hit 2 (0.55 s). If reset-mask is not cleared between hits,
+        ;;    the steady 437.3 Hz note gets reset at hit 2 and glitches.
+        (let* ((n2 sr)
+               (h1 (round (* 0.20d0 sr)))
+               (h2 (round (* 0.55d0 sr)))
+               (arr2 (make-array n2 :element-type 'double-float :initial-element 0.0d0))
+               (rng2 (sb-ext:seed-random-state 7778)))
+          (loop for i from h1 below n2
+                do (setf (aref arr2 i) (* 0.35d0 (sin (/ (* 2.0d0 pi 437.3d0 i) sr)))))
+          (let ((prev 0.0d0))
+            (dotimes (k 160)
+              (let* ((env (exp (/ (- (float k 1.0d0)) 35.0d0)))
+                     (wn (- (* 2.0d0 (random 1.0d0 rng2)) 1.0d0))
+                     (hp (- wn prev)))
+                (setf prev wn)
+                (incf (aref arr2 (+ h2 k)) (* 0.55d0 env hp)))))
+          (let* ((s2 (make-sound-from-arrays arr2 :sample-rate sr :format :f64))
+                 (v2 (aref (sound-samples (time-stretch s2 1.5d0 :method :phase-vocoder
+                                                        :transient-reset '(0.20d0 0.55d0))) 0))
+                 (out-h2 (round (* h2 1.5d0))))
+            (multiple-value-bind (dip2 ph2) (tone-discontinuity v2 out-h2)
+              (format t "~&; Point 5 reset-mask clear across 2nd hit: dip=~,4F ph-err=~,4F rad~%" dip2 ph2)
+              (true (<= dip2 0.02d0)
+                    "Held 437.3 Hz tone dipped ~,4F (> 0.02) at hit 2 (reset mask not cleared?)" dip2)
+              (true (<= ph2 0.02d0)
+                    "Held 437.3 Hz tone phase jumped ~,4F rad (> 0.02) at hit 2 (reset mask not cleared?)" ph2))))))))
 
 (define-test pv-stereo-coherence-and-region-tests
   :parent nami-sound/engine-tests

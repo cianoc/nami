@@ -347,18 +347,22 @@ insensitive to frame-to-frame random phase decorrelation."
                   (* 10.0d0 (log (max p 1.0d-30) 10.0d0))))
               bands))))
 
-(defun %assert-slices-match-whole (make-sound-fn ranges)
-  "Pulls whole output from one instance of MAKE-SOUND-FN, then pulls each
-(START . END) in RANGES from a fresh uncached instance and asserts bit-for-bit equality."
+(defun %assert-slices-match-whole (make-sound-fn ranges &key (whole-chunk 65536) (piece-chunk 5000))
+  "Pulls whole output from one instance of MAKE-SOUND-FN using WHOLE-CHUNK-sized
+chunks, then pulls each (START . END) in RANGES from a fresh uncached instance
+using PIECE-CHUNK-sized chunks (different chunk boundaries!) and asserts
+bit-for-bit equality so piece-edge faults cannot cancel across matching chunks."
   (clear-cache)
   (let* ((whole-snd (funcall make-sound-fn))
-         (whole (nami-sound::pull-frames whole-snd 0 (sound-frames whole-snd)))
+         (whole (let ((nami-sound::*chunk-frames* whole-chunk))
+                  (nami-sound::pull-frames whole-snd 0 (sound-frames whole-snd))))
          (nch (sound-channels whole-snd)))
     (clear-cache)
     (let ((fresh (funcall make-sound-fn)))
       (dolist (rng ranges)
         (destructuring-bind (a . b) rng
-          (let ((piece (nami-sound::pull-frames fresh a b)))
+          (let ((piece (let ((nami-sound::*chunk-frames* piece-chunk))
+                         (nami-sound::pull-frames fresh a b))))
             (dotimes (c nch)
               (is equalp (subseq (aref whole c) a b) (aref piece c)))))))))
 
@@ -433,6 +437,21 @@ insensitive to frame-to-frame random phase decorrelation."
            (list (cons 0 5000)
                  (cons 14000 22000)
                  (cons (- len 5000) len))))))
+
+    ;; 1b. Large 65536-sample frame (NessStretch default & Paulstretch 65536) across
+    ;;     mismatched chunk sizes (65536 vs 16384 and 5000) catches any frame dropped
+    ;;     at the start of a piece when FFT-SIZE > *CHUNK-FRAMES*.
+    (dolist (maker (list (lambda () (time-stretch s 2.0d0 :method :paulstretch :fft-size 65536 :seed 42))
+                         (lambda () (time-stretch s 2.0d0 :method :nessstretch
+                                                  :min-fft-size 512 :max-fft-size 65536 :seed 42))))
+      (let ((len (sound-frames (funcall maker))))
+        (%assert-slices-match-whole
+         maker
+         (list (cons 0 8000)
+               (cons 16384 32768)
+               (cons 32768 49152)
+               (cons (- len 8000) len))
+         :whole-chunk 65536 :piece-chunk 16384)))
 
     ;; 2. Expensive upstream input (counted :whole-buffer sound, plus real blur-spectrum)
     ;;    is computed ONCE even when multiple chunks of paulstretch/nessstretch/freeze are pulled.
@@ -632,22 +651,23 @@ insensitive to frame-to-frame random phase decorrelation."
   :parent nami-sound/engine-tests
   (measure:load-harness-library)
   ;; Section 3c: White and pink noise through :paulstretch and :nessstretch at 2x, 50x, 200x.
-  ;; Every octave (46.875 Hz .. 22 kHz) and every crossover-centered band (375 .. 12000 Hz)
-  ;; must stay within +-0.5 dB of the input.
+  ;; Every octave (46.875 Hz .. 22 kHz) must stay within +-0.5 dB, and every narrow
+  ;; crossover-centered band (+-4% around 375 .. 12000 Hz) must stay within +-0.4 dB at 2x
+  ;; and +-0.7 dB at 50x and 200x (tight enough to catch non-power-complementary crossovers).
   (let* ((sr 48000)
          (n (* 6 sr))
          (octaves '((46.875d0 . 93.75d0) (93.75d0 . 187.5d0) (187.5d0 . 375.0d0)
                     (375.0d0 . 750.0d0) (750.0d0 . 1500.0d0) (1500.0d0 . 3000.0d0)
                     (3000.0d0 . 6000.0d0) (6000.0d0 . 12000.0d0) (12000.0d0 . 22000.0d0)))
-         (xovers (mapcar (lambda (fc) (cons (* fc 0.78d0) (* fc 1.28d0)))
+         (xovers (mapcar (lambda (fc) (cons (* fc 0.96d0) (* fc 1.04d0)))
                          '(375.0d0 750.0d0 1500.0d0 3000.0d0 6000.0d0 12000.0d0)))
-         (all-bands (append octaves xovers))
          (w (%ps-make-white n 12345))
          (p (%ps-make-pink n 67890)))
     (dolist (sig (list (cons :white w) (cons :pink p)))
       (let* ((snd (make-sound-from-arrays (cdr sig) :sample-rate sr :format :f64))
              (in-int (subseq (cdr sig) (floor (* 12 n) 100) (floor (* 88 n) 100)))
-             (in-db (%ps-welch-band-db (list in-int) sr all-bands)))
+             (in-oct (%ps-welch-band-db (list in-int) sr octaves))
+             (in-xo  (%ps-welch-band-db (list in-int) sr xovers :nfft 16384 :step 8192)))
         (dolist (meth '(:paulstretch :nessstretch))
           (dolist (ratio '(2.0d0 50.0d0 200.0d0))
             (let* ((st (time-stretch snd ratio :method meth :seed 42))
@@ -659,14 +679,22 @@ insensitive to frame-to-frame random phase decorrelation."
                    (slices (loop for i below k-slices
                                  for pos = (+ lo (floor (* i (- hi lo)) (1- k-slices)))
                                  collect (aref (nami-sound::pull-frames st pos (+ pos slice-len)) 0)))
-                   (out-db (%ps-welch-band-db slices sr all-bands))
-                   (diffs (mapcar #'- out-db in-db))
-                   (max-err (reduce #'max diffs :key #'abs)))
-              (format t "~&; Section 3c (~5A ~11A ~5,1Fx): max-band-err=~,3F dB~%"
-                      (car sig) meth ratio max-err)
-              (true (<= max-err 0.5d0)
-                    "~A ~A ~,1Fx exceeded +-0.5 dB: worst=~,3F dB (diffs=~{~,2F~^ ~})"
-                    (car sig) meth ratio max-err diffs))))))))
+                   (out-oct (%ps-welch-band-db slices sr octaves))
+                   (out-xo  (%ps-welch-band-db slices sr xovers :nfft 16384 :step 8192))
+                   (oct-diffs (mapcar #'- out-oct in-oct))
+                   (xo-diffs  (mapcar #'- out-xo in-xo))
+                   (max-oct (reduce #'max oct-diffs :key #'abs))
+                   (max-xo  (reduce #'max xo-diffs :key #'abs))
+                   (xo-lim  (if (= ratio 2.0d0) 0.4d0 0.7d0)))
+              (format t "~&; Section 3c (~5A ~11A ~5,1Fx): max-oct=~,3F dB max-xover=~,3F dB~%"
+                      (car sig) meth ratio max-oct max-xo)
+              (true (<= max-oct 0.5d0)
+                    "~A ~A ~,1Fx octave exceeded +-0.5 dB: worst=~,3F dB (diffs=~{~,2F~^ ~})"
+                    (car sig) meth ratio max-oct oct-diffs)
+              (when (eq meth :nessstretch)
+                (true (<= max-xo xo-lim)
+                      "~A ~A ~,1Fx narrow crossover exceeded +-~,1F dB: worst=~,3F dB (diffs=~{~,2F~^ ~})"
+                      (car sig) meth ratio xo-lim max-xo xo-diffs)))))))))
 
 (define-test paulstretch-nessstretch-200x-evenness-and-signal-coverage-tests
   :parent nami-sound/engine-tests

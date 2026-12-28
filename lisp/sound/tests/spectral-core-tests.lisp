@@ -98,6 +98,20 @@
       (true (<= md 1.0d-14))
       (true (<= rms 1.0d-15))))
 
+  ;; 4b. Piecewise :local resynthesise with non-dividing hop (hop=300 does not divide
+  ;;     *chunk-frames*=16384 or 5000): different chunk sizes must match bit-for-bit,
+  ;;     catching any wrong WOLA denominator phase at piece start.
+  (let* ((s (%make-offbin-multitone 24000 48000 :channels 1 :format :f64))
+         (whole (let ((nami-sound::*chunk-frames* 65536))
+                  (clear-cache)
+                  (aref (sound-samples (freeze-spectrum s :at 0.1d0 :duration 1.0d0
+                                                        :fft-size 1024 :hop 300 :window :hann)) 0)))
+         (piece (let ((nami-sound::*chunk-frames* 5000))
+                  (clear-cache)
+                  (aref (sound-samples (freeze-spectrum s :at 0.1d0 :duration 1.0d0
+                                                        :fft-size 1024 :hop 300 :window :hann)) 0))))
+    (is equalp whole piece))
+
   ;; 5. All 12 engine windows at hop = N/4 (plus :hann/:sine at N/2 and :rect at N)
   (let* ((s (%make-offbin-multitone 4096 48000 :channels 1 :format :f64))
          (orig (sound-samples s))

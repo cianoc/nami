@@ -30,7 +30,16 @@
       (is = n (sound-frames blurred))
       ;; Approved Task 3 limits: |level| <= 0.05 dB, pitch <= 0.01 cents
       (true (<= (abs level-db) 0.05d0) "Steady blur level err ~,4F dB > 0.05" level-db)
-      (true (<= cents-mid 0.01d0) "Steady blur pitch err ~,4F cents > 0.01" cents-mid))
+      (true (<= cents-mid 0.01d0) "Steady blur pitch err ~,4F cents > 0.01" cents-mid)
+      ;; 1b. Early level while a 0.5 s blur window is still filling (~0.1 s in):
+      ;;     must divide by active frame count min(1+m, w), not full w (which drops ~4 dB).
+      (let* ((b-long (blur-spectrum steady-s 0.5d0 :fft-size 2048 :hop 512))
+             (vl (aref (sound-samples b-long) 0))
+             (early-rms (%rms-slice vl 3500 6500))
+             (early-db (* 20.0d0 (log (/ (max early-rms 1.0d-12) exp-rms) 10.0d0))))
+        (format t "~&; Point 5 blur early window-fill (0.1s into 0.5s blur): ~,3@F dB~%" early-db)
+        (true (>= early-db -2.5d0)
+              "Blur early window-fill level ~,3F dB < -2.5 dB" early-db)))
 
     ;; 2. Sharp off-bin 997.0 Hz tone burst [0 .. 0.3 s] followed by silence [0.3 .. 1.0 s],
     ;;    blurred by 0.2 s:

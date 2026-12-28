@@ -37,11 +37,11 @@ Approved with changes by Cian on 2026-12-27. **Medium tier** on branch `sound-s2
   - [x] Implement `lisp/sound/src/spectral-core.lisp`: `spectral` struct + accessors + cumulative `map-kind`, `analyse`, `resynthesise`, `spectral-frame` with 64-frame LRU block cache, symmetric WOLA with full-overlap zero-padded boundaries, reusable scratch buffers, DC/Nyquist cleanup, harness pre-loading, progress & cancellation.
   - [x] Mutation checks (corrupt WOLA denominator, remove boundary padding, relax NOLA floor, leak nonzero `im[0]`/`im[N/2]`, set `kept t`, plus both retained and build-and-drop spectrogram memory faults) & 5-min 48 kHz stereo 2 GB heap run (18.84 s, peak 718.9 MB).
 
-- [~] **Task 2 (`L`): Phase-tracking kernel & `time-stretch :method :phase-vocoder`**
+- [x] **Task 2 (`L`): Phase-tracking kernel & `time-stretch :method :phase-vocoder`**
   - [x] Write failing tests (exact frame counts, off-bin Goertzel pitch accuracy, `:phase-locking :identity` vs `:none`, bin-selective attack reset on sustained 437.3 Hz note under sharp high-freq drum hit, stereo IPD link on mono-in-stereo & 12-sample delayed stereo, inapplicable-option errors across all `time-stretch` methods, S2a random-chain property tests > 1200 steps).
   - [x] Implement streaming phase-tracking kernel (`lisp/sound/src/phase-vocoder.lisp`) and wire `:method :phase-vocoder` + strict option validation into `lisp/sound/src/stretch.lisp`.
   - [x] Measure pitch/transient/click/scaling numbers, run mutation checks, and lock in approved bounds (`<= 0.01 cents`, held-note `amp-dip <= 0.02` & `ph-err <= 0.02 rad`, PV time ratio `<= 6.0`, PV memory `after4 <= 256 KB` & `mid-growth <= 1 MB`). Shorter final S2a-only design text approved to land with Task 6.
-  - [ ] **CHECKPOINT: Claude review of Spectral Core + Phase-Tracking Kernel + Segment Maps (Tasks 1–2) & listening check. Do not start Task 3 until the review is back.**
+  - [x] **CHECKPOINT: Claude review of Spectral Core + Phase-Tracking Kernel + Segment Maps (Tasks 1–2) & listening check.** (B1 & B2 fixed & re-checked; `:transient-reset` defaulted to `nil` + list-of-times support added & start/end boundary map fixed in `da463ef`; tonal detector deferred to unscheduled roadmap item.)
 
 ---
 
@@ -58,13 +58,13 @@ Approved with changes by Cian on 2026-12-27. **Medium tier** on branch `sound-s2
   - [x] Propose measured bounds to Cian; run mutation checks (unweighted frequency average detuning silent tail, broken checkpoint restore, ignore `:at`, ignore `:seed`, wrong segment map on `freeze` chain) and report by `file:line`.
   - [ ] **Listening check 1 (wait for Cian):** `:phase-vocoder` stretch (`/tmp/nami-s2a-listen/`), `blur-spectrum` (0.1s & 0.5s), `freeze-spectrum` (coherent vs `:phase :random`, whole & `:region`) (`/tmp/nami-s2a-blur-freeze/`).
 
-- [ ] **Task 4 (`M`): `time-stretch :method :paulstretch` and `:method :nessstretch`**
-  - [ ] Write failing tests:
+- [~] **Task 4 (`M`): `time-stretch :method :paulstretch` and `:method :nessstretch`**
+  - [x] Write failing tests:
     - Exact output frame counts at `0.5x`, `2.0x`, `4.0x`, `8.0x`; Goertzel preservation on off-bin `113.7 Hz + 3517.3 Hz`; seeded determinism; `:channel-link t` vs `nil` stereo correlation; DC/Nyquist zero-imaginary check; inapplicable-option errors for `:paulstretch` and `:nessstretch`.
     - Multi-resolution check: on low doublet (`113.7 Hz + 131.3 Hz`) + 5 ms `4500 Hz` click, `:nessstretch` resolves the low doublet while keeping the high click sharper in time than `:paulstretch`.
     - Join S2 random-chain property tests (`:paulstretch` & `:nessstretch`, whole & `:region`).
-  - [ ] Implement `:paulstretch` (large-window 50%-overlap WOLA, stateless SplitMix64 phases, `:channel-link`) and `:nessstretch` (multi-resolution octave-band parallel STFT stretcher from published ICMC description, band-limited & summed; record any design detail left open by the paper explicitly as our choice and never look at the NessStretch repositories) and wire strict option validation into `time-stretch`.
-  - [ ] Propose measured bounds to Cian; run mutation checks (zero one octave band, ignore `:seed`, break band summing) and report by `file:line`.
+  - [x] Implement `:paulstretch` (large-window 50%-overlap WOLA, stateless SplitMix64 phases, `:channel-link`) and `:nessstretch` (multi-resolution octave-band parallel STFT stretcher from published ICMC description, band-limited & summed; record any design detail left open by the paper explicitly as our choice and never look at the NessStretch repositories) and wire strict option validation into `time-stretch`.
+  - [x] Propose measured bounds to Cian; run mutation checks (zero one octave band, ignore `:seed`, break band summing, ignore `:channel-link`, wrong stretch map) and report by `file:line`.
   - [ ] **Listening check 2 (wait for Cian):** 8× Paulstretch vs 8× NessStretch on vocal + bass + hi-hat.
 
 - [ ] **Task 5 (`M`): `pitch-shift :method :phase-vocoder` (with `:formants :keep`) and `shift-spectrum`**

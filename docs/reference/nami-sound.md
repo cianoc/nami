@@ -2415,7 +2415,7 @@ Examples:
 
 ### time-stretch
 
-`(sound ratio &key (method :rubberband) (grain-size 0.05d0 grain-size-p) (jitter 0.01d0 jitter-p) (block-size 0.015d0 block-size-p) (seed 20261220 seed-p) (fft-size 2048 fft-size-p) (hop nil hop-p) (window :hann window-p) (phase-locking :identity phase-locking-p) (transient-reset nil transient-reset-p) (channel-link t channel-link-p) region (crossfade *default-crossfade*))`
+`(sound ratio &key (method :rubberband) (grain-size 0.05d0 grain-size-p) (jitter 0.01d0 jitter-p) (block-size 0.015d0 block-size-p) (seed 20261220 seed-p) (fft-size 2048 fft-size-p) (min-fft-size 512 min-fft-size-p) (max-fft-size 65536 max-fft-size-p) (hop nil hop-p) (window :hann window-p) (phase-locking :identity phase-locking-p) (transient-reset nil transient-reset-p) (channel-link t channel-link-p) region (crossfade *default-crossfade*))`
 
 Changes the duration of SOUND (or REGION) by RATIO without changing pitch,
 returning a new lazy SOUND version. RATIO > 1 lengthens; 0 < RATIO < 1 shortens.
@@ -2449,6 +2449,16 @@ METHOD selects the algorithm:
   channels but pulls detuned channels toward each other; :CHANNEL-LINK NIL
   avoids this while still sharing one transient time map so channels do not
   drift apart;
+- :PAULSTRETCH — large-window extreme stretcher with deterministic SplitMix64
+  random phases and incoherent-RMS WOLA (:FFT-SIZE default 16384, :WINDOW
+  default :HANN, :SEED default 20261220, :CHANNEL-LINK T [default, preserves
+  input IPD] or NIL [decorrelates channels]);
+- :NESSSTRETCH — multi-resolution octave-band stretcher combining parallel
+  powers-of-two FFT bands from :MIN-FFT-SIZE (default 512, top octave) up to
+  :MAX-FFT-SIZE (default 65536, bottom band down to DC) with power-complementary
+  sin/cos crossovers (:WINDOW default :HANN, :SEED default 20261220,
+  :CHANNEL-LINK T or NIL), preserving sharp high-frequency timing while
+  resolving closely spaced low partials;
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — drops or repeats whole blocks (:BLOCK-SIZE, default 15 ms);

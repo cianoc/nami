@@ -197,6 +197,8 @@ Returns NIL, T, or a sorted list of integer sample positions in [0, SOUND-FRAMES
                                       (block-size 0.015d0 block-size-p)
                                       (seed 20261220 seed-p)
                                       (fft-size 2048 fft-size-p)
+                                      (min-fft-size 512 min-fft-size-p)
+                                      (max-fft-size 65536 max-fft-size-p)
                                       (hop nil hop-p)
                                       (window :hann window-p)
                                       (phase-locking :identity phase-locking-p)
@@ -235,6 +237,16 @@ METHOD selects the algorithm:
   channels but pulls detuned channels toward each other; :CHANNEL-LINK NIL
   avoids this while still sharing one transient time map so channels do not
   drift apart;
+- :PAULSTRETCH — large-window extreme stretcher with deterministic SplitMix64
+  random phases and incoherent-RMS WOLA (:FFT-SIZE default 16384, :WINDOW
+  default :HANN, :SEED default 20261220, :CHANNEL-LINK T [default, preserves
+  input IPD] or NIL [decorrelates channels]);
+- :NESSSTRETCH — multi-resolution octave-band stretcher combining parallel
+  powers-of-two FFT bands from :MIN-FFT-SIZE (default 512, top octave) up to
+  :MAX-FFT-SIZE (default 65536, bottom band down to DC) with power-complementary
+  sin/cos crossovers (:WINDOW default :HANN, :SEED default 20261220,
+  :CHANNEL-LINK T or NIL), preserving sharp high-frequency timing while
+  resolving closely spaced low partials;
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — drops or repeats whole blocks (:BLOCK-SIZE, default 15 ms);
@@ -263,15 +275,18 @@ Examples (engine):
   (unless (and (realp ratio) (plusp ratio))
     (error 'sound-error
            :message (format nil "time-stretch: RATIO must be a positive real number, got ~S." ratio)))
-  (unless (member method '(:rubberband :phase-vocoder :granular :ola :drop-repeat :zero-order))
+  (unless (member method '(:rubberband :phase-vocoder :paulstretch :nessstretch
+                           :granular :ola :drop-repeat :zero-order))
     (error 'sound-error
-           :message (format nil "Unknown time-stretch method ~S; expected :RUBBERBAND, :PHASE-VOCODER, :GRANULAR, :OLA, :DROP-REPEAT, or :ZERO-ORDER."
+           :message (format nil "Unknown time-stretch method ~S; expected :RUBBERBAND, :PHASE-VOCODER, :PAULSTRETCH, :NESSSTRETCH, :GRANULAR, :OLA, :DROP-REPEAT, or :ZERO-ORDER."
                             method)))
   (let ((supplied (list (cons :grain-size grain-size-p)
                         (cons :jitter jitter-p)
                         (cons :block-size block-size-p)
                         (cons :seed seed-p)
                         (cons :fft-size fft-size-p)
+                        (cons :min-fft-size min-fft-size-p)
+                        (cons :max-fft-size max-fft-size-p)
                         (cons :hop hop-p)
                         (cons :window window-p)
                         (cons :phase-locking phase-locking-p)
@@ -280,36 +295,59 @@ Examples (engine):
         (allowed (ecase method
                    (:rubberband    '())
                    (:phase-vocoder '(:fft-size :hop :window :phase-locking :transient-reset :channel-link))
+                   (:paulstretch   '(:fft-size :window :seed :channel-link))
+                   (:nessstretch   '(:min-fft-size :max-fft-size :window :seed :channel-link))
                    (:granular      '(:grain-size :jitter :seed))
                    (:ola           '(:grain-size))
                    (:drop-repeat   '(:block-size))
                    (:zero-order    '()))))
     (%check-inapplicable-options "time-stretch" method supplied allowed))
-  (let ((eff-hop (or hop (if (and (integerp fft-size) (>= fft-size 4))
-                             (floor fft-size 4)
-                             (max 1 (if (integerp fft-size) (floor fft-size 2) 1))))))
+  (let* ((eff-fft-size (if fft-size-p fft-size (if (eq method :paulstretch) 16384 2048)))
+         (eff-hop (or hop (if (and (integerp eff-fft-size) (>= eff-fft-size 4))
+                              (floor eff-fft-size 4)
+                              (max 1 (if (integerp eff-fft-size) (floor eff-fft-size 2) 1))))))
     (when (eq method :phase-vocoder)
-      (%validate-fft-size-and-hop fft-size eff-hop "time-stretch")
+      (%validate-fft-size-and-hop eff-fft-size eff-hop "time-stretch")
       (%validate-window-spec window)
       (unless (member phase-locking '(:identity :none))
         (error 'sound-error
                :message (format nil "time-stretch: :PHASE-LOCKING must be :IDENTITY or :NONE, got ~S."
                                 phase-locking)))
-      (when (and (eq window :rect) (= eff-hop fft-size))
+      (when (and (eq window :rect) (= eff-hop eff-fft-size))
         (error 'sound-error
                :message (format nil "time-stretch: :PHASE-VOCODER refuses :WINDOW :RECT at :HOP ~D (= :FFT-SIZE); use :HOP <= ~D."
-                                eff-hop (floor fft-size 4))))
+                                eff-hop (floor eff-fft-size 4))))
       (if (eq phase-locking :none)
-          (when (> eff-hop (floor fft-size 4))
+          (when (> eff-hop (floor eff-fft-size 4))
             (error 'sound-error
                    :message (format nil "time-stretch: :PHASE-VOCODER with :PHASE-LOCKING :NONE requires :HOP <= ~D (FFT-SIZE/4), got ~D."
-                                    (floor fft-size 4) eff-hop)))
-          (when (> eff-hop (floor fft-size 2))
+                                    (floor eff-fft-size 4) eff-hop)))
+          (when (> eff-hop (floor eff-fft-size 2))
             (error 'sound-error
                    :message (format nil "time-stretch: :PHASE-VOCODER with :PHASE-LOCKING :IDENTITY requires :HOP <= ~D (FFT-SIZE/2), got ~D."
-                                    (floor fft-size 2) eff-hop))))
+                                    (floor eff-fft-size 2) eff-hop))))
       (when (%ensure-harness-loaded :if-missing :ignore)
-        (%validate-wola-window-and-hop window fft-size eff-hop)))
+        (%validate-wola-window-and-hop window eff-fft-size eff-hop)))
+    (when (eq method :paulstretch)
+      (%validate-fft-size-and-hop eff-fft-size (max 1 (floor eff-fft-size 2)) "time-stretch")
+      (%validate-window-spec window)
+      (unless (integerp seed)
+        (error 'sound-error
+               :message (format nil "time-stretch: :SEED must be an integer, got ~S." seed))))
+    (when (eq method :nessstretch)
+      (%validate-fft-size-and-hop min-fft-size (max 1 (floor min-fft-size 2)) "time-stretch")
+      (%validate-fft-size-and-hop max-fft-size (max 1 (floor max-fft-size 2)) "time-stretch")
+      (when (< min-fft-size 64)
+        (error 'sound-error
+               :message (format nil "time-stretch: :NESSSTRETCH requires :MIN-FFT-SIZE >= 64, got ~S." min-fft-size)))
+      (when (> min-fft-size max-fft-size)
+        (error 'sound-error
+               :message (format nil "time-stretch: :NESSSTRETCH requires :MIN-FFT-SIZE (~D) <= :MAX-FFT-SIZE (~D)."
+                                min-fft-size max-fft-size)))
+      (%validate-window-spec window)
+      (unless (integerp seed)
+        (error 'sound-error
+               :message (format nil "time-stretch: :SEED must be an integer, got ~S." seed))))
     (if region
         (apply-to-region
          sound region
@@ -317,10 +355,16 @@ Examples (engine):
            (ecase method
              (:rubberband    (time-stretch sub ratio :method :rubberband))
              (:phase-vocoder (time-stretch sub ratio :method :phase-vocoder
-                                                     :fft-size fft-size :hop eff-hop :window window
+                                                     :fft-size eff-fft-size :hop eff-hop :window window
                                                      :phase-locking phase-locking
                                                      :transient-reset transient-reset
                                                      :channel-link channel-link))
+             (:paulstretch   (time-stretch sub ratio :method :paulstretch
+                                                     :fft-size eff-fft-size :window window
+                                                     :seed seed :channel-link channel-link))
+             (:nessstretch   (time-stretch sub ratio :method :nessstretch
+                                                     :min-fft-size min-fft-size :max-fft-size max-fft-size
+                                                     :window window :seed seed :channel-link channel-link))
              (:granular      (time-stretch sub ratio :method :granular
                                                      :grain-size grain-size :jitter jitter :seed seed))
              (:ola           (time-stretch sub ratio :method :ola :grain-size grain-size))
@@ -342,6 +386,8 @@ Examples (engine):
                (alg-name (ecase method
                            (:rubberband    (if (eq engine :r3) "rubberband:r3" "rubberband:r2"))
                            (:phase-vocoder "nami:phase-vocoder")
+                           (:paulstretch   "nami:paulstretch")
+                           (:nessstretch   "nami:nessstretch")
                            (:granular      "nami:granular")
                            (:ola           "nami:ola")
                            (:drop-repeat   "nami:drop-repeat")
@@ -352,12 +398,20 @@ Examples (engine):
                          (list :stretch-algorithm alg-name :rubberband-engine engine))
                         ((eq method :phase-vocoder)
                          (list :stretch-algorithm alg-name
-                               :fft-size fft-size :hop eff-hop :window window
+                               :fft-size eff-fft-size :hop eff-hop :window window
                                :phase-locking phase-locking
                                :transient-reset (cond ((null resolved-tr) nil)
                                                       ((eq resolved-tr t) t)
                                                       (t :list))
                                :channel-link (and channel-link t)))
+                        ((eq method :paulstretch)
+                         (list :stretch-algorithm alg-name
+                               :fft-size eff-fft-size :window window
+                               :seed seed :channel-link (and channel-link t)))
+                        ((eq method :nessstretch)
+                         (list :stretch-algorithm alg-name
+                               :min-fft-size min-fft-size :max-fft-size max-fft-size
+                               :window window :seed seed :channel-link (and channel-link t)))
                         (t
                          (list :stretch-algorithm alg-name)))))
           (make-whole-buffer-sound
@@ -365,22 +419,30 @@ Examples (engine):
            (list :time-stretch (float ratio 1.0d0) :method method :algorithm alg-name)
            map
            (lambda (parent cancel-check)
-             (if (eq method :phase-vocoder)
-                 (%pv-stretch-sound parent out-frames fft-size eff-hop window
-                                    phase-locking resolved-tr channel-link cancel-check)
-                 (let ((in (pull-frames parent 0 (sound-frames parent))))
-                   (ecase method
-                     (:rubberband
-                      (%rubberband-process-channels in sr ratio 1.0d0 out-frames
-                                                    :formants :shift :engine engine :cancel-check cancel-check))
-                     (:granular
-                      (%ola-or-granular-channels in out-frames g-frames j-frames 1.0d0 seed cancel-check))
-                     (:ola
-                      (%ola-or-granular-channels in out-frames g-frames 0 1.0d0 seed cancel-check))
-                     (:drop-repeat
-                      (%drop-repeat-stretch-channels in out-frames b-frames cancel-check))
-                     (:zero-order
-                      (%zero-order-stretch-channels in out-frames cancel-check))))))
+             (case method
+               (:phase-vocoder
+                (%pv-stretch-sound parent out-frames eff-fft-size eff-hop window
+                                   phase-locking resolved-tr channel-link cancel-check))
+               (:paulstretch
+                (%paulstretch-sound parent out-frames eff-fft-size window
+                                    seed channel-link cancel-check))
+               (:nessstretch
+                (%nessstretch-sound parent out-frames min-fft-size max-fft-size window
+                                    seed channel-link cancel-check))
+               (otherwise
+                (let ((in (pull-frames parent 0 (sound-frames parent))))
+                  (ecase method
+                    (:rubberband
+                     (%rubberband-process-channels in sr ratio 1.0d0 out-frames
+                                                   :formants :shift :engine engine :cancel-check cancel-check))
+                    (:granular
+                     (%ola-or-granular-channels in out-frames g-frames j-frames 1.0d0 seed cancel-check))
+                    (:ola
+                     (%ola-or-granular-channels in out-frames g-frames 0 1.0d0 seed cancel-check))
+                    (:drop-repeat
+                     (%drop-repeat-stretch-channels in out-frames b-frames cancel-check))
+                    (:zero-order
+                     (%zero-order-stretch-channels in out-frames cancel-check)))))))
            :frames out-frames
            :extra-metadata extra)))))
 

@@ -35,6 +35,35 @@
     (fail (time-stretch s 1.5d0 :method :phase-vocoder :jitter 0.01d0) sound-error)
     (fail (time-stretch s 1.5d0 :method :phase-vocoder :block-size 0.02d0) sound-error)
     (fail (time-stretch s 1.5d0 :method :phase-vocoder :seed 42) sound-error)
+    (fail (time-stretch s 1.5d0 :method :phase-vocoder :min-fft-size 512) sound-error)
+    (fail (time-stretch s 1.5d0 :method :phase-vocoder :max-fft-size 8192) sound-error)
+    ;; :paulstretch rejects inapplicable options
+    (fail (time-stretch s 2.0d0 :method :paulstretch :hop 1024) sound-error)
+    (fail (time-stretch s 2.0d0 :method :paulstretch :phase-locking :identity) sound-error)
+    (fail (time-stretch s 2.0d0 :method :paulstretch :transient-reset t) sound-error)
+    (fail (time-stretch s 2.0d0 :method :paulstretch :min-fft-size 512) sound-error)
+    (fail (time-stretch s 2.0d0 :method :paulstretch :max-fft-size 8192) sound-error)
+    (fail (time-stretch s 2.0d0 :method :paulstretch :grain-size 0.05d0) sound-error)
+    (fail (time-stretch s 2.0d0 :method :paulstretch :fft-size 1000) sound-error)
+    (fail (time-stretch s 2.0d0 :method :paulstretch :seed 1.5d0) sound-error)
+    ;; :nessstretch rejects inapplicable options and invalid min/max FFT sizes
+    (fail (time-stretch s 2.0d0 :method :nessstretch :fft-size 2048) sound-error)
+    (fail (time-stretch s 2.0d0 :method :nessstretch :hop 512) sound-error)
+    (fail (time-stretch s 2.0d0 :method :nessstretch :phase-locking :identity) sound-error)
+    (fail (time-stretch s 2.0d0 :method :nessstretch :transient-reset t) sound-error)
+    (fail (time-stretch s 2.0d0 :method :nessstretch :min-fft-size 32) sound-error)
+    (fail (time-stretch s 2.0d0 :method :nessstretch :min-fft-size 4096 :max-fft-size 2048) sound-error)
+    (fail (time-stretch s 2.0d0 :method :nessstretch :seed 1.5d0) sound-error)
+    ;; Valid lazy :paulstretch and :nessstretch construction
+    (let ((ps (time-stretch s 2.0d0 :method :paulstretch))
+          (ns (time-stretch s 2.0d0 :method :nessstretch)))
+      (is = 4800 (sound-frames ps))
+      (is = 4800 (sound-frames ns))
+      (false (nami-sound::sound-whole-computed-p ps))
+      (false (nami-sound::sound-whole-computed-p ns))
+      (is = 16384 (getf (sound-metadata ps) :fft-size))
+      (is = 512 (getf (sound-metadata ns) :min-fft-size))
+      (is = 65536 (getf (sound-metadata ns) :max-fft-size)))
     (fail (time-stretch s 1.5d0 :method :phase-vocoder :phase-locking :bogus) sound-error)
     (fail (time-stretch s 1.5d0 :method :phase-vocoder :fft-size 1000) sound-error)
     ;; :phase-vocoder hop/window limits:
@@ -73,7 +102,7 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                         (ref-edit (list ,@sources) (lambda ,sources ,model-form) :by-name ,by-name)
                       (return-from %random-real-s2a-step
                         (values new-s new-m lost warnings ,name ,drops-exact))))))
-      (case (random 11 rng)
+      (case (random 15 rng)
         (0 ;; resynthesise(analyse(s)) — in-place identity-map
          (edit :resynthesise (m)
                (resynthesise (analyse s :size 64 :hop 16 :window :hann))
@@ -157,7 +186,47 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                     :at (fr (random (max 1 n) rng))
                     :duration (fr out-n))
                    0.005d0))
-                 (ref-new out-n (ref-channels m)))))))))
+                 (ref-new out-n (ref-channels m)))))
+        (11 ;; time-stretch :method :paulstretch whole-sound
+         (let* ((ratios '(1/2 3/2 2))
+                (r (nth (random (length ratios) rng) ratios))
+                (out-n (max 1 (round (* n r)))))
+           (when (or small (<= out-n n))
+             (edit :paulstretch (m)
+                   (time-stretch s r :method :paulstretch :fft-size 64 :seed 11)
+                   (ref-scale m out-n)))))
+        (12 ;; time-stretch :method :paulstretch :region
+         (when (> n 4)
+           (let* ((sub-n (- b a))
+                  (ratios '(1/2 2))
+                  (r (nth (random (length ratios) rng) ratios))
+                  (out-sub (max 1 (round (* sub-n r)))))
+             (when (or small (<= out-sub sub-n))
+               (edit :paulstretch-region (m)
+                     (time-stretch s r :method :paulstretch :fft-size 64 :seed 12
+                                       :region (span a b) :crossfade 0)
+                     (ref-replace m a b (ref-scale (ref-slice m a b) out-sub))
+                     :by-name t)))))
+        (13 ;; time-stretch :method :nessstretch whole-sound
+         (let* ((ratios '(1/2 3/2 2))
+                (r (nth (random (length ratios) rng) ratios))
+                (out-n (max 1 (round (* n r)))))
+           (when (or small (<= out-n n))
+             (edit :nessstretch (m)
+                   (time-stretch s r :method :nessstretch :min-fft-size 64 :max-fft-size 256 :seed 13)
+                   (ref-scale m out-n)))))
+        (14 ;; time-stretch :method :nessstretch :region
+         (when (> n 4)
+           (let* ((sub-n (- b a))
+                  (ratios '(1/2 2))
+                  (r (nth (random (length ratios) rng) ratios))
+                  (out-sub (max 1 (round (* sub-n r)))))
+             (when (or small (<= out-sub sub-n))
+               (edit :nessstretch-region (m)
+                     (time-stretch s r :method :nessstretch :min-fft-size 64 :max-fft-size 256 :seed 14
+                                       :region (span a b) :crossfade 0)
+                     (ref-replace m a b (ref-scale (ref-slice m a b) out-sub))
+                     :by-name t)))))))))
 
 (define-test s2a-real-ops-reference-model-tests
   :parent nami-sound/tests
@@ -199,9 +268,10 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
     (is equal '() (subseq (nreverse mismatches) 0 (min 3 (length mismatches))))
     (true (> steps 1400))
     (dolist (op '(:resynthesise :pv-stretch :pv-stretch-region
-                  :blur :blur-region :freeze :freeze-region :spectral-chain-freeze))
-      (true (> (gethash op op-counts 0) 60)
-            "Expected > 60 steps of ~S, got ~D" op (gethash op op-counts 0)))
+                  :blur :blur-region :freeze :freeze-region :spectral-chain-freeze
+                  :paulstretch :paulstretch-region :nessstretch :nessstretch-region))
+      (true (> (gethash op op-counts 0) 40)
+            "Expected > 40 steps of ~S, got ~D" op (gethash op op-counts 0)))
     (clear-cache)))
 
 (define-test blur-and-freeze-option-validation-and-annotations-tests

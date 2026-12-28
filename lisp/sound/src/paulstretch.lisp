@@ -18,6 +18,13 @@
 ;;;; extreme stretches (20x-200x) hold O(N_max) working memory instead of the
 ;;;; full output buffer.
 ;;;;
+;;;; Large NessStretch frames (N > *CHUNK-FRAMES*, notably 32768 and 65536) span
+;;;; multiple 16384-frame chunks and are therefore computed more than once during
+;;;; a straight sequential pass (~1.6x vs whole-buffer at 20x). We leave them
+;;;; uncached on purpose: keeping evaluation stateless avoids per-sound frame
+;;;; caches and lock contention, keeps working memory flat across extreme ratios,
+;;;; and stays fast as the engine FFT is optimized.
+;;;;
 ;;;; Explicit design choices for details left open by the published NessStretch
 ;;;; description (documented as ours):
 ;;;; 1. Octave-band FFT ladder: powers of two N_b = MIN-FFT-SIZE * 2^b from

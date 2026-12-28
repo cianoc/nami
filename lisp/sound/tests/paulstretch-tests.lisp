@@ -539,7 +539,7 @@ insensitive to frame-to-frame random phase decorrelation."
                         (st (time-stretch s-short ratio :method meth :seed 42))
                         (mid (floor (- (sound-frames st) sr) 2))
                         (best-ms
-                          (loop repeat 3
+                          (loop repeat 5
                                 minimize (progn
                                            (clear-cache)
                                            (let ((t0 (get-internal-real-time)))
@@ -555,10 +555,10 @@ insensitive to frame-to-frame random phase decorrelation."
           (multiple-value-bind (t200 m200) (pull-1s-stats 200.0d0)
             (let ((tratio (/ t200 (max 1.0d-6 t20)))
                   (mdelta (- m200 m20)))
-              (format t "~&; Section 3b (~A 1s pull 20x vs 200x): t20=~,1Fms t200=~,1Fms (ratio=~,2Fx) | heap20=~D heap200=~D (delta=~D B)~%"
+              (format t "~&; Section 3b (~A 1s pull 20x vs 200x, best-of-5): t20=~,1Fms t200=~,1Fms (ratio=~,2Fx) | heap20=~D heap200=~D (delta=~D B)~%"
                       meth t20 t200 tratio m20 m200 mdelta)
-              (true (plusp t20))
-              (true (plusp t200)))))))
+              (true (<= tratio 2.0d0) "~A T(200x)/T(20x)=~,2Fx > 2.0" meth tratio)
+              (true (<= mdelta (* 1024 1024)) "~A 200x vs 20x heap delta ~D > 1 MB" meth mdelta))))))
 
     ;; 3a-point-of-it-all: 10s stereo at 200x (96,000,000 frames) — instant create,
     ;; fast first 1s, equally fast middle 1s [1000..1001s], flat memory.
@@ -597,11 +597,16 @@ insensitive to frame-to-frame random phase decorrelation."
               (true (> (%rms-slice (aref mid-1s 0) 0 sr) 0.05d0))
               (setf mid-1s nil)
               (sb-ext:gc :full t)
-              (let ((u2 (- (- (sb-kernel:dynamic-usage) u0)
-                           (max 0 (- (getf (cache-stats) :bytes) c0)))))
-                (format t "~&; Section 3a (10s stereo 200x ~A): create=~,3Fms first1s=~,1Fms mid1s=~,1Fms | non-cache heap: after1st=~,2FMB afterMid=~,2FMB (delta=~,2FMB)~%"
-                        meth create-ms first-ms mid-ms
-                        (/ u1 1048576.0d0) (/ u2 1048576.0d0) (/ (- u2 u1) 1048576.0d0))))))))))
+              (let* ((u2 (- (- (sb-kernel:dynamic-usage) u0)
+                            (max 0 (- (getf (cache-stats) :bytes) c0))))
+                     (mid-first-ratio (/ mid-ms (max 1.0d-6 first-ms)))
+                     (heap-growth (- u2 u1)))
+                (format t "~&; Section 3a (10s stereo 200x ~A): create=~,3Fms first1s=~,1Fms mid1s=~,1Fms (mid/first=~,2Fx) | non-cache heap: after1st=~,2FMB afterMid=~,2FMB (delta=~,2FMB)~%"
+                        meth create-ms first-ms mid-ms mid-first-ratio
+                        (/ u1 1048576.0d0) (/ u2 1048576.0d0) (/ heap-growth 1048576.0d0))
+                (true (<= create-ms 50.0d0) "~A 200x create ~,3Fms > 50 ms" meth create-ms)
+                (true (<= mid-first-ratio 3.0d0) "~A mid1s/first1s ~,2Fx > 3.0" meth mid-first-ratio)
+                (true (<= heap-growth (* 1024 1024)) "~A non-cache heap growth ~D > 1 MB" meth heap-growth)))))))))
 
 (define-test paulstretch-nessstretch-octave-level-tests
   :parent nami-sound/engine-tests
@@ -692,7 +697,9 @@ insensitive to frame-to-frame random phase decorrelation."
               (when (> sp worst-spread-db) (setf worst-spread-db sp)))))
         (format t "~&; Section 3d (~A 200x white): worst 4-phase hop-rate RMS spread=~,3F dB~%"
                 meth worst-spread-db)
-        (false (some (lambda (x) (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))) out))))
+        (false (some (lambda (x) (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))) out))
+        (true (<= worst-spread-db 0.25d0)
+              "~A 200x white hop-rate RMS spread ~,3F dB > 0.25 dB" meth worst-spread-db)))
 
     ;; 2. 1-sample in-center stepping check at 200x (N=256, H=128 -> alternates 0 and +1 sample steps)
     (let* ((tone (let ((a (make-array n :element-type 'double-float)))
@@ -716,7 +723,8 @@ insensitive to frame-to-frame random phase decorrelation."
         (format t "~&; Section 3d (200x 1-sample step check): same=~,3F dB step+1=~,3F dB excess=~,3F dB~%"
                 m-same m-step excess)
         (true (plusp (length same-diffs)))
-        (true (plusp (length step-diffs)))))
+        (true (plusp (length step-diffs)))
+        (true (<= excess 0.25d0) "200x 1-sample step excess ~,3F dB > 0.25 dB" excess)))
 
     ;; 3. Standing-rule signal coverage: hit & gliding harmonic sound at 200x
     (dolist (meth '(:paulstretch :nessstretch))
@@ -730,7 +738,7 @@ insensitive to frame-to-frame random phase decorrelation."
         (format t "~&; Section 3d (~A 200x glide): rms=~,4F (lvl=~,2F dB vs mid input)~%"
                 meth rms-g lvl-db)
         (false (some (lambda (x) (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))) vg))
-        (true (> rms-g 0.05d0)))
+        (true (<= (abs lvl-db) 1.0d0) "~A 200x glide level ~,2F dB exceeded +-1.0 dB" meth lvl-db))
       ;; Hit at 200x: finite, smeared smoothly around t=100s with energy peaking in center vs quiet wings
       (let* ((st-h (time-stretch s-hit 200.0d0 :method meth :seed 42))
              (mid (floor (sound-frames st-h) 2))

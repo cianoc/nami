@@ -1381,10 +1381,13 @@ version. METHOD selects the algorithm:
 - :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback
   (:FORMANTS :SHIFT or :KEEP);
 - :PHASE-VOCODER — Nami's phase vocoder time-stretch followed by libsamplerate
-  :BEST resampling back to exact duration (:FORMANTS :SHIFT or :KEEP,
-  :FFT-SIZE defaults to the power of two nearest 85 ms — 2048 at 22.05 kHz,
-  4096 at 44.1/48 kHz, 8192 at 96 kHz; use 2048 for voice and percussion, 4096
-  for bass and piano, and a larger :FFT-SIZE for notes below about 50 Hz;
+  :BEST resampling back to exact duration (:FORMANTS :SHIFT or :KEEP;
+  :FFT-SIZE scales with sample rate, defaulting to the power of two nearest
+  85 ms for :FORMANTS :SHIFT [2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at
+  96 kHz] and nearest 43 ms for :FORMANTS :KEEP [1024 at 22.05 kHz, 2048 at
+  44.1/48 kHz, 4096 at 96 kHz]; use 2048 for voice and percussion, 4096 for
+  bass and notes below about 100 Hz — including :FFT-SIZE 4096 with :FORMANTS
+  :KEEP for bass — and a larger :FFT-SIZE for notes below about 50 Hz;
   :HOP defaults to FFT-SIZE/4 and scales down below -12 semitones to keep input
   hop <= FFT-SIZE/2 when :HOP is omitted; :WINDOW default :HANN,
   :PHASE-LOCKING :IDENTITY or :NONE, :TRANSIENT-RESET default NIL, T for
@@ -1394,11 +1397,12 @@ version. METHOD selects the algorithm:
   Shifting down rolls off smoothly over the top 15% below Nyquist*ratio instead
   of leaving a brick-wall silence cliff (and does not refill above the cutoff
   from the original). With :FORMANTS :KEEP, the shifted sound is filtered by the
-  temporally smoothed ratio of original to shifted Röbel & Rodet (2005) true
-  envelopes (never mixing original audio back in). :FORMANTS :KEEP suits single
-  voices and solo instruments; at large shifts of a full mix or piano it can
-  sound weak, so :METHOD :RUBBERBAND is recommended there. A shift of 0 returns
-  the input almost unchanged.
+  ratio of original to shifted pitch-following Röbel & Rodet (2005) true
+  envelopes (with 20 ms gain smoothing that releases on attacks, envelope level
+  held below the lowest partial, and never mixing original audio back in).
+  :FORMANTS :KEEP suits single voices and solo instruments; at large shifts of
+  a full mix or piano it can sound weak, so :METHOD :RUBBERBAND is recommended
+  there. A shift of 0 returns the input almost unchanged.
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — block drop/repeat stretch + zero-order resample (:BLOCK-SIZE);
@@ -2501,14 +2505,14 @@ METHOD selects the algorithm:
   (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
   slightly from later ones);
 - :PHASE-VOCODER — streaming STFT phase vocoder using the engine's FFT/IFFT and
-  windows (:FFT-SIZE defaults to the power of two nearest 85 ms — 2048 at
-  22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz; use 2048 for voice and
-  percussion, 4096 for bass and piano, and a larger :FFT-SIZE for notes below
-  about 50 Hz; :HOP defaults to FFT-SIZE/4 when RATIO >= 0.5 and scales to
-  round(RATIO * FFT-SIZE/2) when RATIO < 0.5 so input steps stay <= FFT-SIZE/2
-  and short hits are not skipped; :WINDOW default :HANN, :PHASE-LOCKING
-  :IDENTITY [default] or :NONE, :TRANSIENT-RESET NIL [default], T, or a list of
-  hit times, :CHANNEL-LINK T [default] or NIL).
+  windows (:FFT-SIZE defaults to the power of two nearest 43 ms — 1024 at
+  22.05 kHz, 2048 at 44.1/48 kHz, 4096 at 96 kHz; use 2048 for voice and
+  percussion, 4096 for bass and notes below about 100 Hz, and a larger
+  :FFT-SIZE for notes below about 50 Hz; :HOP defaults to FFT-SIZE/4 when
+  RATIO >= 0.5 and scales to round(RATIO * FFT-SIZE/2) when RATIO < 0.5 so
+  input steps stay <= FFT-SIZE/2 and short hits are not skipped; :WINDOW default
+  :HANN, :PHASE-LOCKING :IDENTITY [default] or :NONE, :TRANSIENT-RESET NIL
+  [default], T, or a list of hit times, :CHANNEL-LINK T [default] or NIL).
   Hop limits: :PHASE-LOCKING :NONE requires HOP <= FFT-SIZE/4; :IDENTITY allows
   up to FFT-SIZE/2, though hops above FFT-SIZE/4 degrade moving pitches (glides
   and vibrato); :RECT at HOP = FFT-SIZE is refused. An explicit :HOP is always

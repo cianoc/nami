@@ -702,9 +702,8 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                      (* env (+ (* 0.25d0 (sin (/ (* 2.0d0 pi 505.0d0 k) sr)))
                                (* 0.40d0 (sin (/ (* 2.0d0 pi 3500.0d0 k) sr))))))))
     (let* ((s (make-sound-from-arrays arr :sample-rate sr :format :f64))
-           ;; Shared-peak alignment (437.3 Hz bin 18.66 + 505 Hz bin 21.5) is for N=2048
-           (v-rst (aref (sound-samples (time-stretch s 2.0d0 :method :phase-vocoder :fft-size 2048 :transient-reset t)) 0))
-           (v-no  (aref (sound-samples (time-stretch s 2.0d0 :method :phase-vocoder :fft-size 2048 :transient-reset nil)) 0))
+           (v-rst (aref (sound-samples (time-stretch s 2.0d0 :method :phase-vocoder :transient-reset t)) 0))
+           (v-no  (aref (sound-samples (time-stretch s 2.0d0 :method :phase-vocoder :transient-reset nil)) 0))
            (omega (/ (* 2.0d0 pi 437.3d0) sr))
            (out-hit (* hit-pos 2))
            (ref505 (make-array (length v-rst) :element-type 'double-float :initial-element 0.0d0)))
@@ -826,10 +825,9 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                        (* env (+ (* 0.25d0 (sin (/ (* 2.0d0 pi 505.0d0 k) sr)))
                                  (* 0.40d0 (sin (/ (* 2.0d0 pi 3500.0d0 k) sr))))))))
       (let* ((s (make-sound-from-arrays (list l-held r-held) :sample-rate sr :format :f64))
-             ;; Shared-peak alignment (437.3 Hz + 505 Hz) is for N=2048
-             (ch-rst (sound-samples (time-stretch s 2.0d0 :method :phase-vocoder :fft-size 2048
+             (ch-rst (sound-samples (time-stretch s 2.0d0 :method :phase-vocoder
                                                   :channel-link t :transient-reset t)))
-             (ch-no  (sound-samples (time-stretch s 2.0d0 :method :phase-vocoder :fft-size 2048
+             (ch-no  (sound-samples (time-stretch s 2.0d0 :method :phase-vocoder
                                                   :channel-link t :transient-reset nil)))
              (omega (/ (* 2.0d0 pi 437.3d0) sr))
              (out-hit (* hit-pos 2))
@@ -1003,7 +1001,7 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
           (destructuring-bind (pos tlim) pspec
             (let* ((arr (%make-decaying-burst-array n pos :seed (+ 11000 pos)))
                    (s (make-sound-from-arrays arr :sample-rate sr :format :f64))
-                   (v (aref (sound-samples (time-stretch s ratio :method :phase-vocoder :fft-size 2048 :transient-reset t)) 0)))
+                   (v (aref (sound-samples (time-stretch s ratio :method :phase-vocoder :transient-reset t)) 0)))
               (multiple-value-bind (ocnt orig-loudest) (%count-envelope-hits arr sr)
                 (declare (ignore ocnt))
                 (multiple-value-bind (cnt loudest) (%count-envelope-hits v sr)
@@ -1406,7 +1404,6 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                 (declare (ignore ocnt))
                 (dolist (ratio '(0.5d0 0.75d0 1.5d0 2.0d0))
                   (let* ((v (aref (sound-samples (time-stretch s ratio :method :phase-vocoder
-                                                               :fft-size 2048
                                                                :transient-reset (list time-arg))) 0))
                          (exp-pos (round (* ratio pos)))
                          (out-pk (%peak-slice v (max 0 (- exp-pos 240))
@@ -1429,7 +1426,6 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                    (hits (mapcar (lambda (m) (engine:samples (mark-position m))) (sound-marks s))))
               (dolist (ratio '(0.5d0 0.75d0 1.5d0 2.0d0))
                 (let* ((v (aref (sound-samples (time-stretch s ratio :method :phase-vocoder
-                                                             :fft-size 2048
                                                              :transient-reset hits)) 0))
                        (exp-pos (round (* ratio pos)))
                        (out-pk (%peak-slice v (max 0 (- exp-pos 240))
@@ -1461,7 +1457,7 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                    (orig-pk (%peak-slice arr pos (+ pos 400)))
                    (e-in (loop for x across arr sum (* x x)))
                    (s (make-sound-from-arrays arr :sample-rate sr :format :f64))
-                   (st (time-stretch s ratio :method :phase-vocoder :fft-size 2048 :transient-reset nil))
+                   (st (time-stretch s ratio :method :phase-vocoder :transient-reset nil))
                    (v (aref (sound-samples st) 0))
                    (out-pk (%peak-slice v 0 (length v)))
                    (e-out (loop for x across v sum (* x x)))
@@ -1488,14 +1484,14 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
            (st-exp (time-stretch s 0.25d0 :method :phase-vocoder :hop 512)))
       (is = 512 (getf (sound-metadata st-exp) :hop)))
 
-    ;; 3. Continuity across 0.5x (new 85 ms default = 4096 at 48 kHz -> hops 1004, 1024):
+    ;; 3. Continuity across 0.5x (43 ms default = 2048 at 48 kHz -> hops 502, 512):
     ;;    0.49x and 0.51x sound alike (pitch & level match) and take about the same time!
     (let* ((s (%make-tone-sound 997.0d0 1.0d0 sr :amp 0.5d0))
            (st49 (time-stretch s 0.49d0 :method :phase-vocoder))
            (st51 (time-stretch s 0.51d0 :method :phase-vocoder)))
-      (is = 4096 (getf (sound-metadata st49) :fft-size))
-      (is = 1004 (getf (sound-metadata st49) :hop))
-      (is = 1024 (getf (sound-metadata st51) :hop))
+      (is = 2048 (getf (sound-metadata st49) :fft-size))
+      (is = 502 (getf (sound-metadata st49) :hop))
+      (is = 512 (getf (sound-metadata st51) :hop))
       ;; Warm once
       (sound-samples st49)
       (sound-samples st51)
@@ -1523,3 +1519,98 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
         (true (<= lvl-diff 0.05d0) "0.49x vs 0.51x level jump ~,4F dB" lvl-diff)
         (true (<= cents-diff 0.02d0) "0.49x vs 0.51x pitch jump ~,4F cents" cents-diff)
         (true (<= time-ratio 1.5d0) "0.49x vs 0.51x time jump ~,2Fx" time-ratio)))))
+
+(define-test pv-fft-4096-attacks-and-sub-half-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  (let ((sr 48000)
+        (n 48000))
+    ;; 1. Automatic transient-reset at :fft-size 4096 across 10 positions at 1.5x and 2.0x
+    (dolist (ratio '(1.5d0 2.0d0))
+      (let ((singles 0) (max-err 0.0d0))
+        (dotimes (idx 10)
+          (let* ((pos (+ 12000 (* idx 102)))
+                 (arr (%make-decaying-burst-array n pos :seed (+ 31000 idx)))
+                 (s (make-sound-from-arrays arr :sample-rate sr :format :f64))
+                 (v (aref (sound-samples (time-stretch s ratio :method :phase-vocoder
+                                                       :fft-size 4096 :transient-reset t)) 0)))
+            (multiple-value-bind (ocnt orig-loudest) (%count-envelope-hits arr sr)
+              (declare (ignore ocnt))
+              (multiple-value-bind (cnt loudest) (%count-envelope-hits v sr)
+                (when (= cnt 1) (incf singles))
+                (when loudest
+                  (let ((err-ms (* 1000.0d0 (/ (abs (- loudest (* ratio orig-loudest))) sr))))
+                    (when (> err-ms max-err) (setf max-err err-ms))))))))
+        (format t "~&; PV N=4096 auto attacks (~,1Fx, 10 pos): singles=~D/10 max-err=~,2F ms~%"
+                ratio singles max-err)
+        (is = 10 singles)
+        (true (<= max-err 2.5d0) "N=4096 ~,1Fx attack err ~,2F ms" ratio max-err)))
+
+    ;; 2. Explicit hit list at :fft-size 4096 (0, 3, 10 ms and near end, 0.75x / 1.5x / 2.0x)
+    (let ((worst-lvl 0.0d0) (max-err 0.0d0))
+      (dolist (pos (list 0 144 480 (- n 480)))
+        (let* ((arr (%make-decaying-burst-array n pos :tau 96.0d0 :dur 400 :seed (+ 32000 pos)))
+               (orig-pk (%peak-slice arr pos (min n (+ pos 400))))
+               (s (make-sound-from-arrays arr :sample-rate sr :format :f64)))
+          (multiple-value-bind (ocnt orig-loudest) (%count-envelope-hits arr sr)
+            (declare (ignore ocnt))
+            (dolist (ratio '(0.75d0 1.5d0 2.0d0))
+              (let* ((v (aref (sound-samples (time-stretch s ratio :method :phase-vocoder
+                                                           :fft-size 4096
+                                                           :transient-reset (list (engine:samples pos)))) 0))
+                     (exp-pos (round (* ratio pos)))
+                     (out-pk (%peak-slice v (max 0 (- exp-pos 240)) (min (length v) (+ exp-pos 560))))
+                     (lvl-db (* 20.0d0 (log (/ (max out-pk 1.0d-12) orig-pk) 10.0d0))))
+                (when (< lvl-db worst-lvl) (setf worst-lvl lvl-db))
+                (multiple-value-bind (cnt loudest) (%count-envelope-hits v sr)
+                  (is = 1 cnt)
+                  (when (and loudest orig-loudest)
+                    (let ((err-ms (* 1000.0d0 (/ (abs (- loudest (* ratio orig-loudest))) sr))))
+                      (when (> err-ms max-err) (setf max-err err-ms))))))))))
+      (format t "~&; PV N=4096 explicit hit-list (0/3/10ms/end): worst-lvl=~,2F dB max-err=~,2F ms~%"
+              worst-lvl max-err)
+      (true (>= worst-lvl -1.5d0))
+      (true (<= max-err 2.5d0)))
+
+    ;; 3. Sub-half default hop scaling & 0.49x vs 0.51x continuity at :fft-size 4096
+    (dolist (spec '((0.40d0 819) (0.25d0 512) (0.10d0 205)))
+      (destructuring-bind (ratio exp-hop) spec
+        (let* ((h-in (round (/ 1024.0d0 ratio)))
+               (step (/ (float h-in 1.0d0) 20.0d0))
+               (p-dbs nil) (e-dbs nil))
+          (dotimes (i 20)
+            (let* ((pos (+ 20000 (round (* i step))))
+                   (arr (%make-decaying-burst-array n pos :tau 96.0d0 :dur 400 :seed (+ 33000 i)))
+                   (orig-pk (%peak-slice arr pos (+ pos 400)))
+                   (e-in (loop for x across arr sum (* x x)))
+                   (s (make-sound-from-arrays arr :sample-rate sr :format :f64))
+                   (st (time-stretch s ratio :method :phase-vocoder :fft-size 4096 :transient-reset nil))
+                   (v (aref (sound-samples st) 0))
+                   (out-pk (%peak-slice v 0 (length v)))
+                   (e-out (loop for x across v sum (* x x))))
+              (when (zerop i)
+                (is = exp-hop (getf (sound-metadata st) :hop)))
+              (push (* 20.0d0 (log (/ (max out-pk 1.0d-12) orig-pk) 10.0d0)) p-dbs)
+              (push (* 10.0d0 (log (/ (max e-out 1.0d-30) (* ratio e-in)) 10.0d0)) e-dbs)))
+          (let ((p-spread (- (reduce #'max p-dbs) (reduce #'min p-dbs)))
+                (e-min (reduce #'min e-dbs))
+                (e-spread (- (reduce #'max e-dbs) (reduce #'min e-dbs))))
+            (format t "~&; Sub-half PV N=4096 (~,2Fx hop=~D): peak-spread=~,1F dB | energy-min=~,1F spread=~,1F dB~%"
+                    ratio exp-hop p-spread e-min e-spread)
+            (true (<= p-spread 15.0d0))
+            (true (<= e-spread 10.0d0))
+            (true (>= e-min -18.0d0))))))
+    (let* ((s (%make-tone-sound 997.0d0 1.0d0 sr :amp 0.5d0))
+           (st49 (time-stretch s 0.49d0 :method :phase-vocoder :fft-size 4096))
+           (st51 (time-stretch s 0.51d0 :method :phase-vocoder :fft-size 4096)))
+      (is = 1004 (getf (sound-metadata st49) :hop))
+      (is = 1024 (getf (sound-metadata st51) :hop))
+      (let* ((v49 (aref (sound-samples st49) 0))
+             (v51 (aref (sound-samples st51) 0))
+             (lvl-diff (abs (* 20.0d0 (log (/ (%rms-slice v49 4000 (- (length v49) 4000))
+                                              (%rms-slice v51 4000 (- (length v51) 4000))) 10.0d0))))
+             (cents-diff (abs (* 1200.0d0 (log (/ (%estimate-offbin-freq (subseq v49 4000 (- (length v49) 4000)) sr 997.0d0)
+                                                  (%estimate-offbin-freq (subseq v51 4000 (- (length v51) 4000)) sr 997.0d0)) 2.0d0)))))
+        (format t "~&; Continuity N=4096 0.49x vs 0.51x: lvl-diff=~,4F dB pitch-diff=~,4F c~%" lvl-diff cents-diff)
+        (true (<= lvl-diff 0.05d0))
+        (true (<= cents-diff 0.02d0))))))

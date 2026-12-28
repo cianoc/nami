@@ -1552,62 +1552,156 @@ Examples (engine):
 ;;; PHASE-VOCODER PITCH SHIFT (True Envelope formants & smooth top roll-off)
 ;;; ============================================================================
 
-(defun %pv-true-envelope-log (mag nfft order dst-env a0-buf a-buf im0-buf cep-buf im-out
-                              &key (max-iter 45) (tol 0.05d0) (dyn-floor 3.16d-3))
-  "Computes the Röbel & Rodet (2005) true log-magnitude spectral envelope of MAG
-into DST-ENV at full FFT resolution with cepstral order ORDER (in samples at the
-sound's sample rate), using engine FFT/IFFT. Uses the canonical monotone update
-A_{i+1} = max(A_0, min(max(A_0), C_i)) with a -50 dB relative floor so both
-narrow- and wide-spaced harmonic spectra converge cleanly onto their upper
-envelopes without Gibbs overshoot or voiced/unvoiced switching."
-  (declare (type (simple-array double-float (*)) mag dst-env a0-buf a-buf im0-buf cep-buf im-out)
-           (type fixnum nfft order max-iter)
-           (type double-float tol dyn-floor))
+(defun %pv-est-period-for-order (mag nfft sr pow-buf im0-buf ac-buf)
+  "Estimates the fundamental period T0 (in samples, 65–1000 Hz) from magnitude
+spectrum MAG via power-spectrum IFFT autocorrelation. Used strictly to set the
+True Envelope cepstral order; returns NIL when no clear periodicity is present."
+  (declare (type (simple-array double-float (*)) mag pow-buf im0-buf ac-buf)
+           (type fixnum nfft sr))
+  (let* ((nbins (length mag))
+         (lag-min (max 16 (floor sr 1000)))
+         (lag-max (min (floor nfft 2) (ceiling sr 65))))
+    (when (<= lag-max (+ lag-min 2))
+      (return-from %pv-est-period-for-order nil))
+    (dotimes (k nbins)
+      (let ((mk (aref mag k)))
+        (setf (aref pow-buf k) (* mk mk))))
+    (setf (aref pow-buf 0) 0.0d0)
+    (fill im0-buf 0.0d0)
+    (nami-engine/measure:ifft-real pow-buf im0-buf ac-buf)
+    (let ((r0 (aref ac-buf 0)))
+      (when (<= r0 1.0d-24)
+        (return-from %pv-est-period-for-order nil))
+      (let ((inv-r0 (/ 1.0d0 r0))
+            (start-lag lag-min)
+            (saw-dip nil))
+        (loop for lag from 1 below lag-max
+              when (< (* (aref ac-buf lag) inv-r0) 0.25d0)
+                do (setf saw-dip t start-lag (max lag-min lag)) (return))
+        (unless saw-dip
+          (return-from %pv-est-period-for-order nil))
+        (let ((best-lag nil)
+              (best-val 0.0d0))
+          (loop for lag from (1+ start-lag) below (1- lag-max)
+                for v = (* (aref ac-buf lag) inv-r0)
+                when (and (> v 0.35d0)
+                          (>= v (* (aref ac-buf (1- lag)) inv-r0))
+                          (>= v (* (aref ac-buf (1+ lag)) inv-r0)))
+                  do (when (> v best-val)
+                       (setf best-val v best-lag lag)))
+          (when best-lag
+            ;; Prefer the first peak >= 80% of the global max to avoid subharmonic doubling.
+            (loop for lag from (1+ start-lag) below best-lag
+                  for v = (* (aref ac-buf lag) inv-r0)
+                  when (and (>= v (* 0.80d0 best-val))
+                            (>= v (* (aref ac-buf (1- lag)) inv-r0))
+                            (>= v (* (aref ac-buf (1+ lag)) inv-r0)))
+                    do (return-from %pv-est-period-for-order (float lag 1.0d0))))
+          (when best-lag (float best-lag 1.0d0)))))))
+
+(defun %pv-true-envelope-log (mag nfft order dst-env raw-save a0-buf a-buf im0-buf cep-buf im-out
+                              &key (prev-env nil) (prev-max-lv nil))
+  "Computes the Röbel & Rodet (2005) accelerated true log-magnitude spectral
+envelope of MAG into DST-ENV at full FFT resolution with cepstral order ORDER
+(in samples at the sound's sample rate), using engine FFT/IFFT.
+Warm-starts from the previous frame's raw envelope PREV-ENV (shifted by peak
+level change and capped by the current frame's local peak ceiling so disappeared
+partials drop immediately) with accelerated update (lambda = 1.8, max 10
+iterations, early stop at 0.08 nepers on audible bins). Saves the raw converged
+envelope into RAW-SAVE, then holds DST-ENV flat below the lowest significant
+partial peak so the envelope does not fall into the sub-fundamental gap.
+Returns (VALUES DST-ENV MAX-LV)."
+  (declare (type (simple-array double-float (*)) mag dst-env raw-save a0-buf a-buf im0-buf cep-buf im-out)
+           (type fixnum nfft order))
   (let* ((nbins (length mag))
          (max-m (loop for k below nbins maximize (aref mag k)))
-         (floor-m (max 1.0d-14 (* max-m dyn-floor)))
+         (floor-m (max 1.0d-14 (* max-m 3.16d-3)))
          (max-lv (log (max max-m 1.0d-14))))
     (when (<= max-m 1.0d-14)
       (fill dst-env (log 1.0d-14))
-      (return-from %pv-true-envelope-log dst-env))
+      (fill raw-save (log 1.0d-14))
+      (return-from %pv-true-envelope-log (values dst-env (log 1.0d-14))))
     (dotimes (k nbins)
-      (let ((lv (log (max (aref mag k) floor-m))))
-        (setf (aref a0-buf k) lv
-              (aref a-buf k) lv)))
-    (fill im0-buf 0.0d0)
-    (let* ((q-hi (max 4 (min (1- (floor nfft 2)) order)))
-           (q-lo (max 2 (floor (* q-hi 3) 4)))
-           (span (float (max 1 (- q-hi q-lo)) 1.0d0)))
-      (dotimes (iter max-iter)
-        (nami-engine/measure:ifft-real a-buf im0-buf cep-buf)
-        (loop for i from q-lo below nfft
-              do (let ((dist (min i (- nfft i))))
-                   (cond
-                     ((< dist q-lo) nil)
-                     ((>= dist q-hi) (setf (aref cep-buf i) 0.0d0))
-                     (t (let ((w (* 0.5d0 (+ 1.0d0 (cos (* pi (/ (float (- dist q-lo) 1.0d0) span)))))))
-                          (setf (aref cep-buf i) (* (aref cep-buf i) w)))))))
-        (nami-engine/measure:fft-real cep-buf dst-env im-out)
-        (let ((max-diff 0.0d0))
-          (dotimes (k nbins)
-            (let* ((v0 (aref a0-buf k))
-                   (vc (min max-lv (aref dst-env k)))
-                   (d (- v0 vc)))
-              (when (> d max-diff) (setf max-diff d))
-              (setf (aref a-buf k) (if (> v0 vc) v0 vc)
-                    (aref dst-env k) vc)))
-          (when (<= max-diff tol)
-            (return)))))
-    dst-env))
+      (setf (aref a0-buf k) (log (max (aref mag k) floor-m))))
+    ;; Lowest significant partial peak (-26 dB below frame peak)
+    (let ((k-low nil)
+          (thr (* max-m 0.05d0)))
+      (loop for k from 1 below (1- nbins)
+            for mk = (aref mag k)
+            when (and (>= mk thr)
+                      (>= mk (aref mag (1- k)))
+                      (>= mk (aref mag (1+ k))))
+              do (setf k-low k) (return))
+      ;; Warm-start from previous frame's raw envelope (capped at local peak ceiling) or cold-start
+      (if (and prev-env prev-max-lv)
+          (let* ((pe (the (simple-array double-float (*)) prev-env))
+                 (dlv (- max-lv (the double-float prev-max-lv)))
+                 (hw (max 2 (min 24 (floor nfft (* 2 (max 4 order))))))
+                 (last-k (1- nbins)))
+            (declare (type fixnum hw last-k) (type double-float dlv))
+            (dotimes (k nbins)
+              (let ((l (max 0 (- k hw)))
+                    (r (min last-k (+ k hw)))
+                    (cm (aref a0-buf k)))
+                (declare (type fixnum l r) (type double-float cm))
+                (loop for j from l to r
+                      do (let ((vj (aref a0-buf j))) (when (> vj cm) (setf cm vj))))
+                (let* ((v0 (aref a0-buf k))
+                       (pw (+ (aref pe k) dlv))
+                       (init (if (> pw (+ cm 0.05d0))
+                                 v0
+                                 (+ (* 0.90d0 (min cm (- pw 0.05d0))) (* 0.10d0 v0)))))
+                  (setf (aref a-buf k) (if (> v0 init) v0 init))))))
+          (replace a-buf a0-buf))
+      (fill im0-buf 0.0d0)
+      (let* ((q-hi (max 4 (min (1- (floor nfft 2)) order)))
+             (q-lo (max 2 (floor (* q-hi 3) 4)))
+             (span (float (max 1 (- q-hi q-lo)) 1.0d0))
+             (sig-lv (- max-lv 3.45d0)))
+        (declare (type fixnum q-hi q-lo) (type double-float span sig-lv))
+        (dotimes (iter 10)
+          (nami-engine/measure:ifft-real a-buf im0-buf cep-buf)
+          (loop for i from q-lo below nfft
+                do (let ((dist (min i (- nfft i))))
+                     (cond
+                       ((< dist q-lo) nil)
+                       ((>= dist q-hi) (setf (aref cep-buf i) 0.0d0))
+                       (t (let ((w (* 0.5d0 (+ 1.0d0 (cos (* pi (/ (float (- dist q-lo) 1.0d0) span)))))))
+                            (setf (aref cep-buf i) (* (aref cep-buf i) w)))))))
+          (nami-engine/measure:fft-real cep-buf dst-env im-out)
+          (let ((max-diff 0.0d0))
+            (declare (type double-float max-diff))
+            (dotimes (k nbins)
+              (let* ((v0 (aref a0-buf k))
+                     (vc (min max-lv (aref dst-env k)))
+                     (va (aref a-buf k))
+                     (d (- v0 vc)))
+                (when (and (>= v0 sig-lv) (> d max-diff))
+                  (setf max-diff d))
+                (let* ((vn (min max-lv (+ va (* 1.8d0 (- vc va)))))
+                       (nv (if (> v0 vn) v0 vn)))
+                  (setf (aref a-buf k) nv
+                        (aref dst-env k) vc))))
+            (when (<= max-diff 0.08d0)
+              (return)))))
+      ;; Preserve raw envelope for next frame's warm-start before applying sub-fundamental hold
+      (replace raw-save dst-env)
+      (when (and k-low (> k-low 0))
+        (let ((ev-low (aref dst-env k-low)))
+          (dotimes (k k-low)
+            (setf (aref dst-env k) ev-low))))
+      (values dst-env max-lv))))
 
 (defun %pv-pitch-post-pass (orig shifted in-frames sr scale fft-size hop window
                             formants channel-link cancel-check)
   "Pure-filtering WOLA post-pass for :PHASE-VOCODER pitch shifting:
 - Never mixes original audio back in.
-- When FORMANTS is :KEEP: filters SHIFTED by the temporally smoothed ratio of
-  original to shifted Röbel & Rodet (2005) true envelopes using one uniform
-  estimator on every frame (no voiced/unvoiced switching). With :CHANNEL-LINK T,
-  computes one shared joint envelope across channels so stereo image stays locked.
+- When FORMANTS is :KEEP: filters SHIFTED by the ratio of original to shifted
+  pitch-following Röbel & Rodet (2005) true envelopes using one uniform
+  estimator on every frame (pitch sets only the cepstral order; no voiced/unvoiced
+  switching), 20 ms gain smoothing that releases on broadband attacks, and flat
+  envelope hold below the lowest partial. With :CHANNEL-LINK T, computes one
+  shared joint envelope across channels so stereo image stays locked.
 - When SCALE < 1 (shifting down): applies a smooth raised-cosine roll-off over
   [0.85..1.0]*Nyquist*SCALE and zeroes above the cutoff (no refill from original)."
   (multiple-value-bind (win-vec denom-period)
@@ -1615,7 +1709,9 @@ envelopes without Gibbs overshoot or voiced/unvoiced switching."
     (let* ((nch (length shifted))
            (nbins (1+ (floor fft-size 2)))
            (last-bin (1- nbins))
-           (order (max 8 (min (floor fft-size 4) (round (* 1.25d-3 (float sr 1.0d0))))))
+           (ord-min (max 8 (round (* 0.9d-3 (float sr 1.0d0)))))
+           (ord-max (min (floor fft-size 4) (round (* 5.5d-3 (float sr 1.0d0)))))
+           (ord-def (max ord-min (min ord-max (round (* 2.0d-3 (float sr 1.0d0))))))
            (mcount (%stft-frame-count in-frames fft-size hop))
            (out (allocate-f64-channels nch in-frames))
            (linked-p (and channel-link (> nch 1)))
@@ -1625,19 +1721,29 @@ envelopes without Gibbs overshoot or voiced/unvoiced switching."
            (nyq (* 0.5d0 (float sr 1.0d0)))
            (f-cut (* nyq (min 1.0d0 scale)))
            (f-xlo (* 0.85d0 f-cut))
-           ;; 35 ms exponential smoothing on log-gain eliminates frame-to-frame flutter
-           (alpha-t (exp (- (/ (float hop 1.0d0) (* 0.035d0 (float sr 1.0d0))))))
-           (one-m-a (- 1.0d0 alpha-t))
+           ;; 20 ms exponential gain smoothing (released on broadband attacks) & 30 ms order EMA
+           (alpha-base (exp (- (/ (float hop 1.0d0) (* 0.020d0 (float sr 1.0d0))))))
+           (alpha-ord  (exp (- (/ (float hop 1.0d0) (* 0.030d0 (float sr 1.0d0))))))
            ;; Clamp formant filter gain to +-18 dB
            (max-nep (* 18.0d0 (/ (log 10.0d0) 20.0d0)))
            (init-r (mod (- fft-size hop) hop))
            (m-total (float (max 1 mcount) 1.0d0))
+           (slots (if linked-p 1 nch))
            (re-s-ch (allocate-f64-channels nch nbins))
            (im-s-ch (allocate-f64-channels nch nbins))
            (mag-o-ch (when keep-p (allocate-f64-channels nch nbins)))
            (mag-s-ch (when keep-p (allocate-f64-channels nch nbins)))
-           (smooth-de-ch (when keep-p (allocate-f64-channels (if linked-p 1 nch) nbins)))
-           (primed-ch (when keep-p (make-array (if linked-p 1 nch) :initial-element nil)))
+           (smooth-de-ch (when keep-p (allocate-f64-channels slots nbins)))
+           (primed-ch (when keep-p (make-array slots :initial-element nil)))
+           (cur-ord-ch (when keep-p (make-array slots :element-type 'double-float
+                                                      :initial-element (float ord-def 1.0d0))))
+           (cur-ords-ch (when keep-p (make-array slots :element-type 'double-float
+                                                       :initial-element (float ord-def 1.0d0))))
+           (prev-rms-ch (when keep-p (make-array slots :element-type 'double-float :initial-element 0.0d0)))
+           (prev-eo-ch (when keep-p (allocate-f64-channels slots nbins)))
+           (prev-es-ch (when keep-p (allocate-f64-channels slots nbins)))
+           (prev-lo-ch (when keep-p (make-array slots :initial-element nil)))
+           (prev-ls-ch (when keep-p (make-array slots :initial-element nil)))
            (buf (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
            (syn (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
            (re-o (when keep-p (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
@@ -1668,26 +1774,77 @@ envelopes without Gibbs overshoot or voiced/unvoiced switching."
                  (setf (aref roll-w k) w
                        (aref gain-w k) w)))))))
       (flet ((update-gain (mo ms slot)
-               (let ((sm (aref smooth-de-ch slot))
-                     (peak-o (loop for k below nbins maximize (aref mo k)))
-                     (peak-s (loop for k below nbins maximize (aref ms k))))
+               (let* ((sm (aref smooth-de-ch slot))
+                      (peak-o (loop for k below nbins maximize (aref mo k)))
+                      (peak-s (loop for k below nbins maximize (aref ms k)))
+                      (rms-o (sqrt (/ (loop for k below nbins sum (* (aref mo k) (aref mo k)))
+                                      (float nbins 1.0d0))))
+                      (prev-rms (aref prev-rms-ch slot)))
                  (declare (type (simple-array double-float (*)) sm mo ms))
+                 (setf (aref prev-rms-ch slot) rms-o)
                  (if (or (<= peak-o 1.0d-7) (<= peak-s 1.0d-7))
-                     ;; Quiet frame: relax log-gain smoothly toward 0 dB
-                     (dotimes (k nbins sm)
-                       (setf (aref sm k) (* alpha-t (aref sm k))))
+                     ;; Quiet frame: clear warm-start and relax log-gain smoothly toward 0 dB
                      (progn
-                       (%pv-true-envelope-log mo fft-size order env-o a0-buf a-buf im0-buf cep-buf im-out)
-                       (%pv-true-envelope-log ms fft-size order env-s a0-buf a-buf im0-buf cep-buf im-out)
-                       (let ((primed (aref primed-ch slot)))
-                         (setf (aref primed-ch slot) t)
-                         (dotimes (k nbins sm)
-                           (let* ((raw (- (aref env-o k) (aref env-s k)))
-                                  (clamped (max (- max-nep) (min max-nep (* raw (aref gain-w k))))))
-                             (setf (aref sm k)
-                                   (if primed
-                                       (+ (* alpha-t (aref sm k)) (* one-m-a clamped))
-                                       clamped))))))))))
+                       (setf (aref prev-lo-ch slot) nil
+                             (aref prev-ls-ch slot) nil)
+                       (dotimes (k nbins sm)
+                         (setf (aref sm k) (* alpha-base (aref sm k)))))
+                     (let* ((t0 (%pv-est-period-for-order mo fft-size sr a0-buf im0-buf cep-buf))
+                            (target-ord-o (if t0
+                                              (max (float ord-min 1.0d0)
+                                                   (min (float ord-max 1.0d0) (* 0.7d0 t0)))
+                                              (float ord-def 1.0d0)))
+                            ;; Scale shifted order by 1/scale only when periodic (pitched) so
+                            ;; unpitched noise & consonants use equal orders with zero bias.
+                            (target-ord-s (if t0
+                                              (max (float ord-min 1.0d0)
+                                                   (min (float ord-max 1.0d0) (/ (* 0.7d0 t0) scale)))
+                                              (float ord-def 1.0d0)))
+                            (primed (aref primed-ch slot))
+                            (sm-ord-o (if primed
+                                          (+ (* alpha-ord (aref cur-ord-ch slot))
+                                             (* (- 1.0d0 alpha-ord) target-ord-o))
+                                          target-ord-o))
+                            (sm-ord-s (if primed
+                                          (+ (* alpha-ord (aref cur-ords-ch slot))
+                                             (* (- 1.0d0 alpha-ord) target-ord-s))
+                                          target-ord-s))
+                            (ord-o (max ord-min (min ord-max (round sm-ord-o))))
+                            (ord-s (max ord-min (min ord-max (round sm-ord-s))))
+                            (jump-db (if (and primed (> prev-rms 1.0d-12))
+                                         (* 20.0d0 (log (/ rms-o prev-rms) 10.0d0))
+                                         0.0d0))
+                            ;; Attack release: +3..+9 dB broadband energy jump releases gain smoothing
+                            (rel (cond ((<= jump-db 3.0d0) 0.0d0)
+                                       ((>= jump-db 9.0d0) 1.0d0)
+                                       (t (/ (- jump-db 3.0d0) 6.0d0))))
+                            (eff-alpha (* alpha-base (- 1.0d0 rel)))
+                            (one-m-a (- 1.0d0 eff-alpha))
+                            (use-warm (< (abs jump-db) 3.0d0)))
+                       (setf (aref cur-ord-ch slot) sm-ord-o
+                             (aref cur-ords-ch slot) sm-ord-s
+                             (aref primed-ch slot) t)
+                       (multiple-value-bind (_eo lo)
+                           (%pv-true-envelope-log mo fft-size ord-o env-o (aref prev-eo-ch slot)
+                                                  a0-buf a-buf im0-buf cep-buf im-out
+                                                  :prev-env (when use-warm (aref prev-eo-ch slot))
+                                                  :prev-max-lv (when use-warm (aref prev-lo-ch slot)))
+                         (declare (ignore _eo))
+                         (setf (aref prev-lo-ch slot) lo))
+                       (multiple-value-bind (_es ls)
+                           (%pv-true-envelope-log ms fft-size ord-s env-s (aref prev-es-ch slot)
+                                                  a0-buf a-buf im0-buf cep-buf im-out
+                                                  :prev-env (when use-warm (aref prev-es-ch slot))
+                                                  :prev-max-lv (when use-warm (aref prev-ls-ch slot)))
+                         (declare (ignore _es))
+                         (setf (aref prev-ls-ch slot) ls))
+                       (dotimes (k nbins sm)
+                         (let* ((raw (- (aref env-o k) (aref env-s k)))
+                                (clamped (max (- max-nep) (min max-nep (* raw (aref gain-w k))))))
+                           (setf (aref sm k)
+                                 (if primed
+                                     (+ (* eff-alpha (aref sm k)) (* one-m-a clamped))
+                                     clamped)))))))))
         (dotimes (m mcount)
           (%check-cancel cancel-check)
           (when (zerop (logand m 3))

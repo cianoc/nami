@@ -191,6 +191,18 @@ Returns NIL, T, or a sorted list of integer sample positions in [0, SOUND-FRAMES
             :message (format nil "~A: :TRANSIENT-RESET must be NIL, T, or a list of hit times, got ~S."
                              who spec)))))
 
+(defun %transient-reset-for-region (spec sound region who)
+  "Validates :TRANSIENT-RESET SPEC in original SOUND coordinates and translates
+any explicit hit-time list into REGION-local sample positions, ignoring hits
+outside the region so all of SOUND-MARKS can be passed."
+  (let ((resolved (%resolve-transient-reset-spec spec sound who)))
+    (if (consp resolved)
+        (multiple-value-bind (r-start r-end) (resolve-region sound region)
+          (loop for p in resolved
+                when (<= r-start p r-end)
+                  collect (nami:samples (- p r-start))))
+        resolved)))
+
 (defun %default-pv-fft-size (sample-rate &optional (target-ms 43.0d0))
   "Returns the power of two nearest TARGET-MS at SAMPLE-RATE.
 At 43 ms (default): 1024 at 22.05 kHz, 2048 at 44.1/48 kHz, 4096 at 96 kHz.
@@ -241,9 +253,12 @@ METHOD selects the algorithm:
     than about 60 ms are not separated). Meant for drums and percussion: it can
     miss hits near the start, place hits late on bass and keys, weakens hits in
     the first 20 ms, and misses soft or tonal attacks.
-  - A list of hit times (any time unit accepted by TIME->FRAMES, e.g. seconds
-    or NAMI:SAMPLES): passed straight to the time map with no detection.
-    Bad or out-of-range times signal SOUND-ERROR.
+  - A list of hit times in the original sound (any time unit accepted by
+    TIME->FRAMES, e.g. seconds or NAMI:SAMPLES): passed straight to the time
+    map with no detection. With :REGION, times still refer to the original
+    sound and hits outside the region are ignored so all of a sound's marks
+    can be passed. Bad or out-of-range times (for the original sound) signal
+    SOUND-ERROR.
   Detected or supplied hits run through short 1:1 zones so hits land on time while
   audio between hits may shift by up to |RATIO - 1| times the zone length; zones
   shrink or drop so local stretch/compression never exceeds 2.5x the requested
@@ -379,28 +394,30 @@ Examples (engine):
         (error 'sound-error
                :message (format nil "time-stretch: :SEED must be an integer, got ~S." seed))))
     (if region
-        (apply-to-region
-         sound region
-         (lambda (sub)
-           (ecase method
-             (:rubberband    (time-stretch sub ratio :method :rubberband))
-             (:phase-vocoder (time-stretch sub ratio :method :phase-vocoder
-                                                     :fft-size eff-fft-size :hop eff-hop :window window
-                                                     :phase-locking phase-locking
-                                                     :transient-reset transient-reset
-                                                     :channel-link channel-link))
-             (:paulstretch   (time-stretch sub ratio :method :paulstretch
-                                                     :fft-size eff-fft-size :window window
-                                                     :seed seed :channel-link channel-link))
-             (:nessstretch   (time-stretch sub ratio :method :nessstretch
-                                                     :min-fft-size min-fft-size :max-fft-size max-fft-size
-                                                     :window window :seed seed :channel-link channel-link))
-             (:granular      (time-stretch sub ratio :method :granular
-                                                     :grain-size grain-size :jitter jitter :seed seed))
-             (:ola           (time-stretch sub ratio :method :ola :grain-size grain-size))
-             (:drop-repeat   (time-stretch sub ratio :method :drop-repeat :block-size block-size))
-             (:zero-order    (time-stretch sub ratio :method :zero-order))))
-         :crossfade crossfade)
+        (let ((reg-tr (when (eq method :phase-vocoder)
+                        (%transient-reset-for-region transient-reset sound region "time-stretch"))))
+          (apply-to-region
+           sound region
+           (lambda (sub)
+             (ecase method
+               (:rubberband    (time-stretch sub ratio :method :rubberband))
+               (:phase-vocoder (time-stretch sub ratio :method :phase-vocoder
+                                                       :fft-size eff-fft-size :hop eff-hop :window window
+                                                       :phase-locking phase-locking
+                                                       :transient-reset reg-tr
+                                                       :channel-link channel-link))
+               (:paulstretch   (time-stretch sub ratio :method :paulstretch
+                                                       :fft-size eff-fft-size :window window
+                                                       :seed seed :channel-link channel-link))
+               (:nessstretch   (time-stretch sub ratio :method :nessstretch
+                                                       :min-fft-size min-fft-size :max-fft-size max-fft-size
+                                                       :window window :seed seed :channel-link channel-link))
+               (:granular      (time-stretch sub ratio :method :granular
+                                                       :grain-size grain-size :jitter jitter :seed seed))
+               (:ola           (time-stretch sub ratio :method :ola :grain-size grain-size))
+               (:drop-repeat   (time-stretch sub ratio :method :drop-repeat :block-size block-size))
+               (:zero-order    (time-stretch sub ratio :method :zero-order))))
+           :crossfade crossfade))
         (let* ((in-frames (sound-frames sound))
                (sr (sound-rate sound))
                (resolved-tr (when (eq method :phase-vocoder)
@@ -513,8 +530,9 @@ version. METHOD selects the algorithm:
   :HOP defaults to FFT-SIZE/4 and scales down below -12 semitones to keep input
   hop <= FFT-SIZE/2 when :HOP is omitted; :WINDOW default :HANN,
   :PHASE-LOCKING :IDENTITY or :NONE, :TRANSIENT-RESET default NIL, T for
-  percussive auto-detection, or a list of hit times in the original sound,
-  :CHANNEL-LINK T or NIL).
+  percussive auto-detection, or a list of hit times in the original sound
+  (with :REGION too; hits outside the region are ignored so all of a sound's
+  marks can be passed), :CHANNEL-LINK T or NIL).
   Shifting up anti-aliases cleanly via sinc resampling without foldback.
   Shifting down rolls off smoothly over the top 15% below Nyquist*ratio instead
   of leaving a brick-wall silence cliff (and does not refill above the cutoff
@@ -620,23 +638,25 @@ Examples (engine):
       (when (%ensure-harness-loaded :if-missing :ignore)
         (%validate-wola-window-and-hop window eff-fft-size eff-hop)))
     (if region
-        (apply-to-region
-         sound region
-         (lambda (sub)
-           (ecase method
-             (:rubberband    (pitch-shift sub amount :unit unit :method :rubberband :formants formants))
-             (:phase-vocoder (pitch-shift sub amount :unit unit :method :phase-vocoder
-                                                     :formants formants :fft-size eff-fft-size
-                                                     :hop eff-hop :window window
-                                                     :phase-locking phase-locking
-                                                     :transient-reset transient-reset
-                                                     :channel-link channel-link))
-             (:granular      (pitch-shift sub amount :unit unit :method :granular
-                                                     :grain-size grain-size :jitter jitter :seed seed))
-             (:ola           (pitch-shift sub amount :unit unit :method :ola :grain-size grain-size))
-             (:drop-repeat   (pitch-shift sub amount :unit unit :method :drop-repeat :block-size block-size))
-             (:zero-order    (pitch-shift sub amount :unit unit :method :zero-order :block-size block-size))))
-         :crossfade crossfade)
+        (let ((reg-tr (when (eq method :phase-vocoder)
+                        (%transient-reset-for-region transient-reset sound region "pitch-shift"))))
+          (apply-to-region
+           sound region
+           (lambda (sub)
+             (ecase method
+               (:rubberband    (pitch-shift sub amount :unit unit :method :rubberband :formants formants))
+               (:phase-vocoder (pitch-shift sub amount :unit unit :method :phase-vocoder
+                                                       :formants formants :fft-size eff-fft-size
+                                                       :hop eff-hop :window window
+                                                       :phase-locking phase-locking
+                                                       :transient-reset reg-tr
+                                                       :channel-link channel-link))
+               (:granular      (pitch-shift sub amount :unit unit :method :granular
+                                                       :grain-size grain-size :jitter jitter :seed seed))
+               (:ola           (pitch-shift sub amount :unit unit :method :ola :grain-size grain-size))
+               (:drop-repeat   (pitch-shift sub amount :unit unit :method :drop-repeat :block-size block-size))
+               (:zero-order    (pitch-shift sub amount :unit unit :method :zero-order :block-size block-size))))
+           :crossfade crossfade))
         (let* ((frames (sound-frames sound))
                (sr (sound-rate sound))
                (resolved-tr (when (eq method :phase-vocoder)

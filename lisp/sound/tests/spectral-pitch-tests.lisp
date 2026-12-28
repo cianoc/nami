@@ -333,6 +333,37 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
         (is = n (length vt))
         (true (> (%peak-slice vt 11000 14000) 0.1d0))))
 
+    ;; 4b. Hit times with :region refer to the original sound; outside hits are ignored.
+    ;;     Includes the reviewer's recipe: hit at 1.2 s inside :region '(0.5 2.5) at -24 st,
+    ;;     plus marks before (0.2 s) and after (2.7 s) the region.
+    (let* ((nr (* 3 sr))
+           (h-pos (list (round (* 0.20d0 sr)) (round (* 1.20d0 sr)) (round (* 2.70d0 sr))))
+           (h-arr (%t5-make-hit-train nr sr h-pos))
+           (s0 (make-sound-from-arrays h-arr :sample-rate sr :format :f64))
+           (s-mk (add-mark (add-mark (add-mark s0 :m1 0.20d0) :m2 1.20d0) :m3 2.70d0))
+           (all-marks (mapcar (lambda (m) (engine:samples (mark-position m))) (sound-marks s-mk)))
+           (reg '(0.50d0 2.50d0))
+           (ref-in (%t5-find-hit-onset-sample h-arr (second h-pos))))
+      ;; Out-of-original-sound hit time still signals SOUND-ERROR
+      (fail (pitch-shift s-mk -24 :method :phase-vocoder :transient-reset '(-0.01d0) :region reg) sound-error)
+      (fail (pitch-shift s-mk -24 :method :phase-vocoder :transient-reset '(3.50d0) :region reg) sound-error)
+      ;; Only out-of-region hits match :transient-reset nil bit-for-bit
+      (is equalp
+          (aref (sound-samples (pitch-shift s-mk -24 :method :phase-vocoder
+                                            :transient-reset '(0.20d0 2.70d0) :region reg :crossfade 0)) 0)
+          (aref (sound-samples (pitch-shift s-mk -24 :method :phase-vocoder
+                                            :transient-reset nil :region reg :crossfade 0)) 0))
+      ;; Passing all marks (or just '(1.2d0)) lands the 1.2 s hit within <= 1.0 ms
+      (dolist (spec (list (cons :all-marks all-marks) (cons :single '(1.20d0))))
+        (let* ((ps (pitch-shift s-mk -24 :method :phase-vocoder
+                                :transient-reset (cdr spec) :region reg :crossfade 0))
+               (v (aref (sound-samples ps) 0))
+               (got (%t5-find-hit-onset-sample v (second h-pos)))
+               (err-ms (* 1000.0d0 (/ (abs (- got ref-in)) (float sr 1.0d0)))))
+          (format t "~&; Point 2 pitch-shift -24st :region (~A): hit-err=~,2F ms~%" (car spec) err-ms)
+          (true (<= err-ms 1.0d0)
+                "pitch-shift -24st :region (~A) hit err ~,2F ms > 1.0 ms" (car spec) err-ms))))
+
     ;; 5. :region, eval-async + cancel, and source immutability
     (let* ((reg (list (engine:samples 12000) (engine:samples 36000)))
            (ps-reg (pitch-shift s 7 :method :phase-vocoder :formants :keep :region reg :crossfade 0))

@@ -696,7 +696,8 @@ Examples:
 `(input &key (at 0) (duration nil) (span 0) (phase :coherent) (seed 20261220) (channel-link t) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
 
 Freezes the spectrum of INPUT at time AT (any time spec accepted by
-TIME->FRAMES, default 0) for DURATION (defaults to INPUT's duration).
+TIME->FRAMES, default 0; relative to the start of the region when :REGION is
+given) for DURATION (defaults to INPUT's duration).
 :SPAN (default 0) optionally averages RMS magnitudes and tracked frequencies
 over a small time span around AT.
 
@@ -1391,8 +1392,9 @@ version. METHOD selects the algorithm:
   :HOP defaults to FFT-SIZE/4 and scales down below -12 semitones to keep input
   hop <= FFT-SIZE/2 when :HOP is omitted; :WINDOW default :HANN,
   :PHASE-LOCKING :IDENTITY or :NONE, :TRANSIENT-RESET default NIL, T for
-  percussive auto-detection, or a list of hit times in the original sound,
-  :CHANNEL-LINK T or NIL).
+  percussive auto-detection, or a list of hit times in the original sound
+  (with :REGION too; hits outside the region are ignored so all of a sound's
+  marks can be passed), :CHANNEL-LINK T or NIL).
   Shifting up anti-aliases cleanly via sinc resampling without foldback.
   Shifting down rolls off smoothly over the top 15% below Nyquist*ratio instead
   of leaving a brick-wall silence cliff (and does not refill above the cutoff
@@ -2527,9 +2529,12 @@ METHOD selects the algorithm:
     than about 60 ms are not separated). Meant for drums and percussion: it can
     miss hits near the start, place hits late on bass and keys, weakens hits in
     the first 20 ms, and misses soft or tonal attacks.
-  - A list of hit times (any time unit accepted by TIME->FRAMES, e.g. seconds
-    or NAMI:SAMPLES): passed straight to the time map with no detection.
-    Bad or out-of-range times signal SOUND-ERROR.
+  - A list of hit times in the original sound (any time unit accepted by
+    TIME->FRAMES, e.g. seconds or NAMI:SAMPLES): passed straight to the time
+    map with no detection. With :REGION, times still refer to the original
+    sound and hits outside the region are ignored so all of a sound's marks
+    can be passed. Bad or out-of-range times (for the original sound) signal
+    SOUND-ERROR.
   Detected or supplied hits run through short 1:1 zones so hits land on time while
   audio between hits may shift by up to |RATIO - 1| times the zone length; zones
   shrink or drop so local stretch/compression never exceeds 2.5x the requested

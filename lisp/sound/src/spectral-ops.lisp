@@ -1206,7 +1206,8 @@ bins get low alpha so they resynthesise with seeded random phases."
                                    (window :hann window-p)
                                    region (crossfade *default-crossfade*))
   "Freezes the spectrum of INPUT at time AT (any time spec accepted by
-TIME->FRAMES, default 0) for DURATION (defaults to INPUT's duration).
+TIME->FRAMES, default 0; relative to the start of the region when :REGION is
+given) for DURATION (defaults to INPUT's duration).
 :SPAN (default 0) optionally averages RMS magnitudes and tracked frequencies
 over a small time span around AT.
 

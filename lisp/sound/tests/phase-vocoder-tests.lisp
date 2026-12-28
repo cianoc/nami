@@ -1435,7 +1435,50 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                   (true (>= lvl-db -2.5d0)
                         "Bass list hit pos=~D ~,2Fx weakened to ~,2F dB (< -2.5 dB)" pos ratio lvl-db))))))
         (format t "~&; Transient-reset list (0, 3, 10ms, mid, end-10ms @ 0.5..2x): drum worst-lvl=~,2F dB worst-err=~,2F ms | bass worst-lvl=~,2F dB~%"
-                drum-worst-db drum-worst-ms bass-worst-db)))))
+                drum-worst-db drum-worst-ms bass-worst-db)))
+
+    ;; 4. With :region, hit times always refer to the original sound and hits
+    ;;    outside the region are ignored (so all of sound-marks can be passed).
+    (let* ((nr (* 5 (floor sr 2))) ;; 2.5 s = 120000 samples
+           (h-before (round (* 0.20d0 sr)))
+           (h-in     (round (* 1.20d0 sr)))
+           (h-after  (round (* 2.20d0 sr)))
+           (arr (make-array nr :element-type 'double-float :initial-element 0.0d0)))
+      (dolist (spec (list (cons h-before 19201) (cons h-in 19202) (cons h-after 19203)))
+        (let ((b (%make-decaying-burst-array nr (car spec) :dur 1200 :seed (cdr spec))))
+          (dotimes (i nr) (incf (aref arr i) (aref b i)))))
+      (let* ((s0 (make-sound-from-arrays arr :sample-rate sr :format :f64))
+             (s (add-mark (add-mark (add-mark s0 :h1 0.20d0) :h2 1.20d0) :h3 2.20d0))
+             (all-marks (mapcar (lambda (m) (engine:samples (mark-position m))) (sound-marks s)))
+             (reg '(0.50d0 2.00d0))
+             (r-start (round (* 0.50d0 sr)))
+             (in-local (- h-in r-start)))
+        ;; Out-of-original-sound hit times still signal SOUND-ERROR
+        (fail (time-stretch s 1.5d0 :method :phase-vocoder :transient-reset '(-0.01d0) :region reg) sound-error)
+        (fail (time-stretch s 1.5d0 :method :phase-vocoder :transient-reset '(3.00d0) :region reg) sound-error)
+        ;; Passing only out-of-region hits matches :transient-reset nil bit-for-bit
+        (is equalp
+            (aref (sound-samples (time-stretch s 1.5d0 :method :phase-vocoder
+                                               :transient-reset '(0.20d0 2.20d0) :region reg :crossfade 0)) 0)
+            (aref (sound-samples (time-stretch s 1.5d0 :method :phase-vocoder
+                                               :transient-reset nil :region reg :crossfade 0)) 0))
+        ;; Passing all marks lands the in-region hit on time (within <= 2.0 ms)
+        (multiple-value-bind (ocnt orig-loudest)
+            (%count-envelope-hits (subseq arr r-start (round (* 2.00d0 sr))) sr)
+          (declare (ignore ocnt))
+          (dolist (ratio '(0.5d0 1.5d0))
+            (let* ((st (time-stretch s ratio :method :phase-vocoder
+                                     :transient-reset all-marks :region reg :crossfade 0))
+                   (v (aref (sound-samples st) 0))
+                   (reg-out-len (round (* ratio (round (* 1.50d0 sr)))))
+                   (reg-slice (subseq v r-start (+ r-start reg-out-len))))
+              (multiple-value-bind (cnt loudest) (%count-envelope-hits reg-slice sr)
+                (let ((err-ms (* 1000.0d0 (/ (- loudest (* ratio orig-loudest)) (float sr 1.0d0)))))
+                  (format t "~&; Point 2 stretch :region all-marks (~,1Fx): hits=~D err=~,2F ms (in-local=~D)~%"
+                          ratio cnt err-ms in-local)
+                  (is = 1 cnt)
+                  (true (<= (abs err-ms) 2.0d0)
+                        "stretch :region hit err ~,2F ms > 2.0 ms at ~,1Fx" err-ms ratio))))))))))
 
 (define-test pv-sub-half-default-hop-and-continuity-tests
   :parent nami-sound/engine-tests

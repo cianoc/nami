@@ -529,23 +529,29 @@ insensitive to frame-to-frame random phase decorrelation."
                    (cons mid (+ mid 8000))
                    (cons (- len 8000) len)))))))
 
-    ;; 3b-2 & 3b-3: 1-second pull time and live memory at 20x vs 200x (ratio invariance)
+    ;; 3b-2 & 3b-3: 1-second pull time and live memory at 20x vs 200x (ratio invariance).
+    ;; Run each pull inside a fresh joined thread so conservative stack scanning on Linux
+    ;; does not pin dead arrays from earlier test sections across the before/after GC.
     (dolist (meth '(:paulstretch :nessstretch))
       (labels ((pull-1s-stats (ratio)
                  (clear-cache)
                  (sb-ext:gc :full t)
                  (let* ((before (sb-kernel:dynamic-usage))
                         (c-before (getf (cache-stats) :bytes))
-                        (st (time-stretch s-short ratio :method meth :seed 42))
-                        (mid (floor (- (sound-frames st) sr) 2))
                         (best-ms
-                          (loop repeat 5
-                                minimize (progn
-                                           (clear-cache)
-                                           (let ((t0 (get-internal-real-time)))
-                                             (nami-sound::pull-frames st mid (+ mid sr))
-                                             (* 1000.0d0 (/ (- (get-internal-real-time) t0)
-                                                            (float internal-time-units-per-second 1.0d0))))))))
+                          (bt2:join-thread
+                           (bt2:make-thread
+                            (lambda ()
+                              (let* ((st (time-stretch s-short ratio :method meth :seed 42))
+                                     (mid (floor (- (sound-frames st) sr) 2)))
+                                (loop repeat 5
+                                      minimize (progn
+                                                 (clear-cache)
+                                                 (let ((t0 (get-internal-real-time)))
+                                                   (nami-sound::pull-frames st mid (+ mid sr))
+                                                   (* 1000.0d0 (/ (- (get-internal-real-time) t0)
+                                                                  (float internal-time-units-per-second 1.0d0))))))))
+                            :name "section-3b-heap-measure"))))
                    (sb-ext:gc :full t)
                    (let* ((after (sb-kernel:dynamic-usage))
                           (c-delta (max 0 (- (getf (cache-stats) :bytes) c-before)))

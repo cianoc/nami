@@ -160,6 +160,37 @@ true and KEY is not in ALLOWED-KEYS for METHOD."
              :message (format nil "~A: option ~S does not apply to :METHOD ~S."
                               fn-name (car entry) method)))))
 
+(defun %resolve-transient-reset-spec (spec sound who)
+  "Validates :TRANSIENT-RESET SPEC against SOUND for WHO.
+Returns NIL, T, or a sorted list of integer sample positions in [0, SOUND-FRAMES]."
+  (cond
+    ((null spec) nil)
+    ((eq spec t) t)
+    ((consp spec)
+     (unless (and (listp (cdr spec)) (null (cdr (last spec))))
+       (error 'sound-error
+              :message (format nil "~A: :TRANSIENT-RESET must be NIL, T, or a proper list of hit times, got ~S."
+                               who spec)))
+     (let* ((sr (sound-rate sound))
+            (n (sound-frames sound))
+            (positions '()))
+       (dolist (item spec)
+         (let ((fr (handler-case (time->frames item sr)
+                     (error (e)
+                       (error 'sound-error
+                              :message (format nil "~A: invalid hit time ~S in :TRANSIENT-RESET: ~A"
+                                               who item e))))))
+           (when (or (< fr 0) (> fr n))
+             (error 'sound-error
+                    :message (format nil "~A: hit time ~S (~D frames) in :TRANSIENT-RESET is outside [0, ~D]."
+                                     who item fr n)))
+           (push fr positions)))
+       (sort (remove-duplicates positions) #'<)))
+    (t
+     (error 'sound-error
+            :message (format nil "~A: :TRANSIENT-RESET must be NIL, T, or a list of hit times, got ~S."
+                             who spec)))))
+
 (defun time-stretch (sound ratio &key (method :rubberband)
                                       (grain-size 0.05d0 grain-size-p)
                                       (jitter 0.01d0 jitter-p)
@@ -169,7 +200,7 @@ true and KEY is not in ALLOWED-KEYS for METHOD."
                                       (hop nil hop-p)
                                       (window :hann window-p)
                                       (phase-locking :identity phase-locking-p)
-                                      (transient-reset t transient-reset-p)
+                                      (transient-reset nil transient-reset-p)
                                       (channel-link t channel-link-p)
                                       region (crossfade *default-crossfade*))
   "Changes the duration of SOUND (or REGION) by RATIO without changing pitch,
@@ -180,22 +211,26 @@ METHOD selects the algorithm:
   slightly from later ones);
 - :PHASE-VOCODER — streaming STFT phase vocoder using the engine's FFT/IFFT and
   windows (:FFT-SIZE default 2048, :HOP default FFT-SIZE/4, :WINDOW default :HANN,
-  :PHASE-LOCKING :IDENTITY [default] or :NONE, :TRANSIENT-RESET T [default] or
-  NIL, :CHANNEL-LINK T [default] or NIL).
+  :PHASE-LOCKING :IDENTITY [default] or :NONE, :TRANSIENT-RESET NIL [default], T,
+  or a list of hit times, :CHANNEL-LINK T [default] or NIL).
   Hop limits: :PHASE-LOCKING :NONE requires HOP <= FFT-SIZE/4; :IDENTITY allows
   up to FFT-SIZE/2, though hops above FFT-SIZE/4 degrade moving pitches (glides
   and vibrato); :RECT at HOP = FFT-SIZE is refused. With :PHASE-LOCKING :NONE,
   steady tones can lose level (e.g. ~6 dB at 2x) across abrupt starts or onsets
   because unlocked adjacent bins drift out of phase; :IDENTITY avoids this.
-  Timing: with :TRANSIENT-RESET T, a multi-band SuperFlux detector (85 ms Hann
-  window resolving tones down to 25 Hz; hits closer than about 60 ms are not
-  separated; purely local loudness normalization; ms time constants across
-  8-96 kHz) places detected hits into short 1:1 zones so hits land on time
-  while audio between hits may shift by up to |RATIO - 1| times the zone length.
-  Zones shrink or drop at both ends and between dense hits so local
-  stretch/compression never exceeds 2.5x the requested RATIO (avoiding frozen
-  holds or cut-off endings). :TRANSIENT-RESET NIL gives a straight stretch.
-  Regions, marks, labels, and loops always follow the straight time-scaled map.
+  Timing (:TRANSIENT-RESET):
+  - NIL (default): straight stretch.
+  - T: automatic multi-band SuperFlux detection (85 ms Hann window, hits closer
+    than about 60 ms are not separated). Meant for drums and percussion: it can
+    place hits late on bass and keys, weakens hits in the first 20 ms, and misses
+    soft or tonal attacks.
+  - A list of hit times (any time unit accepted by TIME->FRAMES, e.g. seconds
+    or NAMI:SAMPLES): passed straight to the time map with no detection.
+    Bad or out-of-range times signal SOUND-ERROR.
+  Detected or supplied hits run through short 1:1 zones so hits land on time while
+  audio between hits may shift by up to |RATIO - 1| times the zone length; zones
+  shrink or drop so local stretch/compression never exceeds 2.5x the requested
+  RATIO. Regions, marks, labels, and loops always follow the straight scaled map.
   Stereo: :CHANNEL-LINK T preserves inter-channel phase differences across
   channels but pulls detuned channels toward each other; :CHANNEL-LINK NIL
   avoids this while still sharing one transient time map so channels do not
@@ -214,7 +249,16 @@ Examples:
 (let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
        (st (time-stretch s 1.5d0)))
   (sound-frames st))
-=> 7200"
+=> 7200
+
+Examples (engine):
+(let* ((s (add-mark (make-silence 0.2d0 :sample-rate 48000 :format :f64)
+                    :hit 0.05d0))
+       (hits (mapcar (lambda (m) (nami:samples (mark-position m)))
+                     (sound-marks s)))
+       (st (time-stretch s 1.5d0 :method :phase-vocoder :transient-reset hits)))
+  (sound-frames st))
+=> 14400"
   (check-type sound sound)
   (unless (and (realp ratio) (plusp ratio))
     (error 'sound-error
@@ -285,6 +329,8 @@ Examples:
          :crossfade crossfade)
         (let* ((in-frames (sound-frames sound))
                (sr (sound-rate sound))
+               (resolved-tr (when (eq method :phase-vocoder)
+                              (%resolve-transient-reset-spec transient-reset sound "time-stretch")))
                (ratio-r (rational ratio))
                (out-frames (if (zerop in-frames)
                                0
@@ -308,7 +354,9 @@ Examples:
                          (list :stretch-algorithm alg-name
                                :fft-size fft-size :hop eff-hop :window window
                                :phase-locking phase-locking
-                               :transient-reset (and transient-reset t)
+                               :transient-reset (cond ((null resolved-tr) nil)
+                                                      ((eq resolved-tr t) t)
+                                                      (t :list))
                                :channel-link (and channel-link t)))
                         (t
                          (list :stretch-algorithm alg-name)))))
@@ -319,7 +367,7 @@ Examples:
            (lambda (parent cancel-check)
              (if (eq method :phase-vocoder)
                  (%pv-stretch-sound parent out-frames fft-size eff-hop window
-                                    phase-locking transient-reset channel-link cancel-check)
+                                    phase-locking resolved-tr channel-link cancel-check)
                  (let ((in (pull-frames parent 0 (sound-frames parent))))
                    (ecase method
                      (:rubberband

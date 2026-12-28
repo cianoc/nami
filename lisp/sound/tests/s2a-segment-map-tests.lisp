@@ -50,10 +50,13 @@
     ;; Valid :phase-vocoder construction is lazy and preserves default :rubberband
     (let ((pv (time-stretch s 1.5d0 :method :phase-vocoder :fft-size 1024 :hop 256
                                     :window :hann :phase-locking :identity
-                                    :transient-reset t :channel-link t))
+                                    :transient-reset '(0 0.01d0) :channel-link t))
+          (pv-def (time-stretch s 1.5d0 :method :phase-vocoder))
           (def (time-stretch s 1.5d0)))
       (is = 3600 (sound-frames pv))
       (false (nami-sound::sound-whole-computed-p pv))
+      (is eq :list (getf (sound-metadata pv) :transient-reset))
+      (is eq nil (getf (sound-metadata pv-def) :transient-reset))
       (is eq :phase-vocoder (getf (cddr (sound-operation pv)) :method))
       (is eq :rubberband (getf (cddr (sound-operation def)) :method)))))
 

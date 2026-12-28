@@ -789,77 +789,89 @@ MAX-SPEED-MULT (default 2.5x) of RATIO."
              (w-post-des (round (* post-fraction fft-size)))
              (p-vec (make-array k :element-type 'fixnum :initial-element w-pre-des))
              (q-vec (make-array k :element-type 'fixnum :initial-element w-post-des)))
-        ;; 1. Cap start boundary gap [0, t_0] -> [0, o_0]
-        (if (zerop (aref t-vec 0))
-            (setf (aref p-vec 0) 0)
-            (setf (aref p-vec 0)
-                  (min (aref p-vec 0)
-                       (%pv-gap-zone-cap (aref t-vec 0) (aref o-vec 0) ratio max-speed-mult))))
-        ;; 2. Cap each interior gap [t_i, t_{i+1}] -> [o_i, o_{i+1}]
-        (dotimes (i (1- k))
-          (let* ((din  (- (aref t-vec (1+ i)) (aref t-vec i)))
-                 (dout (- (aref o-vec (1+ i)) (aref o-vec i)))
-                 (wcap (%pv-gap-zone-cap din dout ratio max-speed-mult))
-                 (qi (aref q-vec i))
-                 (pn (aref p-vec (1+ i))))
-            (when (> (+ qi pn) wcap)
-              (let ((half (floor wcap 2)))
-                (cond
-                  ((<= qi half)
-                   (setf (aref p-vec (1+ i)) (- wcap qi)))
-                  ((<= pn half)
-                   (setf (aref q-vec i) (- wcap pn)))
-                  (t
-                   (setf (aref q-vec i) half
-                         (aref p-vec (1+ i)) (- wcap half))))))))
-        ;; 3. Cap end boundary gap [t_{k-1}, in-frames] -> [o_{k-1}, out-frames]
-        (let ((last-i (1- k)))
-          (if (= (aref t-vec last-i) in-frames)
-              (setf (aref q-vec last-i) 0)
-              (setf (aref q-vec last-i)
-                    (min (aref q-vec last-i)
-                         (%pv-gap-zone-cap (- in-frames (aref t-vec last-i))
-                                           (- out-frames (aref o-vec last-i))
-                                           ratio max-speed-mult)))))
-        ;; 4. Emit strictly increasing knot sequence (out, in) + zone tags
-        (let ((kout (list 0.0d0))
-              (kin  (list 0.0d0))
-              (sz   '())
-              (nz   0))
-          (dotimes (i k)
-            (let* ((ti (aref t-vec i))
-                   (oi (aref o-vec i))
-                   (wp (aref p-vec i))
-                   (wq (aref q-vec i)))
-              (when (plusp (+ wp wq))
-                (let ((os (float (- oi wp) 1.0d0))
-                      (oe (float (+ oi wq) 1.0d0))
-                      (is (float (- ti wp) 1.0d0))
-                      (ie (float (+ ti wq) 1.0d0)))
-                  ;; Gap from previous knot to zone start (guaranteed din>=1, dout>=1 when os>prev)
-                  (when (> os (first kout))
-                    (push nil sz)
-                    (push os kout)
-                    (push is kin))
-                  ;; Exact 1:1 transient zone
-                  (when (> oe (first kout))
-                    (push nz sz)
-                    (push oe kout)
-                    (push ie kin)
-                    (incf nz))))))
-          ;; Final gap to exact (out-frames, in-frames)
-          (let ((of (float out-frames 1.0d0))
-                (inf (float in-frames 1.0d0)))
-            (when (> of (first kout))
-              (push nil sz)
-              (push of kout)
-              (push inf kin)))
-          (%make-pv-time-map
-           :in-frames in-frames :out-frames out-frames :ratio ratio
-           :knot-out (coerce (nreverse kout) '(simple-array double-float (*)))
-           :knot-in  (coerce (nreverse kin)  '(simple-array double-float (*)))
-           :seg-zone (coerce (nreverse sz) 'vector)
-           :num-zones nz))))))
+        ;; 1. Start boundary [0, t_0] -> [0, o_0]:
+        ;;    When the first hit lies within the very first half-window (0 < t_0 < N/2 and
+        ;;    0 < o_0 < N/2), extend zone 0 cleanly to out=0 (knot-in[0] = t_0 - o_0) so
+        ;;    boundary WOLA frames align 1:1 with the hit and preserve full level at 3..10 ms.
+        (let ((start-zone-at-zero nil))
+          (cond
+            ((zerop (aref t-vec 0))
+             (setf (aref p-vec 0) 0))
+            ((and (< (aref t-vec 0) w-pre-des)
+                  (< (aref o-vec 0) w-pre-des))
+             (setf (aref p-vec 0) (aref o-vec 0)
+                   start-zone-at-zero t))
+            (t
+             (setf (aref p-vec 0)
+                   (min (aref p-vec 0)
+                        (%pv-gap-zone-cap (aref t-vec 0) (aref o-vec 0) ratio max-speed-mult)))))
+          ;; 2. Cap each interior gap [t_i, t_{i+1}] -> [o_i, o_{i+1}]
+          (dotimes (i (1- k))
+            (let* ((din  (- (aref t-vec (1+ i)) (aref t-vec i)))
+                   (dout (- (aref o-vec (1+ i)) (aref o-vec i)))
+                   (wcap (%pv-gap-zone-cap din dout ratio max-speed-mult))
+                   (qi (aref q-vec i))
+                   (pn (aref p-vec (1+ i))))
+              (when (> (+ qi pn) wcap)
+                (let ((half (floor wcap 2)))
+                  (cond
+                    ((<= qi half)
+                     (setf (aref p-vec (1+ i)) (- wcap qi)))
+                    ((<= pn half)
+                     (setf (aref q-vec i) (- wcap pn)))
+                    (t
+                     (setf (aref q-vec i) half
+                           (aref p-vec (1+ i)) (- wcap half))))))))
+          ;; 3. Cap end boundary gap [t_{k-1}, in-frames] -> [o_{k-1}, out-frames]
+          (let ((last-i (1- k)))
+            (if (= (aref t-vec last-i) in-frames)
+                (setf (aref q-vec last-i) 0)
+                (setf (aref q-vec last-i)
+                      (min (aref q-vec last-i)
+                           (%pv-gap-zone-cap (- in-frames (aref t-vec last-i))
+                                             (- out-frames (aref o-vec last-i))
+                                             ratio max-speed-mult)))))
+          ;; 4. Emit strictly increasing knot sequence (out, in) + zone tags
+          (let ((kout (list 0.0d0))
+                (kin  (list (if start-zone-at-zero
+                                (float (- (aref t-vec 0) (aref o-vec 0)) 1.0d0)
+                                0.0d0)))
+                (sz   '())
+                (nz   0))
+            (dotimes (i k)
+              (let* ((ti (aref t-vec i))
+                     (oi (aref o-vec i))
+                     (wp (aref p-vec i))
+                     (wq (aref q-vec i)))
+                (when (plusp (+ wp wq))
+                  (let ((os (float (- oi wp) 1.0d0))
+                        (oe (float (+ oi wq) 1.0d0))
+                        (is (float (- ti wp) 1.0d0))
+                        (ie (float (+ ti wq) 1.0d0)))
+                    ;; Gap from previous knot to zone start (guaranteed din>=1, dout>=1 when os>prev)
+                    (when (> os (first kout))
+                      (push nil sz)
+                      (push os kout)
+                      (push is kin))
+                    ;; Exact 1:1 transient zone
+                    (when (> oe (first kout))
+                      (push nz sz)
+                      (push oe kout)
+                      (push ie kin)
+                      (incf nz))))))
+            ;; Final gap to exact (out-frames, in-frames)
+            (let ((of (float out-frames 1.0d0))
+                  (inf (float in-frames 1.0d0)))
+              (when (> of (first kout))
+                (push nil sz)
+                (push of kout)
+                (push inf kin)))
+            (%make-pv-time-map
+             :in-frames in-frames :out-frames out-frames :ratio ratio
+             :knot-out (coerce (nreverse kout) '(simple-array double-float (*)))
+             :knot-in  (coerce (nreverse kin)  '(simple-array double-float (*)))
+             :seg-zone (coerce (nreverse sz) 'vector)
+             :num-zones nz)))))))
 
 (defun %pv-time-map-max-slope-ratio (tmap)
   "Returns the maximum local stretch ratio (dout / din) across all non-zone gap segments."
@@ -887,16 +899,25 @@ transient zone (including left-extrapolated frames for a sample-0 zone) or NIL."
          (ratio (%pv-time-map-ratio tmap)))
     (cond
       ((<= out-center 0.0d0)
-       ;; If segment 0 is a sample-0 1:1 zone, extrapolate at 1:1 so sample 0 stays exact!
+       ;; If segment 0 is a 1:1 zone at out=0, extrapolate at 1:1 from knot-in[0]
        (if (and (plusp nseg) (aref sz 0))
-           (values (round out-center) (aref sz 0))
+           (values (round (+ (aref ki 0) out-center)) (aref sz 0))
            (values (round (/ out-center ratio)) nil)))
       ((>= out-center (aref ko nseg))
        (let ((last-in (aref ki nseg))
              (last-out (aref ko nseg)))
-         (if (and (plusp nseg) (aref sz (1- nseg)))
-             (values (round (+ last-in (- out-center last-out))) (aref sz (1- nseg)))
-             (values (round (+ last-in (/ (- out-center last-out) ratio))) nil))))
+         (cond
+           ((and (plusp nseg) (aref sz (1- nseg)))
+            (values (round (+ last-in (- out-center last-out))) (aref sz (1- nseg))))
+           ;; If the strictly-preceding segment was a 1:1 zone ending close to out-frames,
+           ;; extrapolate out-of-bounds right-padding frames at 1:1 from that zone
+           ;; while leaving map(out-frames) == in-frames exact.
+           ((and (> out-center last-out) (>= nseg 2) (aref sz (- nseg 2)))
+            (let ((z-out (aref ko (1- nseg)))
+                  (z-in  (aref ki (1- nseg))))
+              (values (round (+ z-in (- out-center z-out))) (aref sz (- nseg 2)))))
+           (t
+            (values (round (+ last-in (/ (- out-center last-out) ratio))) nil)))))
       (t
        ;; Binary search for segment i with ko[i] <= out-center <= ko[i+1]
        (let ((lo 0) (hi (1- nseg)))
@@ -1097,9 +1118,12 @@ memory is O(fft-size + chunk)."
         (%validate-wola-window-and-hop window fft-size hop)
       (let* ((nbins (1+ (floor fft-size 2)))
              (m-out (%stft-frame-count out-frames fft-size hop))
-             ;; Lightweight streaming transient detection (shared time map across all channels)
-             (hits (when (and transient-reset (/= in-frames out-frames))
-                     (%pv-detect-transient-positions sound fft-size hop cancel-check)))
+             ;; Transient hit positions: NIL (straight), T (SuperFlux detector), or explicit list of frames
+             (hits (cond
+                     ((or (null transient-reset) (= in-frames out-frames)) nil)
+                     ((eq transient-reset t)
+                      (%pv-detect-transient-positions sound fft-size hop cancel-check))
+                     (t transient-reset)))
              (tmap (%pv-build-time-map in-frames out-frames hits fft-size hop))
              (cache (%new-pv-exact-cache sound win-vec fft-size))
              (prev-syn-ph (allocate-f64-channels nch nbins))

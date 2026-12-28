@@ -1410,6 +1410,8 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                                               (min (length v) (+ exp-pos 1200))))
                          (lvl-db (* 20.0d0 (log (/ (max out-pk 1.0d-12) orig-pk) 10.0d0))))
                     (when (> (abs lvl-db) (abs drum-worst-db)) (setf drum-worst-db lvl-db))
+                    (true (>= lvl-db -1.5d0)
+                          "Drum list hit pos=~D ~,2Fx weakened to ~,2F dB (< -1.5 dB)" pos ratio lvl-db)
                     (multiple-value-bind (cnt loudest) (%count-envelope-hits v sr)
                       (let ((err-ms (* 1000.0d0 (/ (- loudest (* ratio orig-loudest)) (float sr 1.0d0)))))
                         (when (> (abs err-ms) (abs drum-worst-ms)) (setf drum-worst-ms err-ms))
@@ -1430,7 +1432,7 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                                             (min (length v) (+ exp-pos 1200))))
                        (lvl-db (* 20.0d0 (log (/ (max out-pk 1.0d-12) orig-pk) 10.0d0))))
                   (when (> (abs lvl-db) (abs bass-worst-db)) (setf bass-worst-db lvl-db))
-                  (true (> out-pk (* 0.5d0 orig-pk))
-                        "Bass list hit pos=~D ~,2Fx weakened to ~,2F dB" pos ratio lvl-db))))))
+                  (true (>= lvl-db -2.5d0)
+                        "Bass list hit pos=~D ~,2Fx weakened to ~,2F dB (< -2.5 dB)" pos ratio lvl-db))))))
         (format t "~&; Transient-reset list (0, 3, 10ms, mid, end-10ms @ 0.5..2x): drum worst-lvl=~,2F dB worst-err=~,2F ms | bass worst-lvl=~,2F dB~%"
                 drum-worst-db drum-worst-ms bass-worst-db)))))

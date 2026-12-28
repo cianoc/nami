@@ -509,8 +509,10 @@ Pure noise has max/mean power ~11..15; any spurious steady tone spikes to >> 50.
         (let ((lvl-db (* 20.0d0 (log (/ (max rms-out 1.0d-12) (max rms-in 1.0d-12)) 10.0d0))))
           (format t "~&; Task 3 fix measure (blur white noise 0.2s): crest-in=~,1Fx crest-out=~,1Fx lvl=~,2F dB~%"
                   crest-in crest-out lvl-db)
-          (true (< crest-out 30.0d0)
-                "Blurred white noise grew steady tones: crest=~,1Fx >= 30" crest-out))))))
+          (true (< crest-out 25.0d0)
+                "Blurred white noise grew steady tones: crest=~,1Fx >= 25" crest-out)
+          (true (<= (abs lvl-db) 0.5d0)
+                "Blurred white noise level drifted: ~,2F dB" lvl-db))))))
 
 (define-test freeze-gliding-voice-steady-envelope-tests
   :parent nami-sound/engine-tests
@@ -591,9 +593,10 @@ Pure noise has max/mean power ~11..15; any spurious steady tone spikes to >> 50.
                 (let ((nlvl-db (* 20.0d0 (log (/ (max nrms-out 1.0d-12) (max nrms-in 1.0d-12)) 10.0d0))))
                   (format t "~&; Task 3 fix measure (~A note+noise): note-amp=~,4F ripple=~,4F pitch=~,4Fc | noise-crest=~,1Fx (in=~,1Fx) noise-lvl=~,2F dB~%"
                           tag amean aripple cents crest-out crest-in nlvl-db)
-                  (true (<= cents 0.5d0) "~A note+noise pitch err ~,4F cents > 0.5" tag cents)
-                  (true (< aripple 0.15d0) "~A note+noise note ripple ~,4F >= 0.15" tag aripple)
-                  (true (< crest-out 35.0d0) "~A note+noise noise turned tonal: crest=~,1Fx >= 35" tag crest-out))))))))))
+                  (let ((crest-lim (if (eq tag :blur) 25.0d0 35.0d0)))
+                    (true (<= cents 0.5d0) "~A note+noise pitch err ~,4F cents > 0.5" tag cents)
+                    (true (< aripple 0.10d0) "~A note+noise note ripple ~,4F >= 0.10" tag aripple)
+                    (true (< crest-out crest-lim) "~A note+noise noise turned tonal: crest=~,1Fx >= ~,0F" tag crest-out crest-lim)))))))))))
 
 (define-test blur-and-freeze-low-note-and-chord-tests
   :parent nami-sound/engine-tests

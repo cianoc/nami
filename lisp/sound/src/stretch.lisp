@@ -224,8 +224,8 @@ METHOD selects the algorithm:
   - NIL (default): straight stretch.
   - T: automatic multi-band SuperFlux detection (85 ms Hann window, hits closer
     than about 60 ms are not separated). Meant for drums and percussion: it can
-    place hits late on bass and keys, weakens hits in the first 20 ms, and misses
-    soft or tonal attacks.
+    miss hits near the start, place hits late on bass and keys, weakens hits in
+    the first 20 ms, and misses soft or tonal attacks.
   - A list of hit times (any time unit accepted by TIME->FRAMES, e.g. seconds
     or NAMI:SAMPLES): passed straight to the time map with no detection.
     Bad or out-of-range times signal SOUND-ERROR.

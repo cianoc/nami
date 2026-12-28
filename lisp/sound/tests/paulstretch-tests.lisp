@@ -98,7 +98,9 @@ insensitive to frame-to-frame random phase decorrelation."
                   (format t "~&; Task 4 measure (~A 4x 113.7+3517.3Hz): rms-lo=~,4F rms-hi=~,4F rms-bg=~,2E lvl=~,2F dB~%"
                           tag m-lo m-hi m-bg lvl-db)
                   (true (> m-lo m-bg))
-                  (true (> m-hi m-bg)))))))))
+                  (true (> m-hi m-bg))
+                  (true (<= (abs lvl-db) 1.5d0)
+                        "~A 4x two-tone level ~,2F dB exceeded +-1.5 dB" tag lvl-db))))))))
 
     ;; DC preservation & finiteness check (DC bin stays strictly real, sign preserved)
     (let* ((dc-arr (make-array 24000 :element-type 'double-float))
@@ -222,11 +224,12 @@ insensitive to frame-to-frame random phase decorrelation."
            (spread-n (%envelope-spread-ms env-n sr 64)))
       (format t "~&; Task 4 multi-res (4x doublet+click): ness doublet=(~,4F, ~,4F) valley=~,4F | 4.5kHz spread: paul=~,1F ms ness=~,1F ms~%"
               ns-m1 ns-m2 ns-mid spread-p spread-n)
-      ;; Low doublet clearly resolved (both peaks > valley at 122.5 Hz; numeric ratio proposed to Cian)
-      (true (> (min ns-m1 ns-m2) ns-mid))
-      ;; High click strictly sharper in time with NessStretch than Paulstretch!
-      (true (< spread-n spread-p)
-            "Expected NessStretch 4.5kHz click spread (~,1F ms) < Paulstretch (~,1F ms)"
+      ;; Approved Task 4 limits: doublet peak/valley >= 20x, click spread <= 0.35 * paul
+      (true (>= (min ns-m1 ns-m2) (* 20.0d0 (max ns-mid 1.0d-9)))
+            "NessStretch doublet peak/valley ~,1Fx < 20"
+            (/ (min ns-m1 ns-m2) (max ns-mid 1.0d-9)))
+      (true (<= spread-n (* 0.35d0 spread-p))
+            "Expected NessStretch 4.5kHz click spread (~,1F ms) <= 0.35 * Paulstretch (~,1F ms)"
             spread-n spread-p))
 
     ;; Multi-band completeness across 5 octave bands (80, 300, 1000, 4500, 14000 Hz):
@@ -244,8 +247,8 @@ insensitive to frame-to-frame random phase decorrelation."
              (bg   (%incoherent-tone-rms vm sr 2200.0d0 :start a :end b)))
         (format t "~&; Task 4 multi-band check (80..14kHz, short-time RMS): mags=~{~,4F ~} bg=~,2E~%" mags bg)
         (dolist (m mags)
-          (true (> m bg)
-                "Band partial missing: mag=~,4F vs bg=~,2E" m bg))))))
+          (true (>= m (* 1000.0d0 (max bg 1.0d-9)))
+                "Band partial too weak: mag=~,4F vs bg=~,2E (< 1000x)" m bg))))))
 
 (define-test paulstretch-and-nessstretch-scaling-tests
   :parent nami-sound/engine-tests

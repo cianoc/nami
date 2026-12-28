@@ -85,3 +85,17 @@
                     (unless (equal (ref-view new-m kind) (sound-view rs kind))
                       (push (list :seed seed :trial trial kind) mismatches)))))))))
     (is equal '() mismatches)))
+
+(define-test spectral-fft-size-nil-with-region-error-tests
+  :parent nami-sound/tests
+  (let ((s (make-silence 0.2d0 :sample-rate 48000 :format :f64))
+        (reg '(0.02d0 0.15d0)))
+    (fail (analyse s :size nil) sound-error)
+    (fail (blur-spectrum s 0.05d0 :fft-size nil :region reg) sound-error)
+    (fail (freeze-spectrum s :at 0.02d0 :duration 0.1d0 :fft-size nil :region reg) sound-error)
+    (fail (shift-spectrum s 50.0d0 :fft-size nil :region reg) sound-error)
+    (fail (time-stretch s 1.5d0 :method :phase-vocoder :fft-size nil :region reg) sound-error)
+    (fail (time-stretch s 1.5d0 :method :paulstretch :fft-size nil :region reg) sound-error)
+    (fail (time-stretch s 1.5d0 :method :nessstretch :min-fft-size nil :region reg) sound-error)
+    (fail (time-stretch s 1.5d0 :method :nessstretch :max-fft-size nil :region reg) sound-error)
+    (fail (pitch-shift s 7 :method :phase-vocoder :fft-size nil :region reg) sound-error)))

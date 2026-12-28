@@ -631,7 +631,7 @@ Examples (engine):
 
 ;;; Public ANALYSE and RESYNTHESISE
 
-(defun analyse (sound &key (size 2048) (hop (floor size 4)) (window :hann)
+(defun analyse (sound &key (size 2048) (hop nil hop-p) (window :hann)
                            (format (sound-format sound)))
   "Creates an immutable, lazy SPECTRAL (STFT) analysis of SOUND using FFT size
 SIZE (power of two, default 2048), hop size HOP (default SIZE/4), analysis
@@ -648,35 +648,40 @@ Examples:
   (list (spectral-fft-size sp) (spectral-hop sp) (spectral-bin-count sp)))
 => (64 16 33)"
   (check-type sound sound)
-  (%validate-fft-size-and-hop size hop "analyse")
-  (%validate-window-spec window)
-  (unless (member format '(:f32 :f64))
-    (error 'sound-error
-           :message (format nil "analyse: FORMAT must be :F32 or :F64, got ~S." format)))
-  (let ((win-vec nil)
-        (denom nil))
-    (when (%ensure-harness-loaded :if-missing :ignore)
-      (multiple-value-setq (win-vec denom)
-        (%validate-wola-window-and-hop window size hop)))
-    (let* ((nframes (sound-frames sound))
-           (mcount (%stft-frame-count nframes size hop)))
-      (%make-spectral
-       :source-sound sound
-       :parent nil
-       :operation (list :analyse :size size :hop hop :window window)
-       :rate (sound-rate sound)
-       :channels (sound-channels sound)
-       :audio-frames nframes
-       :fft-size size
-       :hop hop
-       :window window
-       :frame-count mcount
-       :bin-count (1+ (floor size 2))
-       :format format
-       :map-kind :identity
-       :stream-kind :analyse
-       :window-vec win-vec
-       :wola-denom-period denom))))
+  (let ((eff-hop (if hop-p
+                     hop
+                     (if (and (integerp size) (>= size 4))
+                         (floor size 4)
+                         (max 1 (if (integerp size) (floor size 2) 1))))))
+    (%validate-fft-size-and-hop size eff-hop "analyse")
+    (%validate-window-spec window)
+    (unless (member format '(:f32 :f64))
+      (error 'sound-error
+             :message (format nil "analyse: FORMAT must be :F32 or :F64, got ~S." format)))
+    (let ((win-vec nil)
+          (denom nil))
+      (when (%ensure-harness-loaded :if-missing :ignore)
+        (multiple-value-setq (win-vec denom)
+          (%validate-wola-window-and-hop window size eff-hop)))
+      (let* ((nframes (sound-frames sound))
+             (mcount (%stft-frame-count nframes size eff-hop)))
+        (%make-spectral
+         :source-sound sound
+         :parent nil
+         :operation (list :analyse :size size :hop eff-hop :window window)
+         :rate (sound-rate sound)
+         :channels (sound-channels sound)
+         :audio-frames nframes
+         :fft-size size
+         :hop eff-hop
+         :window window
+         :frame-count mcount
+         :bin-count (1+ (floor size 2))
+         :format format
+         :map-kind :identity
+         :stream-kind :analyse
+         :window-vec win-vec
+         :wola-denom-period denom)))))
 
 (defun %spectral->segment-map (spec)
   "Builds the segment map for RESYNTHESISE from SPEC's internal S2a map-kind,

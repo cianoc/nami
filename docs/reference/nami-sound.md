@@ -71,7 +71,7 @@ Examples:
 
 ### analyse
 
-`(sound &key (size 2048) (hop (floor size 4)) (window :hann) (format (sound-format sound)))`
+`(sound &key (size 2048) (hop nil hop-p) (window :hann) (format (sound-format sound)))`
 
 Creates an immutable, lazy SPECTRAL (STFT) analysis of SOUND using FFT size
 SIZE (power of two, default 2048), hop size HOP (default SIZE/4), analysis

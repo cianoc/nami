@@ -376,14 +376,20 @@ Examples (engine):
       (when (%ensure-harness-loaded :if-missing :ignore)
         (%validate-wola-window-and-hop window eff-fft-size eff-hop)))
     (when (eq method :paulstretch)
-      (%validate-fft-size-and-hop eff-fft-size (max 1 (floor eff-fft-size 2)) "time-stretch")
+      (%validate-fft-size-and-hop eff-fft-size
+                                  (if (integerp eff-fft-size) (max 1 (floor eff-fft-size 2)) 1)
+                                  "time-stretch")
       (%validate-window-spec window)
       (unless (integerp seed)
         (error 'sound-error
                :message (format nil "time-stretch: :SEED must be an integer, got ~S." seed))))
     (when (eq method :nessstretch)
-      (%validate-fft-size-and-hop min-fft-size (max 1 (floor min-fft-size 2)) "time-stretch")
-      (%validate-fft-size-and-hop max-fft-size (max 1 (floor max-fft-size 2)) "time-stretch")
+      (%validate-fft-size-and-hop min-fft-size
+                                  (if (integerp min-fft-size) (max 1 (floor min-fft-size 2)) 1)
+                                  "time-stretch")
+      (%validate-fft-size-and-hop max-fft-size
+                                  (if (integerp max-fft-size) (max 1 (floor max-fft-size 2)) 1)
+                                  "time-stretch")
       (when (< min-fft-size 64)
         (error 'sound-error
                :message (format nil "time-stretch: :NESSSTRETCH requires :MIN-FFT-SIZE >= 64, got ~S." min-fft-size)))

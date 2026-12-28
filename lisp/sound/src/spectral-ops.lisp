@@ -825,7 +825,11 @@ Examples (engine):
     (error 'sound-error
            :message (format nil "blur-spectrum: :SEED must be an integer, got ~S." seed)))
   (when (and (soundp input) region)
-    (let ((eff-size (if fft-size-p fft-size (%default-spectral-fft-size (sound-rate input)))))
+    (let* ((eff-size (if fft-size-p fft-size (%default-spectral-fft-size (sound-rate input))))
+           (eff-hop (or hop (if (and (integerp eff-size) (>= eff-size 4))
+                                (floor eff-size 4)
+                                (max 1 (if (integerp eff-size) (floor eff-size 2) 1))))))
+      (%validate-fft-size-and-hop eff-size eff-hop "blur-spectrum")
       (return-from blur-spectrum
         (apply-to-region
          input region
@@ -834,7 +838,7 @@ Examples (engine):
                           :channel-link channel-link
                           :seed seed
                           :fft-size eff-size
-                          :hop (or hop (floor eff-size 4))
+                          :hop eff-hop
                           :window window))
          :crossfade crossfade))))
   (multiple-value-bind (parent return-sound-p)
@@ -1257,7 +1261,11 @@ Examples (engine):
     (error 'sound-error
            :message (format nil "freeze-spectrum: :SEED must be an integer, got ~S." seed)))
   (when (and (soundp input) region)
-    (let ((eff-size (if fft-size-p fft-size (%default-spectral-fft-size (sound-rate input)))))
+    (let* ((eff-size (if fft-size-p fft-size (%default-spectral-fft-size (sound-rate input))))
+           (eff-hop (or hop (if (and (integerp eff-size) (>= eff-size 4))
+                                (floor eff-size 4)
+                                (max 1 (if (integerp eff-size) (floor eff-size 2) 1))))))
+      (%validate-fft-size-and-hop eff-size eff-hop "freeze-spectrum")
       (return-from freeze-spectrum
         (apply-to-region
          input region
@@ -1270,7 +1278,7 @@ Examples (engine):
                             :seed seed
                             :channel-link channel-link
                             :fft-size eff-size
-                            :hop (or hop (floor eff-size 4))
+                            :hop eff-hop
                             :window window))
          :crossfade crossfade))))
   (multiple-value-bind (parent return-sound-p)
@@ -1540,15 +1548,19 @@ Examples (engine):
     (error 'sound-error
            :message (format nil "shift-spectrum: HZ must be a finite real number, got ~S." hz)))
   (when (and (soundp input) region)
-    (return-from shift-spectrum
-      (apply-to-region
-       input region
-       (lambda (sub)
-         (shift-spectrum sub hz
-                         :fft-size fft-size
-                         :hop (or hop (floor fft-size 4))
-                         :window window))
-       :crossfade crossfade)))
+    (let ((eff-hop (or hop (if (and (integerp fft-size) (>= fft-size 4))
+                               (floor fft-size 4)
+                               (max 1 (if (integerp fft-size) (floor fft-size 2) 1))))))
+      (%validate-fft-size-and-hop fft-size eff-hop "shift-spectrum")
+      (return-from shift-spectrum
+        (apply-to-region
+         input region
+         (lambda (sub)
+           (shift-spectrum sub hz
+                           :fft-size fft-size
+                           :hop eff-hop
+                           :window window))
+         :crossfade crossfade))))
   (multiple-value-bind (parent return-sound-p)
       (%resolve-spectral-input input "shift-spectrum"
                                fft-size fft-size-p hop hop-p window window-p region)

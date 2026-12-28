@@ -212,14 +212,19 @@ METHOD selects the algorithm:
   (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
   slightly from later ones);
 - :PHASE-VOCODER — streaming STFT phase vocoder using the engine's FFT/IFFT and
-  windows (:FFT-SIZE default 2048, :HOP default FFT-SIZE/4, :WINDOW default :HANN,
+  windows (:FFT-SIZE default 2048, :HOP default FFT-SIZE/4 when RATIO >= 0.5
+  and scaled to round(RATIO * FFT-SIZE/2) when RATIO < 0.5 so input steps stay
+  <= FFT-SIZE/2 and short hits are not skipped, :WINDOW default :HANN,
   :PHASE-LOCKING :IDENTITY [default] or :NONE, :TRANSIENT-RESET NIL [default], T,
   or a list of hit times, :CHANNEL-LINK T [default] or NIL).
   Hop limits: :PHASE-LOCKING :NONE requires HOP <= FFT-SIZE/4; :IDENTITY allows
   up to FFT-SIZE/2, though hops above FFT-SIZE/4 degrade moving pitches (glides
-  and vibrato); :RECT at HOP = FFT-SIZE is refused. With :PHASE-LOCKING :NONE,
-  steady tones can lose level (e.g. ~6 dB at 2x) across abrupt starts or onsets
-  because unlocked adjacent bins drift out of phase; :IDENTITY avoids this.
+  and vibrato); :RECT at HOP = FFT-SIZE is refused. An explicit :HOP is always
+  honoured even when HOP/RATIO >= FFT-SIZE (which can attenuate or skip short
+  hits); for crisp heavy shortening, :METHOD :RUBBERBAND is recommended. With
+  :PHASE-LOCKING :NONE, steady tones can lose level (e.g. ~6 dB at 2x) across
+  abrupt starts or onsets because unlocked adjacent bins drift out of phase;
+  :IDENTITY avoids this.
   Timing (:TRANSIENT-RESET):
   - NIL (default): straight stretch.
   - T: automatic multi-band SuperFlux detection (85 ms Hann window, hits closer
@@ -303,9 +308,19 @@ Examples (engine):
                    (:zero-order    '()))))
     (%check-inapplicable-options "time-stretch" method supplied allowed))
   (let* ((eff-fft-size (if fft-size-p fft-size (if (eq method :paulstretch) 16384 2048)))
-         (eff-hop (or hop (if (and (integerp eff-fft-size) (>= eff-fft-size 4))
-                              (floor eff-fft-size 4)
-                              (max 1 (if (integerp eff-fft-size) (floor eff-fft-size 2) 1))))))
+         (eff-hop (or hop
+                      (cond
+                        ((and (eq method :phase-vocoder)
+                              (integerp eff-fft-size) (>= eff-fft-size 4)
+                              (< ratio 1/2))
+                         (let ((q4 (floor eff-fft-size 4))
+                               (min-h (if (>= eff-fft-size 256) 16 1)))
+                           (max min-h (min q4 (round (* (float ratio 1.0d0)
+                                                        (floor eff-fft-size 2)))))))
+                        ((and (integerp eff-fft-size) (>= eff-fft-size 4))
+                         (floor eff-fft-size 4))
+                        (t
+                         (max 1 (if (integerp eff-fft-size) (floor eff-fft-size 2) 1)))))))
     (when (eq method :phase-vocoder)
       (%validate-fft-size-and-hop eff-fft-size eff-hop "time-stretch")
       (%validate-window-spec window)

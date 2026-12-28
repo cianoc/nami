@@ -1436,3 +1436,85 @@ Returns (VALUES COUNT LOUDEST-SAMPLE POSITIONS)."
                         "Bass list hit pos=~D ~,2Fx weakened to ~,2F dB (< -2.5 dB)" pos ratio lvl-db))))))
         (format t "~&; Transient-reset list (0, 3, 10ms, mid, end-10ms @ 0.5..2x): drum worst-lvl=~,2F dB worst-err=~,2F ms | bass worst-lvl=~,2F dB~%"
                 drum-worst-db drum-worst-ms bass-worst-db)))))
+
+(define-test pv-sub-half-default-hop-and-continuity-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  (let ((sr 48000)
+        (n 48000))
+    ;; 1. Default :hop below 0.5x keeps H_in = N/2 so short hits across 20 positions
+    ;;    are never skipped. Approved limits: energy spread <= 10 dB, peak spread <= 14 dB,
+    ;;    min energy >= -16 dB at 0.4x, 0.25x, and 0.1x.
+    (dolist (spec '((0.40d0 410) (0.25d0 256) (0.10d0 102)))
+      (destructuring-bind (ratio exp-hop) spec
+        (let* ((h-in (round (/ 512.0d0 ratio)))
+               (step (/ (float h-in 1.0d0) 20.0d0))
+               (p-dbs nil)
+               (e-dbs nil))
+          (dotimes (i 20)
+            (let* ((pos (+ 24000 (round (* i step))))
+                   (arr (%make-decaying-burst-array n pos :tau 96.0d0 :dur 400 :seed (+ 22000 i)))
+                   (orig-pk (%peak-slice arr pos (+ pos 400)))
+                   (e-in (loop for x across arr sum (* x x)))
+                   (s (make-sound-from-arrays arr :sample-rate sr :format :f64))
+                   (st (time-stretch s ratio :method :phase-vocoder :transient-reset nil))
+                   (v (aref (sound-samples st) 0))
+                   (out-pk (%peak-slice v 0 (length v)))
+                   (e-out (loop for x across v sum (* x x)))
+                   (pdb (* 20.0d0 (log (/ (max out-pk 1.0d-12) orig-pk) 10.0d0)))
+                   (edb (* 10.0d0 (log (/ (max e-out 1.0d-30) (* ratio e-in)) 10.0d0))))
+              (when (zerop i)
+                (is = exp-hop (getf (sound-metadata st) :hop)))
+              (push pdb p-dbs)
+              (push edb e-dbs)))
+          (let* ((p-min (reduce #'min p-dbs))
+                 (p-max (reduce #'max p-dbs))
+                 (p-spread (- p-max p-min))
+                 (e-min (reduce #'min e-dbs))
+                 (e-max (reduce #'max e-dbs))
+                 (e-spread (- e-max e-min)))
+            (format t "~&; Sub-half PV (~,2Fx default hop=~D, 20 pos): peak=[~,1F..~,1F] spread=~,1F dB | energy=[~,1F..~,1F] spread=~,1F dB~%"
+                    ratio exp-hop p-min p-max p-spread e-min e-max e-spread)
+            (true (<= p-spread 14.0d0) "~,2Fx peak spread ~,1F dB > 14.0" ratio p-spread)
+            (true (<= e-spread 10.0d0) "~,2Fx energy spread ~,1F dB > 10.0" ratio e-spread)
+            (true (>= e-min -16.0d0) "~,2Fx min energy ~,1F dB < -16.0" ratio e-min)))))
+
+    ;; 2. Explicit :hop 512 at 0.25x is still honoured
+    (let* ((s (%make-tone-sound 437.3d0 0.5d0 sr :amp 0.4d0))
+           (st-exp (time-stretch s 0.25d0 :method :phase-vocoder :hop 512)))
+      (is = 512 (getf (sound-metadata st-exp) :hop)))
+
+    ;; 3. Continuity across 0.5x: 0.49x and 0.51x sound alike (pitch & level match)
+    ;;    and take about the same time (no jump at 0.5x!).
+    (let* ((s (%make-tone-sound 997.0d0 1.0d0 sr :amp 0.5d0))
+           (st49 (time-stretch s 0.49d0 :method :phase-vocoder))
+           (st51 (time-stretch s 0.51d0 :method :phase-vocoder)))
+      (is = 502 (getf (sound-metadata st49) :hop))
+      (is = 512 (getf (sound-metadata st51) :hop))
+      ;; Warm once
+      (sound-samples st49)
+      (sound-samples st51)
+      (let* ((t49 (loop repeat 3 minimize
+                        (let ((t0 (get-internal-real-time)))
+                          (sound-samples (time-stretch s 0.49d0 :method :phase-vocoder))
+                          (* 1000.0d0 (/ (- (get-internal-real-time) t0)
+                                         (float internal-time-units-per-second 1.0d0))))))
+             (t51 (loop repeat 3 minimize
+                        (let ((t0 (get-internal-real-time)))
+                          (sound-samples (time-stretch s 0.51d0 :method :phase-vocoder))
+                          (* 1000.0d0 (/ (- (get-internal-real-time) t0)
+                                         (float internal-time-units-per-second 1.0d0))))))
+             (v49 (aref (sound-samples st49) 0))
+             (v51 (aref (sound-samples st51) 0))
+             (r49 (%rms-slice v49 4000 (- (length v49) 4000)))
+             (r51 (%rms-slice v51 4000 (- (length v51) 4000)))
+             (f49 (%estimate-offbin-freq (subseq v49 4000 (- (length v49) 4000)) sr 997.0d0))
+             (f51 (%estimate-offbin-freq (subseq v51 4000 (- (length v51) 4000)) sr 997.0d0))
+             (lvl-diff (abs (* 20.0d0 (log (/ r49 r51) 10.0d0))))
+             (cents-diff (abs (* 1200.0d0 (log (/ f49 f51) 2.0d0))))
+             (time-ratio (/ (max t49 t51) (max 1.0d-6 (min t49 t51)))))
+        (format t "~&; Continuity 0.49x vs 0.51x: hop=(502,512) lvl-diff=~,4F dB pitch-diff=~,4F c time=(~,1Fms, ~,1Fms, ~,2Fx)~%"
+                lvl-diff cents-diff t49 t51 time-ratio)
+        (true (<= lvl-diff 0.05d0) "0.49x vs 0.51x level jump ~,4F dB" lvl-diff)
+        (true (<= cents-diff 0.02d0) "0.49x vs 0.51x pitch jump ~,4F cents" cents-diff)
+        (true (<= time-ratio 1.5d0) "0.49x vs 0.51x time jump ~,2Fx" time-ratio)))))

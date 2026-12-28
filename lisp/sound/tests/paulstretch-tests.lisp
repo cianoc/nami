@@ -511,29 +511,37 @@ insensitive to frame-to-frame random phase decorrelation."
          (s-tiny (make-sound-from-arrays (subseq arr-short 0 n-tiny) :sample-rate sr :format :f64)))
 
     ;; 3b-1: Whole == piece at 20x, 50x (0.25s source) and 200x (0.05s source -> 10s).
-    ;; Run in a joined worker thread so the 10 s whole buffer (3.84 MB) is never pinned
-    ;; on the main thread's stack across the 3b-2 heap baseline GC.
-    (bt2:join-thread
-     (bt2:make-thread
-      (lambda ()
-        (dolist (meth '(:paulstretch :nessstretch))
-          (dolist (spec (list (list s-short 20.0d0)
-                              (list s-short 50.0d0)
-                              (list s-tiny 200.0d0)))
-            (destructuring-bind (src ratio) spec
-              (let* ((maker (lambda ()
-                              (if (eq meth :paulstretch)
-                                  (time-stretch src ratio :method :paulstretch :fft-size 8192 :seed 19)
-                                  (time-stretch src ratio :method :nessstretch
-                                                :min-fft-size 512 :max-fft-size 16384 :seed 19))))
-                     (len (sound-frames (funcall maker)))
-                     (mid (floor len 2)))
-                (%assert-slices-match-whole
-                 maker
-                 (list (cons 0 8000)
-                       (cons mid (+ mid 8000))
-                       (cons (- len 8000) len))))))))
-      :name "section-3b-1-slices"))
+    ;; Pull the 10 s whole buffer (3.84 MB) inside a joined worker thread so it cannot stay
+    ;; pinned on the main thread's stack across the 3b-2 baseline GC, and return only the
+    ;; tiny 8000-frame slice pairs to assert with Parachute on the main thread.
+    (let ((slice-pairs
+            (bt2:join-thread
+             (bt2:make-thread
+              (lambda ()
+                (let ((acc nil))
+                  (dolist (meth '(:paulstretch :nessstretch) (nreverse acc))
+                    (dolist (spec (list (list s-short 20.0d0)
+                                        (list s-short 50.0d0)
+                                        (list s-tiny 200.0d0)))
+                      (destructuring-bind (src ratio) spec
+                        (let* ((maker (lambda ()
+                                        (if (eq meth :paulstretch)
+                                            (time-stretch src ratio :method :paulstretch :fft-size 8192 :seed 19)
+                                            (time-stretch src ratio :method :nessstretch
+                                                          :min-fft-size 512 :max-fft-size 16384 :seed 19))))
+                               (len (sound-frames (funcall maker)))
+                               (mid (floor len 2))
+                               (whole (progn (clear-cache) (sound-samples (funcall maker)))))
+                          (dolist (sl (list (cons 0 8000)
+                                            (cons mid (+ mid 8000))
+                                            (cons (- len 8000) len)))
+                            (destructuring-bind (a . b) sl
+                              (clear-cache)
+                              (let ((piece (nami-sound::pull-frames (funcall maker) a b)))
+                                (push (cons (subseq (aref whole 0) a b) (aref piece 0)) acc))))))))))
+              :name "section-3b-1-slices"))))
+      (dolist (pair slice-pairs)
+        (is equalp (car pair) (cdr pair))))
 
     ;; 3b-2 & 3b-3: 1-second pull time and live memory at 20x vs 200x (ratio invariance).
     ;; Run each pull inside a fresh joined thread so conservative stack scanning on Linux

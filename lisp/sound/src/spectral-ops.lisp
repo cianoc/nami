@@ -763,7 +763,7 @@ traversed block so repeated or forward queries do not replay from frame 0."
            :frame-count (spectral-frame-count parent)
            :bin-count nbins
            :format (spectral-format parent)
-           ;; In-place op: preserves upstream map-kind (:identity, :scaled, or :synthetic)
+           ;; In-place op: preserves upstream map-kind (:identity or :synthetic)
            :map-kind (spectral-map-kind parent)
            :stream-kind :blur
            :stream-maker

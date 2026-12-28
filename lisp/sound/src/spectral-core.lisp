@@ -229,10 +229,9 @@ Examples:
   (bin-count 1025 :type (integer 2) :read-only t)
   (format :f32 :type (member :f32 :f64) :read-only t)
   ;; Internal S2a-only cumulative provenance relative to SOURCE-SOUND:
-  ;; :IDENTITY -> (identity-map source-sound)
-  ;; :SCALED   -> (scaled-map source-sound audio-frames)
+  ;; :IDENTITY  -> (identity-map source-sound)
   ;; :SYNTHETIC -> (list (%segment nil 0 audio-frames 0))
-  (map-kind :identity :type (member :identity :scaled :synthetic) :read-only t)
+  (map-kind :identity :type (member :identity :synthetic) :read-only t)
   ;; Internal streaming & caching fields
   (stream-kind :analyse :type keyword :read-only t)
   (stream-maker nil :read-only t)
@@ -686,7 +685,6 @@ using existing SEGMENTS.LISP constructors only (KEPT is always NIL)."
         (out-frames (spectral-audio-frames spec)))
     (ecase (spectral-map-kind spec)
       (:identity  (identity-map src))
-      (:scaled    (scaled-map src out-frames))
       (:synthetic (list (%segment nil 0 out-frames 0))))))
 
 (defun resynthesise (spec)

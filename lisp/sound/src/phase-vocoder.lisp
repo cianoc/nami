@@ -23,26 +23,6 @@
          (r (mod (+ x pi) two-pi)))
     (- r pi)))
 
-(defun %instantaneous-freqs (prev-phase cur-phase out-omega fft-size hop-a nbins)
-  "Computes unwrapped instantaneous frequency OUT-OMEGA[k] (radians/sample) for
-each bin k in [0, NBINS) from consecutive analysis phases separated by HOP-A.
-Shared helper for blur-spectrum and freeze-spectrum."
-  (declare (type (simple-array double-float (*)) prev-phase cur-phase out-omega)
-           (type fixnum fft-size hop-a nbins)
-           (optimize (speed 3) (safety 1)))
-  (let ((bin-step (/ #.(* 2.0d0 pi) (float fft-size 1.0d0)))
-        (ha (float hop-a 1.0d0))
-        (inv-ha (/ 1.0d0 (float hop-a 1.0d0))))
-    (declare (type double-float bin-step ha inv-ha))
-    (setf (aref out-omega 0) 0.0d0
-          (aref out-omega (1- nbins)) pi)
-    (loop for k from 1 below (1- nbins)
-          do (let* ((omega-k (* bin-step (float k 1.0d0)))
-                    (expected (* omega-k ha))
-                    (dp (%princarg (- (aref cur-phase k) (aref prev-phase k) expected))))
-               (setf (aref out-omega k) (+ omega-k (* dp inv-ha))))))
-  out-omega)
-
 (defun %dc-skirt-end (mag nbins)
   "Returns the first bin index K >= 1 outside the DC main-lobe skirt.
 When bin 0 is a local maximum (DC offset present, mag[0] > 0 and mag[1] <= mag[0]),
@@ -326,13 +306,12 @@ signal (broadband/mid/high hits, rejecting held low tones) or a 2-pole 95 Hz LP 
                   do (decf pos-rel))
             (+ a pos-rel)))))))
 
-(defun %pv-detect-transient-positions (sound fft-size hop cancel-check)
+(defun %pv-detect-transient-positions (sound cancel-check)
   "Multi-band SuperFlux (Böck & Widmer 2013) transient detector with Stage 2
 waveform onset localization. Uses an 85 ms Hann window (>= 2.125 cycles of 25 Hz),
 10 ms hop, purely local +/- 0.50 s RMS normalization (100% scale-invariant), and
 frequency max-filtering (+/- 200 cents) via NAMI-ENGINE/MEASURE:FFT-REAL.
 Returns a sorted list of onset sample positions merged across all channels."
-  (declare (ignore fft-size hop))
   (let* ((n (sound-frames sound))
          (nch (sound-channels sound))
          (sr (sound-rate sound)))
@@ -742,14 +721,13 @@ within MAX-SPEED-MULT (default 2.5x) of RATIO."
       (t (setf w max-w)))
     (max 0 w)))
 
-(defun %pv-build-time-map (in-frames out-frames hit-positions fft-size hop
+(defun %pv-build-time-map (in-frames out-frames hit-positions fft-size
                            &key (pre-fraction 0.5d0) (post-fraction 0.5d0) (max-speed-mult 2.5d0))
   "Builds a strictly monotonic piecewise-linear time map OUT-CENTER -> IN-CENTER
 with local 1:1 zones anchored on each detected hit T_i -> R*T_i.
 Shrinks or drops zones at both ends and between hits so every gap remains
 strictly positive (no frozen holds or cut-off endings) and stays within
 MAX-SPEED-MULT (default 2.5x) of RATIO."
-  (declare (ignore hop))
   (let ((ratio (if (plusp in-frames) (/ (float out-frames 1.0d0) (float in-frames 1.0d0)) 1.0d0)))
     (when (or (null hit-positions) (<= in-frames 1) (<= out-frames 1) (= in-frames out-frames))
       (return-from %pv-build-time-map
@@ -1122,9 +1100,9 @@ memory is O(fft-size + chunk)."
              (hits (cond
                      ((or (null transient-reset) (= in-frames out-frames)) nil)
                      ((eq transient-reset t)
-                      (%pv-detect-transient-positions sound fft-size hop cancel-check))
+                      (%pv-detect-transient-positions sound cancel-check))
                      (t transient-reset)))
-             (tmap (%pv-build-time-map in-frames out-frames hits fft-size hop))
+             (tmap (%pv-build-time-map in-frames out-frames hits fft-size))
              (cache (%new-pv-exact-cache sound win-vec fft-size))
              (prev-syn-ph (allocate-f64-channels nch nbins))
              (cur-syn-ph (allocate-f64-channels nch nbins))

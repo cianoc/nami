@@ -47,16 +47,16 @@ Approved with changes by Cian on 2026-12-27. **Medium tier** on branch `sound-s2
 
 ## Phase 2: Spectral Transformations & Stretch/Pitch Extensions
 
-- [ ] **Task 3 (`M`): `blur-spectrum` and `freeze-spectrum`**
-  - [ ] Write failing tests:
+- [~] **Task 3 (`M`): `blur-spectrum` and `freeze-spectrum`**
+  - [x] Write failing tests:
     - `blur-spectrum`: sharp off-bin `997.0 Hz` tone burst followed by silence — verify time-domain energy extends into the silent tail AND **Goertzel pitch in the tail (after source goes silent) matches `997.0 Hz`** (proving magnitude-weighted frequency averaging + phase carry); Parseval energy check; `spectral-frame` checkpoint consistency (sequential vs cold random jump match bit-for-bit); polymorphic `sound`/`spectral` + `:region`; immutability.
     - `freeze-spectrum`: two-section sound (`437.3 Hz` then `1511.7 Hz`) — default coherent phase carry keeps exact pitch & steady RMS across 8 slices; `:phase :random` deterministic by `:seed` and differs across seeds; closed-form $O(1)$ `spectral-frame`; `:channel-link t` preserves IPD; polymorphic `sound`/`spectral` + `:region`; loop-loss warning emitted; spectral chain `analyse → blur → freeze → resynthesise` drops annotations and warns once on lost loops.
     - **Explicit freeze annotation tests against the reference model (`reference-model-tests.lisp`):** whole sound AND `:region`, specifically including a region that **straddles** the frozen part and a loop that **touches / straddles** the frozen part.
     - Join S2 random-chain property tests (`freeze-spectrum` whole, `:region`, and inside chains; `blur-spectrum` whole & `:region`).
-  - [ ] Implement `blur-spectrum` (sliding ring buffer of magnitudes + magnitude-weighted instantaneous frequencies + phase carry + 64-frame checkpoints) and `freeze-spectrum` (default coherent phase carry + optional seeded `:phase :random`, internal `:synthetic` map-kind).
-  - [ ] **Measure actual cold-replay cost of `blur-spectrum`** via `spectral-frame` (noting the engine's FFT computes sines/cosines per call; if FFT time turns out to matter, report it to Cian for the engine side rather than working around it).
-  - [ ] Propose measured bounds to Cian; run mutation checks (unweighted frequency average detuning silent tail, ignore `:at`/`:seed`, wrong segment map on `freeze` chain) and report by `file:line`.
-  - [ ] **Listening check 1 (wait for Cian):** `:phase-vocoder` stretch (drums + voice + stereo), `blur-spectrum` (0.1s & 0.5s), `freeze-spectrum` (coherent vs `:phase :random`, whole & `:region`).
+  - [x] Implement `blur-spectrum` (sliding ring buffer of RMS magnitudes + power-weighted instantaneous frequencies + cross-bin peak-locked phase carry + 64-frame checkpoints) and `freeze-spectrum` (default coherent phase carry + optional seeded `:phase :random`, internal `:synthetic` map-kind).
+  - [x] **Measure actual cold-replay cost of `blur-spectrum`** via `spectral-frame` (3 s mono cold→f150: 57–97 ms, warm: 0.004 ms, ckpt-resume→f200: 23–31 ms; 10 s stereo cold→f900: 642.6 ms total, 246.6 ms / 38.4% raw FFT).
+  - [x] Propose measured bounds to Cian; run mutation checks (unweighted frequency average detuning silent tail, broken checkpoint restore, ignore `:at`, ignore `:seed`, wrong segment map on `freeze` chain) and report by `file:line`.
+  - [ ] **Listening check 1 (wait for Cian):** `:phase-vocoder` stretch (`/tmp/nami-s2a-listen/`), `blur-spectrum` (0.1s & 0.5s), `freeze-spectrum` (coherent vs `:phase :random`, whole & `:region`) (`/tmp/nami-s2a-blur-freeze/`).
 
 - [ ] **Task 4 (`M`): `time-stretch :method :paulstretch` and `:method :nessstretch`**
   - [ ] Write failing tests:

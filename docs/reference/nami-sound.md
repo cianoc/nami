@@ -184,6 +184,34 @@ Examples:
 => 2
 ```
 
+### blur-spectrum
+
+`(input duration &key (channel-link t) (fft-size 2048 fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+
+Blurs INPUT in time over DURATION (any time spec accepted by TIME->FRAMES)
+by averaging RMS magnitudes and power-weighted instantaneous frequencies across
+a causal sliding window of STFT frames while carrying synthesis phases forward
+with cross-bin peak locking. Decaying tails after the source goes silent keep
+their exact pitch, and steady tones preserve their level.
+
+Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped by
+:REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION,
+:FFT-SIZE, :HOP, and :WINDOW signal SOUND-ERROR on SPECTRAL input).
+:CHANNEL-LINK T (default) shares peak detection and frequency advance across
+channels so stereo inter-channel phase differences stay coherent.
+
+Regions, marks, labels, and loops stay in place (or remain dropped if upstream
+was frozen). PCM exactness is dropped.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.25d0 -0.25d0) :sample-rate 48000 :format :f64))
+       (b (blur-spectrum s 0.05d0 :fft-size 64 :hop 16)))
+  (list (soundp b) (sound-frames b)))
+=> (T 4)
+```
+
 ### cache-stats
 
 `nil`
@@ -652,6 +680,43 @@ Examples:
 ```lisp
 (frames->seconds 24000 48000)
 => 1/2
+```
+
+### freeze-spectrum
+
+`(input &key (at 0) (duration nil) (span 0) (phase :coherent) (seed 20261220) (channel-link t) (fft-size 2048 fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+
+Freezes the spectrum of INPUT at time AT (any time spec accepted by
+TIME->FRAMES, default 0) for DURATION (defaults to INPUT's duration).
+:SPAN (default 0) optionally averages RMS magnitudes and tracked frequencies
+over a small time span around AT.
+
+:PHASE selects how synthesis phases evolve:
+- :COHERENT (default) — holds each partial's tracked instantaneous frequency
+  and carries phases forward analytically (exact pitch and steady level);
+- :RANDOM — assigns deterministic uniform random phases from :SEED (SplitMix64)
+  for a diffuse texture.
+:CHANNEL-LINK T (default) preserves inter-channel phase differences across
+channels in both :COHERENT and :RANDOM modes.
+
+Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped by
+:REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL with
+O(1) closed-form SPECTRAL-FRAME; :REGION, :FFT-SIZE, :HOP, and :WINDOW signal
+SOUND-ERROR on SPECTRAL input).
+
+Whole-sound freeze drops regions, marks, labels, exactness, and emits one
+warning for dropped loops. Inside :REGION, prefix annotations stay in place,
+suffix annotations shift by the length change, interior annotations are dropped,
+straddling regions/labels split at the frozen region, and any loop touching the
+frozen region drops with one warning.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (f (freeze-spectrum s :at 0.02d0 :duration 0.25d0 :fft-size 64 :hop 16)))
+  (list (soundp f) (sound-frames f)))
+=> (T 12000)
 ```
 
 ### future-progress

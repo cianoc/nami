@@ -70,7 +70,7 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                         (ref-edit (list ,@sources) (lambda ,sources ,model-form) :by-name ,by-name)
                       (return-from %random-real-s2a-step
                         (values new-s new-m lost warnings ,name ,drops-exact))))))
-      (case (random 6 rng)
+      (case (random 11 rng)
         (0 ;; resynthesise(analyse(s)) — in-place identity-map
          (edit :resynthesise (m)
                (resynthesise (analyse s :size 64 :hop 16 :window :hann))
@@ -115,7 +115,46 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
              (edit :put-back (cm pm)
                    (insert rest piece (fr a))
                    (ref-concat (ref-slice cm 0 a) pm (ref-slice cm a (- n (- b a))))
-                   :drops-exact nil))))))))
+                   :drops-exact nil))))
+        (6 ;; blur-spectrum whole-sound (in-place identity-map)
+         (edit :blur (m)
+               (blur-spectrum s 0.005d0 :fft-size 64 :hop 16)
+               m))
+        (7 ;; blur-spectrum :region (in-place inside region)
+         (when (> n 4)
+           (edit :blur-region (m)
+                 (blur-spectrum s 0.005d0 :fft-size 64 :hop 16 :region (span a b) :crossfade 0)
+                 (ref-replace m a b (ref-slice m a b))
+                 :by-name t)))
+        (8 ;; freeze-spectrum whole-sound (synthetic: drops annotations & warns on loops)
+         (let ((out-n (if small (+ 30 (random 80 rng)) (max 10 (floor n 2)))))
+           (edit :freeze (m)
+                 (freeze-spectrum s :at (fr (random (max 1 n) rng))
+                                    :duration (fr out-n)
+                                    :fft-size 64 :hop 16)
+                 (ref-new out-n (ref-channels m)))))
+        (9 ;; freeze-spectrum :region (replaces region with synthetic ref-new)
+         (when (> n 4)
+           (let* ((sub-n (- b a))
+                  (out-sub (if small (+ 5 (random 40 rng)) (max 4 (min sub-n (+ 4 (random (max 1 sub-n) rng)))))))
+             (edit :freeze-region (m)
+                   (freeze-spectrum s :at (fr (random (max 1 sub-n) rng))
+                                      :duration (fr out-sub)
+                                      :fft-size 64 :hop 16
+                                      :region (span a b) :crossfade 0)
+                   (ref-replace m a b (ref-new out-sub (ref-channels m)))
+                   :by-name t))))
+        (10 ;; spectral chain: analyse -> blur -> freeze -> blur -> resynthesise (stays :synthetic)
+         (let ((out-n (if small (+ 30 (random 80 rng)) (max 10 (floor n 2)))))
+           (edit :spectral-chain-freeze (m)
+                 (resynthesise
+                  (blur-spectrum
+                   (freeze-spectrum
+                    (blur-spectrum (analyse s :size 64 :hop 16) 0.005d0)
+                    :at (fr (random (max 1 n) rng))
+                    :duration (fr out-n))
+                   0.005d0))
+                 (ref-new out-n (ref-channels m)))))))))
 
 (define-test s2a-real-ops-reference-model-tests
   :parent nami-sound/tests
@@ -155,7 +194,129 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                         (dolist (kind '(:region :label :mark :loop))
                           (check kind (ref-view m kind) (sound-view s kind)))))))))))))
     (is equal '() (subseq (nreverse mismatches) 0 (min 3 (length mismatches))))
-    (true (> steps 1200))
-    (dolist (op '(:resynthesise :pv-stretch :pv-stretch-region))
-      (true (> (gethash op op-counts 0) 100)))
+    (true (> steps 1400))
+    (dolist (op '(:resynthesise :pv-stretch :pv-stretch-region
+                  :blur :blur-region :freeze :freeze-region :spectral-chain-freeze))
+      (true (> (gethash op op-counts 0) 60)
+            "Expected > 60 steps of ~S, got ~D" op (gethash op op-counts 0)))
     (clear-cache)))
+
+(define-test blur-and-freeze-option-validation-and-annotations-tests
+  :parent nami-sound/tests
+  ;; 1. Option validation, polymorphism, and laziness
+  (let* ((s (make-silence (engine:samples 200) :sample-rate 1000 :format :f64))
+         (sp (analyse s :size 64 :hop 16)))
+    ;; SOUND -> lazy SOUND, SPECTRAL -> lazy SPECTRAL
+    (let ((bs (blur-spectrum s 0.05d0 :fft-size 64 :hop 16))
+          (bsp (blur-spectrum sp 0.05d0))
+          (fs (freeze-spectrum s :at (engine:samples 50) :duration (engine:samples 300)
+                                 :fft-size 64 :hop 16))
+          (fsp (freeze-spectrum sp :at (engine:samples 50) :duration (engine:samples 300))))
+      (true (soundp bs))
+      (false (nami-sound::sound-whole-computed-p bs))
+      (is = 200 (sound-frames bs))
+      (true (spectralp bsp))
+      (is eq :identity (nami-sound::spectral-map-kind bsp))
+      (true (soundp fs))
+      (false (nami-sound::sound-whole-computed-p fs))
+      (is = 300 (sound-frames fs))
+      (true (spectralp fsp))
+      (is eq :synthetic (nami-sound::spectral-map-kind fsp))
+      (is = 300 (spectral-audio-frames fsp))
+      ;; Blur after freeze stays :synthetic
+      (is eq :synthetic (nami-sound::spectral-map-kind (blur-spectrum fsp 0.05d0))))
+    ;; SPECTRAL input refuses SOUND-only options
+    (fail (blur-spectrum sp 0.05d0 :fft-size 128) sound-error)
+    (fail (blur-spectrum sp 0.05d0 :hop 32) sound-error)
+    (fail (blur-spectrum sp 0.05d0 :window :hamming) sound-error)
+    (fail (blur-spectrum sp 0.05d0 :region (make-selection (engine:samples 10) (engine:samples 50))) sound-error)
+    (fail (freeze-spectrum sp :at 0 :fft-size 128) sound-error)
+    (fail (freeze-spectrum sp :at 0 :hop 32) sound-error)
+    (fail (freeze-spectrum sp :at 0 :window :hamming) sound-error)
+    (fail (freeze-spectrum sp :at 0 :region (make-selection (engine:samples 10) (engine:samples 50))) sound-error)
+    ;; Invalid parameters signal SOUND-ERROR
+    (fail (blur-spectrum s -0.1d0) sound-error)
+    (fail (freeze-spectrum s :phase :bogus) sound-error)
+    (fail (freeze-spectrum s :seed 1.5d0) sound-error)
+    (fail (freeze-spectrum s :at (engine:samples -1)) sound-error)
+    (fail (freeze-spectrum s :at (engine:samples 201)) sound-error)
+    (fail (freeze-spectrum s :duration (engine:samples -1)) sound-error)
+    (fail (freeze-spectrum s :span (engine:samples -1)) sound-error)
+    (fail (blur-spectrum 42 0.1d0) sound-error)
+    (fail (freeze-spectrum 42 :at 0) sound-error))
+
+  ;; 2. Explicit freeze annotation tests against the reference model:
+  ;;    whole sound, spectral chain, and :region including a straddling region
+  ;;    and a loop touching/straddling the frozen part.
+  (let* ((s0 (make-sound-from-arrays
+              (make-array 100 :element-type 'double-float :initial-element 0.0d0)
+              :sample-rate 1000 :format :f64
+              :metadata '(:loops ((:mode :forward :start 2 :end 12 :count 0)
+                                  (:mode :forward :start 25 :end 65 :count 0)
+                                  (:mode :forward :start 80 :end 96 :count 0)))))
+         (m0 (ref-add (ref-add (ref-add (ref-new 100 1) :loop :loop-pre 2 12)
+                               :loop :loop-touch 25 65)
+                      :loop :loop-post 80 96)))
+    (flet ((region (name a b)
+             (setf s0 (add-region s0 name (fr a) (fr b))
+                   m0 (ref-add m0 :region name a b)))
+           (label (name a b)
+             (setf s0 (add-label s0 name (fr a) :end (fr b) :text "lbl")
+                   m0 (ref-add m0 :label name a b :text "lbl")))
+           (mark (name a)
+             (setf s0 (add-mark s0 name (fr a))
+                   m0 (ref-add m0 :mark name a a))))
+      ;; Prefix [5, 20), interior [35, 55), suffix [75, 95),
+      ;; straddling left [15, 45), straddling both boundaries [20, 80)
+      (region :pre 5 20)
+      (region :inside 35 55)
+      (region :post 75 95)
+      (region :straddle-left 15 45)
+      (region :straddle-all 20 80)
+      (label :l-straddle 25 75)
+      (mark :m-pre 10)
+      (mark :m-in 40)
+      (mark :m-post 85))
+    ;; 2a. Whole-sound freeze: drops all annotations, warns once on all 3 loops
+    (multiple-value-bind (sf w-whole)
+        (collecting-warnings (freeze-spectrum s0 :at (fr 30) :duration (fr 150) :fft-size 64 :hop 16))
+      (multiple-value-bind (mf lost)
+          (ref-edit (list m0) (lambda (x) (declare (ignore x)) (ref-new 150)))
+        (is = 3 (length lost))
+        (is equal (sort-rows (mapcar (lambda (l) (apply #'loop-warning l)) lost))
+            (sort-rows w-whole))
+        (dolist (kind '(:region :label :mark :loop))
+          (is equal (ref-view mf kind) (sound-view sf kind)))))
+    ;; 2b. Chain analyse -> blur -> freeze -> blur -> resynthesise: identical to whole-sound freeze
+    (multiple-value-bind (sc w-chain)
+        (collecting-warnings
+         (resynthesise
+          (blur-spectrum
+           (freeze-spectrum
+            (blur-spectrum (analyse s0 :size 64 :hop 16) 0.01d0)
+            :at (fr 30) :duration (fr 150))
+           0.01d0)))
+      (multiple-value-bind (mf lost)
+          (ref-edit (list m0) (lambda (x) (declare (ignore x)) (ref-new 150)))
+        (is equal (sort-rows (mapcar (lambda (l) (apply #'loop-warning l)) lost))
+            (sort-rows w-chain))
+        (dolist (kind '(:region :label :mark :loop))
+          (is equal (ref-view mf kind) (sound-view sc kind)))))
+    ;; 2c. :region freeze over [30, 70) with new duration 60 (delta = +20):
+    ;;     - :pre stays [5, 20), :inside dropped, :post shifts to [95, 115)
+    ;;     - :straddle-left becomes [15, 30), :straddle-all splits into [20, 30) and [90, 100)
+    ;;     - :loop-touch (which straddles [30, 70)) drops with ONE warning; :loop-pre & :loop-post survive!
+    (multiple-value-bind (sr-s w-reg)
+        (collecting-warnings
+         (freeze-spectrum s0 :at (fr 10) :duration (fr 60)
+                             :fft-size 64 :hop 16
+                             :region (span 30 70) :crossfade 0))
+      (multiple-value-bind (mr lost)
+          (ref-edit (list m0) (lambda (x) (ref-replace x 30 70 (ref-new 60))) :by-name t)
+        (is = 120 (sound-frames sr-s))
+        (is = 1 (length lost))
+        (is = 1 (length w-reg))
+        (is equal (sort-rows (mapcar (lambda (l) (apply #'loop-warning l)) lost))
+            (sort-rows w-reg))
+        (dolist (kind '(:region :label :mark :loop))
+          (is equal (ref-view mr kind) (sound-view sr-s kind)))))))

@@ -212,6 +212,9 @@
    #:spectral-frame
    #:analyse
    #:resynthesise
+   ;; Spectral transforms (spectral-ops.lisp)
+   #:blur-spectrum
+   #:freeze-spectrum
    ;; Stream processes & auditioning (stream.lisp, audition.lisp)
    #:apply-synth
    #:render-sound

@@ -237,6 +237,7 @@ Examples:
   (stream-kind :analyse :type keyword :read-only t)
   (stream-maker nil :read-only t)
   (frame-fn nil :read-only t)
+  (block-fn nil :read-only t)
   (window-lock (bt2:make-lock :name "spectral window") :read-only t)
   (window-vec nil)
   (wola-denom-period nil))
@@ -550,6 +551,8 @@ frames of an :ANALYSE SPECTRAL object with zero per-frame allocations."
 
 (defun %compute-spectral-block (spec channel block-idx)
   (cond
+    ((spectral-block-fn spec)
+     (funcall (spectral-block-fn spec) spec channel block-idx))
     ((spectral-frame-fn spec)
      (let* ((nbins (spectral-bin-count spec))
             (mcount (spectral-frame-count spec))

@@ -309,6 +309,7 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
     (fail (freeze-spectrum sp :at 0 :region (make-selection (engine:samples 10) (engine:samples 50))) sound-error)
     ;; Invalid parameters signal SOUND-ERROR
     (fail (blur-spectrum s -0.1d0) sound-error)
+    (fail (blur-spectrum s 0.05d0 :seed 1.5d0) sound-error)
     (fail (freeze-spectrum s :phase :bogus) sound-error)
     (fail (freeze-spectrum s :seed 1.5d0) sound-error)
     (fail (freeze-spectrum s :at (engine:samples -1)) sound-error)

@@ -186,19 +186,24 @@ Examples:
 
 ### blur-spectrum
 
-`(input duration &key (channel-link t) (fft-size 2048 fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+`(input duration &key (channel-link t) (seed 20261220) (fft-size 2048 fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
 
 Blurs INPUT in time over DURATION (any time spec accepted by TIME->FRAMES)
 by averaging RMS magnitudes and power-weighted instantaneous frequencies across
-a causal sliding window of STFT frames while carrying synthesis phases forward
-with cross-bin peak locking. Decaying tails after the source goes silent keep
-their exact pitch, and steady tones preserve their level.
+a causal sliding window of STFT frames. Looks backwards only, so its result
+arrives late by about half the blur time.
+
+Steady tonal partials carry their tracked frequency forward (keeping exact pitch
+in decaying tails and 0 dB steady-tone level), while transients and noise bins
+smoothly transition to deterministic seeded random phases (from :SEED, default
+20261220) so hits smear cleanly without hop-rate repetition and noise stays
+free of steady tones.
 
 Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped by
 :REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION,
 :FFT-SIZE, :HOP, and :WINDOW signal SOUND-ERROR on SPECTRAL input).
-:CHANNEL-LINK T (default) shares peak detection and frequency advance across
-channels so stereo inter-channel phase differences stay coherent.
+:CHANNEL-LINK T (default) shares tonality detection, frequency advance, and
+blurred inter-channel phase differences across channels.
 
 Regions, marks, labels, and loops stay in place (or remain dropped if upstream
 was frozen). PCM exactness is dropped.
@@ -692,10 +697,13 @@ TIME->FRAMES, default 0) for DURATION (defaults to INPUT's duration).
 over a small time span around AT.
 
 :PHASE selects how synthesis phases evolve:
-- :COHERENT (default) — holds each partial's tracked instantaneous frequency
-  and carries phases forward analytically (exact pitch and steady level);
+- :COHERENT (default) — ties each tonal peak's mainlobe to the peak's tracked
+  instantaneous frequency while preserving starting phase differences (steady
+  envelope and exact pitch without inter-bin beating), and smoothly blends
+  non-tonal/noisy bins to seeded random phases (from :SEED) so noise stays
+  diffuse without ringing;
 - :RANDOM — assigns deterministic uniform random phases from :SEED (SplitMix64)
-  for a diffuse texture.
+  across all bins for a diffuse texture.
 :CHANNEL-LINK T (default) preserves inter-channel phase differences across
 channels in both :COHERENT and :RANDOM modes.
 

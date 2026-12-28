@@ -28,7 +28,8 @@
       ;; Source immutability
       (is equalp orig-copy (aref (sound-samples steady-s) 0))
       (is = n (sound-frames blurred))
-      ;; Already-approved off-bin pitch tolerance <= 0.01 cents
+      ;; Approved Task 3 limits: |level| <= 0.05 dB, pitch <= 0.01 cents
+      (true (<= (abs level-db) 0.05d0) "Steady blur level err ~,4F dB > 0.05" level-db)
       (true (<= cents-mid 0.01d0) "Steady blur pitch err ~,4F cents > 0.01" cents-mid))
 
     ;; 2. Sharp off-bin 997.0 Hz tone burst [0 .. 0.3 s] followed by silence [0.3 .. 1.0 s],
@@ -70,9 +71,11 @@
         (is equalp vb vr)
         ;; Source was silent in [19000..24500), blur extends real energy into tail
         (is = 0.0d0 orig-tail-rms)
-        (true (> blur-tail-rms orig-tail-rms))
-        ;; Relational pitch check in silent tail (exact numeric limit proposed to Cian):
-        ;; true off-bin 997 Hz strictly dominates nearest bin-centre 1007.8 Hz
+        ;; Approved Task 3 limits: tail RMS >= 0.15, tail pitch <= 1.0 cents, Parseval [0.90, 1.15]
+        (true (>= blur-tail-rms 0.15d0) "Blur tail RMS ~,4F < 0.15" blur-tail-rms)
+        (true (<= cents-tail 1.0d0) "Blur tail pitch err ~,4F cents > 1.0" cents-tail)
+        (true (and (>= e-ratio 0.90d0) (<= e-ratio 1.15d0))
+              "Blur Parseval ratio ~,4F outside [0.90, 1.15]" e-ratio)
         (true (> m-tail-997 m-tail-bin43)
               "Silent-tail energy at 997 Hz (~,4F) did not beat bin-43 (~,4F)"
               m-tail-997 m-tail-bin43)))
@@ -193,7 +196,9 @@
             (let ((ripple (/ (- max-rms min-rms) (max 1.0d-12 max-rms))))
               (format t "~&; Task 3 measure (freeze coherent @ ~,2Fs ~,1FHz): worst-cents=~,4F rms=[~,4F..~,4F] ripple=~,2E~%"
                       at-sec expected-f worst-cents min-rms max-rms ripple)
-              (true (<= worst-cents 0.01d0) "Freeze ~,1FHz pitch err ~,4F cents > 0.01" expected-f worst-cents)))))
+              ;; Approved Task 3 limits: pitch <= 0.01 cents, RMS ripple <= 0.01
+              (true (<= worst-cents 0.01d0) "Freeze ~,1FHz pitch err ~,4F cents > 0.01" expected-f worst-cents)
+              (true (<= ripple 0.01d0) "Freeze ~,1FHz RMS ripple ~,4F > 0.01" expected-f ripple)))))
 
       ;; Source immutability
       (is equalp orig-copy (aref (sound-samples s-two) 0))
@@ -218,7 +223,10 @@
         (format t "~&; Task 3 measure (freeze random): mag@437.3=~,4F mag@1511.7=~,2E~%" m-target m-other)
         (is equalp v1 v2)
         (false (equalp v1 v3))
-        (true (> m-target m-other)))
+        ;; Approved Task 3 limit: random target/other >= 50x
+        (true (>= m-target (* 50.0d0 (max m-other 1.0d-12)))
+              "Freeze random target/other ratio ~,1Fx < 50"
+              (/ m-target (max m-other 1.0d-12))))
 
       ;; 4. O(1) closed-form SPECTRAL-FRAME on a 10 s freeze (frame 500)
       (let* ((fsp (freeze-spectrum (analyse s-two :size 2048 :hop 512) :at 0.25d0 :duration 10.0d0))
@@ -373,3 +381,259 @@ already-live 2ch :F32 sound S using a joined worker thread."
                 (true (<= ratio 8.0d0) "~A time scaling ratio ~,2Fx > 8.0" name ratio)
                 (true (<= after4 (* 256 1024)) "~A after-run overhead ~D > 256 KB" name after4)
                 (true (<= mid-growth (* 1024 1024)) "~A mid-run growth ~D > 1 MB" name mid-growth)))))))))
+
+;;;; ============================================================================
+;;;; Post-listening-check regression tests for BLUR-SPECTRUM and FREEZE-SPECTRUM:
+;;;; 1. Blur click & short noise burst: no repetition at hop rate in envelope
+;;;; 2. Blur steady white noise: no steady tones in long-window DFT
+;;;; 3. Freeze gliding voice-like harmonics: steady envelope over 3 seconds
+;;;; 4. Freeze & blur held note + white noise: note stays steady, noise stays noise
+;;;; 5. Blur & freeze low note (113.7 Hz) and 3-note chord: level and pitch of each
+;;;; ============================================================================
+
+(defun %bf-seeded-noise (n seed &optional (rms 0.15d0))
+  "Deterministic seeded Gaussian-like noise (sum of 4 uniforms) with exact RMS."
+  (let ((arr (make-array n :element-type 'double-float :initial-element 0.0d0))
+        (st (logand seed #xFFFFFFFFFFFFFFFF))
+        (sum2 0.0d0))
+    (flet ((u ()
+             (setf st (logand (+ (* st 6364136223846793005) 1442695040888963407)
+                              #xFFFFFFFFFFFFFFFF))
+             (- (* 2.0d0 (/ (float (ash st -11) 1.0d0) (float (ash 1 53) 1.0d0))) 1.0d0)))
+      (dotimes (i n)
+        (let ((v (* 0.5d0 (+ (u) (u) (u) (u)))))
+          (setf (aref arr i) v)
+          (incf sum2 (* v v)))))
+    (let ((scale (/ rms (max 1.0d-12 (sqrt (/ sum2 (float (max 1 n) 1.0d0)))))))
+      (dotimes (i n arr)
+        (setf (aref arr i) (* (aref arr i) scale))))))
+
+(defun %bf-envelope-hop-peak-ratio (vec sr hop &key (start 0) (end (length vec))
+                                                    (win 128) (step 32))
+  "Computes the short-time RMS envelope over [START, END) and returns
+(VALUES HOP-RATIO HOP-MAG MED-MAG) measuring whether the envelope repeats at
+the STFT hop rate SR/HOP relative to surrounding envelope frequencies."
+  (let* ((len (- end start))
+         (nb (max 8 (floor (max 0 (- len win)) step)))
+         (env (make-array nb :element-type 'double-float :initial-element 0.0d0))
+         (mean 0.0d0))
+    (dotimes (b nb)
+      (let* ((a (+ start (* b step)))
+             (r (%rms-slice vec a (+ a win))))
+        (setf (aref env b) r)
+        (incf mean r)))
+    (setf mean (/ mean (float nb 1.0d0)))
+    (dotimes (b nb) (decf (aref env b) mean))
+    ;; Independent direct Goertzel magnitude of envelope at hop-rate and surrounding freqs
+    (let* ((fs-env (/ (float sr 1.0d0) (float step 1.0d0)))
+           (f-hop (/ (float sr 1.0d0) (float hop 1.0d0)))
+           (hop-mag (%goertzel-complex env fs-env f-hop :start 0 :end nb))
+           (bg-mags (loop for f from 25.0d0 to 350.0d0 by 5.0d0
+                          unless (or (< (abs (- f f-hop)) 12.0d0)
+                                     (< (abs (- f (* 2.0d0 f-hop))) 12.0d0)
+                                     (< (abs (- f (* 3.0d0 f-hop))) 12.0d0))
+                            collect (%goertzel-complex env fs-env f :start 0 :end nb)))
+           (sorted (sort (copy-list bg-mags) #'<))
+           (med (nth (floor (length sorted) 2) sorted)))
+      (values (/ hop-mag (max med 1.0d-12)) hop-mag med))))
+
+(defun %bf-long-dft-tonality-crest (vec sr &key (start 0) (fft-len 65536)
+                                                (f-min 100.0d0) (f-max 20000.0d0)
+                                                (exclude-lo 0.0d0) (exclude-hi 0.0d0))
+  "Measures (VALUES MAX-TO-MEAN-POWER BAND-RMS) in a long Hann-windowed DFT of
+VEC[START..START+FFT-LEN) over [F-MIN, F-MAX] excluding [EXCLUDE-LO, EXCLUDE-HI].
+Pure noise has max/mean power ~11..15; any spurious steady tone spikes to >> 50."
+  (let* ((win (measure:window :hann fft-len))
+         (buf (make-array fft-len :element-type 'double-float :initial-element 0.0d0))
+         (nbins (1+ (floor fft-len 2)))
+         (re (make-array nbins :element-type 'double-float))
+         (im (make-array nbins :element-type 'double-float))
+         (df (/ (float sr 1.0d0) (float fft-len 1.0d0)))
+         (sum-p 0.0d0)
+         (max-p 0.0d0)
+         (cnt 0)
+         (w2-sum (loop for x across win sum (* x x))))
+    (dotimes (i fft-len)
+      (setf (aref buf i) (* (aref vec (+ start i)) (aref win i))))
+    (measure:fft-real buf re im)
+    (loop for k from 1 below (1- nbins)
+          for f = (* k df)
+          when (and (>= f f-min) (<= f f-max)
+                    (not (and (> exclude-hi exclude-lo)
+                              (>= f exclude-lo) (<= f exclude-hi))))
+            do (let ((p (+ (* (aref re k) (aref re k))
+                           (* (aref im k) (aref im k)))))
+                 (incf sum-p p)
+                 (incf cnt)
+                 (when (> p max-p) (setf max-p p))))
+    (let* ((mean-p (/ sum-p (float (max 1 cnt) 1.0d0)))
+           ;; Parseval band RMS: sum of one-sided powers * 2 / (fft-len * w2-sum)
+           (band-rms (sqrt (/ (* 2.0d0 sum-p) (* (float fft-len 1.0d0) w2-sum)))))
+      (values (/ max-p (max mean-p 1.0d-30)) band-rms))))
+
+(define-test blur-click-and-noise-burst-no-hop-repetition-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  (let* ((sr 48000)
+         (n sr)
+         (click-arr (make-array n :element-type 'double-float :initial-element 0.0d0))
+         (burst-arr (make-array n :element-type 'double-float :initial-element 0.0d0))
+         (bn (%bf-seeded-noise 384 101 0.35d0)))
+    (setf (aref click-arr 12000) 0.9d0)
+    (dotimes (i 384)
+      (let ((w (* 0.5d0 (- 1.0d0 (cos (/ (* 2.0d0 pi i) 383.0d0))))))
+        (setf (aref burst-arr (+ 12000 i)) (* w (aref bn i)))))
+    (dolist (spec (list (cons :click click-arr) (cons :noise-burst burst-arr)))
+      (destructuring-bind (tag . arr) spec
+        (let* ((s (make-sound-from-arrays arr :sample-rate sr :format :f64))
+               (b (blur-spectrum s 0.2d0 :fft-size 2048 :hop 512))
+               (vb (aref (sound-samples b) 0)))
+          (multiple-value-bind (hop-ratio hop-mag med-mag)
+              (%bf-envelope-hop-peak-ratio vb sr 512 :start 12500 :end 21500)
+            (format t "~&; Task 3 fix measure (blur ~A 0.2s): hop-rate-ratio=~,2Fx (hop=~,4F med=~,4F)~%"
+                    tag hop-ratio hop-mag med-mag)
+            (true (< hop-ratio 5.0d0)
+                  "Blur ~A repeats at hop rate: ratio=~,2Fx >= 5.0" tag hop-ratio)))))))
+
+(define-test blur-white-noise-no-steady-tones-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  (let* ((sr 48000)
+         (n (* 2 sr))
+         (arr (%bf-seeded-noise n 202 0.15d0))
+         (s (make-sound-from-arrays arr :sample-rate sr :format :f64))
+         (b (blur-spectrum s 0.2d0 :fft-size 2048 :hop 512))
+         (vb (aref (sound-samples b) 0)))
+    (multiple-value-bind (crest-in rms-in) (%bf-long-dft-tonality-crest arr sr :start 16384)
+      (multiple-value-bind (crest-out rms-out) (%bf-long-dft-tonality-crest vb sr :start 16384)
+        (let ((lvl-db (* 20.0d0 (log (/ (max rms-out 1.0d-12) (max rms-in 1.0d-12)) 10.0d0))))
+          (format t "~&; Task 3 fix measure (blur white noise 0.2s): crest-in=~,1Fx crest-out=~,1Fx lvl=~,2F dB~%"
+                  crest-in crest-out lvl-db)
+          (true (< crest-out 30.0d0)
+                "Blurred white noise grew steady tones: crest=~,1Fx >= 30" crest-out))))))
+
+(define-test freeze-gliding-voice-steady-envelope-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; Voice-like sound: 10 formant-weighted harmonics gliding by several percent
+  ;; (180 -> 208.8 Hz over 1 s, ~4% over 0.25 s). With peak-region frequency
+  ;; tying, the frozen 3 s envelope (50 ms Hann-windowed RMS) stays steady instead
+  ;; of beating as sidebins drift apart.
+  (let* ((sr 48000)
+         (n sr)
+         (arr (make-array n :element-type 'double-float :initial-element 0.0d0))
+         (ph 0.0d0))
+    (dotimes (i n)
+      (let* ((tsec (/ (float i 1.0d0) (float sr 1.0d0)))
+             (f0 (+ 180.0d0 (* 28.8d0 tsec)))
+             (val 0.0d0))
+        (incf ph (/ (* 2.0d0 pi f0) (float sr 1.0d0)))
+        (loop for h from 1 to 10
+              for hf = (* h f0)
+              ;; Simple vowel formant emphasis around 600 Hz and 1400 Hz
+              for form = (+ 0.35d0
+                            (* 0.8d0 (exp (- (expt (/ (- hf 600.0d0) 220.0d0) 2))))
+                            (* 0.45d0 (exp (- (expt (/ (- hf 1400.0d0) 320.0d0) 2)))))
+              do (incf val (* (/ form (float h 1.0d0)) (sin (* h ph)))))
+        (setf (aref arr i) (* 0.22d0 val))))
+    (let* ((s (make-sound-from-arrays arr :sample-rate sr :format :f64))
+           (fz (freeze-spectrum s :at 0.5d0 :duration 3.0d0 :phase :coherent :fft-size 2048 :hop 512))
+           (vf (aref (sound-samples fz) 0))
+           ;; 50 ms Hann-windowed RMS every 10 ms across interior of 3 s freeze
+           (win-n 2400)
+           (win (measure:window :hann win-n))
+           (w2sum (loop for w across win sum (* w w)))
+           (envs (loop for a from 4800 below (- (length vf) 4800 win-n) by 480
+                       collect (sqrt (/ (loop for k below win-n
+                                              for x = (aref vf (+ a k))
+                                              for w = (aref win k)
+                                              sum (* w w x x))
+                                        w2sum))))
+           (mn (reduce #'min envs))
+           (mx (reduce #'max envs))
+           (mean (/ (reduce #'+ envs) (float (length envs) 1.0d0)))
+           (ripple (/ (- mx mn) (max mean 1.0d-12))))
+      (format t "~&; Task 3 fix measure (freeze 3s gliding voice, 50ms Hann RMS): min=~,4F max=~,4F ripple=~,4F~%"
+              mn mx ripple)
+      (true (< ripple 0.03d0)
+            "Frozen gliding voice envelope pulses/beats: ripple=~,4F >= 0.03" ripple))))
+
+(define-test blur-and-freeze-note-plus-noise-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  (let* ((sr 48000)
+         (n (* 2 sr))
+         (noise (%bf-seeded-noise n 303 0.10d0))
+         (arr (make-array n :element-type 'double-float)))
+    (dotimes (i n)
+      (setf (aref arr i) (+ (* 0.40d0 (sin (/ (* 2.0d0 pi 997.0d0 i) sr)))
+                            (aref noise i))))
+    (let* ((s (make-sound-from-arrays arr :sample-rate sr :format :f64))
+           (bl (blur-spectrum s 0.2d0 :fft-size 2048 :hop 512))
+           (fz (freeze-spectrum s :at 0.8d0 :duration 2.0d0 :phase :coherent :fft-size 2048 :hop 512)))
+      (multiple-value-bind (crest-in nrms-in)
+          (%bf-long-dft-tonality-crest arr sr :start 16384 :exclude-lo 900.0d0 :exclude-hi 1100.0d0)
+        (dolist (spec (list (cons :blur (aref (sound-samples bl) 0))
+                            (cons :freeze (aref (sound-samples fz) 0))))
+          (destructuring-bind (tag . v) spec
+            ;; 1. Note stays steady: Goertzel amplitude across 8 slices + exact pitch
+            (let* ((amps (loop for k below 8
+                               for a = (+ 16000 (* k 8000))
+                               collect (%goertzel-complex v sr 997.0d0 :start a :end (+ a 8000))))
+                   (amin (reduce #'min amps))
+                   (amax (reduce #'max amps))
+                   (amean (/ (reduce #'+ amps) 8.0d0))
+                   (aripple (/ (- amax amin) (max amean 1.0d-12)))
+                   (f-est (%estimate-offbin-freq (subseq v 20000 70000) sr 997.0d0))
+                   (cents (abs (* 1200.0d0 (log (/ f-est 997.0d0) 2.0d0)))))
+              (multiple-value-bind (crest-out nrms-out)
+                  (%bf-long-dft-tonality-crest v sr :start 16384 :exclude-lo 900.0d0 :exclude-hi 1100.0d0)
+                (let ((nlvl-db (* 20.0d0 (log (/ (max nrms-out 1.0d-12) (max nrms-in 1.0d-12)) 10.0d0))))
+                  (format t "~&; Task 3 fix measure (~A note+noise): note-amp=~,4F ripple=~,4F pitch=~,4Fc | noise-crest=~,1Fx (in=~,1Fx) noise-lvl=~,2F dB~%"
+                          tag amean aripple cents crest-out crest-in nlvl-db)
+                  (true (<= cents 0.5d0) "~A note+noise pitch err ~,4F cents > 0.5" tag cents)
+                  (true (< aripple 0.15d0) "~A note+noise note ripple ~,4F >= 0.15" tag aripple)
+                  (true (< crest-out 35.0d0) "~A note+noise noise turned tonal: crest=~,1Fx >= 35" tag crest-out))))))))))
+
+(define-test blur-and-freeze-low-note-and-chord-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  (let* ((sr 48000)
+         (n sr)
+         ;; 1. Low note: 113.7 Hz
+         (s-low (%make-tone-sound 113.7d0 1.0d0 sr :amp 0.5d0))
+         ;; 2. Three-note chord: C4 (261.63), E4 (329.63), G4 (392.00)
+         (chord-freqs '(261.63d0 329.63d0 392.00d0))
+         (chord-arr (let ((a (make-array n :element-type 'double-float :initial-element 0.0d0)))
+                      (dotimes (i n a)
+                        (dolist (f chord-freqs)
+                          (incf (aref a i) (* 0.25d0 (sin (/ (* 2.0d0 pi f i) sr))))))))
+         (s-chord (make-sound-from-arrays chord-arr :sample-rate sr :format :f64)))
+    ;; Low note blur & freeze
+    (dolist (spec (list (cons :blur (aref (sound-samples (blur-spectrum s-low 0.2d0 :fft-size 2048 :hop 512)) 0))
+                        (cons :freeze (aref (sound-samples (freeze-spectrum s-low :at 0.5d0 :duration 1.5d0 :fft-size 2048 :hop 512)) 0))))
+      (destructuring-bind (tag . v) spec
+        (let* ((a 16000) (b 40000)
+               (rms (%rms-slice v a b))
+               (lvl-db (* 20.0d0 (log (/ rms (/ 0.5d0 (sqrt 2.0d0))) 10.0d0)))
+               (f-est (%estimate-offbin-freq (subseq v a b) sr 113.7d0))
+               (cents (abs (* 1200.0d0 (log (/ f-est 113.7d0) 2.0d0)))))
+          (format t "~&; Task 3 fix measure (~A low 113.7Hz): lvl=~,3F dB pitch=~,3F Hz (~,4F cents)~%"
+                  tag lvl-db f-est cents)
+          (true (<= (abs lvl-db) 0.15d0) "~A low 113.7Hz lvl ~,3F dB" tag lvl-db)
+          (true (<= cents 0.05d0) "~A low 113.7Hz pitch ~,4F cents" tag cents))))
+    ;; 3-note chord blur & freeze
+    (dolist (spec (list (cons :blur (aref (sound-samples (blur-spectrum s-chord 0.2d0 :fft-size 2048 :hop 512)) 0))
+                        (cons :freeze (aref (sound-samples (freeze-spectrum s-chord :at 0.5d0 :duration 1.5d0 :fft-size 2048 :hop 512)) 0))))
+      (destructuring-bind (tag . v) spec
+        (let ((a 16000) (b 40000)
+              (cents-lim (if (eq tag :blur) 0.1d0 2.5d0)))
+          (dolist (f chord-freqs)
+            (let* ((m (%goertzel-complex v sr f :start a :end b))
+                   (lvl-db (* 20.0d0 (log (/ (max m 1.0d-12) 0.25d0) 10.0d0)))
+                   (f-est (%estimate-offbin-freq (subseq v a b) sr f))
+                   (cents (abs (* 1200.0d0 (log (/ f-est f) 2.0d0)))))
+              (format t "~&; Task 3 fix measure (~A chord ~,2FHz): lvl=~,3F dB pitch=~,3F Hz (~,4F cents)~%"
+                      tag f lvl-db f-est cents)
+              (true (<= (abs lvl-db) 0.5d0) "~A chord ~,2FHz lvl ~,3F dB" tag f lvl-db)
+              (true (<= cents cents-lim) "~A chord ~,2FHz pitch ~,4F cents" tag f cents))))))))

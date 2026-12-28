@@ -371,6 +371,23 @@ number) and contains every string of PARTS."
     (dolist (part (cons (format nil "contract ~D (" check) parts))
       (true (search part d) "~S is not in the failure: ~A" part d))))
 
+;;; Ugens whose loop collects or goes across what differs by channel, which are inlined
+;;; once per channel (nami::once-per-channel-p): the test wrapper of several channels
+;;; holds the whole contract, with a loop's state, and with random numbers.
+
+(define-test contract-once-per-channel
+  (with-test-ugens ((once-collect ((x :range (-1 1)) (level :range (0 1) :default 1/2))
+                      (let ((c (loop for i below 4 when (> (* x (+ i 1)) level)
+                                     collect (onepole (* x (+ i 1)) 1000))))
+                        (+ (aref c 0) (* 1/8 (length c)))))
+                    (once-across ((x :range (-1 1)) (n :range (0 3) :default 3 :expand nil))
+                      (let ((v (vec x (* 1/2 x) (* 1/4 (white-noise)))))
+                        (loop for e across v for i below (i64 n) :max 3 when (> e 0) sum e))))
+    (dolist (ugen '(once-collect once-across))
+      (multiple-value-bind (failed passed) (run-generated-contract ugen)
+        (is equal '() failed)
+        (true (some (lambda (d) (search "SIMD" d)) passed) "~A: SIMD not compared: ~S" ugen passed)))))
+
 (define-test contract-hadamard
   ;; Four channels in and four out pass, and every check that applies ran on
   ;; each of the four.

@@ -6,7 +6,7 @@
 
 **Tier:** Full (Opus implementers, a fresh agent per task, per-task reviews where marked, a whole-branch review at the end).
 
-**Status:** approved by Cian 2026-12-24: the 11 tasks, the recommendations of Q1–Q8 with one condition on Q5 (existing ugens must not get slower beside a delay, Task 9), and the spec wording S1–S8. Tasks 1–10 are done, and Task 11 but for the final timings against main (its Step 3).
+**Status:** approved by Cian 2026-12-24: the 11 tasks, the recommendations of Q1–Q8 with one condition on Q5 (existing ugens must not get slower beside a delay, Task 9), and the spec wording S1–S8. All 11 tasks are done, and merged as [#33](https://github.com/cianoc/nami/pull/33); the final timings against main are in [this comment on it](https://github.com/cianoc/nami/pull/33#issuecomment-8133977665).
 
 **Where:** branch `plan-03b4-language-types`, in the worktree `.claude/worktrees/plan-03b3` (its name is from the previous plan). The prototypes for Tasks 8 and 9 are in the git-ignored `.superpowers/sdd/2026-12-24-plan-03b4-time-checks-solvers-simd/prototypes/`; its `README.md` says what each one is. They show the approach and are not code to copy in as it is.
 

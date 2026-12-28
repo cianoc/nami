@@ -20,8 +20,9 @@
 ;;;; gives an array (graph.lisp) of the maximum's elements, one channel per
 ;;;; iteration, its length the number collected. DO evaluates its forms as
 ;;;; statements: SETF of the ugen's state variables or state-array elements
-;;;; (defugen.lisp), seen by the later iterations; its value is 0. Anything
-;;;; else is a compile error that lists the subset.
+;;;; (defugen.lisp), seen by the later iterations; where WHEN's test is 0 they
+;;;; keep their values. Its value is 0. Anything else is a compile error that
+;;;; lists the subset.
 ;;;;
 ;;;; A count is constant when every FOR clause's is a literal (or a literal
 ;;;; array's length), else runtime. A constant count N lowers to
@@ -417,7 +418,7 @@ none."
       ((eq kind :do)
        (dotimes (k n)
          (call-with-loop-bindings graph (iteration-bindings graph clauses k)
-                                  (lambda () (compile-statements graph (loop-spec-forms spec) statement))))
+                                  (lambda () (compile-do-iteration graph form spec statement))))
        (const-node graph 0d0))
       ((zerop n)
        (if (eq kind :collect)
@@ -445,6 +446,29 @@ none."
 
 (defun compile-statements (graph forms statement)
   (compile-forms graph forms statement nil t))
+
+(defun compile-do-iteration (graph form spec statement)
+  "Compiles DO's forms, one iteration of the LOOP FORM. With WHEN, whose test sees
+the state as the iteration starts, each state variable they set keeps its value
+where the test is 0. (Every form is computed all the same, as SUM's term is, so
+the state of a ugen called in one advances on every iteration.)"
+  (let ((test (and (loop-spec-test spec) (compile-expression graph (loop-spec-test spec)))))
+    (unless (or (null test) (flat-width-1-p graph test))
+      (compile-error form "WHEN's test in ~A has ~:[several~;~:*~D~] channels, but DO sets state variables, ~
+                           which have one: give it one channel, as CHAN picks. For a state of its own in ~
+                           each channel, let the input that gives the test its channels expand (without ~
+                           :EXPAND NIL)."
+                     (let ((*print-pretty* nil)) (prin1-to-string form))
+                     (and (integerp test) (graph-width graph test))))
+    (let* ((state (and test (state-bindings-in-scope graph)))
+           (before (mapcar #'state-binding-value state)))
+      (compile-statements graph (loop-spec-forms spec) statement)
+      (loop for b in state
+            for old in before
+            for new = (state-binding-value b)
+            unless (eql new old)
+              do (setf (state-binding-value b)
+                       (typed-flat-call graph form :if (list test new old) '(nil nil nil)))))))
 
 (defun expanded-iterations (graph spec clauses n)
   "Each iteration's (test . term) from the body compiled once, every
@@ -661,7 +685,7 @@ their last values after the loop. Returns 0."
                               (setf (state-binding-value b)
                                     (add-node graph :loop-carry (list l v (graph-width graph v)) :intern nil))))
                           carried)))
-    (call-with-loop-bindings graph bindings (lambda () (compile-statements graph forms statement)))
+    (call-with-loop-bindings graph bindings (lambda () (compile-do-iteration graph form spec statement)))
     (loop for b in carried
           for c in carries
           do (add-node graph :loop-next (list c (state-binding-value b)) :intern nil))

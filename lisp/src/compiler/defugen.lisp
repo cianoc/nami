@@ -55,7 +55,9 @@
 ;;;; expanding input (or on state that does) N channels wide, each state
 ;;;; variable among them N variables. When the template cannot be widened
 ;;;; that way (such a node, or the output, is wider than one channel in the
-;;;; template), it is inlined once per channel instead. Inputs declared
+;;;; template), it is inlined once per channel instead; so it is when a runtime
+;;;; loop in it collects, or goes across, values that differ between the
+;;;; channels of the call (ONCE-PER-CHANNEL-P). Inputs declared
 ;;;; :expand nil take no part: the template sees their whole value, and is
 ;;;; compiled (and cached) for each combination of their widths, at the call.
 ;;;; (length x) of such an input is therefore a constant of the template. An
@@ -643,6 +645,25 @@ calls; and, for SIMD-REGION-P, which of them are vectors inside one channel."
                 (list (first range) (second range) (remove nil args)))) ; not the literal inputs
         value))))
 
+(defun once-per-channel-p (graph template flat expands)
+  "True when a call of TEMPLATE on the flat values FLAT must inline it once per
+channel though it could be widened: one of its runtime loops collects, or goes
+ACROSS elements, that depend on an expanding input (EXPANDS, per value) given
+several channels here. Such a loop's array has one channel per element, so a
+widened loop would give every channel the first one's. (A loop's count may not
+differ by channel: CHECK-LOOP-COUNTS-ONE-CHANNEL. The other nodes of one channel
+that read a loop, :loop-do and :loop-newton, have their values in carries,
+which are widened.)"
+  (let ((nodes (template-nodes template)))
+    (flet ((array-op-p (op) (member op '(:loop-collect :array-at))))
+      (when (find-if #'array-op-p nodes :key #'second)
+        (let ((dependent (template-dependence
+                          nodes (loop for a in flat
+                                      for e in expands
+                                      collect (and e (> (graph-width graph a) 1))))))
+          (loop for (id op) in nodes
+                  thereis (and (array-op-p op) (aref dependent id))))))))
+
 (defun check-loop-counts-one-channel (graph ugen form template flat input-expands)
   "Signals a compile error, naming the input, when a runtime loop count in
 TEMPLATE (UGEN's) depends on an expanding input whose argument in FLAT is
@@ -750,7 +771,8 @@ share this one."
      (cond ((= width 1)
             (replay-template template graph flat nil ugen delay-max))
            ;; (A random ugen has one call, so one stream, per channel.)
-           ((and (template-widenable template) (not (template-random-p template)))
+           ((and (template-widenable template) (not (template-random-p template))
+                 (not (once-per-channel-p graph template flat expands)))
             (let ((value (replay-template template graph
                                           (loop for a in flat for e in expands
                                                 collect (if e (repack graph a width) a))

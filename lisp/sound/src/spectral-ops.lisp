@@ -804,7 +804,8 @@ free of steady tones.
 
 When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 85 ms
 (2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with :HOP FFT-SIZE/4;
-notes below about 50 Hz need a larger :FFT-SIZE for clean partial separation.
+at 44.1/48 kHz use :FFT-SIZE 8192 for close steady notes (about 23-33 Hz apart,
+which can otherwise turn to noise) and for single notes up to about 60 Hz.
 
 Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped by
 :REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION,
@@ -1211,6 +1212,12 @@ given) for DURATION (defaults to INPUT's duration).
 :SPAN (default 0) optionally averages RMS magnitudes and tracked frequencies
 over a small time span around AT.
 
+To avoid zero-padded boundary frames (which attenuate level and skew tracked
+frequencies), capture clamps to the first/last fully filled STFT frame. At the
+default :FFT-SIZE 4096 and :HOP 1024 (48 kHz), :AT 0 captures about 64 ms in
+(skipping the first ~21 ms; the end behaves the same way). Pass a smaller
+:FFT-SIZE to capture closer to the start or end.
+
 :PHASE selects how synthesis phases evolve:
 - :COHERENT (default) — ties each tonal peak's mainlobe to the peak's tracked
   instantaneous frequency while preserving starting phase differences (steady
@@ -1224,7 +1231,8 @@ channels in both :COHERENT and :RANDOM modes.
 
 When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 85 ms
 (2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with :HOP FFT-SIZE/4;
-notes below about 50 Hz need a larger :FFT-SIZE for clean partial separation.
+at 44.1/48 kHz use :FFT-SIZE 8192 for close steady notes (about 23-33 Hz apart,
+which can otherwise turn to noise) and for single notes up to about 60 Hz.
 
 Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped by
 :REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL with

@@ -250,9 +250,11 @@ METHOD selects the algorithm:
   Timing (:TRANSIENT-RESET):
   - NIL (default): straight stretch.
   - T: automatic multi-band SuperFlux detection (85 ms Hann window, hits closer
-    than about 60 ms are not separated). Meant for drums and percussion: it can
-    miss hits near the start, place hits late on bass and keys, weakens hits in
-    the first 20 ms, and misses soft or tonal attacks.
+    than about 60 ms are not separated). Meant for drums and percussion, though
+    it can miss drum hits too (e.g. kicks and full-kit hits), miss hits near
+    the start, weaken hits in the first 20 ms, place hits late on bass and
+    keys, and miss soft or tonal attacks. Pass an explicit hit-time list when
+    every hit matters.
   - A list of hit times in the original sound (any time unit accepted by
     TIME->FRAMES, e.g. seconds or NAMI:SAMPLES): passed straight to the time
     map with no detection. With :REGION, times still refer to the original
@@ -530,9 +532,15 @@ version. METHOD selects the algorithm:
   :HOP defaults to FFT-SIZE/4 and scales down below -12 semitones to keep input
   hop <= FFT-SIZE/2 when :HOP is omitted; :WINDOW default :HANN,
   :PHASE-LOCKING :IDENTITY or :NONE, :TRANSIENT-RESET default NIL, T for
-  percussive auto-detection, or a list of hit times in the original sound
-  (with :REGION too; hits outside the region are ignored so all of a sound's
-  marks can be passed), :CHANNEL-LINK T or NIL).
+  percussive auto-detection (can miss drum hits too, such as kicks and full-kit
+  hits, as well as soft or tonal attacks), or a list of hit times in the
+  original sound (with :REGION too; hits outside the region are ignored so all
+  of a sound's marks can be passed), :CHANNEL-LINK T or NIL).
+  Without a hit-time list (:TRANSIENT-RESET NIL), a hit's loudest point can
+  land off time because input steps round to the STFT hop grid (measured across
+  12 positions: -44 to +55 ms at -24 semitones, -12 to +24 ms at -12 semitones,
+  and 0 to +10 ms at -5 semitones); an explicit hit-time list keeps error around
+  0.5 ms.
   Shifting up anti-aliases cleanly via sinc resampling without foldback.
   Shifting down rolls off smoothly over the top 15% below Nyquist*ratio instead
   of leaving a brick-wall silence cliff (and does not refill above the cutoff

@@ -201,7 +201,8 @@ free of steady tones.
 
 When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 85 ms
 (2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with :HOP FFT-SIZE/4;
-notes below about 50 Hz need a larger :FFT-SIZE for clean partial separation.
+at 44.1/48 kHz use :FFT-SIZE 8192 for close steady notes (about 23-33 Hz apart,
+which can otherwise turn to noise) and for single notes up to about 60 Hz.
 
 Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped by
 :REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION,
@@ -701,6 +702,12 @@ given) for DURATION (defaults to INPUT's duration).
 :SPAN (default 0) optionally averages RMS magnitudes and tracked frequencies
 over a small time span around AT.
 
+To avoid zero-padded boundary frames (which attenuate level and skew tracked
+frequencies), capture clamps to the first/last fully filled STFT frame. At the
+default :FFT-SIZE 4096 and :HOP 1024 (48 kHz), :AT 0 captures about 64 ms in
+(skipping the first ~21 ms; the end behaves the same way). Pass a smaller
+:FFT-SIZE to capture closer to the start or end.
+
 :PHASE selects how synthesis phases evolve:
 - :COHERENT (default) — ties each tonal peak's mainlobe to the peak's tracked
   instantaneous frequency while preserving starting phase differences (steady
@@ -714,7 +721,8 @@ channels in both :COHERENT and :RANDOM modes.
 
 When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 85 ms
 (2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with :HOP FFT-SIZE/4;
-notes below about 50 Hz need a larger :FFT-SIZE for clean partial separation.
+at 44.1/48 kHz use :FFT-SIZE 8192 for close steady notes (about 23-33 Hz apart,
+which can otherwise turn to noise) and for single notes up to about 60 Hz.
 
 Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped by
 :REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL with
@@ -1392,9 +1400,15 @@ version. METHOD selects the algorithm:
   :HOP defaults to FFT-SIZE/4 and scales down below -12 semitones to keep input
   hop <= FFT-SIZE/2 when :HOP is omitted; :WINDOW default :HANN,
   :PHASE-LOCKING :IDENTITY or :NONE, :TRANSIENT-RESET default NIL, T for
-  percussive auto-detection, or a list of hit times in the original sound
-  (with :REGION too; hits outside the region are ignored so all of a sound's
-  marks can be passed), :CHANNEL-LINK T or NIL).
+  percussive auto-detection (can miss drum hits too, such as kicks and full-kit
+  hits, as well as soft or tonal attacks), or a list of hit times in the
+  original sound (with :REGION too; hits outside the region are ignored so all
+  of a sound's marks can be passed), :CHANNEL-LINK T or NIL).
+  Without a hit-time list (:TRANSIENT-RESET NIL), a hit's loudest point can
+  land off time because input steps round to the STFT hop grid (measured across
+  12 positions: -44 to +55 ms at -24 semitones, -12 to +24 ms at -12 semitones,
+  and 0 to +10 ms at -5 semitones); an explicit hit-time list keeps error around
+  0.5 ms.
   Shifting up anti-aliases cleanly via sinc resampling without foldback.
   Shifting down rolls off smoothly over the top 15% below Nyquist*ratio instead
   of leaving a brick-wall silence cliff (and does not refill above the cutoff
@@ -2526,9 +2540,11 @@ METHOD selects the algorithm:
   Timing (:TRANSIENT-RESET):
   - NIL (default): straight stretch.
   - T: automatic multi-band SuperFlux detection (85 ms Hann window, hits closer
-    than about 60 ms are not separated). Meant for drums and percussion: it can
-    miss hits near the start, place hits late on bass and keys, weakens hits in
-    the first 20 ms, and misses soft or tonal attacks.
+    than about 60 ms are not separated). Meant for drums and percussion, though
+    it can miss drum hits too (e.g. kicks and full-kit hits), miss hits near
+    the start, weaken hits in the first 20 ms, place hits late on bass and
+    keys, and miss soft or tonal attacks. Pass an explicit hit-time list when
+    every hit matters.
   - A list of hit times in the original sound (any time unit accepted by
     TIME->FRAMES, e.g. seconds or NAMI:SAMPLES): passed straight to the time
     map with no detection. With :REGION, times still refer to the original

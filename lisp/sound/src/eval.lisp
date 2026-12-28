@@ -69,12 +69,13 @@
 
 (defun make-local-sound (parent operation map op-fn
                          &rest options
-                         &key frames rate channels format (pull-parent-p t) exact-bits none-bits)
+                         &key frames rate channels format (pull-parent-p t)
+                              exact-bits none-bits extra-metadata)
   "Creates a lazy :LOCAL sound derived from PARENT through segment map MAP. When
 PULL-PARENT-P is true (default), OP-FN is called as (FUNCALL OP-FN IN-CHANNELS
 START END) with the matching slice of PARENT; when NIL, IN-CHANNELS is NIL and
 OP-FN pulls its own inputs."
-  (declare (ignore frames rate channels format pull-parent-p exact-bits none-bits))
+  (declare (ignore frames rate channels format pull-parent-p exact-bits none-bits extra-metadata))
   (%announce (apply #'%derive-sound parent operation map :op-kind :local :op-fn op-fn options)))
 
 (defun make-analyse-local-sound (parent operation map analysis-fn op-fn)

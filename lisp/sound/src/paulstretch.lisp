@@ -1,6 +1,6 @@
 (in-package #:nami-sound)
 
-;;;; Paulstretch and NessStretch time-stretching (S2a Task 4).
+;;;; Paulstretch and NessStretch time-stretching (S2a Task 4 & Section 3).
 ;;;;
 ;;;; Implemented cleanly from scratch under GPL-3.0-or-later using the engine's
 ;;;; FFT/IFFT and windows (NAMI-ENGINE/MEASURE: FFT-REAL, IFFT-REAL, WINDOW):
@@ -9,6 +9,14 @@
 ;;;; - :NESSSTRETCH: Alex Ness & Sam Pluta, "The NessStretch: This Paul Stretch
 ;;;;   Goes to 9" (ICMC) published octave-band multi-resolution STFT description.
 ;;;;   No external NessStretch source code was read or copied.
+;;;;
+;;;; Piece-by-piece range evaluation:
+;;;; Because bin phases are stateless SplitMix64 hashes of (seed, band, ch, m, k),
+;;;; any output chunk [c-start, c-end) depends only on the STFT frames whose
+;;;; support overlaps [c-start, c-end). Both methods run as :LOCAL sounds with
+;;;; :PULL-PARENT-P NIL so chunks live only in the normal LRU *AUDIO-CACHE* and
+;;;; extreme stretches (20x-200x) hold O(N_max) working memory instead of the
+;;;; full output buffer.
 ;;;;
 ;;;; Explicit design choices for details left open by the published NessStretch
 ;;;; description (documented as ours):
@@ -118,162 +126,216 @@ to DC). Returns (VALUES GAIN-VEC ACTIVE-LO ACTIVE-HI)."
           (values g 0 -1)
           (values g active-lo active-hi)))))
 
-(defun %ps-accumulate-band (sound out out-frames fft-size window
-                            seed64 channel-link band-idx num-bands
-                            prog-base prog-span cancel-check)
-  "Runs one streaming random-phase WOLA band of size FFT-SIZE over SOUND and
-accumulates its normalized output directly into OUT (NCH x OUT-FRAMES).
-Working memory is O(NCH * FFT-SIZE + chunk)."
+;;; Read-only band plan (cached once per sound; O(N_max) total, independent of ratio)
+
+(defstruct (%ps-band-spec (:constructor %make-ps-band-spec))
+  (fft-size 2048 :type fixnum :read-only t)
+  (hop 1024 :type fixnum :read-only t)
+  (half-n 1024 :type fixnum :read-only t)
+  (nbins 1025 :type fixnum :read-only t)
+  (init-r 0 :type fixnum :read-only t)
+  (band-idx 0 :type fixnum :read-only t)
+  (active-lo 0 :type fixnum :read-only t)
+  (active-hi -1 :type fixnum :read-only t)
+  (win-vec #() :type (simple-array double-float (*)) :read-only t)
+  (inv-d-rms #() :type (simple-array double-float (*)) :read-only t)
+  (gain #() :type (simple-array double-float (*)) :read-only t)
+  (prog-base 0.0d0 :type double-float :read-only t)
+  (prog-span 1.0d0 :type double-float :read-only t))
+
+(defun %build-ps-band-plan (sr sizes window)
+  "Builds an immutable vector of %PS-BAND-SPEC entries for SIZES using WINDOW."
+  (%ensure-harness-loaded :if-missing :error)
+  (let* ((num-bands (length sizes))
+         (weights (mapcar (lambda (sz) (float (integer-length sz) 1.0d0)) sizes))
+         (w-total (reduce #'+ weights))
+         (prog 0.0d0)
+         (specs (make-array num-bands)))
+    (loop for sz in sizes
+          for w in weights
+          for b from 0
+          do (let* ((win-vec (handler-case (nami-engine/measure:window window sz)
+                               (error (e)
+                                 (error 'sound-error
+                                        :message (format nil "Invalid spectral window ~S (size ~D): ~A"
+                                                         window sz e)))))
+                    (hop (%ps-band-hop win-vec sz))
+                    (d-rms (%ps-incoherent-rms-denom win-vec hop))
+                    (inv-d-rms (let ((v (make-array hop :element-type 'double-float)))
+                                 (dotimes (r hop v) (setf (aref v r) (/ 1.0d0 (aref d-rms r))))))
+                    (nbins (1+ (floor sz 2)))
+                    (span (* 0.98d0 (/ w w-total))))
+               (multiple-value-bind (gain active-lo active-hi)
+                   (%ps-build-band-gain-table nbins sr sz b num-bands)
+                 (setf (aref specs b)
+                       (%make-ps-band-spec
+                        :fft-size sz
+                        :hop hop
+                        :half-n (floor sz 2)
+                        :nbins nbins
+                        :init-r (mod (- sz hop) hop)
+                        :band-idx b
+                        :active-lo active-lo
+                        :active-hi active-hi
+                        :win-vec win-vec
+                        :inv-d-rms inv-d-rms
+                        :gain gain
+                        :prog-base prog
+                        :prog-span span))
+                 (incf prog span))))
+    specs))
+
+(defun %ps-accumulate-band-range (sound out c-start c-end out-frames band-spec
+                                  seed64 channel-link &optional cancel-check)
+  "Computes one random-phase WOLA band over the exact STFT frames overlapping
+output range [C-START, C-END) and accumulates directly into OUT (NCH x (C-END - C-START)).
+Thread-safe (all scratch buffers are local) and bit-for-bit identical to whole-buffer
+evaluation. Working memory is O(NCH * FFT-SIZE + chunk)."
+  (let* ((active-lo (%ps-band-spec-active-lo band-spec))
+         (active-hi (%ps-band-spec-active-hi band-spec)))
+    (when (> active-lo active-hi)
+      (return-from %ps-accumulate-band-range nil))
+    (let* ((nch (sound-channels sound))
+           (in-frames (sound-frames sound))
+           (fft-size (%ps-band-spec-fft-size band-spec))
+           (hop (%ps-band-spec-hop band-spec))
+           (half-n (%ps-band-spec-half-n band-spec))
+           (nbins (%ps-band-spec-nbins band-spec))
+           (last-bin (1- nbins))
+           (init-r (%ps-band-spec-init-r band-spec))
+           (band-idx (%ps-band-spec-band-idx band-spec))
+           (win-vec (%ps-band-spec-win-vec band-spec))
+           (inv-d-rms (%ps-band-spec-inv-d-rms band-spec))
+           (gain (%ps-band-spec-gain band-spec))
+           (prog-base (%ps-band-spec-prog-base band-spec))
+           (prog-span (%ps-band-spec-prog-span band-spec))
+           (m-out (%stft-frame-count out-frames fft-size hop))
+           (m-lo (max 0 (floor c-start hop)))
+           (m-hi (min (1- m-out) (floor (+ (1- c-end) (- fft-size hop)) hop)))
+           (m-count (max 1 (1+ (- m-hi m-lo))))
+           (inv-ratio (/ (float in-frames 1.0d0) (float out-frames 1.0d0)))
+           (linked-p (and channel-link (> nch 1)))
+           (reader (%new-audio-window-reader sound fft-size))
+           (buf (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
+           (re (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+           (im (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+           (syn (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
+           (mags (allocate-f64-channels nch nbins))
+           (phases (allocate-f64-channels nch nbins))
+           (prev-in-start nil)
+           (m-count-f (float m-count 1.0d0)))
+      (declare (type (simple-array double-float (*)) win-vec inv-d-rms gain buf re im syn)
+               (type fixnum fft-size hop half-n nbins last-bin init-r band-idx
+                     active-lo active-hi m-out m-lo m-hi))
+      (when (<= m-lo m-hi)
+        (loop for m from m-lo to m-hi
+              for step-idx from 0
+              do (%check-cancel cancel-check)
+                 (when (zerop (logand step-idx 3))
+                   (%report-progress (+ prog-base (* prog-span (/ (float step-idx 1.0d0) m-count-f)))))
+                 (let* ((out-start (%stft-frame-start m fft-size hop))
+                        (out-center (+ out-start half-n))
+                        (in-center (max (- half-n)
+                                        (min (+ in-frames half-n)
+                                             (round (* (float out-center 1.0d0) inv-ratio)))))
+                        (in-start (- in-center half-n))
+                        (lo (max 0 (- c-start out-start)))
+                        (hi (min fft-size (- c-end out-start))))
+                   (when (< lo hi)
+                     ;; Analysis pass (reused verbatim when high ratio repeats the exact in-start)
+                     (unless (eql in-start prev-in-start)
+                       (%reader-ensure-range reader in-start (+ in-start fft-size) cancel-check)
+                       (dotimes (c nch)
+                         (%reader-fill-windowed-frame reader in-start fft-size win-vec c buf cancel-check)
+                         (nami-engine/measure:fft-real buf re im)
+                         (%cartesian->polar re im (aref mags c) (aref phases c) nbins))
+                       (setf prev-in-start in-start))
+                     ;; Band-limit, randomize phases (preserving IPD when linked), IFFT & OLA
+                     (let ((ph0 (aref phases 0)))
+                       (declare (type (simple-array double-float (*)) ph0))
+                       (dotimes (c nch)
+                         (let ((mc (aref mags c))
+                               (pc (aref phases c))
+                               (dst (aref out c))
+                               (ch-key (if linked-p 0 c)))
+                           (declare (type (simple-array double-float (*)) mc pc dst))
+                           (fill re 0.0d0)
+                           (fill im 0.0d0)
+                           ;; DC (bin 0) stays strictly real if active in this band
+                           (when (zerop active-lo)
+                             (let ((g0 (aref gain 0)))
+                               (when (> g0 0.0d0)
+                                 (setf (aref re 0)
+                                       (* g0 (aref mc 0) (if (< (cos (aref pc 0)) 0.0d0) -1.0d0 1.0d0))
+                                       (aref im 0) 0.0d0))))
+                           ;; Interior active bins
+                           (let ((k-lo (max 1 active-lo))
+                                 (k-hi (min (1- last-bin) active-hi)))
+                             (loop for k from k-lo to k-hi
+                                   do (let ((gk (aref gain k)))
+                                        (when (> gk 0.0d0)
+                                          (let* ((amp (* gk (aref mc k)))
+                                                 (rp (%ps-random-phase seed64 band-idx ch-key m k))
+                                                 (ph (if linked-p
+                                                         (%princarg (+ rp (- (aref pc k) (aref ph0 k))))
+                                                         rp)))
+                                            (setf (aref re k) (* amp (cos ph))
+                                                  (aref im k) (* amp (sin ph))))))))
+                           ;; Nyquist (bin N/2) stays strictly real if active in this band
+                           (when (= active-hi last-bin)
+                             (let ((gn (aref gain last-bin)))
+                               (when (> gn 0.0d0)
+                                 (setf (aref re last-bin)
+                                       (* gn (aref mc last-bin) (if (< (cos (aref pc last-bin)) 0.0d0) -1.0d0 1.0d0))
+                                       (aref im last-bin) 0.0d0))))
+                           (nami-engine/measure:ifft-real re im syn)
+                           ;; Accumulate clipped slice into local chunk OUT[0..CLEN-1]
+                           (let ((r (mod (+ init-r (+ out-start lo)) hop))
+                                 (dst-base (- (+ out-start lo) c-start)))
+                             (declare (type fixnum r dst-base))
+                             (loop for k from lo below hi
+                                   for dst-idx from dst-base
+                                   do (incf (aref dst dst-idx)
+                                            (* (aref syn k) (aref win-vec k) (aref inv-d-rms r)))
+                                      (incf r)
+                                      (when (= r hop) (setf r 0))))))))))))))
+
+(defun %make-ps-chunk-fn (sound out-frames sizes window seed channel-link)
+  "Creates a thread-safe piece-by-piece chunk evaluator (LAMBDA (IN START END))
+for Paulstretch (1 band) or NessStretch (octave ladder SIZES). Band windows and
+gain tables are constructed lazily once under a lock; each chunk pull computes
+only the overlapping STFT frames and holds O(NCH * MAX-FFT-SIZE + chunk)."
   (let* ((nch (sound-channels sound))
          (in-frames (sound-frames sound))
          (sr (sound-rate sound))
-         (win-vec (handler-case (nami-engine/measure:window window fft-size)
-                    (error (e)
-                      (error 'sound-error
-                             :message (format nil "Invalid spectral window ~S (size ~D): ~A"
-                                              window fft-size e)))))
-         (hop (%ps-band-hop win-vec fft-size))
-         (d-rms (%ps-incoherent-rms-denom win-vec hop))
-         (nbins (1+ (floor fft-size 2)))
-         (last-bin (1- nbins))
-         (m-out (%stft-frame-count out-frames fft-size hop))
-         (half-n (floor fft-size 2))
-         (ratio (/ (float out-frames 1.0d0) (float in-frames 1.0d0)))
-         (inv-ratio (/ 1.0d0 ratio))
-         (linked-p (and channel-link (> nch 1)))
-         (reader (%new-audio-window-reader sound fft-size))
-         (buf (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
-         (re (make-array nbins :element-type 'double-float :initial-element 0.0d0))
-         (im (make-array nbins :element-type 'double-float :initial-element 0.0d0))
-         (syn (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
-         (mags (allocate-f64-channels nch nbins))
-         (phases (allocate-f64-channels nch nbins))
-         (inv-d-rms (let ((v (make-array hop :element-type 'double-float)))
-                      (dotimes (r hop v) (setf (aref v r) (/ 1.0d0 (aref d-rms r))))))
-         (init-r (mod (- fft-size hop) hop))
-         (m-out-f (float (max 1 m-out) 1.0d0)))
-    (declare (type (simple-array double-float (*)) win-vec d-rms inv-d-rms buf re im syn)
-             (type fixnum hop nbins last-bin m-out half-n init-r))
-    (multiple-value-bind (gain active-lo active-hi)
-        (%ps-build-band-gain-table nbins sr fft-size band-idx num-bands)
-      (declare (type (simple-array double-float (*)) gain)
-               (type fixnum active-lo active-hi))
-      (when (<= active-lo active-hi)
-        (dotimes (m m-out)
-          (%check-cancel cancel-check)
-          (when (zerop (logand m 3))
-            (%report-progress (+ prog-base (* prog-span (/ (float m 1.0d0) m-out-f)))))
-          (let* ((out-start (%stft-frame-start m fft-size hop))
-                 (out-center (+ out-start half-n))
-                 (in-center (max (- half-n) (min (+ in-frames half-n)
-                                                 (round (* (float out-center 1.0d0) inv-ratio)))))
-                 (in-start (- in-center half-n))
-                 (lo (max 0 (- out-start)))
-                 (hi (min fft-size (- out-frames out-start))))
-            (when (< lo hi)
-              ;; Analysis pass across channels at exact input position
-              (%reader-ensure-range reader in-start (+ in-start fft-size) cancel-check)
-              (dotimes (c nch)
-                (%reader-fill-windowed-frame reader in-start fft-size win-vec c buf cancel-check)
-                (nami-engine/measure:fft-real buf re im)
-                (%cartesian->polar re im (aref mags c) (aref phases c) nbins))
-              ;; Band-limit, randomize phases (preserving IPD when linked), IFFT & OLA
-              (let ((ph0 (aref phases 0)))
-                (declare (type (simple-array double-float (*)) ph0))
-                (dotimes (c nch)
-                  (let ((mc (aref mags c))
-                        (pc (aref phases c))
-                        (dst (aref out c))
-                        (ch-key (if linked-p 0 c)))
-                    (declare (type (simple-array double-float (*)) mc pc dst))
-                    (fill re 0.0d0)
-                    (fill im 0.0d0)
-                    ;; DC (bin 0) stays strictly real if active in this band
-                    (when (zerop active-lo)
-                      (let ((g0 (aref gain 0)))
-                        (when (> g0 0.0d0)
-                          (setf (aref re 0)
-                                (* g0 (aref mc 0) (if (< (cos (aref pc 0)) 0.0d0) -1.0d0 1.0d0))
-                                (aref im 0) 0.0d0))))
-                    ;; Interior active bins
-                    (let ((k-lo (max 1 active-lo))
-                          (k-hi (min (1- last-bin) active-hi)))
-                      (loop for k from k-lo to k-hi
-                            do (let ((gk (aref gain k)))
-                                 (when (> gk 0.0d0)
-                                   (let* ((amp (* gk (aref mc k)))
-                                          (rp (%ps-random-phase seed64 band-idx ch-key m k))
-                                          (ph (if linked-p
-                                                  (%princarg (+ rp (- (aref pc k) (aref ph0 k))))
-                                                  rp)))
-                                     (setf (aref re k) (* amp (cos ph))
-                                           (aref im k) (* amp (sin ph))))))))
-                    ;; Nyquist (bin N/2) stays strictly real if active in this band
-                    (when (= active-hi last-bin)
-                      (let ((gn (aref gain last-bin)))
-                        (when (> gn 0.0d0)
-                          (setf (aref re last-bin)
-                                (* gn (aref mc last-bin) (if (< (cos (aref pc last-bin)) 0.0d0) -1.0d0 1.0d0))
-                                (aref im last-bin) 0.0d0))))
-                    (nami-engine/measure:ifft-real re im syn)
-                    ;; Accumulate directly into OUT with per-sample incoherent-RMS normalization
-                    ;; (zero extra out-frames allocation even for multi-band NessStretch!).
-                    (let ((r (mod (+ init-r (+ out-start lo)) hop)))
-                      (declare (type fixnum r))
-                      (loop for k from lo below hi
-                            for idx = (+ out-start k)
-                            do (incf (aref dst idx)
-                                     (* (aref syn k) (aref win-vec k) (aref inv-d-rms r)))
-                               (incf r)
-                               (when (= r hop) (setf r 0))))))))))))))
+         (seed64 (logand seed #xFFFFFFFFFFFFFFFF))
+         (plan-lock (bt2:make-lock :name "paulstretch band-plan"))
+         (plan-cache nil))
+    (flet ((ensure-plan ()
+             (or plan-cache
+                 (bt2:with-lock-held (plan-lock)
+                   (or plan-cache
+                       (setf plan-cache (%build-ps-band-plan sr sizes window)))))))
+      (lambda (in-ignored c-start c-end)
+        (declare (ignore in-ignored))
+        (let* ((clen (- c-end c-start))
+               (out (allocate-f64-channels nch clen)))
+          (if (or (zerop nch) (zerop in-frames) (zerop out-frames) (zerop clen))
+              (progn
+                (%report-progress 1.0d0)
+                out)
+              (let ((plan (ensure-plan)))
+                (dotimes (b (length plan))
+                  (%ps-accumulate-band-range sound out c-start c-end out-frames
+                                             (aref plan b) seed64 channel-link nil))
+                (%report-progress 1.0d0)
+                out)))))))
 
-(defun %paulstretch-sound (sound out-frames fft-size window seed channel-link
-                           &optional cancel-check)
-  "Streams SOUND through single-resolution Paulstretch (large windowed FFT,
-uniform SplitMix64 random phases, incoherent-RMS WOLA), returning NCH f64 arrays."
-  (let* ((nch (sound-channels sound))
-         (in-frames (sound-frames sound))
-         (out (allocate-f64-channels nch out-frames)))
-    (when (or (zerop nch) (zerop in-frames) (zerop out-frames))
-      (%report-progress 1.0d0)
-      (return-from %paulstretch-sound out))
-    (%ensure-harness-loaded :if-missing :error)
-    (let ((seed64 (logand seed #xFFFFFFFFFFFFFFFF)))
-      (%ps-accumulate-band sound out out-frames fft-size window
-                           seed64 channel-link 0 1 0.0d0 0.98d0 cancel-check)
-      (%report-progress 1.0d0)
-      out)))
+(defun %make-paulstretch-chunk-fn (sound out-frames fft-size window seed channel-link)
+  (%make-ps-chunk-fn sound out-frames (list fft-size) window seed channel-link))
 
-(defun %nessstretch-sound (sound out-frames min-fft-size max-fft-size window seed channel-link
-                           &optional cancel-check)
-  "Streams SOUND through multi-resolution octave-band NessStretch (parallel
-powers-of-two bands from MIN-FFT-SIZE for the top octave up to MAX-FFT-SIZE for
-the bottom band, power-complementary sin/cos crossovers, SplitMix64 random
-phases, summed into OUT). Working memory is O(NCH * MAX-FFT-SIZE + chunk)."
-  (let* ((nch (sound-channels sound))
-         (in-frames (sound-frames sound))
-         (out (allocate-f64-channels nch out-frames)))
-    (when (or (zerop nch) (zerop in-frames) (zerop out-frames))
-      (%report-progress 1.0d0)
-      (return-from %nessstretch-sound out))
-    (%ensure-harness-loaded :if-missing :error)
-    (let* ((seed64 (logand seed #xFFFFFFFFFFFFFFFF))
-           (sizes (loop for sz = min-fft-size then (* sz 2)
-                        while (<= sz max-fft-size)
-                        collect sz))
-           (num-bands (length sizes))
-           ;; Progress weights roughly proportional to frames * N log N (~ constant per band,
-           ;; slightly higher for larger FFTs).
-           (weights (mapcar (lambda (sz) (float (integer-length sz) 1.0d0)) sizes))
-           (w-total (reduce #'+ weights))
-           (prog 0.0d0))
-      (loop for sz in sizes
-            for w in weights
-            for b from 0
-            do (let ((span (* 0.98d0 (/ w w-total))))
-                 (%ps-accumulate-band sound out out-frames sz window
-                                      seed64 channel-link b num-bands
-                                      prog span cancel-check)
-                 (incf prog span)))
-      (%report-progress 1.0d0)
-      out)))
+(defun %make-nessstretch-chunk-fn (sound out-frames min-fft-size max-fft-size window seed channel-link)
+  (let ((sizes (loop for sz = min-fft-size then (* sz 2)
+                     while (<= sz max-fft-size)
+                     collect sz)))
+    (%make-ps-chunk-fn sound out-frames sizes window seed channel-link)))

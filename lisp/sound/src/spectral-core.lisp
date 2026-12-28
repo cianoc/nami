@@ -711,8 +711,81 @@ Examples (engine):
          (rate (spectral-rate spec))
          (nch (spectral-channels spec))
          (fmt (spectral-format spec))
-         (map (%spectral->segment-map spec)))
-    (make-whole-buffer-sound
+         (map (%spectral->segment-map spec))
+         (frame-fn (spectral-frame-fn spec)))
+    (if frame-fn
+        ;; Closed-form random-access spectral op (e.g. FREEZE-SPECTRUM):
+        ;; resynthesise piece-by-piece via :LOCAL chunks so long freezes hold
+        ;; only the normal LRU *AUDIO-CACHE* chunks and never the full buffer.
+        (make-local-sound
+         src
+         (list :resynthesise (spectral-operation spec))
+         map
+         (lambda (in-ignored c-start c-end)
+           (declare (ignore in-ignored))
+           (%check-cancel nil)
+           (let* ((clen (- c-end c-start))
+                  (out (allocate-f64-channels nch clen))
+                  (mcount (spectral-frame-count spec)))
+             (if (or (zerop clen) (zerop out-frames) (zerop mcount))
+                 (progn
+                   (%report-progress 1.0d0)
+                   out)
+                 (multiple-value-bind (win-vec denom-period) (%ensure-spectral-window spec)
+                   (let* ((fft-size (spectral-fft-size spec))
+                          (hop (spectral-hop spec))
+                          (nbins (spectral-bin-count spec))
+                          (mag-tmp (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+                          (ph-tmp (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+                          (re (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+                          (im (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+                          (syn (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
+                          (m-lo (max 0 (floor c-start hop)))
+                          (m-hi (min (1- mcount) (floor (+ (1- c-end) (- fft-size hop)) hop)))
+                          (m-total (float (max 1 (1+ (- m-hi m-lo))) 1.0d0))
+                          (init-r (mod (- fft-size hop) hop)))
+                     (declare (type (simple-array double-float (*)) win-vec denom-period mag-tmp ph-tmp re im syn)
+                              (type fixnum fft-size hop nbins m-lo m-hi init-r))
+                     (when (<= m-lo m-hi)
+                       (loop for m from m-lo to m-hi
+                             for step-idx from 0
+                             do (%check-cancel nil)
+                                (when (zerop (logand step-idx 3))
+                                  (%report-progress (* 0.95d0 (/ (float step-idx 1.0d0) m-total))))
+                                (let* ((start (%stft-frame-start m fft-size hop))
+                                       (lo (max 0 (- c-start start)))
+                                       (hi (min fft-size (- c-end start))))
+                                  (when (< lo hi)
+                                    (let ((dst-base (- (+ start lo) c-start)))
+                                      (declare (type fixnum dst-base))
+                                      (dotimes (c nch)
+                                        (funcall frame-fn c m mag-tmp ph-tmp)
+                                        (%polar->cartesian mag-tmp ph-tmp re im nbins)
+                                        (nami-engine/measure:ifft-real re im syn)
+                                        (let ((dst (aref out c)))
+                                          (declare (type (simple-array double-float (*)) dst))
+                                          (loop for k from lo below hi
+                                                for dst-idx from dst-base
+                                                do (incf (aref dst dst-idx) (* (aref syn k) (aref win-vec k)))))))))))
+                     ;; Normalise by the exact periodic WOLA denominator D[(idx + N - H) mod H]
+                     (dotimes (c nch)
+                       (%check-cancel nil)
+                       (let ((dst (aref out c))
+                             (r (mod (+ init-r c-start) hop)))
+                         (declare (type (simple-array double-float (*)) dst)
+                                  (type fixnum r))
+                         (dotimes (i clen)
+                           (setf (aref dst i) (/ (aref dst i) (aref denom-period r)))
+                           (incf r)
+                           (when (= r hop) (setf r 0)))))
+                     (%report-progress 1.0d0)
+                     out)))))
+         :frames out-frames
+         :rate rate
+         :channels nch
+         :format fmt
+         :pull-parent-p nil)
+        (make-whole-buffer-sound
      src
      (list :resynthesise (spectral-operation spec))
      map
@@ -772,4 +845,4 @@ Examples (engine):
      :frames out-frames
      :rate rate
      :channels nch
-     :format fmt)))
+     :format fmt))))

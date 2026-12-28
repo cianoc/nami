@@ -429,37 +429,45 @@ Examples (engine):
                                :window window :seed seed :channel-link (and channel-link t)))
                         (t
                          (list :stretch-algorithm alg-name)))))
-          (make-whole-buffer-sound
-           sound
-           (list :time-stretch (float ratio 1.0d0) :method method :algorithm alg-name)
-           map
-           (lambda (parent cancel-check)
-             (case method
-               (:phase-vocoder
-                (%pv-stretch-sound parent out-frames eff-fft-size eff-hop window
-                                   phase-locking resolved-tr channel-link cancel-check))
-               (:paulstretch
-                (%paulstretch-sound parent out-frames eff-fft-size window
-                                    seed channel-link cancel-check))
-               (:nessstretch
-                (%nessstretch-sound parent out-frames min-fft-size max-fft-size window
-                                    seed channel-link cancel-check))
-               (otherwise
-                (let ((in (pull-frames parent 0 (sound-frames parent))))
-                  (ecase method
-                    (:rubberband
-                     (%rubberband-process-channels in sr ratio 1.0d0 out-frames
-                                                   :formants :shift :engine engine :cancel-check cancel-check))
-                    (:granular
-                     (%ola-or-granular-channels in out-frames g-frames j-frames 1.0d0 seed cancel-check))
-                    (:ola
-                     (%ola-or-granular-channels in out-frames g-frames 0 1.0d0 seed cancel-check))
-                    (:drop-repeat
-                     (%drop-repeat-stretch-channels in out-frames b-frames cancel-check))
-                    (:zero-order
-                     (%zero-order-stretch-channels in out-frames cancel-check)))))))
-           :frames out-frames
-           :extra-metadata extra)))))
+          (if (member method '(:paulstretch :nessstretch))
+              ;; Stateless random-phase WOLA: evaluate piece-by-piece via :LOCAL
+              ;; chunks in *AUDIO-CACHE* so extreme stretches (20x-200x) hold O(N_max)
+              ;; memory instead of allocating the full output buffer.
+              (make-local-sound
+               sound
+               (list :time-stretch (float ratio 1.0d0) :method method :algorithm alg-name)
+               map
+               (if (eq method :paulstretch)
+                   (%make-paulstretch-chunk-fn sound out-frames eff-fft-size window seed channel-link)
+                   (%make-nessstretch-chunk-fn sound out-frames min-fft-size max-fft-size window seed channel-link))
+               :frames out-frames
+               :pull-parent-p nil
+               :extra-metadata extra)
+              (make-whole-buffer-sound
+               sound
+               (list :time-stretch (float ratio 1.0d0) :method method :algorithm alg-name)
+               map
+               (lambda (parent cancel-check)
+                 (case method
+                   (:phase-vocoder
+                    (%pv-stretch-sound parent out-frames eff-fft-size eff-hop window
+                                       phase-locking resolved-tr channel-link cancel-check))
+                   (otherwise
+                    (let ((in (pull-frames parent 0 (sound-frames parent))))
+                      (ecase method
+                        (:rubberband
+                         (%rubberband-process-channels in sr ratio 1.0d0 out-frames
+                                                       :formants :shift :engine engine :cancel-check cancel-check))
+                        (:granular
+                         (%ola-or-granular-channels in out-frames g-frames j-frames 1.0d0 seed cancel-check))
+                        (:ola
+                         (%ola-or-granular-channels in out-frames g-frames 0 1.0d0 seed cancel-check))
+                        (:drop-repeat
+                         (%drop-repeat-stretch-channels in out-frames b-frames cancel-check))
+                        (:zero-order
+                         (%zero-order-stretch-channels in out-frames cancel-check)))))))
+               :frames out-frames
+               :extra-metadata extra))))))
 
 (defun pitch-shift (sound amount &key (unit :semitones) (method :rubberband)
                                       (formants :shift) (grain-size 0.05d0) (jitter 0.01d0)

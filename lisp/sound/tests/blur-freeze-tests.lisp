@@ -312,13 +312,17 @@
 
 (defun %measure-op-memory-on-sound (s op-fn)
   "Measures (VALUES AFTER-OVERHEAD MID-OVERHEAD) for OP-FN applied to an
-already-live 2ch :F32 sound S using a joined worker thread."
+already-live 2ch :F32 sound S using a joined worker thread. Supports both
+:WHOLE-BUFFER sounds (pull [0, 1) to materialize once) and :LOCAL chunked sounds
+(pull [0, OUT-N) so every chunk runs while only cache entries persist afterwards)."
   (clear-cache)
   (sb-ext:gc :full t)
   (let* ((before (sb-kernel:dynamic-usage))
          (cache-before (getf (cache-stats) :bytes))
          (st (funcall op-fn s))
          (out-n (sound-frames st))
+         (whole-p (eq (nami-sound::sound-op-kind st) :whole-buffer))
+         (pull-end (if whole-p 1 out-n))
          (mid-overhead
            (bt2:join-thread
             (bt2:make-thread
@@ -326,7 +330,7 @@ already-live 2ch :F32 sound S using a joined worker thread."
                (let ((mid-sampled nil)
                      (mo 0))
                  (nami-sound::pull-frames
-                  st 0 1
+                  st 0 pull-end
                   :progress-fn (lambda (p)
                                  (when (and (not mid-sampled) (>= p 0.45d0) (< p 0.95d0))
                                    (setf mid-sampled t)
@@ -340,8 +344,8 @@ already-live 2ch :F32 sound S using a joined worker thread."
     (sb-ext:gc :full t)
     (let* ((after (sb-kernel:dynamic-usage))
            (cache-after-delta (max 0 (- (getf (cache-stats) :bytes) cache-before)))
-           (out-f32-bytes (* 2 out-n 4))
-           (after-overhead (- (- after before) out-f32-bytes cache-after-delta)))
+           (retained-out-bytes (if whole-p (* 2 out-n 4) 0))
+           (after-overhead (- (- after before) retained-out-bytes cache-after-delta)))
       (assert (and (plusp (sound-frames s))
                    (plusp (sound-frames st))))
       (values after-overhead mid-overhead))))

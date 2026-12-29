@@ -431,3 +431,61 @@
              (d40-60 (%s2b-t1-db (%rms-slice v (+ n1 1920) (+ n1 2880)) settled)))
         (false (some (lambda (x) (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))) v))
         (true (>= d40-60 -1.5d0) "Hop-scaled -24st leap 40-60ms dip ~,2F dB < -1.5" d40-60)))))
+
+(define-test s2b-t1-stereo-link-both-directions-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  (let ((sr 48000))
+    ;; 1. Catches link ALWAYS ON (lw = 1.0 / forced joint):
+    ;;    Mixed-register stereo (L = 223.7 Hz voice, R = 1568 Hz harmonic note, +7 st).
+    ;;    Separate per-channel envelopes keep L's formant RMSE low and R at unity;
+    ;;    forcing joint/lw=1.0 degrades L's RMSE to ~6.3 dB and drops R by ~3.8 dB.
+    (let* ((dur 0.60d0)
+           (l (%t5-make-formant-voice 223.7d0 dur sr))
+           (r (%s2b-t1-norm-rms (%s2b-t1-make-harmonic 1568.0d0 dur sr) 0.25d0))
+           (s (make-sound-from-arrays (list l r) :sample-rate sr :format :f64))
+           (out (sound-samples (pitch-shift s 7 :method :phase-vocoder :formants :keep :channel-link t)))
+           (f0-out (* 223.7d0 (expt 2.0d0 (/ 7.0d0 12.0d0))))
+           (rmse-l (%t5-formant-curve-rmse (aref out 0) f0-out sr))
+           (dr (%s2b-t1-db (%rms-slice (aref out 1) 6000 22000) (%rms-slice r 6000 22000))))
+      (format t "~&; S2b T1 stereo-link mixed-register (voice L + 1568Hz R +7st): L-RMSE=~,2FdB R-lvl=~,2@FdB~%"
+              rmse-l dr)
+      (true (<= rmse-l 3.5d0) "Mixed-register stereo L formant RMSE ~,2F dB > 3.5" rmse-l)
+      (true (<= (abs dr) 0.5d0) "Mixed-register stereo R level ~,2F dB > 0.5" dr))
+
+    ;; 2. Catches link ALWAYS OFF (lw = 0.0 / unlinked):
+    ;;    Correlated stereo with a mild L/R timbre difference (same 223.7 Hz voice,
+    ;;    R has +5 dB stronger F2=1800 Hz -> sim ~ 0.93 >= 0.70).
+    ;;    With :channel-link t, L and R share one identical gain curve G(f) so the
+    ;;    per-harmonic L/R ratio matches :formants :shift closely (zero stereo pan warp);
+    ;;    if linking is disabled (lw = 0.0), per-channel envelopes warp the F2 L/R ratio.
+    (let* ((dur 0.60d0)
+           (l (%t5-make-formant-voice 223.7d0 dur sr))
+           (r (%t5-make-formant-voice 223.7d0 dur sr
+                                      :formants '((700.0d0 160.0d0 1.0d0)
+                                                  (1800.0d0 220.0d0 1.55d0)
+                                                  (3200.0d0 300.0d0 0.65d0))))
+           (s (make-sound-from-arrays (list l r) :sample-rate sr :format :f64))
+           (out-kp (sound-samples (pitch-shift s 7 :method :phase-vocoder :formants :keep :channel-link t)))
+           (out-sh (sound-samples (pitch-shift s 7 :method :phase-vocoder :formants :shift :channel-link t)))
+           (out-un (sound-samples (pitch-shift s 7 :method :phase-vocoder :formants :keep :channel-link nil)))
+           (f0-out (* 223.7d0 (expt 2.0d0 (/ 7.0d0 12.0d0))))
+           ;; Check shifted harmonics h5..h9 (~1675..3015 Hz covering F2 and shifted-F2)
+           (max-warp-kp 0.0d0)
+           (max-warp-un 0.0d0))
+      (loop for h from 1 to 10
+            for f = (* h f0-out)
+            do (let* ((sh-lr (%s2b-t1-db (%goertzel-complex (aref out-sh 1) sr f :start 6000 :end 22000)
+                                         (%goertzel-complex (aref out-sh 0) sr f :start 6000 :end 22000)))
+                      (kp-lr (%s2b-t1-db (%goertzel-complex (aref out-kp 1) sr f :start 6000 :end 22000)
+                                         (%goertzel-complex (aref out-kp 0) sr f :start 6000 :end 22000)))
+                      (un-lr (%s2b-t1-db (%goertzel-complex (aref out-un 1) sr f :start 6000 :end 22000)
+                                         (%goertzel-complex (aref out-un 0) sr f :start 6000 :end 22000)))
+                      (wk (abs (- kp-lr sh-lr)))
+                      (wu (abs (- un-lr sh-lr))))
+                 (when (> wk max-warp-kp) (setf max-warp-kp wk))
+                 (when (> wu max-warp-un) (setf max-warp-un wu))))
+      (format t "~&; S2b T1 stereo-link correlated mild-diff: linked-warp=~,3FdB unlinked-warp=~,2FdB~%"
+              max-warp-kp max-warp-un)
+      (true (<= max-warp-kp 0.25d0) "Correlated stereo linked L/R pan warp ~,3F dB > 0.25" max-warp-kp)
+      (true (>= max-warp-un 1.5d0) "Sanity check: unlinked warp ~,2F dB should be >= 1.5" max-warp-un))))

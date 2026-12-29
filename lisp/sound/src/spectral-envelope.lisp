@@ -31,6 +31,23 @@
         ((<= sr 32000) 2)
         (t 1)))
 
+(declaim (inline %dc-skirt-start-bin))
+(defun %dc-skirt-start-bin (mag nbins)
+  "Returns 2 when DC bin 0 is dominant enough to leak a Hann sidelobe into bin 1
+(mag[0] > 1.5*mag[1] and mag[0] > 0.5*max(mag[2..])), otherwise 1 (always
+excluding DC bin 0 itself)."
+  (declare (type (simple-array double-float (*)) mag)
+           (type fixnum nbins))
+  (if (and (> nbins 2)
+           (> (aref mag 0) (* 1.5d0 (aref mag 1))))
+      (let ((m2 0.0d0))
+        (declare (type double-float m2))
+        (loop for k from 2 below nbins
+              for mk = (aref mag k)
+              when (> mk m2) do (setf m2 mk))
+        (if (> (aref mag 0) (* 0.5d0 m2)) 2 1))
+      1))
+
 (defun %spectral-envelope-est-period (mag nfft sr pow-buf im0-buf ac-buf)
   "Estimates the fundamental period T0 (in samples, 65 Hz to min(4500 Hz, Nyquist))
 from magnitude spectrum MAG via power-spectrum IFFT autocorrelation with
@@ -54,13 +71,14 @@ Returns NIL when no clear periodicity is present."
     (when (<= lag-max (+ lag-min-hi 2))
       (return-from %spectral-envelope-est-period nil))
     (fill pow-buf 0.0d0)
-    (loop for k from 1 below nbins
-          do (let* ((mk (aref mag k))
-                    (pk (* mk mk)))
-               (setf (aref pow-buf k) pk)
-               (incf p-tot pk)
-               (when (> pk max-p)
-                 (setf max-p pk k-max k))))
+    (let ((k-start (%dc-skirt-start-bin mag nbins)))
+      (loop for k from k-start below nbins
+            do (let* ((mk (aref mag k))
+                      (pk (* mk mk)))
+                 (setf (aref pow-buf k) pk)
+                 (incf p-tot pk)
+                 (when (> pk max-p)
+                   (setf max-p pk k-max k)))))
     (when (<= p-tot 1.0d-24)
       (return-from %spectral-envelope-est-period nil))
     (fill im0-buf 0.0d0)
@@ -159,15 +177,21 @@ Returns (VALUES DST-ENV MAX-LV)."
   (declare (type (simple-array double-float (*)) mag dst-env raw-save a0-buf a-buf im0-buf cep-buf im-out)
            (type fixnum nfft order))
   (let* ((nbins (length mag))
-         (max-m (loop for k below nbins maximize (aref mag k)))
+         (k-start (%dc-skirt-start-bin mag nbins))
+         (max-m (loop for k from k-start below nbins maximize (aref mag k)))
          (floor-m (max 1.0d-14 (* max-m 3.16d-3)))
          (max-lv (log (max max-m 1.0d-14))))
     (when (<= max-m 1.0d-14)
       (fill dst-env (log 1.0d-14))
       (fill raw-save (log 1.0d-14))
       (return-from %spectral-envelope-true-log (values dst-env (log 1.0d-14))))
-    (dotimes (k nbins)
-      (setf (aref a0-buf k) (log (max (aref mag k) floor-m))))
+    (if (= k-start 2)
+        (let ((log-floor (log floor-m)))
+          (setf (aref a0-buf 0) log-floor
+                (aref a0-buf 1) log-floor))
+        (setf (aref a0-buf 0) (log (max (min (aref mag 0) max-m) floor-m))))
+    (loop for k from k-start below nbins
+          do (setf (aref a0-buf k) (log (max (aref mag k) floor-m))))
     ;; Lowest significant partial peak (-26 dB below frame peak)
     (let ((k-low nil)
           (thr (* max-m 0.05d0)))
@@ -291,7 +315,8 @@ Returns MAX-KW across KW-OUT."
            (type fixnum nbins)
            (type double-float df scale f-lo f-hi))
   (let* ((last-in (- nbins 2))
-         (max-m (loop for k below nbins maximize (aref mo k)))
+         (k-start (%dc-skirt-start-bin mo nbins))
+         (max-m (loop for k from k-start below nbins maximize (aref mo k)))
          (floor-m (max 1.0d-14 (* max-m 3.16d-3)))
          (np 0)
          (inv-fspan (/ 1.0d0 (max 1.0d-6 (- f-hi f-lo)))))
@@ -407,8 +432,8 @@ Returns MAX-KW across KW-OUT."
 (defun %make-spectral-envelope-state (fft-size sr)
   "Allocates a reusable %SPECTRAL-ENVELOPE-STATE for FFT-SIZE and sample rate SR."
   (let* ((nbins (1+ (floor fft-size 2)))
-         (ord-min (max 8 (round (* 0.9d-3 (float sr 1.0d0)))))
-         (ord-max (min (floor fft-size 4) (round (* 5.5d-3 (float sr 1.0d0)))))
+         (ord-max (max 4 (min (floor fft-size 4) (round (* 5.5d-3 (float sr 1.0d0))))))
+         (ord-min (min ord-max (max 8 (round (* 0.9d-3 (float sr 1.0d0))))))
          (ord-def (max ord-min (min ord-max (round (* 2.0d-3 (float sr 1.0d0))))))
          (ac-os (%spectral-envelope-oversample sr))
          (ac-fft (* fft-size ac-os))
@@ -475,7 +500,7 @@ Returns (VALUES DST-ENV MAX-LV ORDER-USED)."
 
 (defun %make-leap-band-table (nbins sr fft-size &key (step-st 3.0d0) (f-lo 60.0d0))
   "Builds overlapping triangular log-frequency bands spaced by STEP-ST semitones
-(default 4.0 st, 3 bands/octave, linear partition of unity) from F-LO to 0.48*SR.
+(default 3.0 st, 4 bands/octave, linear partition of unity) from F-LO to 0.48*SR.
 Returns (VALUES NBANDS BIN-BAND0 BIN-W0) where bin K contributes W0[K] to band
 B0[K] and (1 - W0[K]) to band (1 + B0[K]). Eliminates hard band-edge vibrato
 mistriggers while separating octave/harmonic leaps cleanly."

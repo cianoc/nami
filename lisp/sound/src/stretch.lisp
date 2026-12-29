@@ -562,9 +562,11 @@ version. METHOD selects the algorithm:
   700-1000 Hz apart so high notes behave like :SHIFT even while a lower note
   plays underneath and equal-level high dyads keep both notes. :FORMANTS :KEEP
   can still be up to about 8 dB too loud around 400-700 Hz on tones whose lowest
-  partial is the strongest; it suits single voices and solo instruments, while
-  at large shifts of a full mix or piano :METHOD :RUBBERBAND is recommended. A
-  shift of 0 returns the input almost unchanged.
+  partial is the strongest, and on dense polyphonic chords where a low note's
+  upper harmonics come within 16 dB of a simultaneous high note the high note
+  can still lose level; it suits single voices and solo instruments, while for
+  dense chords, full mixes, or piano at large shifts :METHOD :RUBBERBAND is
+  recommended. A shift of 0 returns the input almost unchanged.
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — block drop/repeat stretch + zero-order resample (:BLOCK-SIZE);

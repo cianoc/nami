@@ -489,3 +489,46 @@
               max-warp-kp max-warp-un)
       (true (<= max-warp-kp 0.25d0) "Correlated stereo linked L/R pan warp ~,3F dB > 0.25" max-warp-kp)
       (true (>= max-warp-un 1.5d0) "Sanity check: unlinked warp ~,2F dB should be >= 1.5" max-warp-un))))
+
+(define-test s2b-t1-small-fft-and-dc-immunity-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; 1. Small FFT order limits: ord-min <= ord-def <= ord-max <= fft-size/4
+  ;;    Previously inverted at 48 kHz / FFT 128 (43 > 32) and 96 kHz / FFT 256 (86 > 64).
+  (dolist (cfg '((48000 128) (96000 256) (48000 64)))
+    (destructuring-bind (sr fft) cfg
+      (let* ((st (nami-sound::%make-spectral-envelope-state fft sr))
+             (omin (nami-sound::%spectral-envelope-state-ord-min st))
+             (odef (nami-sound::%spectral-envelope-state-ord-def st))
+             (omax (nami-sound::%spectral-envelope-state-ord-max st)))
+        (format t "~&; S2b T1 small-FFT (~D Hz, FFT ~D): ord-min=~D ord-def=~D ord-max=~D~%"
+                sr fft omin odef omax)
+        (true (<= omin odef) "Small FFT ~D/~D: ord-min ~D > ord-def ~D" sr fft omin odef)
+        (true (<= odef omax) "Small FFT ~D/~D: ord-def ~D > ord-max ~D" sr fft odef omax)
+        (true (<= omax (floor fft 4)) "Small FFT ~D/~D: ord-max ~D > fft/4 (~D)" sr fft omax (floor fft 4)))
+      ;; End-to-end pitch-shift :formants :keep at small FFT completes cleanly without NaN/Inf
+      (let* ((dur 0.25d0)
+             (x (%s2b-t1-make-harmonic 440.0d0 dur sr))
+             (s (make-sound-from-arrays x :sample-rate sr :format :f64))
+             (v (aref (sound-samples (pitch-shift s 5 :method :phase-vocoder :formants :keep
+                                                  :fft-size fft)) 0)))
+        (false (some (lambda (y) (or (sb-ext:float-nan-p y) (sb-ext:float-infinity-p y))) v)))))
+
+  ;; 2. DC offset immunity: adding +0.5 DC to a -14 dB attenuated 187.3 Hz voice (+7 st)
+  ;;    must not degrade formant preservation (DC bin k=0 excluded from peak/floor).
+  (let* ((sr 48000)
+         (dur 0.60d0)
+         (base (%s2b-t1-norm-rms (%t5-make-formant-voice 187.3d0 dur sr) 0.05d0))
+         (dc (make-array (length base) :element-type 'double-float)))
+    (dotimes (i (length base))
+      (setf (aref dc i) (+ (aref base i) 0.5d0)))
+    (let* ((s0 (make-sound-from-arrays base :sample-rate sr :format :f64))
+           (sd (make-sound-from-arrays dc :sample-rate sr :format :f64))
+           (v0 (aref (sound-samples (pitch-shift s0 7 :method :phase-vocoder :formants :keep)) 0))
+           (vd (aref (sound-samples (pitch-shift sd 7 :method :phase-vocoder :formants :keep)) 0))
+           (f0-out (* 187.3d0 (expt 2.0d0 (/ 7.0d0 12.0d0))))
+           (rmse0 (%t5-formant-curve-rmse v0 f0-out sr))
+           (rmsed (%t5-formant-curve-rmse vd f0-out sr)))
+      (format t "~&; S2b T1 DC-offset voice (+0.5 DC, 0.05 RMS 187.3Hz +7st): clean-RMSE=~,2FdB dc-RMSE=~,2FdB~%"
+              rmse0 rmsed)
+      (true (<= rmsed 3.0d0) "DC-offset voice formant RMSE ~,2F dB > 3.0 (clean ~,2F dB)" rmsed rmse0))))

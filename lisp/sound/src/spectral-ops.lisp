@@ -1636,9 +1636,14 @@ Examples (engine):
 - When FORMANTS is :KEEP: filters SHIFTED by the ratio of original to shifted
   pitch-following Röbel & Rodet (2005) true envelopes using one uniform
   estimator on every frame (pitch sets only the cepstral order; no voiced/unvoiced
-  switching), 20 ms gain smoothing that releases on broadband attacks, and flat
-  envelope hold below the lowest partial. With :CHANNEL-LINK T, computes one
-  shared joint envelope across channels so stereo image stays locked.
+  switching), smooth peak-gap bridging across wide polyphonic chasms, local
+  per-bin 700-1000 Hz formant fade-out, 20 ms gain smoothing that releases on
+  broadband attacks and note leaps (smooth overlapping bands + pitch-jump check),
+  and flat envelope hold below the lowest partial. With :CHANNEL-LINK T, computes
+  inter-channel spectral similarity first: alike channels (>= 0.70) share one
+  joint envelope, while unlike channels use per-channel envelopes blended by
+  similarity with synced EMA state on transitions so stereo image stays locked
+  without cross-channel cancellation.
 - When SCALE < 1 (shifting down): applies a smooth raised-cosine roll-off over
   [0.85..1.0]*Nyquist*SCALE and zeroes above the cutoff (no refill from original)."
   (multiple-value-bind (win-vec denom-period)
@@ -1646,8 +1651,8 @@ Examples (engine):
     (let* ((nch (length shifted))
            (nbins (1+ (floor fft-size 2)))
            (last-bin (1- nbins))
-           (ord-min (max 8 (round (* 0.9d-3 (float sr 1.0d0)))))
-           (ord-max (min (floor fft-size 4) (round (* 5.5d-3 (float sr 1.0d0)))))
+           (ord-max (max 4 (min (floor fft-size 4) (round (* 5.5d-3 (float sr 1.0d0))))))
+           (ord-min (min ord-max (max 8 (round (* 0.9d-3 (float sr 1.0d0))))))
            (ord-def (max ord-min (min ord-max (round (* 2.0d-3 (float sr 1.0d0))))))
            ;; Raised-cosine formant fade-out on high pitched notes: 1.0 <= 700 Hz -> 0.0 >= 1000 Hz
            (f-fade-lo 700.0d0)

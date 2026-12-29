@@ -189,6 +189,35 @@ Returns (VALUES MAX-UPWARD-JUMP-DB MAX-STEP-DB)."
         (true (<= (abs d1) 0.5d0) ":relative loud tone ~,2F dB" d1)
         (true (<= d2 -25.0d0) ":relative quiet tone ~,1F dB > -25" d2)
         (is = 0.0d0 (%peak-slice sv 0 (length sv)))))
+    ;; 4b. :mode :relative starting from exact silence -> [loud + -30 dB quiet tone]:
+    ;;     Silent frames must stay closed (g = g-floor), not open (g = 1.0), so the quiet
+    ;;     tone is gated from its very first active frame even with :release 0.060.
+    (let* ((n-sil (round (* 0.15d0 sr)))
+           (n-act (round (* 0.25d0 sr)))
+           (n (+ n-sil n-act))
+           (a (make-array n :element-type 'double-float :initial-element 0.0d0))
+           (a1 (expt 10.0d0 (/ -12.0d0 20.0d0)))
+           (a2 (expt 10.0d0 (/ -42.0d0 20.0d0))))
+      (loop for i from n-sil below n
+            for j from 0
+            do (setf (aref a i) (+ (* a1 (sin (/ (* 2.0d0 pi 468.75d0 j) sr)))
+                                   (* a2 (sin (/ (* 2.0d0 pi 1875.0d0 j) sr))))))
+      (let* ((s (make-sound-from-arrays a :sample-rate sr :format :f64))
+             (sp (analyse s :size 2048 :hop 512))
+             (gsp (gate-spectrum sp -20.0d0 :mode :relative :release 0.060d0))
+             ;; First frame whose center sits cleanly inside the active chord (bin 80 = 1875 Hz)
+             (f-onset (1+ (floor (+ n-sil 1024) 512)))
+             (v (aref (sound-samples (resynthesise gsp)) 0))
+             ;; First 20 ms of active region
+             (d-q-20 (%t4-db (%goertzel-complex v sr 1875.0d0 :start n-sil :end (+ n-sil 960))
+                             (%goertzel-complex a sr 1875.0d0 :start n-sil :end (+ n-sil 960)))))
+        (multiple-value-bind (m-in p-in) (spectral-frame sp 0 f-onset)
+          (declare (ignore p-in))
+          (multiple-value-bind (m-out p-out) (spectral-frame gsp 0 f-onset)
+            (declare (ignore p-out))
+            (let ((d-bin (%t4-db (aref m-out 80) (aref m-in 80))))
+              (true (<= d-bin -25.0d0) ":relative onset frame bin80 leaked ~,1F dB > -25" d-bin))))
+        (true (<= d-q-20 -20.0d0) ":relative quiet tone first-20ms leaked ~,1F dB > -20" d-q-20)))
 
     ;; 5. Protection ablations on stationary white noise (-32 dBFS RMS, bin mean ~ -59 dBFS,
     ;;    gated just above noise at T = -50 dBFS): each kept protection makes a measurable win!
@@ -449,14 +478,19 @@ Returns (VALUES MAX-UPWARD-JUMP-DB MAX-STEP-DB)."
       (true (<= (abs (- ild-out ild-in)) 0.05d0) "Stereo linked ILD err ~,3F dB" (- ild-out ild-in))
       (is = 10 best-lag)
       (true (<= (abs dr-lnk) 0.5d0) "Stereo linked quiet R err ~,2F dB (broken link?)" dr-lnk))
-    ;; Hard-panned (L, 0) matches mono (L) to <= 0.05 dB (max-channel linking)
+    ;; Hard-panned (L, 0) matches mono (L) to <= 0.05 dB even at +1 dB above threshold
+    ;; (-34 dBFS at T = -35 dBFS, :freq-smooth 0): discriminates max-channel linking
+    ;; (passes near 0 dB) from mean-power linking (-3 dB shift -> cuts ~8 dB!).
     (let* ((z (make-array n :element-type 'double-float :initial-element 0.0d0))
-           (sm (make-sound-from-arrays l :sample-rate sr :format :f64))
-           (sp (make-sound-from-arrays (list l z) :sample-rate sr :format :f64))
-           (vm (aref (sound-samples (gate-spectrum sm -35.0d0 :channel-link t)) 0))
-           (vp (sound-samples (gate-spectrum sp -35.0d0 :channel-link t)))
+           (amp34 (expt 10.0d0 (/ -34.0d0 20.0d0)))
+           (near-thr (let ((a (make-array n :element-type 'double-float)))
+                       (dotimes (i n a) (setf (aref a i) (* amp34 (cos (/ (* 2.0d0 pi 468.75d0 i) sr)))))))
+           (sm (make-sound-from-arrays near-thr :sample-rate sr :format :f64))
+           (sp (make-sound-from-arrays (list near-thr z) :sample-rate sr :format :f64))
+           (vm (aref (sound-samples (gate-spectrum sm -35.0d0 :freq-smooth 0 :channel-link t)) 0))
+           (vp (sound-samples (gate-spectrum sp -35.0d0 :freq-smooth 0 :channel-link t)))
            (diff (%t4-db (%rms-slice (aref vp 0) 4096 20000) (%rms-slice vm 4096 20000))))
-      (true (<= (abs diff) 0.05d0) "Hard-panned vs mono diff ~,3F dB" diff)
+      (true (<= (abs diff) 0.05d0) "Hard-panned +1dB above thr vs mono diff ~,3F dB" diff)
       (is = 0.0d0 (%peak-slice (aref vp 1) 0 n)))
     ;; Unlinked: L passes, quiet R is gated independently
     (let* ((su (make-sound-from-arrays (list l q) :sample-rate sr :format :f64))
@@ -583,4 +617,18 @@ Returns (VALUES MAX-UPWARD-JUMP-DB MAX-STEP-DB)."
       (fail (gate-spectrum sp -40.0d0 :fft-size 2048) sound-error)
       (fail (gate-spectrum sp -40.0d0 :hop 512) sound-error)
       (fail (gate-spectrum sp -40.0d0 :window :hann) sound-error)
-      (fail (gate-spectrum sp -40.0d0 :region (list 0 0.1d0)) sound-error))))
+      (fail (gate-spectrum sp -40.0d0 :region (list 0 0.1d0)) sound-error)
+      ;; Absurd dB values refused eagerly (no floating-point overflow at eval time)
+      (fail (gate-spectrum s 1.0d308) sound-error)
+      (fail (gate-spectrum s -1.0d308) sound-error)
+      (fail (gate-spectrum s 10000.0d0) sound-error)
+      (fail (gate-spectrum s -40.0d0 :knee 1.0d308) sound-error)
+      (fail (gate-spectrum s -40.0d0 :knee 10000.0d0) sound-error)
+      (fail (gate-spectrum s -40.0d0 :floor -1.0d308) sound-error)
+      (fail (gate-spectrum s -40.0d0 :floor -10000.0d0) sound-error)
+      ;; Huge/bignum :freq-smooth clamps cleanly to bin count without TYPE-ERROR
+      (let* ((xs (make-sound-from-arrays (make-array 512 :element-type 'double-float :initial-element 0.1d0)
+                                         :sample-rate sr :format :f64))
+             (vb (aref (sound-samples (gate-spectrum xs -40.0d0 :fft-size 64 :hop 16 :freq-smooth (expt 10 30))) 0))
+             (vc (aref (sound-samples (gate-spectrum xs -40.0d0 :fft-size 64 :hop 16 :freq-smooth 32)) 0)))
+        (is equalp vc vb)))))

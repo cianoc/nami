@@ -350,7 +350,9 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                   :blur :blur-region :freeze :freeze-region :spectral-chain-freeze
                   :paulstretch :paulstretch-region :nessstretch :nessstretch-region
                   :pv-pitch-shift :pv-pitch-shift-region
-                  :shift-spectrum :shift-spectrum-region :spectral-chain-freeze-shift))
+                  :shift-spectrum :shift-spectrum-region :spectral-chain-freeze-shift
+                  :filter-spectrum :filter-spectrum-region :spectral-chain-filter-freeze
+                  :gate-spectrum :gate-spectrum-region :spectral-chain-gate-freeze))
       (true (> (gethash op op-counts 0) 30)
             "Expected > 30 steps of ~S, got ~D" op (gethash op op-counts 0)))
     (clear-cache)))

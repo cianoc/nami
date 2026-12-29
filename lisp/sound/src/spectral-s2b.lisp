@@ -379,20 +379,23 @@ Examples (engine):
 
 (defun %validate-gate-options (threshold mode floor knee release freq-smooth)
   "Validates GATE-SPECTRUM parameters eagerly, signalling SOUND-ERROR on invalid input."
-  (unless (%finite-real-p threshold)
+  (unless (and (%finite-real-p threshold)
+               (<= -1000.0d0 (float threshold 1.0d0) 1000.0d0))
     (error 'sound-error
-           :message (format nil "gate-spectrum: THRESHOLD must be a finite real in dB, got ~S."
+           :message (format nil "gate-spectrum: THRESHOLD must be a finite real in [-1000, 1000] dB, got ~S."
                             threshold)))
   (unless (member mode '(:db :relative))
     (error 'sound-error
            :message (format nil "gate-spectrum: :MODE must be :DB or :RELATIVE, got ~S." mode)))
-  (unless (and (%finite-real-p floor) (<= (float floor 1.0d0) 0.0d0))
+  (unless (and (%finite-real-p floor)
+               (<= -1000.0d0 (float floor 1.0d0) 0.0d0))
     (error 'sound-error
-           :message (format nil "gate-spectrum: :FLOOR must be a finite real <= 0 dB, got ~S."
+           :message (format nil "gate-spectrum: :FLOOR must be a finite real in [-1000, 0] dB, got ~S."
                             floor)))
-  (unless (and (%finite-real-p knee) (>= (float knee 1.0d0) 0.0d0))
+  (unless (and (%finite-real-p knee)
+               (<= 0.0d0 (float knee 1.0d0) 1000.0d0))
     (error 'sound-error
-           :message (format nil "gate-spectrum: :KNEE must be a finite real >= 0 dB, got ~S."
+           :message (format nil "gate-spectrum: :KNEE must be a finite real in [0, 1000] dB, got ~S."
                             knee)))
   (unless (and (%finite-real-p release) (>= (float release 1.0d0) 0.0d0))
     (error 'sound-error
@@ -570,6 +573,7 @@ writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
          (g-floor (if (<= floor-db -120.0d0) 0.0d0 (expt 10.0d0 (/ floor-db 20.0d0))))
          (dt (/ (float hop 1.0d0) (float sr 1.0d0)))
          (a-rel (if (> rel-s 1.0d-9) (exp (- (/ dt rel-s))) 0.0d0))
+         (eff-freq-smooth (min freq-smooth (1- nbins)))
          (linked-p (and channel-link (> nch 1)))
          (slots (if linked-p 1 nch))
          (analyse-p (eq (spectral-stream-kind parent) :analyse))
@@ -578,7 +582,7 @@ writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
          (src-sound (spectral-source-sound parent))
          (op-desc (list :gate-spectrum thr-db
                         :mode mode :floor floor-db :knee knee-db
-                        :release rel-s :freq-smooth freq-smooth
+                        :release rel-s :freq-smooth eff-freq-smooth
                         :channel-link (if channel-link t nil)))
          (ckpt-bytes (* slots nbins 8))
          (bps (if (eq fmt :f64) 8 4)))
@@ -650,7 +654,7 @@ writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
                                                                 g-state det-pow sm-pow
                                                                 nch nbins inv-wsum scale-int
                                                                 thr-db mode floor-db g-floor knee-db a-rel
-                                                                freq-smooth linked-p))
+                                                                eff-freq-smooth linked-p))
                                     (cache-put (list :gate-ckpt spec-id (1+ b))
                                                (%gate-copy-state g-state)
                                                ckpt-bytes)))))
@@ -668,7 +672,7 @@ writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
                                             g-state det-pow sm-pow
                                             nch nbins inv-wsum scale-int
                                             thr-db mode floor-db g-floor knee-db a-rel
-                                            freq-smooth linked-p)
+                                            eff-freq-smooth linked-p)
                          (dotimes (c nch)
                            (setf (aref (aref mags-by-ch c) i) (%store-polar-array (aref out-m c) fmt)
                                  (aref (aref phases-by-ch c) i) (%store-polar-array (aref out-p c) fmt)))))
@@ -718,7 +722,7 @@ writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
                                   g-state det-pow sm-pow
                                   nch nbins inv-wsum scale-int
                                   thr-db mode floor-db g-floor knee-db a-rel
-                                  freq-smooth linked-p)))))
+                                  eff-freq-smooth linked-p)))))
        :block-fn
        (when stateless-up-p
          (lambda (spec channel block-idx)

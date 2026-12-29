@@ -1823,6 +1823,113 @@ Returns (VALUES DST-ENV MAX-LV)."
             (setf (aref dst-env k) ev-low))))
       (values dst-env max-lv))))
 
+(defun %pv-compute-local-kw (mo nbins df scale f-lo f-hi
+                             pk-bin pk-freq pk-mag pk-kw kw-mo kw-out)
+  "Computes per-bin local formant-correction weight KW-OUT[0..NBINS-1] in [0, 1]
+from original magnitude spectrum MO, replacing the global 700-1000 Hz pitch switch.
+Each prominent peak's local spacing is the distance in Hz to its nearest comparable
+neighbour peak (>= -16 dB relative to the peak, or DC on the left). Peaks with
+spacing <= F-LO (700 Hz) get weight 1.0 (full formant preservation); sparse high
+partials with spacing >= F-HI (1000 Hz) fade smoothly to 0.0 even when a lower note
+plays simultaneously. Maps MO's local weights to shifted bin K via K / SCALE.
+Returns MAX-KW across KW-OUT."
+  (declare (type (simple-array double-float (*)) mo pk-freq pk-mag pk-kw kw-mo kw-out)
+           (type (simple-array fixnum (*)) pk-bin)
+           (type fixnum nbins)
+           (type double-float df scale f-lo f-hi))
+  (let* ((last-in (- nbins 2))
+         (max-m (loop for k below nbins maximize (aref mo k)))
+         (floor-m (max 1.0d-14 (* max-m 3.16d-3)))
+         (np 0)
+         (inv-fspan (/ 1.0d0 (max 1.0d-6 (- f-hi f-lo)))))
+    (declare (type fixnum last-in np) (type double-float max-m floor-m inv-fspan))
+    (when (<= max-m 1.0d-14)
+      (fill kw-out 1.0d0)
+      (return-from %pv-compute-local-kw 1.0d0))
+    ;; 1. Collect prominent local peaks with parabolic log-magnitude frequency refinement
+    (loop for k from 1 to last-in
+          for mk = (aref mo k)
+          when (and (> mk floor-m)
+                    (>= mk (aref mo (1- k)))
+                    (>= mk (aref mo (1+ k))))
+            do (let ((near-max mk)
+                     (lo (max 1 (- k 3)))
+                     (hi (min last-in (+ k 3))))
+                 (loop for j from lo to hi
+                       for mj = (aref mo j)
+                       when (> mj near-max) do (setf near-max mj))
+                 (when (>= mk (* 0.04d0 near-max))
+                   (let* ((l0 (log mk))
+                          (lm (log (max (aref mo (1- k)) 1.0d-14)))
+                          (lp (log (max (aref mo (1+ k)) 1.0d-14)))
+                          (den (+ lm (* -2.0d0 l0) lp))
+                          (delta (if (< den -1.0d-12)
+                                     (max -0.5d0 (min 0.5d0 (/ (* 0.5d0 (- lm lp)) den)))
+                                     0.0d0)))
+                     (setf (aref pk-bin np) k
+                           (aref pk-freq np) (* (+ (float k 1.0d0) delta) df)
+                           (aref pk-mag np) mk)
+                     (incf np)))))
+    (when (zerop np)
+      (fill kw-out 1.0d0)
+      (return-from %pv-compute-local-kw 1.0d0))
+    ;; 2. Compute each peak's local comparable-neighbour spacing and raised-cosine kw
+    (dotimes (i np)
+      (let* ((fi (aref pk-freq i))
+             (mi (aref pk-mag i))
+             (thr (* 0.16d0 mi))
+             (gap-l fi)
+             (gap-r 1.0d9))
+        (declare (type double-float fi mi thr gap-l gap-r))
+        (loop for j from (1- i) downto 0
+              for d = (- fi (aref pk-freq j))
+              while (<= d f-hi)
+              when (>= (aref pk-mag j) thr)
+                do (setf gap-l d) (return))
+        (loop for j from (1+ i) below np
+              for d = (- (aref pk-freq j) fi)
+              while (<= d f-hi)
+              when (>= (aref pk-mag j) thr)
+                do (setf gap-r d) (return))
+        (let ((mg (min gap-l gap-r)))
+          (setf (aref pk-kw i)
+                (cond
+                  ((<= mg f-lo) 1.0d0)
+                  ((>= mg f-hi) 0.0d0)
+                  (t (* 0.5d0 (+ 1.0d0 (cos (* pi (* (- mg f-lo) inv-fspan)))))))))))
+    ;; 3. Interpolate peak weights across MO bins (hold flat outside [pk0..pk-last])
+    (let ((p0 (aref pk-bin 0))
+          (w0 (aref pk-kw 0)))
+      (dotimes (k (1+ p0))
+        (setf (aref kw-mo k) w0)))
+    (loop for i from 0 below (1- np)
+          for b0 = (aref pk-bin i)
+          for b1 = (aref pk-bin (1+ i))
+          for w0 = (aref pk-kw i)
+          for w1 = (aref pk-kw (1+ i))
+          for span = (float (max 1 (- b1 b0)) 1.0d0)
+          for dw = (/ (- w1 w0) span)
+          do (loop for k from b0 to b1
+                   for step from 0
+                   do (setf (aref kw-mo k) (+ w0 (* dw (float step 1.0d0))))))
+    (let ((plast (aref pk-bin (1- np)))
+          (wlast (aref pk-kw (1- np))))
+      (loop for k from plast below nbins
+            do (setf (aref kw-mo k) wlast)))
+    ;; 4. Map MO's local weights to shifted bins via k_src = k / scale
+    (let ((inv-scale (/ 1.0d0 (max 1.0d-6 scale)))
+          (last-k (1- nbins))
+          (max-kw 0.0d0))
+      (declare (type double-float inv-scale max-kw) (type fixnum last-k))
+      (dotimes (k nbins max-kw)
+        (let* ((ks (* (float k 1.0d0) inv-scale))
+               (i0 (min last-k (max 0 (floor ks))))
+               (i1 (min last-k (1+ i0)))
+               (frac (- ks (float i0 1.0d0)))
+               (wk (+ (aref kw-mo i0) (* frac (- (aref kw-mo i1) (aref kw-mo i0))))))
+          (setf (aref kw-out k) wk)
+          (when (> wk max-kw) (setf max-kw wk)))))))
+
 (defun %pv-pitch-post-pass (orig shifted in-frames sr scale fft-size hop window
                             formants channel-link cancel-check)
   "Pure-filtering WOLA post-pass for :PHASE-VOCODER pitch shifting:
@@ -1879,7 +1986,17 @@ Returns (VALUES DST-ENV MAX-LV)."
                                                       :initial-element (float ord-def 1.0d0))))
            (cur-ords-ch (when keep-p (make-array slots :element-type 'double-float
                                                        :initial-element (float ord-def 1.0d0))))
-           (cur-kw-ch (when keep-p (make-array slots :element-type 'double-float :initial-element 1.0d0)))
+           (cur-kw-ch (when keep-p
+                        (let ((v (make-array slots)))
+                          (dotimes (s slots v)
+                            (setf (aref v s)
+                                  (make-array nbins :element-type 'double-float :initial-element 1.0d0))))))
+           (pk-bin-scr  (when keep-p (make-array nbins :element-type 'fixnum :initial-element 0)))
+           (pk-freq-scr (when keep-p (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+           (pk-mag-scr  (when keep-p (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+           (pk-kw-scr   (when keep-p (make-array nbins :element-type 'double-float :initial-element 1.0d0)))
+           (kw-mo-scr   (when keep-p (make-array nbins :element-type 'double-float :initial-element 1.0d0)))
+           (kw-tgt-scr  (when keep-p (make-array nbins :element-type 'double-float :initial-element 1.0d0)))
            (prev-rms-ch (when keep-p (make-array slots :element-type 'double-float :initial-element 0.0d0)))
            ;; 4-frame ring of coarse 16-band normalized log-frequency energies for note-leap release
            ;; (insensitive to +-50 cent vibrato and smooth glides, ~1.0 on note leaps across full window).
@@ -1987,25 +2104,6 @@ Returns (VALUES DST-ENV MAX-LV)."
                        (dotimes (k nbins sm)
                          (setf (aref sm k) (* alpha-base (aref sm k)))))
                      (let* ((t0 (%pv-est-period-for-order mo fft-size sr ac-pow-buf ac-im0-buf ac-out-buf))
-                            (f0 (when t0 (/ (float sr 1.0d0) t0)))
-                            ;; Fade formant correction out between 700 and 1000 Hz only when
-                            ;; the frame has no strong lower-pitched content below 0.65 * f0.
-                            (sub-low-p
-                              (when (and f0 (> f0 f-fade-lo))
-                                (let ((p-tot 0.0d0)
-                                      (p-sub 0.0d0)
-                                      (k-cut (min (1- nbins) (floor (* 0.65d0 f0) df))))
-                                  (loop for k from 1 below nbins
-                                        do (let ((p (* (aref mo k) (aref mo k))))
-                                             (incf p-tot p)
-                                             (when (<= k k-cut) (incf p-sub p))))
-                                  (and (> p-tot 1.0d-24) (>= (/ p-sub p-tot) 0.15d0)))))
-                            (target-kw (cond
-                                         ((or (null f0) sub-low-p) 1.0d0)
-                                         ((<= f0 f-fade-lo) 1.0d0)
-                                         ((>= f0 f-fade-hi) 0.0d0)
-                                         (t (let ((u (/ (- f0 f-fade-lo) (- f-fade-hi f-fade-lo))))
-                                              (* 0.5d0 (+ 1.0d0 (cos (* pi u))))))))
                             (target-ord-o (if t0
                                               (max (float ord-min 1.0d0)
                                                    (min (float ord-max 1.0d0) (* 0.7d0 t0)))
@@ -2031,27 +2129,39 @@ Returns (VALUES DST-ENV MAX-LV)."
                             (eff-alpha (* alpha-base (- 1.0d0 rel)))
                             (eff-alpha-ord (* alpha-ord (- 1.0d0 rel)))
                             (one-m-a (- 1.0d0 eff-alpha))
+                            (one-m-ao (- 1.0d0 eff-alpha-ord))
                             (sm-ord-o (if primed
                                           (+ (* eff-alpha-ord (aref cur-ord-ch slot))
-                                             (* (- 1.0d0 eff-alpha-ord) target-ord-o))
+                                             (* one-m-ao target-ord-o))
                                           target-ord-o))
                             (sm-ord-s (if primed
                                           (+ (* eff-alpha-ord (aref cur-ords-ch slot))
-                                             (* (- 1.0d0 eff-alpha-ord) target-ord-s))
+                                             (* one-m-ao target-ord-s))
                                           target-ord-s))
-                            (sm-kw (if primed
-                                       (+ (* eff-alpha-ord (aref cur-kw-ch slot))
-                                          (* (- 1.0d0 eff-alpha-ord) target-kw))
-                                       target-kw))
                             (ord-o (max ord-min (min ord-max (round sm-ord-o))))
                             (ord-s (max ord-min (min ord-max (round sm-ord-s))))
-                            (use-warm (and (< (abs jump-db) 3.0d0) (< spec-change 0.45d0))))
+                            (use-warm (and (< (abs jump-db) 3.0d0) (< spec-change 0.45d0)))
+                            (kw-cur (aref cur-kw-ch slot))
+                            (max-kw 0.0d0))
+                       (declare (type (simple-array double-float (*)) kw-cur))
+                       (%pv-compute-local-kw mo nbins df scale f-fade-lo f-fade-hi
+                                             pk-bin-scr pk-freq-scr pk-mag-scr pk-kw-scr
+                                             kw-mo-scr kw-tgt-scr)
+                       (if primed
+                           (dotimes (k nbins)
+                             (let ((wk (+ (* eff-alpha-ord (aref kw-cur k))
+                                          (* one-m-ao (aref kw-tgt-scr k)))))
+                               (setf (aref kw-cur k) wk)
+                               (when (> wk max-kw) (setf max-kw wk))))
+                           (dotimes (k nbins)
+                             (let ((wk (aref kw-tgt-scr k)))
+                               (setf (aref kw-cur k) wk)
+                               (when (> wk max-kw) (setf max-kw wk)))))
                        (setf (aref cur-ord-ch slot) sm-ord-o
                              (aref cur-ords-ch slot) sm-ord-s
-                             (aref cur-kw-ch slot) sm-kw
                              (aref primed-ch slot) t)
-                       (if (<= sm-kw 1.0d-6)
-                           ;; High note above 1000 Hz: behave like :SHIFT (0 dB formant filter)
+                       (if (<= max-kw 1.0d-6)
+                           ;; Entire frame is sparse high notes > 1000 Hz: behave like :SHIFT (0 dB)
                            (progn
                              (setf (aref prev-lo-ch slot) nil
                                    (aref prev-ls-ch slot) nil)
@@ -2073,7 +2183,7 @@ Returns (VALUES DST-ENV MAX-LV)."
                                (declare (ignore _es))
                                (setf (aref prev-ls-ch slot) ls))
                              (dotimes (k nbins sm)
-                               (let* ((raw (* sm-kw (- (aref env-o k) (aref env-s k))))
+                               (let* ((raw (* (aref kw-cur k) (- (aref env-o k) (aref env-s k))))
                                       (clamped (max (- max-nep) (min max-nep (* raw (aref gain-w k))))))
                                  (setf (aref sm k)
                                        (if primed

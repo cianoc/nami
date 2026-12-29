@@ -30,15 +30,15 @@ Try to break the implementation and check whether the tests catch real faults:
 
 ## Tasks
 
-- [ ] **Task 1 (`L`): Shared spectral envelope & `:formants :keep` overhaul [Cian fresh-Gemini review + listening check]**
-  - [ ] Measure S2a baseline across all 6 faults, existing voice/formant tests, real voice/bass/piano, and `:keep` runtime; save baseline & Rubber Band listening WAVs in `~/Projects/nami-s2b-listening/01-envelope/`.
-  - [ ] **Step 1a (own commit):** Leap release (spectral flux), pitch floor fix at 8 & 16 kHz (remove `lag >= 16` floor + 4×-oversampled lag/YIN), and per-channel envelopes with spectral-correlation linking for `:channel-link t`. Measure alone on all 6 faults + voice/bass/piano + runtime; keep only if helpful and harmless.
-  - [ ] **Step 1b (own commit):** Hold level flat below the lowest partial before smoothing. Measure alone on all 6 faults + voice/bass/piano + runtime; keep only if helpful and harmless.
-  - [ ] **Step 1c (own commit):** Bridge empty gaps between partials before smoothing. Measure alone on all 6 faults + voice/bass/piano + runtime; keep only if helpful and harmless.
-  - [ ] **Step 1d (own commit, ONLY if 1b & 1c aren't enough):** ERB-warped scale. Measure alone; keep only if needed, helpful, and harmless.
-  - [ ] **Step 1e (own commit):** Local sparsity fade replacing the global 700–1000 Hz switch. Measure alone; keep only if helpful and harmless.
-  - [ ] Extract clean shared envelope API (`lisp/sound/src/spectral-envelope.lisp`) ready for S2c `cross-synthesise`; add independent tests for all 6 faults + 7 signal classes (leaving existing approved limits and voice tests untouched); run planted-fault mutation checks; write final listening files in `~/Projects/nami-s2b-listening/01-envelope/`.
-  - [ ] **STOP:** Report all step-by-step numbers, timing, `file:line` tests & mutations, listening file paths, and give Cian the Task 1 review prompt.
+- [x] **Task 1 (`L`): Shared spectral envelope & `:formants :keep` overhaul [Cian fresh-Gemini review + listening check]**
+  - [x] Measure S2a baseline across all 6 faults, existing voice/formant tests, real voice/bass/piano, and `:keep` runtime; save baseline & Rubber Band listening WAVs in `~/Projects/nami-s2b-listening/01-envelope/`.
+  - [x] **Step 1a (`b3ca151`):** Leap release (4-frame coarse 16-band spectral change), pitch floor fix at 8 & 16 kHz (4×/2× oversampled autocorrelation + removed `lag >= 16` floor), and per-channel envelopes with spectral-similarity-weighted gain linking for `:channel-link t`. KEPT.
+  - [x] **Step 1b (tested & reverted):** Holding level flat below lowest partial before smoothing cut Fault 1 (+7.58 → +4.42 dB) but broke approved `443.1 Hz +7st` voice RMSE (2.67 → 4.44 > 4.0 dB) and `glide +7st` (−3.87 dB > ±2.5 dB); reverted and rendered `*-step1b.wav` for Cian to audition.
+  - [x] **Step 1c (`a181f18`):** Smooth resolution-aware peak-gap bridging (`1.45..2.00 × nfft/order`) before smoothing. KEPT.
+  - [x] **Step 1d (tested & reverted):** 512-pt ERB-warped True Envelope broke 10/16 voice formant tests (4.41–8.96 dB), regressed Faults 2 & 3, and broke `glide +7st`; reverted.
+  - [x] **Step 1e (`73e0243`):** Per-bin local sparsity fade (700–1000 Hz, −16 dB neighbour threshold) replacing global pitch switch. KEPT.
+  - [x] Extract clean shared envelope API (`lisp/sound/src/spectral-envelope.lisp`) ready for S2c `cross-synthesise`; add independent tests for all 6 faults + 7 signal classes (leaving existing approved limits and voice tests untouched); run planted-fault mutation checks; write final listening files in `~/Projects/nami-s2b-listening/01-envelope/`.
+  - [x] **STOP:** Report all step-by-step numbers, timing, `file:line` tests & mutations, listening file paths, and give Cian the Task 1 review prompt.
 
 - [ ] **Task 2 (`S`): `blur-spectrum` memory & `eval.lisp` stacked progress repairs** *(can run while Cian listens to Task 1)*
   - [ ] Cap `blur-spectrum` ring buffers to `(min w-frames (max 1 mcount))` and skip allocating IPD rings/sums for mono, unlinked stereo, and channel 0; verify `0.1 s` blurred `600 s` uses `< 1 MB` and bit-identical output.

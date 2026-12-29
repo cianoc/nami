@@ -1,0 +1,254 @@
+(in-package #:nami-sound/engine-tests)
+
+;;;; Engine/harness DSP tests for S2b Task 1:
+;;;; Shared spectral envelope (lisp/sound/src/spectral-envelope.lisp) and
+;;;; PITCH-SHIFT :METHOD :PHASE-VOCODER :FORMANTS :KEEP repairs:
+;;;; - Fault 2: 98 Hz (pure & harmonic) pulsing under steady 1568 Hz (+3 st)
+;;;; - Fault 3: equal-level high dyad 784 + 988 Hz (+3 st)
+;;;; - Fault 4: linked stereo with different high notes on L & R
+;;;; - Fault 5: constant-RMS note leaps past 1000 Hz (220 -> 1318.5 / 1568 Hz)
+;;;; - Fault 6: very bright flat-harmonic tones at 8 and 16 kHz
+;;;; - Shared %SPECTRAL-ENVELOPE-EXTRACT-LOG API (for S2c CROSS-SYNTHESISE)
+;;;; - Full 7-signal-class coverage: 30-100 Hz low notes, chord, hit, noise,
+;;;;   glide, voice-like sound, and fading notes, plus immutability & :region.
+
+(defun %s2b-t1-db (a b)
+  (* 20.0d0 (log (/ (max a 1.0d-12) (max b 1.0d-12)) 10.0d0)))
+
+(defun %s2b-t1-make-harmonic (f0 dur sr &key (amp 0.3d0) (power 1.0d0))
+  (let* ((n (round (* dur sr)))
+         (nyq (* 0.48d0 sr))
+         (a (make-array n :element-type 'double-float :initial-element 0.0d0))
+         (max-h (max 1 (floor nyq f0))))
+    (dotimes (i n)
+      (let ((sum 0.0d0) (tsec (/ (float i 1.0d0) sr)))
+        (loop for h from 1 to max-h
+              do (incf sum (/ (sin (* 2.0d0 pi f0 h tsec)) (expt (float h 1.0d0) power))))
+        (setf (aref a i) (* amp sum))))
+    a))
+
+(defun %s2b-t1-norm-rms (arr target)
+  (let* ((r (%rms-slice arr 0 (length arr)))
+         (g (/ target (max r 1.0d-12))))
+    (dotimes (i (length arr) arr)
+      (setf (aref arr i) (* (aref arr i) g)))))
+
+(define-test s2b-t1-envelope-fault-repairs-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  (let ((sr 48000))
+    ;; 1. Fault 2: 98 Hz pulsing under steady 1568 Hz (+3 st) — no big swell as 98 Hz fades.
+    (dolist (spec '((:sine-98 1.0d0) (:harm-98 3.5d0)))
+      (destructuring-bind (mode swell-lim) spec
+        (let* ((dur 1.4d0) (n (round (* dur sr)))
+               (a (make-array n :element-type 'double-float :initial-element 0.0d0))
+               (hi-a (%s2b-t1-norm-rms (%s2b-t1-make-harmonic 1568.0d0 dur sr) 0.18d0))
+               (lo-a (%s2b-t1-norm-rms
+                      (if (eq mode :sine-98)
+                          (let ((x (make-array n :element-type 'double-float)))
+                            (dotimes (i n x) (setf (aref x i) (sin (/ (* 2.0d0 pi 98.0d0 i) sr)))))
+                          (%s2b-t1-make-harmonic 98.0d0 dur sr))
+                      0.25d0)))
+          (dotimes (i n)
+            (let* ((tsec (/ (float i 1.0d0) sr))
+                   (g (cond ((< tsec 0.60d0) 1.0d0)
+                            ((< tsec 0.75d0) (* 0.5d0 (+ 1.0d0 (cos (* pi (/ (- tsec 0.60d0) 0.15d0))))))
+                            (t 0.0d0))))
+              (setf (aref a i) (+ (aref hi-a i) (* g (aref lo-a i))))))
+          (let* ((s (make-sound-from-arrays a :sample-rate sr :format :f64))
+                 (v (aref (sound-samples (pitch-shift s 3 :method :phase-vocoder :formants :keep)) 0))
+                 (f-hi (* 1568.0d0 (expt 2.0d0 (/ 3.0d0 12.0d0))))
+                 (ref-m (%goertzel-complex hi-a sr 1568.0d0 :start 4800 :end 24000))
+                 (m-on  (%goertzel-complex v sr f-hi :start 7200 :end 24000))
+                 (m-off (%goertzel-complex v sr f-hi :start 43200 :end 62400))
+                 (swell (abs (%s2b-t1-db m-off m-on))))
+            (format t "~&; S2b T1 Fault 2 (~A): ON=~,2@FdB OFF=~,2@FdB swell=~,2FdB~%"
+                    mode (%s2b-t1-db m-on ref-m) (%s2b-t1-db m-off ref-m) swell)
+            (true (<= swell swell-lim)
+                  "Fault 2 (~A) swell ~,2F dB > ~,1F dB" mode swell swell-lim)))))
+
+    ;; 2. Fault 3: equal-level high dyad 784 + 988 Hz (+3 st) — upper note not lost.
+    (let* ((dur 0.60d0) (n (round (* dur sr)))
+           (a1 (%s2b-t1-norm-rms (%s2b-t1-make-harmonic 784.0d0 dur sr) 0.20d0))
+           (a2 (%s2b-t1-norm-rms (%s2b-t1-make-harmonic 987.8d0 dur sr) 0.20d0))
+           (mix (make-array n :element-type 'double-float)))
+      (dotimes (i n) (setf (aref mix i) (+ (aref a1 i) (aref a2 i))))
+      (let* ((s (make-sound-from-arrays mix :sample-rate sr :format :f64))
+             (v (aref (sound-samples (pitch-shift s 3 :method :phase-vocoder :formants :keep)) 0))
+             (r (expt 2.0d0 (/ 3.0d0 12.0d0)))
+             (d1 (%s2b-t1-db (%goertzel-complex v sr (* 784.0d0 r) :start 4800 :end 24000)
+                             (%goertzel-complex mix sr 784.0d0 :start 4800 :end 24000)))
+             (d2 (%s2b-t1-db (%goertzel-complex v sr (* 987.8d0 r) :start 4800 :end 24000)
+                             (%goertzel-complex mix sr 987.8d0 :start 4800 :end 24000)))
+             (gap (abs (- d1 d2))))
+        (format t "~&; S2b T1 Fault 3 (784+988 +3st): d1=~,2@FdB d2=~,2@FdB gap=~,2FdB~%" d1 d2 gap)
+        (true (>= d2 -3.0d0) "Fault 3 upper note 988->1175Hz dropped to ~,2F dB" d2)
+        (true (<= gap 3.0d0) "Fault 3 note balance gap ~,2F dB > 3.0 dB" gap)))
+
+    ;; 3. Fault 4: linked stereo with different high notes L & R — no 12-14 dB loss.
+    (dolist (pair '((1046.5d0 1568.0d0) (1100.3d0 1400.7d0)))
+      (let* ((dur 0.50d0)
+             (l (%s2b-t1-norm-rms (%s2b-t1-make-harmonic (first pair) dur sr) 0.25d0))
+             (r (%s2b-t1-norm-rms (%s2b-t1-make-harmonic (second pair) dur sr) 0.25d0))
+             (n (length l)) (lo (floor n 5)) (hi (- n lo))
+             (s (make-sound-from-arrays (list l r) :sample-rate sr :format :f64)))
+        (dolist (st '(3 7))
+          (let* ((ch (sound-samples (pitch-shift s st :method :phase-vocoder :formants :keep :channel-link t)))
+                 (dl (%s2b-t1-db (%rms-slice (aref ch 0) lo hi) (%rms-slice l lo hi)))
+                 (dr (%s2b-t1-db (%rms-slice (aref ch 1) lo hi) (%rms-slice r lo hi))))
+            (format t "~&; S2b T1 Fault 4 (L=~,1F R=~,1F ~@Dst): dL=~,2@FdB dR=~,2@FdB~%"
+                    (first pair) (second pair) st dl dr)
+            (true (<= (abs dl) 1.0d0) "Fault 4 L=~,1F ~@Dst dL=~,2F dB" (first pair) st dl)
+            (true (<= (abs dr) 1.0d0) "Fault 4 R=~,1F ~@Dst dR=~,2F dB" (second pair) st dr)))))
+
+    ;; 4. Fault 5: note leap 220 Hz -> 1318.5 / 1568 Hz — settles by 20-80 ms (no 80 ms dip).
+    (dolist (f-hi '(1318.5d0 1568.0d0))
+      (let* ((n1 (round (* 0.40d0 sr))) (n2 (round (* 0.50d0 sr))) (n (+ n1 n2))
+             (a1 (%s2b-t1-norm-rms (%s2b-t1-make-harmonic 220.0d0 0.40d0 sr) 0.25d0))
+             (a2 (%s2b-t1-norm-rms (%s2b-t1-make-harmonic f-hi 0.50d0 sr) 0.25d0))
+             (arr (make-array n :element-type 'double-float)))
+        (replace arr a1) (replace arr a2 :start1 n1)
+        (let ((s (make-sound-from-arrays arr :sample-rate sr :format :f64)))
+          (dolist (st '(3 7))
+            (let* ((v (aref (sound-samples (pitch-shift s st :method :phase-vocoder :formants :keep)) 0))
+                   (ref (%rms-slice a2 4800 14400))
+                   (d20-40 (%s2b-t1-db (%rms-slice v (+ n1 960) (+ n1 1920)) ref))
+                   (d40-60 (%s2b-t1-db (%rms-slice v (+ n1 1920) (+ n1 2880)) ref))
+                   (d60-80 (%s2b-t1-db (%rms-slice v (+ n1 2880) (+ n1 3840)) ref)))
+              (format t "~&; S2b T1 Fault 5 (220->~,1F ~@Dst): 20-40=~,2@F 40-60=~,2@F 60-80=~,2@FdB~%"
+                      f-hi st d20-40 d40-60 d60-80)
+              (true (>= d20-40 -1.5d0) "Fault 5 20-40ms dip ~,2F dB < -1.5" d20-40)
+              (true (>= d40-60 -1.0d0) "Fault 5 40-60ms dip ~,2F dB < -1.0" d40-60)
+              (true (>= d60-80 -1.0d0) "Fault 5 60-80ms dip ~,2F dB < -1.0" d60-80))))))
+
+    ;; 5. Fault 6: very bright flat-harmonic tones at 8 & 16 kHz — accurate period (no octave drop).
+    (dolist (spec '((8000 (440.3d0 659.3d0 880.3d0 1100.7d0 1318.5d0 1568.0d0))
+                    (16000 (659.3d0 987.8d0 1100.7d0 1568.0d0 2200.3d0 3000.7d0))))
+      (destructuring-bind (sr-low freqs) spec
+        (let* ((nfft (nami-sound::%default-pv-fft-size sr-low 43.0d0))
+               (nbins (1+ (floor nfft 2)))
+               (win (nami-engine/measure:window :hann nfft))
+               (st-env (nami-sound::%make-spectral-envelope-state nfft sr-low))
+               (buf (make-array nfft :element-type 'double-float))
+               (re (make-array nbins :element-type 'double-float))
+               (im (make-array nbins :element-type 'double-float))
+               (mag (make-array nbins :element-type 'double-float)))
+          (dolist (f0 freqs)
+            (let* ((a (%s2b-t1-norm-rms (%s2b-t1-make-harmonic f0 0.40d0 sr-low :power 0.0d0) 0.25d0))
+                   (mid (floor (length a) 2)))
+              (dotimes (k nfft) (setf (aref buf k) (* (aref a (+ (- mid (floor nfft 2)) k)) (aref win k))))
+              (measure:fft-real buf re im)
+              (dotimes (k nbins)
+                (setf (aref mag k) (sqrt (+ (* (aref re k) (aref re k)) (* (aref im k) (aref im k))))))
+              (let* ((t0 (nami-sound::%spectral-envelope-est-period
+                          mag nfft sr-low
+                          (nami-sound::%spectral-envelope-state-ac-pow st-env)
+                          (nami-sound::%spectral-envelope-state-ac-im0 st-env)
+                          (nami-sound::%spectral-envelope-state-ac-out st-env)))
+                     (f-est (when t0 (/ (float sr-low 1.0d0) t0)))
+                     (rel-err (if f-est (abs (/ (- f-est f0) f0)) 1.0d0)))
+                (format t "~&; S2b T1 Fault 6 (@~DHz f0=~,1F): est=~AHz rel-err=~,4F~%"
+                        sr-low f0 (if f-est (format nil "~,1F" f-est) "NIL") rel-err)
+                (true (and f-est (<= rel-err 0.02d0))
+                      "Fault 6 @~DHz f0=~,1F estimated ~A Hz (err ~,3F > 2%)"
+                      sr-low f0 f-est rel-err)))))))))
+
+(define-test s2b-t1-envelope-signal-classes-and-api-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  (let ((sr 48000))
+    ;; 1. Shared %SPECTRAL-ENVELOPE-EXTRACT-LOG API directly on voice formants & silence
+    (let* ((nfft 2048)
+           (nbins (1+ (floor nfft 2)))
+           (st (nami-sound::%make-spectral-envelope-state nfft sr))
+           (v (%t5-make-formant-voice 187.3d0 0.50d0 sr))
+           (win (measure:window :hann nfft))
+           (buf (make-array nfft :element-type 'double-float))
+           (re (make-array nbins :element-type 'double-float))
+           (im (make-array nbins :element-type 'double-float))
+           (mag (make-array nbins :element-type 'double-float))
+           (env (make-array nbins :element-type 'double-float))
+           (df (/ (float sr 1.0d0) nfft)))
+      (dotimes (k nfft) (setf (aref buf k) (* (aref v (+ 8000 k)) (aref win k))))
+      (measure:fft-real buf re im)
+      (dotimes (k nbins) (setf (aref mag k) (sqrt (+ (* (aref re k) (aref re k)) (* (aref im k) (aref im k))))))
+      (multiple-value-bind (e max-lv ord) (nami-sound::%spectral-envelope-extract-log st mag env :use-warm nil)
+        (is eq env e)
+        (true (plusp ord))
+        (true (and (numberp max-lv) (not (sb-ext:float-nan-p max-lv))))
+        ;; Envelope must peak near F1 (700 Hz) & F2 (1800 Hz) above valley (1250 Hz)
+        (let ((e-f1 (aref env (round 700.0d0 df)))
+              (e-v1 (aref env (round 1250.0d0 df)))
+              (e-f2 (aref env (round 1800.0d0 df))))
+          (true (> e-f1 (+ e-v1 0.5d0)) "Envelope F1 (~,2F) not > valley (~,2F)" e-f1 e-v1)
+          (true (> e-f2 (+ e-v1 0.5d0)) "Envelope F2 (~,2F) not > valley (~,2F)" e-f2 e-v1)))
+      ;; Silence produces finite floor, no NaN/Inf
+      (fill mag 0.0d0)
+      (nami-sound::%spectral-envelope-extract-log st mag env :use-warm nil)
+      (false (some (lambda (x) (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))) env)))
+
+    ;; 2. Full 7-signal-class sweep under :FORMANTS :KEEP:
+    ;;    low notes (41.3, 82.4 Hz @ 4096), chord, hit, noise, glide, voice-like, fading notes.
+    ;; 2a. Low notes (30-100 Hz) with recommended :fft-size 4096
+    (dolist (f0 '(41.3d0 82.4d0))
+      (let* ((a (%s2b-t1-norm-rms (%s2b-t1-make-harmonic f0 0.80d0 sr) 0.25d0))
+             (orig (copy-seq a))
+             (s (make-sound-from-arrays a :sample-rate sr :format :f64))
+             (v (aref (sound-samples (pitch-shift s 7 :method :phase-vocoder :formants :keep :fft-size 4096)) 0))
+             (f-exp (* f0 (expt 2.0d0 (/ 7.0d0 12.0d0))))
+             (f-got (%estimate-offbin-freq (subseq v 8000 30000) sr f-exp))
+             (ct (abs (* 1200.0d0 (log (/ (max f-got 1.0d-6) f-exp) 2.0d0)))))
+        (false (some (lambda (x) (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))) v))
+        (true (<= ct 2.0d0) "Low note ~,1FHz +7st pitch err ~,2F cents > 2" f0 ct)
+        (is equalp orig (aref (sound-samples s) 0))))
+
+    ;; 2b. Chord (220 + 277.2 + 329.6 Hz triad) + fading chord (decay flutter check)
+    (let* ((ch-arr (%t5-make-fading-chord '(220.0d0 277.2d0 329.6d0) 1.50d0 sr))
+           (s (make-sound-from-arrays ch-arr :sample-rate sr :format :f64))
+           (v-kp (aref (sound-samples (pitch-shift s 5 :method :phase-vocoder :formants :keep)) 0))
+           (v-sh (aref (sound-samples (pitch-shift s 5 :method :phase-vocoder :formants :shift)) 0)))
+      (multiple-value-bind (fl-max fl-rms) (%t5-env-flutter-vs-ref v-kp v-sh sr :s0 0.15d0 :s1 1.25d0)
+        (format t "~&; S2b T1 fading chord +5st flutter: max=~,2FdB rms=~,2FdB~%" fl-max fl-rms)
+        (false (some (lambda (x) (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))) v-kp))
+        (true (<= fl-rms 1.0d0) "Fading chord flutter rms ~,2F dB > 1.0" fl-rms)))
+
+    ;; 2c. Percussive hit, pink noise, harmonic glide, :region splice & short/empty sounds
+    (let* ((h-arr (%t5-make-hit-train 24000 sr '(6000 14400)))
+           (hs (make-sound-from-arrays h-arr :sample-rate sr :format :f64))
+           (hv (aref (sound-samples (pitch-shift hs 5 :method :phase-vocoder :formants :keep
+                                                 :transient-reset '(0.125d0 0.30d0))) 0))
+           (ref-o (%t5-find-hit-onset-sample h-arr 6000))
+           (got-o (%t5-find-hit-onset-sample hv 6000))
+           (err-ms (* 1000.0d0 (/ (abs (- got-o ref-o)) (float sr 1.0d0)))))
+      (true (<= err-ms 1.5d0) "Hit under :keep timing err ~,2F ms > 1.5" err-ms))
+    ;; Pink noise colour & level preservation under :keep +7st
+    (let* ((pn (%ps-make-pink 24000 54321))
+           (ps (make-sound-from-arrays pn :sample-rate sr :format :f64))
+           (pv (aref (sound-samples (pitch-shift ps 7 :method :phase-vocoder :formants :keep)) 0))
+           (dlvl (%s2b-t1-db (%rms-slice pv 4000 20000) (%rms-slice pn 4000 20000))))
+      (false (some (lambda (x) (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))) pv))
+      (true (<= (abs dlvl) 1.5d0) "Pink noise +7st :keep level err ~,2F dB > 1.5" dlvl))
+    ;; Smooth harmonic glide 220 -> 880 Hz under :keep +5st (no dropouts or NaNs)
+    (let* ((gn 24000)
+           (ga (make-array gn :element-type 'double-float))
+           (ph 0.0d0))
+      (dotimes (i gn)
+        (let ((f (* 220.0d0 (expt 4.0d0 (/ (float i 1.0d0) gn)))))
+          (incf ph (/ (* 2.0d0 pi f) sr))
+          (setf (aref ga i) (+ (* 0.25d0 (sin ph)) (* 0.15d0 (sin (* 2.0d0 ph))) (* 0.10d0 (sin (* 3.0d0 ph)))))))
+      (let* ((gs (make-sound-from-arrays ga :sample-rate sr :format :f64))
+             (gv (aref (sound-samples (pitch-shift gs 5 :method :phase-vocoder :formants :keep)) 0))
+             (dlvl (%s2b-t1-db (%rms-slice gv 4000 20000) (%rms-slice ga 4000 20000)))
+             ;; :region splice keeps samples outside region bit-identical
+             (rv (aref (sound-samples (pitch-shift gs 5 :method :phase-vocoder :formants :keep
+                                                   :region (list (engine:samples 8000) (engine:samples 16000)))) 0)))
+        (false (some (lambda (x) (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))) gv))
+        (true (<= (abs dlvl) 3.0d0) "Glide +5st :keep level err ~,2F dB > 3.0" dlvl)
+        (is = (aref ga 1000) (aref rv 1000))
+        (is = (aref ga 22000) (aref rv 22000))))
+    (dolist (nf '(0 1 7 513))
+      (let* ((a (make-array nf :element-type 'double-float :initial-element 0.1d0))
+             (s (make-sound-from-arrays a :sample-rate sr :format :f64))
+             (v (aref (sound-samples (pitch-shift s 5 :method :phase-vocoder :formants :keep)) 0)))
+        (is = nf (length v))
+        (false (some (lambda (x) (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))) v))))))

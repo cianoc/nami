@@ -78,15 +78,6 @@ Returns (VALUES PARENT-SPECTRAL RETURN-SOUND-P)."
          (u (%u64->unit-double h)))
     (- (* 2.0d0 pi u) pi)))
 
-(declaim (inline %smoothstep))
-(defun %smoothstep (x)
-  "Smooth C1 Hermite ramp mapping <=0 to 0.0d0 and >=1 to 1.0d0."
-  (declare (type double-float x))
-  (let ((u (cond ((<= x 0.0d0) 0.0d0)
-                 ((>= x 1.0d0) 1.0d0)
-                 (t x))))
-    (* u u (- 3.0d0 (* 2.0d0 u)))))
-
 (defun %wola-incoherent-gain (win-vec denom-period)
   "Returns sqrt(mean(DENOM-PERIOD) / mean(WIN-VEC^2)), the exact amplitude scale
 for random-phase spectral bins so resynthesis through coherent WOLA normalization
@@ -1571,364 +1562,8 @@ Examples (engine):
 
 ;;; ============================================================================
 ;;; PHASE-VOCODER PITCH SHIFT (True Envelope formants & smooth top roll-off)
+;;; Core envelope routines live in spectral-envelope.lisp (shared with S2c).
 ;;; ============================================================================
-
-(defun %pv-est-period-for-order (mag nfft sr pow-buf im0-buf ac-buf)
-  "Estimates the fundamental period T0 (in samples, 65 Hz to min(4500 Hz, Nyquist))
-from magnitude spectrum MAG via power-spectrum IFFT autocorrelation with
-parabolic lag refinement. Zero-pads the power spectrum to AC-FFT = (length AC-BUF)
-(4x oversampled at <= 16 kHz, 2x at <= 32 kHz) so narrow fractional-lag peaks on
-very bright tones at low sample rates are never missed or read an octave low.
-Returns NIL when no clear periodicity is present."
-  (declare (type (simple-array double-float (*)) mag pow-buf im0-buf ac-buf)
-           (type fixnum nfft sr))
-  (let* ((nbins (length mag))
-         (ac-fft (length ac-buf))
-         (ac-bins (length pow-buf))
-         (oversamp (max 1 (floor ac-fft nfft)))
-         (lag-min-hi (max 2 (floor (* sr oversamp) 4500)))
-         (lag-min-lo (max (* 4 oversamp) (floor (* sr oversamp) 1000)))
-         (lag-max (min (floor ac-fft 2) (ceiling (* sr oversamp) 65)))
-         (df (/ (float sr 1.0d0) (float nfft 1.0d0)))
-         (p-tot 0.0d0)
-         (max-p 0.0d0)
-         (k-max 0))
-    (when (<= lag-max (+ lag-min-hi 2))
-      (return-from %pv-est-period-for-order nil))
-    (fill pow-buf 0.0d0)
-    (loop for k from 1 below nbins
-          do (let* ((mk (aref mag k))
-                    (pk (* mk mk)))
-               (setf (aref pow-buf k) pk)
-               (incf p-tot pk)
-               (when (> pk max-p)
-                 (setf max-p pk k-max k))))
-    (when (<= p-tot 1.0d-24)
-      (return-from %pv-est-period-for-order nil))
-    (fill im0-buf 0.0d0)
-    (when (< nbins ac-bins)
-      ;; Ensure zero-padded tail stays strictly zero (already filled above)
-      (setf (aref pow-buf (1- ac-bins)) 0.0d0))
-    (nami-engine/measure:ifft-real pow-buf im0-buf ac-buf)
-    (let ((r0 (aref ac-buf 0)))
-      (when (<= r0 1.0d-24)
-        (return-from %pv-est-period-for-order nil))
-      (let ((inv-r0 (/ 1.0d0 r0))
-            (inv-os (/ 1.0d0 (float oversamp 1.0d0))))
-        (flet ((refine-lag (lag)
-                 (let* ((ym (aref ac-buf (1- lag)))
-                        (y0 (aref ac-buf lag))
-                        (yp (aref ac-buf (1+ lag)))
-                        (den (+ ym (* -2.0d0 y0) yp))
-                        (delta (if (< den -1.0d-24)
-                                   (max -0.5d0 (min 0.5d0 (/ (* 0.5d0 (- ym yp)) den)))
-                                   0.0d0)))
-                   (* (+ (float lag 1.0d0) delta) inv-os)))
-               (sub-energy-ratio (f-cand)
-                 (let ((k-cut (min (1- nbins) (floor (* 0.65d0 f-cand) df)))
-                       (p-sub 0.0d0))
-                   (loop for k from 1 to k-cut do (incf p-sub (aref pow-buf k)))
-                   (/ p-sub p-tot))))
-          ;; 1. Single-partial high-frequency tone above sr/4 (e.g. 2000..3900 Hz at 8 kHz):
-          ;;    where 2*f0 >= Nyquist, integer-lag autocorrelation can alias onto a period
-          ;;    multiple. Detect a concentrated tonal peak with negligible sub-f0 energy.
-          (let ((f-max (* (float k-max 1.0d0) df)))
-            (when (and (>= f-max (* 0.24d0 (float sr 1.0d0)))
-                       (>= f-max 600.0d0))
-              (let ((p-peak 0.0d0)
-                    (klo (max 1 (- k-max 4)))
-                    (khi (min (1- nbins) (+ k-max 4))))
-                (loop for k from klo to khi do (incf p-peak (aref pow-buf k)))
-                (when (and (>= (/ p-peak p-tot) 0.75d0)
-                           (< (sub-energy-ratio f-max) 0.15d0))
-                  (return-from %pv-est-period-for-order (/ (float sr 1.0d0) f-max))))))
-          ;; 2. First autocorrelation dip < 0.25
-          (let ((dip-lag nil))
-            (loop for lag from 1 below lag-max
-                  when (< (* (aref ac-buf lag) inv-r0) 0.25d0)
-                    do (setf dip-lag lag) (return))
-            (unless dip-lag
-              (return-from %pv-est-period-for-order nil))
-            ;; 3. Short lags (high pitch, lag < lag-min-lo): require strong periodicity
-            ;;    at both t0 and round(2*t0) plus low sub-fundamental energy.
-            (let ((hi-start (max lag-min-hi dip-lag))
-                  (hi-end (min (1- lag-max) (1+ lag-min-lo))))
-              (when (< (1+ hi-start) hi-end)
-                (loop for lag from (1+ hi-start) below hi-end
-                      for v = (* (aref ac-buf lag) inv-r0)
-                      when (and (> v 0.65d0)
-                                (>= v (* (aref ac-buf (1- lag)) inv-r0))
-                                (>= v (* (aref ac-buf (1+ lag)) inv-r0)))
-                        do (let* ((t0 (refine-lag lag))
-                                  (lag2 (round (* 2.0d0 t0 (float oversamp 1.0d0))))
-                                  (f0 (/ (float sr 1.0d0) t0)))
-                             (when (and (< lag2 (1- lag-max))
-                                        (> (* (aref ac-buf lag2) inv-r0) 0.55d0)
-                                        (< (sub-energy-ratio f0) 0.15d0))
-                               (return-from %pv-est-period-for-order t0))))))
-            ;; 4. Standard pitch range [lag-min-lo, lag-max) (65..1000 Hz)
-            (let ((start-lag (max lag-min-lo dip-lag))
-                  (best-lag nil)
-                  (best-val 0.0d0))
-              (loop for lag from (1+ start-lag) below (1- lag-max)
-                    for v = (* (aref ac-buf lag) inv-r0)
-                    when (and (> v 0.35d0)
-                              (>= v (* (aref ac-buf (1- lag)) inv-r0))
-                              (>= v (* (aref ac-buf (1+ lag)) inv-r0)))
-                      do (when (> v best-val)
-                           (setf best-val v best-lag lag)))
-              (when best-lag
-                ;; Prefer the first peak >= 80% of the global max to avoid subharmonic doubling.
-                (let ((chosen best-lag))
-                  (loop for lag from (1+ start-lag) below best-lag
-                        for v = (* (aref ac-buf lag) inv-r0)
-                        when (and (>= v (* 0.80d0 best-val))
-                                  (>= v (* (aref ac-buf (1- lag)) inv-r0))
-                                  (>= v (* (aref ac-buf (1+ lag)) inv-r0)))
-                          do (setf chosen lag) (return))
-                  (refine-lag chosen))))))))))
-
-(defun %pv-true-envelope-log (mag nfft order dst-env raw-save a0-buf a-buf im0-buf cep-buf im-out
-                              &key (prev-env nil) (prev-max-lv nil))
-  "Computes the Röbel & Rodet (2005) accelerated true log-magnitude spectral
-envelope of MAG into DST-ENV at full FFT resolution with cepstral order ORDER
-(in samples at the sound's sample rate), using engine FFT/IFFT.
-Warm-starts from the previous frame's raw envelope PREV-ENV (shifted by peak
-level change and capped by the current frame's local peak ceiling so disappeared
-partials drop immediately) with accelerated update (lambda = 1.8, max 10
-iterations, early stop at 0.08 nepers on audible bins). Saves the raw converged
-envelope into RAW-SAVE, then holds DST-ENV flat below the lowest significant
-partial peak so the envelope does not fall into the sub-fundamental gap.
-Returns (VALUES DST-ENV MAX-LV)."
-  (declare (type (simple-array double-float (*)) mag dst-env raw-save a0-buf a-buf im0-buf cep-buf im-out)
-           (type fixnum nfft order))
-  (let* ((nbins (length mag))
-         (max-m (loop for k below nbins maximize (aref mag k)))
-         (floor-m (max 1.0d-14 (* max-m 3.16d-3)))
-         (max-lv (log (max max-m 1.0d-14))))
-    (when (<= max-m 1.0d-14)
-      (fill dst-env (log 1.0d-14))
-      (fill raw-save (log 1.0d-14))
-      (return-from %pv-true-envelope-log (values dst-env (log 1.0d-14))))
-    (dotimes (k nbins)
-      (setf (aref a0-buf k) (log (max (aref mag k) floor-m))))
-    ;; Lowest significant partial peak (-26 dB below frame peak)
-    (let ((k-low nil)
-          (thr (* max-m 0.05d0)))
-      (loop for k from 1 below (1- nbins)
-            for mk = (aref mag k)
-            when (and (>= mk thr)
-                      (>= mk (aref mag (1- k)))
-                      (>= mk (aref mag (1+ k))))
-              do (setf k-low k) (return))
-      ;; Step 1c: smoothly bridge empty gaps between spectral peaks when the gap
-      ;; exceeds the cepstral resolution width (~1.25..1.75 * nfft / order). Normal
-      ;; single-voice harmonics (~0.7 * nfft / order) and continuous noise stay
-      ;; untouched so vocal formant valleys remain sharp, while wide polyphonic
-      ;; chasms (e.g. 784+988 Hz or 98+1568 Hz) no longer collapse into the -50 dB floor.
-      (let* ((prev-p nil)
-             (prev-v 0.0d0)
-             (last-in (- nbins 2))
-             (cep-w (/ (float nfft 1.0d0) (float (max 4 order) 1.0d0)))
-             (gap-lo (max 5.0d0 (* 1.45d0 cep-w)))
-             (gap-hi (max (+ gap-lo 2.0d0) (* 2.00d0 cep-w)))
-             (inv-gspan (/ 1.0d0 (- gap-hi gap-lo))))
-        (declare (type double-float prev-v cep-w gap-lo gap-hi inv-gspan)
-                 (type fixnum last-in))
-        (loop for k from 1 to last-in
-              for mk = (aref mag k)
-              when (and (> mk floor-m)
-                        (>= mk (aref mag (1- k)))
-                        (>= mk (aref mag (1+ k))))
-                do (let ((near-max mk)
-                         (lo (max 1 (- k 3)))
-                         (hi (min last-in (+ k 3))))
-                     (loop for j from lo to hi
-                           for mj = (aref mag j)
-                           when (> mj near-max) do (setf near-max mj))
-                     (when (>= mk (* 0.04d0 near-max))
-                       (let ((vk (aref a0-buf k)))
-                         (when prev-p
-                           (let ((gap (float (- k prev-p) 1.0d0)))
-                             (when (> gap gap-lo)
-                               (let* ((w (%smoothstep (* (- gap gap-lo) inv-gspan)))
-                                      (one-m-w (- 1.0d0 w))
-                                      (dv (/ (- vk prev-v) gap)))
-                                 (declare (type double-float w one-m-w dv))
-                                 (loop for j from (1+ prev-p) below k
-                                       for step from 1
-                                       do (let* ((cur (aref a0-buf j))
-                                                 (bv (+ prev-v (* dv (float step 1.0d0)))))
-                                            (when (> bv cur)
-                                              (setf (aref a0-buf j)
-                                                    (+ (* one-m-w cur) (* w bv))))))))))
-                         (setf prev-p k prev-v vk))))))
-      ;; Warm-start from previous frame's raw envelope (capped at local peak ceiling) or cold-start
-      (if (and prev-env prev-max-lv)
-          (let* ((pe (the (simple-array double-float (*)) prev-env))
-                 (dlv (- max-lv (the double-float prev-max-lv)))
-                 (hw (max 2 (min 24 (floor nfft (* 2 (max 4 order))))))
-                 (last-k (1- nbins)))
-            (declare (type fixnum hw last-k) (type double-float dlv))
-            (dotimes (k nbins)
-              (let ((l (max 0 (- k hw)))
-                    (r (min last-k (+ k hw)))
-                    (cm (aref a0-buf k)))
-                (declare (type fixnum l r) (type double-float cm))
-                (loop for j from l to r
-                      do (let ((vj (aref a0-buf j))) (when (> vj cm) (setf cm vj))))
-                (let* ((v0 (aref a0-buf k))
-                       (pw (+ (aref pe k) dlv))
-                       (init (if (> pw (+ cm 0.05d0))
-                                 v0
-                                 (+ (* 0.90d0 (min cm (- pw 0.05d0))) (* 0.10d0 v0)))))
-                  (setf (aref a-buf k) (if (> v0 init) v0 init))))))
-          (replace a-buf a0-buf))
-      (fill im0-buf 0.0d0)
-      (let* ((q-hi (max 4 (min (1- (floor nfft 2)) order)))
-             (q-lo (max 2 (floor (* q-hi 3) 4)))
-             (span (float (max 1 (- q-hi q-lo)) 1.0d0))
-             (sig-lv (- max-lv 3.45d0)))
-        (declare (type fixnum q-hi q-lo) (type double-float span sig-lv))
-        (dotimes (iter 10)
-          (nami-engine/measure:ifft-real a-buf im0-buf cep-buf)
-          (loop for i from q-lo below nfft
-                do (let ((dist (min i (- nfft i))))
-                     (cond
-                       ((< dist q-lo) nil)
-                       ((>= dist q-hi) (setf (aref cep-buf i) 0.0d0))
-                       (t (let ((w (* 0.5d0 (+ 1.0d0 (cos (* pi (/ (float (- dist q-lo) 1.0d0) span)))))))
-                            (setf (aref cep-buf i) (* (aref cep-buf i) w)))))))
-          (nami-engine/measure:fft-real cep-buf dst-env im-out)
-          (let ((max-diff 0.0d0))
-            (declare (type double-float max-diff))
-            (dotimes (k nbins)
-              (let* ((v0 (aref a0-buf k))
-                     (vc (min max-lv (aref dst-env k)))
-                     (va (aref a-buf k))
-                     (d (- v0 vc)))
-                (when (and (>= v0 sig-lv) (> d max-diff))
-                  (setf max-diff d))
-                (let* ((vn (min max-lv (+ va (* 1.8d0 (- vc va)))))
-                       (nv (if (> v0 vn) v0 vn)))
-                  (setf (aref a-buf k) nv
-                        (aref dst-env k) vc))))
-            (when (<= max-diff 0.08d0)
-              (return)))))
-      ;; Preserve raw envelope for next frame's warm-start before applying sub-fundamental hold
-      (replace raw-save dst-env)
-      (when (and k-low (> k-low 0))
-        (let ((ev-low (aref dst-env k-low)))
-          (dotimes (k k-low)
-            (setf (aref dst-env k) ev-low))))
-      (values dst-env max-lv))))
-
-(defun %pv-compute-local-kw (mo nbins df scale f-lo f-hi
-                             pk-bin pk-freq pk-mag pk-kw kw-mo kw-out)
-  "Computes per-bin local formant-correction weight KW-OUT[0..NBINS-1] in [0, 1]
-from original magnitude spectrum MO, replacing the global 700-1000 Hz pitch switch.
-Each prominent peak's local spacing is the distance in Hz to its nearest comparable
-neighbour peak (>= -16 dB relative to the peak, or DC on the left). Peaks with
-spacing <= F-LO (700 Hz) get weight 1.0 (full formant preservation); sparse high
-partials with spacing >= F-HI (1000 Hz) fade smoothly to 0.0 even when a lower note
-plays simultaneously. Maps MO's local weights to shifted bin K via K / SCALE.
-Returns MAX-KW across KW-OUT."
-  (declare (type (simple-array double-float (*)) mo pk-freq pk-mag pk-kw kw-mo kw-out)
-           (type (simple-array fixnum (*)) pk-bin)
-           (type fixnum nbins)
-           (type double-float df scale f-lo f-hi))
-  (let* ((last-in (- nbins 2))
-         (max-m (loop for k below nbins maximize (aref mo k)))
-         (floor-m (max 1.0d-14 (* max-m 3.16d-3)))
-         (np 0)
-         (inv-fspan (/ 1.0d0 (max 1.0d-6 (- f-hi f-lo)))))
-    (declare (type fixnum last-in np) (type double-float max-m floor-m inv-fspan))
-    (when (<= max-m 1.0d-14)
-      (fill kw-out 1.0d0)
-      (return-from %pv-compute-local-kw 1.0d0))
-    ;; 1. Collect prominent local peaks with parabolic log-magnitude frequency refinement
-    (loop for k from 1 to last-in
-          for mk = (aref mo k)
-          when (and (> mk floor-m)
-                    (>= mk (aref mo (1- k)))
-                    (>= mk (aref mo (1+ k))))
-            do (let ((near-max mk)
-                     (lo (max 1 (- k 3)))
-                     (hi (min last-in (+ k 3))))
-                 (loop for j from lo to hi
-                       for mj = (aref mo j)
-                       when (> mj near-max) do (setf near-max mj))
-                 (when (>= mk (* 0.04d0 near-max))
-                   (let* ((l0 (log mk))
-                          (lm (log (max (aref mo (1- k)) 1.0d-14)))
-                          (lp (log (max (aref mo (1+ k)) 1.0d-14)))
-                          (den (+ lm (* -2.0d0 l0) lp))
-                          (delta (if (< den -1.0d-12)
-                                     (max -0.5d0 (min 0.5d0 (/ (* 0.5d0 (- lm lp)) den)))
-                                     0.0d0)))
-                     (setf (aref pk-bin np) k
-                           (aref pk-freq np) (* (+ (float k 1.0d0) delta) df)
-                           (aref pk-mag np) mk)
-                     (incf np)))))
-    (when (zerop np)
-      (fill kw-out 1.0d0)
-      (return-from %pv-compute-local-kw 1.0d0))
-    ;; 2. Compute each peak's local comparable-neighbour spacing and raised-cosine kw
-    (dotimes (i np)
-      (let* ((fi (aref pk-freq i))
-             (mi (aref pk-mag i))
-             (thr (* 0.16d0 mi))
-             (gap-l fi)
-             (gap-r 1.0d9))
-        (declare (type double-float fi mi thr gap-l gap-r))
-        (loop for j from (1- i) downto 0
-              for d = (- fi (aref pk-freq j))
-              while (<= d f-hi)
-              when (>= (aref pk-mag j) thr)
-                do (setf gap-l d) (return))
-        (loop for j from (1+ i) below np
-              for d = (- (aref pk-freq j) fi)
-              while (<= d f-hi)
-              when (>= (aref pk-mag j) thr)
-                do (setf gap-r d) (return))
-        (let ((mg (min gap-l gap-r)))
-          (setf (aref pk-kw i)
-                (cond
-                  ((<= mg f-lo) 1.0d0)
-                  ((>= mg f-hi) 0.0d0)
-                  (t (* 0.5d0 (+ 1.0d0 (cos (* pi (* (- mg f-lo) inv-fspan)))))))))))
-    ;; 3. Interpolate peak weights across MO bins (hold flat outside [pk0..pk-last])
-    (let ((p0 (aref pk-bin 0))
-          (w0 (aref pk-kw 0)))
-      (dotimes (k (1+ p0))
-        (setf (aref kw-mo k) w0)))
-    (loop for i from 0 below (1- np)
-          for b0 = (aref pk-bin i)
-          for b1 = (aref pk-bin (1+ i))
-          for w0 = (aref pk-kw i)
-          for w1 = (aref pk-kw (1+ i))
-          for span = (float (max 1 (- b1 b0)) 1.0d0)
-          for dw = (/ (- w1 w0) span)
-          do (loop for k from b0 to b1
-                   for step from 0
-                   do (setf (aref kw-mo k) (+ w0 (* dw (float step 1.0d0))))))
-    (let ((plast (aref pk-bin (1- np)))
-          (wlast (aref pk-kw (1- np))))
-      (loop for k from plast below nbins
-            do (setf (aref kw-mo k) wlast)))
-    ;; 4. Map MO's local weights to shifted bins via k_src = k / scale
-    (let ((inv-scale (/ 1.0d0 (max 1.0d-6 scale)))
-          (last-k (1- nbins))
-          (max-kw 0.0d0))
-      (declare (type double-float inv-scale max-kw) (type fixnum last-k))
-      (dotimes (k nbins max-kw)
-        (let* ((ks (* (float k 1.0d0) inv-scale))
-               (i0 (min last-k (max 0 (floor ks))))
-               (i1 (min last-k (1+ i0)))
-               (frac (- ks (float i0 1.0d0)))
-               (wk (+ (aref kw-mo i0) (* frac (- (aref kw-mo i1) (aref kw-mo i0))))))
-          (setf (aref kw-out k) wk)
-          (when (> wk max-kw) (setf max-kw wk)))))))
 
 (defun %pv-pitch-post-pass (orig shifted in-frames sr scale fft-size hop window
                             formants channel-link cancel-check)
@@ -1973,7 +1608,7 @@ Returns MAX-KW across KW-OUT."
            ;; inter-channel spectral similarity so panned/delayed stereo stays locked
            ;; while different high notes on L & R never create a fake difference tone.
            (slots nch)
-           (ac-os (cond ((<= sr 16000) 4) ((<= sr 32000) 2) (t 1)))
+           (ac-os (%spectral-envelope-oversample sr))
            (ac-fft (* fft-size ac-os))
            (ac-bins (1+ (floor ac-fft 2)))
            (re-s-ch (allocate-f64-channels nch nbins))
@@ -2103,7 +1738,7 @@ Returns MAX-KW across KW-OUT."
                              (aref prev-ls-ch slot) nil)
                        (dotimes (k nbins sm)
                          (setf (aref sm k) (* alpha-base (aref sm k)))))
-                     (let* ((t0 (%pv-est-period-for-order mo fft-size sr ac-pow-buf ac-im0-buf ac-out-buf))
+                     (let* ((t0 (%spectral-envelope-est-period mo fft-size sr ac-pow-buf ac-im0-buf ac-out-buf))
                             (target-ord-o (if t0
                                               (max (float ord-min 1.0d0)
                                                    (min (float ord-max 1.0d0) (* 0.7d0 t0)))
@@ -2144,9 +1779,9 @@ Returns MAX-KW across KW-OUT."
                             (kw-cur (aref cur-kw-ch slot))
                             (max-kw 0.0d0))
                        (declare (type (simple-array double-float (*)) kw-cur))
-                       (%pv-compute-local-kw mo nbins df scale f-fade-lo f-fade-hi
-                                             pk-bin-scr pk-freq-scr pk-mag-scr pk-kw-scr
-                                             kw-mo-scr kw-tgt-scr)
+                       (%spectral-envelope-local-kw mo nbins df scale f-fade-lo f-fade-hi
+                                                    pk-bin-scr pk-freq-scr pk-mag-scr pk-kw-scr
+                                                    kw-mo-scr kw-tgt-scr)
                        (if primed
                            (dotimes (k nbins)
                              (let ((wk (+ (* eff-alpha-ord (aref kw-cur k))
@@ -2169,17 +1804,17 @@ Returns MAX-KW across KW-OUT."
                                (setf (aref sm k) (if primed (* eff-alpha (aref sm k)) 0.0d0))))
                            (progn
                              (multiple-value-bind (_eo lo)
-                                 (%pv-true-envelope-log mo fft-size ord-o env-o (aref prev-eo-ch slot)
-                                                        a0-buf a-buf im0-buf cep-buf im-out
-                                                        :prev-env (when use-warm (aref prev-eo-ch slot))
-                                                        :prev-max-lv (when use-warm (aref prev-lo-ch slot)))
+                                 (%spectral-envelope-true-log mo fft-size ord-o env-o (aref prev-eo-ch slot)
+                                                              a0-buf a-buf im0-buf cep-buf im-out
+                                                              :prev-env (when use-warm (aref prev-eo-ch slot))
+                                                              :prev-max-lv (when use-warm (aref prev-lo-ch slot)))
                                (declare (ignore _eo))
                                (setf (aref prev-lo-ch slot) lo))
                              (multiple-value-bind (_es ls)
-                                 (%pv-true-envelope-log ms fft-size ord-s env-s (aref prev-es-ch slot)
-                                                        a0-buf a-buf im0-buf cep-buf im-out
-                                                        :prev-env (when use-warm (aref prev-es-ch slot))
-                                                        :prev-max-lv (when use-warm (aref prev-ls-ch slot)))
+                                 (%spectral-envelope-true-log ms fft-size ord-s env-s (aref prev-es-ch slot)
+                                                              a0-buf a-buf im0-buf cep-buf im-out
+                                                              :prev-env (when use-warm (aref prev-es-ch slot))
+                                                              :prev-max-lv (when use-warm (aref prev-ls-ch slot)))
                                (declare (ignore _es))
                                (setf (aref prev-ls-ch slot) ls))
                              (dotimes (k nbins sm)
@@ -2239,18 +1874,26 @@ Returns MAX-KW across KW-OUT."
                        (incf p-sum pc)))
                    (let ((min-sim 1.0d0))
                      (when (> p-sum 1.0d-24)
-                       (let ((mo0 (aref mag-o-ch 0))
-                             (n0 (sqrt (aref ch-pow 0))))
+                       ;; Compare every active channel against the loudest channel so
+                       ;; silent channel 0 in multi-channel audio does not force linking.
+                       (let ((c-ref 0)
+                             (p-ref (aref ch-pow 0)))
                          (loop for c from 1 below nch
-                               for nc = (sqrt (aref ch-pow c))
-                               when (and (> n0 1.0d-12) (> nc 1.0d-12))
-                                 do (let ((moc (aref mag-o-ch c))
-                                          (dot 0.0d0))
-                                      (declare (type (simple-array double-float (*)) mo0 moc)
-                                               (type double-float dot))
-                                      (dotimes (k nbins) (incf dot (* (aref mo0 k) (aref moc k))))
-                                      (let ((sim (/ dot (* n0 nc))))
-                                        (when (< sim min-sim) (setf min-sim sim)))))))
+                               when (> (aref ch-pow c) p-ref)
+                                 do (setf c-ref c p-ref (aref ch-pow c)))
+                         (let ((mo-ref (aref mag-o-ch c-ref))
+                               (n-ref (sqrt p-ref)))
+                           (dotimes (c nch)
+                             (unless (= c c-ref)
+                               (let ((nc (sqrt (aref ch-pow c))))
+                                 (when (and (> n-ref 1.0d-12) (> nc 1.0d-12))
+                                   (let ((moc (aref mag-o-ch c))
+                                         (dot 0.0d0))
+                                     (declare (type (simple-array double-float (*)) mo-ref moc)
+                                              (type double-float dot))
+                                     (dotimes (k nbins) (incf dot (* (aref mo-ref k) (aref moc k))))
+                                     (let ((sim (/ dot (* n-ref nc))))
+                                       (when (< sim min-sim) (setf min-sim sim)))))))))))
                      (let ((lw (%smoothstep (/ (- min-sim 0.35d0) 0.35d0))))
                        (when (> lw 1.0d-6)
                          (if (> p-sum 1.0d-24)

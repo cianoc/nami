@@ -552,14 +552,19 @@ version. METHOD selects the algorithm:
   of leaving a brick-wall silence cliff (and does not refill above the cutoff
   from the original). With :FORMANTS :KEEP, the shifted sound is filtered by the
   ratio of original to shifted pitch-following Röbel & Rodet (2005) true
-  envelopes (with 20 ms gain smoothing that releases on attacks, envelope level
-  held below the lowest partial, and never mixing original audio back in).
-  Formant correction fades smoothly out for pitches between 700 and 1000 Hz so
-  the highest notes behave like :SHIFT. :FORMANTS :KEEP can make a note up to
-  several dB louder when its lowest partial is the strongest; it suits single
-  voices and solo instruments, while at large shifts of a full mix or piano
-  :METHOD :RUBBERBAND is recommended. A shift of 0 returns the input almost
-  unchanged.
+  envelopes (with smooth peak-gap bridging across wide polyphonic chasms, 20 ms
+  gain smoothing that releases on attacks and note leaps, oversampled period
+  estimation at <= 32 kHz so bright 8 and 16 kHz tones track cleanly,
+  per-channel envelopes blended by spectral similarity under :CHANNEL-LINK T so
+  different high notes on L and R stay balanced, envelope level held below the
+  lowest partial after smoothing, and never mixing original audio back in).
+  Formant correction fades out locally per bin for sparse partials spaced
+  700-1000 Hz apart so high notes behave like :SHIFT even while a lower note
+  plays underneath and equal-level high dyads keep both notes. :FORMANTS :KEEP
+  can still be up to about 8 dB too loud around 400-700 Hz on tones whose lowest
+  partial is the strongest; it suits single voices and solo instruments, while
+  at large shifts of a full mix or piano :METHOD :RUBBERBAND is recommended. A
+  shift of 0 returns the input almost unchanged.
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — block drop/repeat stretch + zero-order resample (:BLOCK-SIZE);

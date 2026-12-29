@@ -98,8 +98,8 @@
                  (dr (%s2b-t1-db (%rms-slice (aref ch 1) lo hi) (%rms-slice r lo hi))))
             (format t "~&; S2b T1 Fault 4 (L=~,1F R=~,1F ~@Dst): dL=~,2@FdB dR=~,2@FdB~%"
                     (first pair) (second pair) st dl dr)
-            (true (<= (abs dl) 1.0d0) "Fault 4 L=~,1F ~@Dst dL=~,2F dB" (first pair) st dl)
-            (true (<= (abs dr) 1.0d0) "Fault 4 R=~,1F ~@Dst dR=~,2F dB" (second pair) st dr)))))
+            (true (<= (abs dl) 0.5d0) "Fault 4 L=~,1F ~@Dst dL=~,2F dB" (first pair) st dl)
+            (true (<= (abs dr) 0.5d0) "Fault 4 R=~,1F ~@Dst dR=~,2F dB" (second pair) st dr)))))
 
     ;; 4. Fault 5: note leap 220 Hz -> 1318.5 / 1568 Hz — settles by 20-80 ms (no 80 ms dip).
     (dolist (f-hi '(1318.5d0 1568.0d0))

@@ -1,0 +1,10 @@
+{
+  "track_id": "s2b_spectral_ops_20261228",
+  "type": "feature",
+  "status": "in_progress",
+  "tier": "Medium",
+  "branch": "sound-s2b",
+  "created_at": "2026-12-28T20:36:00-05:00",
+  "updated_at": "2026-12-28T20:36:00-05:00",
+  "description": "S2b: shared spectral envelope & :formants :keep overhaul, blur-spectrum memory & stacked progress repairs, filter-spectrum, gate-spectrum, trace-partials, average-spectrum, edit-spectrum, compute-spectrogram"
+}

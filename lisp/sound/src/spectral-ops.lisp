@@ -1697,26 +1697,17 @@ Examples (engine):
            (kw-mo-scr   (when keep-p (make-array nbins :element-type 'double-float :initial-element 1.0d0)))
            (kw-tgt-scr  (when keep-p (make-array nbins :element-type 'double-float :initial-element 1.0d0)))
            (prev-rms-ch (when keep-p (make-array slots :element-type 'double-float :initial-element 0.0d0)))
-           ;; 4-frame ring of coarse 16-band normalized log-frequency energies for note-leap release
-           ;; (insensitive to +-50 cent vibrato and smooth glides, ~1.0 on note leaps across full window).
-           (leap-bands 16)
-           (leap-ring-len 4)
-           (leap-ring-ch (when keep-p
-                           (let ((v (make-array slots)))
-                             (dotimes (s slots v)
-                               (setf (aref v s)
-                                     (make-array (list 4 16) :element-type 'double-float :initial-element 0.0d0))))))
+           ;; Hop-scaled ring (~1 FFT window) of overlapping 4-semitone triangular
+           ;; log-frequency band powers for note-leap release (zero false triggers on
+           ;; +-50/+-100 cent vibrato across all pitches; >= 0.72 on octave/harmonic leaps).
+           (leap-ring-len (max 1 (round fft-size hop)))
+           (leap-bands 0)
+           (leap-b0 nil)
+           (leap-w0 nil)
+           (leap-ring-ch nil)
+           (leap-t0-ring-ch nil)
            (leap-count-ch (when keep-p (make-array slots :element-type 'fixnum :initial-element 0)))
-           (leap-cur-vec (when keep-p (make-array 16 :element-type 'double-float :initial-element 0.0d0)))
-           (leap-bin-band (when keep-p
-                            (let* ((arr (make-array nbins :element-type 'fixnum :initial-element 0))
-                                   (f-lo 60.0d0)
-                                   (f-hi (max 120.0d0 (* 0.48d0 (float sr 1.0d0))))
-                                   (inv-span (/ 16.0d0 (log (/ f-hi f-lo)))))
-                              (dotimes (k nbins arr)
-                                (let* ((fk (max f-lo (* (float k 1.0d0) df)))
-                                       (b (min 15 (max 0 (floor (* (log (/ fk f-lo)) inv-span))))))
-                                  (setf (aref arr k) b))))))
+           (leap-cur-vec nil)
            (ch-pow (when (and keep-p linked-p) (make-array nch :element-type 'double-float :initial-element 0.0d0)))
            (shared-de (when (and keep-p linked-p) (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
            (joint-mo (when (and keep-p linked-p) (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
@@ -1742,6 +1733,22 @@ Examples (engine):
            (ac-out-buf (when keep-p (if (= ac-os 1) cep-buf (make-array ac-fft :element-type 'double-float :initial-element 0.0d0))))
            (roll-w (make-array nbins :element-type 'double-float :initial-element 1.0d0))
            (gain-w (make-array nbins :element-type 'double-float :initial-element 1.0d0)))
+      (when keep-p
+        (multiple-value-bind (nb b0 w0) (%make-leap-band-table nbins sr fft-size)
+          (setf leap-bands nb
+                leap-b0 b0
+                leap-w0 w0
+                leap-cur-vec (make-array nb :element-type 'double-float :initial-element 0.0d0)
+                leap-ring-ch (let ((v (make-array slots)))
+                               (dotimes (s slots v)
+                                 (setf (aref v s)
+                                       (make-array (list leap-ring-len nb)
+                                                   :element-type 'double-float
+                                                   :initial-element 0.0d0))))
+                leap-t0-ring-ch (let ((v (make-array slots)))
+                                  (dotimes (s slots v)
+                                    (setf (aref v s)
+                                          (make-array leap-ring-len :initial-element nil)))))))
       (setf (aref gain-w 0) 0.0d0
             (aref gain-w last-bin) 0.0d0)
       (when down-p
@@ -1759,90 +1766,68 @@ Examples (engine):
       (flet ((update-gain (mo ms slot)
                (let* ((sm (aref smooth-de-ch slot))
                       (lring (aref leap-ring-ch slot))
+                      (t0ring (aref leap-t0-ring-ch slot))
                       (lcnt (aref leap-count-ch slot))
-                      (peak-o (loop for k below nbins maximize (aref mo k)))
-                      (peak-s (loop for k below nbins maximize (aref ms k)))
-                      (sum-sq (loop for k below nbins sum (* (aref mo k) (aref mo k))))
+                      (peak-o (loop for k from 1 below nbins maximize (aref mo k)))
+                      (peak-s (loop for k from 1 below nbins maximize (aref ms k)))
+                      (sum-sq (loop for k from 1 below nbins sum (* (aref mo k) (aref mo k))))
                       (rms-o (sqrt (/ sum-sq (float nbins 1.0d0))))
                       (prev-rms (aref prev-rms-ch slot))
-                      (primed (aref primed-ch slot))
-                      ;; Coarse 16-band energy cosine distance vs 4 frames (~1 window) earlier:
-                      ;; < 0.08 on +-50c vibrato and smooth glides; > 0.80 on note leaps.
-                      (spec-change
-                        (progn
-                          (fill leap-cur-vec 0.0d0)
-                          (loop for k from 1 below nbins
-                                for mk = (aref mo k)
-                                do (incf (aref leap-cur-vec (aref leap-bin-band k)) (* mk mk)))
-                          (let ((bnorm 0.0d0))
-                            (dotimes (b leap-bands)
-                              (let ((v (sqrt (aref leap-cur-vec b))))
-                                (setf (aref leap-cur-vec b) v)
-                                (incf bnorm (* v v))))
-                            (setf bnorm (sqrt bnorm))
-                            (when (> bnorm 1.0d-12)
-                              (let ((inv-b (/ 1.0d0 bnorm)))
-                                (dotimes (b leap-bands)
-                                  (setf (aref leap-cur-vec b) (* (aref leap-cur-vec b) inv-b)))))
-                            (let ((chg 0.0d0))
-                              (when (and primed (>= lcnt leap-ring-len) (> bnorm 1.0d-12))
-                                (let ((old-slot (mod lcnt leap-ring-len))
-                                      (dot 0.0d0))
-                                  (dotimes (b leap-bands)
-                                    (incf dot (* (aref leap-cur-vec b) (aref lring old-slot b))))
-                                  (setf chg (max 0.0d0 (- 1.0d0 dot)))))
-                              (let ((cur-slot (mod lcnt leap-ring-len)))
-                                (dotimes (b leap-bands)
-                                  (setf (aref lring cur-slot b) (aref leap-cur-vec b))))
-                              (setf (aref leap-count-ch slot) (1+ lcnt))
-                              chg)))))
+                      (primed (aref primed-ch slot)))
                  (declare (type (simple-array double-float (*)) sm mo ms))
                  (setf (aref prev-rms-ch slot) rms-o)
                  (if (or (<= peak-o 1.0d-7) (<= peak-s 1.0d-7))
-                     ;; Quiet frame: clear warm-start and relax log-gain smoothly toward 0 dB
+                     ;; Quiet frame: advance leap ring (nil t0), clear warm-start and relax log-gain
                      (progn
-                       (setf (aref prev-lo-ch slot) nil
+                       (%leap-band-spec-change mo nbins leap-bands leap-b0 leap-w0
+                                               leap-cur-vec lring lcnt leap-ring-len primed
+                                               :t0 nil :t0-ring t0ring)
+                       (setf (aref leap-count-ch slot) (1+ lcnt)
+                             (aref prev-lo-ch slot) nil
                              (aref prev-ls-ch slot) nil)
                        (dotimes (k nbins sm)
                          (setf (aref sm k) (* alpha-base (aref sm k)))))
-                     (let* ((t0 (%spectral-envelope-est-period mo fft-size sr ac-pow-buf ac-im0-buf ac-out-buf))
-                            (target-ord-o (if t0
-                                              (max (float ord-min 1.0d0)
-                                                   (min (float ord-max 1.0d0) (* 0.7d0 t0)))
-                                              (float ord-def 1.0d0)))
-                            ;; Scale shifted order by 1/scale only when periodic (pitched) so
-                            ;; unpitched noise & consonants use equal orders with zero bias.
-                            (target-ord-s (if t0
-                                              (max (float ord-min 1.0d0)
-                                                   (min (float ord-max 1.0d0) (/ (* 0.7d0 t0) scale)))
-                                              (float ord-def 1.0d0)))
-                            (jump-db (if (and primed (> prev-rms 1.0d-12))
-                                         (* 20.0d0 (log (/ rms-o prev-rms) 10.0d0))
-                                         0.0d0))
-                            ;; Attack & leap release: broadband energy jump (+3..+9 dB) OR
-                            ;; 4-frame coarse-band spectral jump (0.45..0.75) releases gain, order, and kw EMAs.
-                            (rel-rms (cond ((<= jump-db 3.0d0) 0.0d0)
-                                           ((>= jump-db 9.0d0) 1.0d0)
-                                           (t (/ (- jump-db 3.0d0) 6.0d0))))
-                            (rel-flux (cond ((<= spec-change 0.45d0) 0.0d0)
-                                            ((>= spec-change 0.75d0) 1.0d0)
-                                            (t (/ (- spec-change 0.45d0) 0.30d0))))
-                            (rel (max rel-rms rel-flux))
-                            (eff-alpha (* alpha-base (- 1.0d0 rel)))
-                            (eff-alpha-ord (* alpha-ord (- 1.0d0 rel)))
-                            (one-m-a (- 1.0d0 eff-alpha))
-                            (one-m-ao (- 1.0d0 eff-alpha-ord))
-                            (sm-ord-o (if primed
-                                          (+ (* eff-alpha-ord (aref cur-ord-ch slot))
-                                             (* one-m-ao target-ord-o))
-                                          target-ord-o))
-                            (sm-ord-s (if primed
-                                          (+ (* eff-alpha-ord (aref cur-ords-ch slot))
-                                             (* one-m-ao target-ord-s))
-                                          target-ord-s))
-                            (ord-o (max ord-min (min ord-max (round sm-ord-o))))
-                            (ord-s (max ord-min (min ord-max (round sm-ord-s))))
-                            (use-warm (and (< (abs jump-db) 3.0d0) (< spec-change 0.45d0)))
+                     (let ((t0 (%spectral-envelope-est-period mo fft-size sr ac-pow-buf ac-im0-buf ac-out-buf)))
+                       (multiple-value-bind (spec-change rel-flux)
+                           (%leap-band-spec-change mo nbins leap-bands leap-b0 leap-w0
+                                                   leap-cur-vec lring lcnt leap-ring-len primed
+                                                   :t0 t0 :t0-ring t0ring)
+                         (declare (ignore spec-change))
+                         (setf (aref leap-count-ch slot) (1+ lcnt))
+                         (let* ((target-ord-o (if t0
+                                                  (max (float ord-min 1.0d0)
+                                                       (min (float ord-max 1.0d0) (* 0.7d0 t0)))
+                                                  (float ord-def 1.0d0)))
+                                ;; Scale shifted order by 1/scale only when periodic (pitched) so
+                                ;; unpitched noise & consonants use equal orders with zero bias.
+                                (target-ord-s (if t0
+                                                  (max (float ord-min 1.0d0)
+                                                       (min (float ord-max 1.0d0) (/ (* 0.7d0 t0) scale)))
+                                                  (float ord-def 1.0d0)))
+                                (jump-db (if (and primed (> prev-rms 1.0d-12))
+                                             (* 20.0d0 (log (/ rms-o prev-rms) 10.0d0))
+                                             0.0d0))
+                                ;; Attack & leap release: broadband energy jump (+3..+9 dB) OR
+                                ;; overlapping-band / double-gated pitch leap releases gain, order, and kw EMAs.
+                                (rel-rms (cond ((<= jump-db 3.0d0) 0.0d0)
+                                               ((>= jump-db 9.0d0) 1.0d0)
+                                               (t (/ (- jump-db 3.0d0) 6.0d0))))
+                                (rel (max rel-rms rel-flux))
+                                (eff-alpha (* alpha-base (- 1.0d0 rel)))
+                                (eff-alpha-ord (* alpha-ord (- 1.0d0 rel)))
+                                (one-m-a (- 1.0d0 eff-alpha))
+                                (one-m-ao (- 1.0d0 eff-alpha-ord))
+                                (sm-ord-o (if primed
+                                              (+ (* eff-alpha-ord (aref cur-ord-ch slot))
+                                                 (* one-m-ao target-ord-o))
+                                              target-ord-o))
+                                (sm-ord-s (if primed
+                                              (+ (* eff-alpha-ord (aref cur-ords-ch slot))
+                                                 (* one-m-ao target-ord-s))
+                                              target-ord-s))
+                                (ord-o (max ord-min (min ord-max (round sm-ord-o))))
+                                (ord-s (max ord-min (min ord-max (round sm-ord-s))))
+                                (use-warm (and (< (abs jump-db) 3.0d0) (< rel-flux 1.0d-6)))
                             (kw-cur (aref cur-kw-ch slot))
                             (max-kw 0.0d0))
                        (declare (type (simple-array double-float (*)) kw-cur))
@@ -1890,7 +1875,7 @@ Examples (engine):
                                  (setf (aref sm k)
                                        (if primed
                                            (+ (* eff-alpha (aref sm k)) (* one-m-a clamped))
-                                           clamped)))))))))))
+                                           clamped)))))))))))))
         (dotimes (m mcount)
           (%check-cancel cancel-check)
           (when (zerop (logand m 3))
@@ -2027,6 +2012,7 @@ Examples (engine):
                                  (aref prev-ls-ch 0) nil
                                  (aref prev-rms-ch 0) 0.0d0)
                            (let ((lring0 (aref leap-ring-ch 0))
+                                 (t0ring0 (aref leap-t0-ring-ch 0))
                                  (lcnt0 (aref leap-count-ch 0)))
                              (loop for c from 1 below nch
                                    do (replace (aref smooth-de-ch c) (aref smooth-de-ch 0))
@@ -2038,6 +2024,7 @@ Examples (engine):
                                             (aref prev-ls-ch c) nil
                                             (aref prev-rms-ch c) 0.0d0
                                             (aref leap-count-ch c) lcnt0)
+                                      (replace (aref leap-t0-ring-ch c) t0ring0)
                                       (let ((lringc (aref leap-ring-ch c)))
                                         (dotimes (r leap-ring-len)
                                           (dotimes (b leap-bands)

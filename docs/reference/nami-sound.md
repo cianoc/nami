@@ -597,6 +597,56 @@ Examples:
 => 0.0d0
 ```
 
+### filter-spectrum
+
+`(input shape &key (unit :linear) (interp :log) (time-varying nil) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+
+Shapes the magnitude spectrum of INPUT by a zero-phase frequency response
+SHAPE while leaving phases untouched (preserving stereo imaging).
+
+SHAPE may be given in three forms:
+- A non-empty breakpoint list '((FREQ GAIN) ...) with non-decreasing
+  frequencies in Hz (clamped flat outside the endpoints). :INTERP :LOG
+  (default) interpolates along log-frequency (falling back to linear on
+  segments starting at 0 Hz, giving exact dB/octave slopes in :UNIT :DB);
+  :INTERP :LINEAR interpolates linearly in Hz.
+- A NAMI-SOUND:ENVELOPE whose x-axis is frequency in Hz directly (evaluated
+  via ENVELOPE-AT at each bin frequency).
+- A function of (FREQ-HZ) returning the gain at FREQ-HZ, or with
+  :TIME-VARYING T a function of (FREQ-HZ TIME-SEC) evaluated per STFT frame
+  at the frame-centre time in seconds (within the sound or :REGION).
+
+:UNIT is :LINEAR (default; gains must be finite and >= 0) or :DB (finite
+decibels; <= -120 dB maps to 0.0). Non-finite gains (NaN/Inf) or negative
+linear gains signal SOUND-ERROR.
+
+When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 43 ms
+(1024 at 22.05 kHz, 2048 at 44.1/48 kHz, 4096 at 96 kHz) with :HOP FFT-SIZE/4,
+giving ~23 Hz bin spacing at 48 kHz while keeping circular time spread modest.
+Steep edges spread hits symmetrically (pre- and post-ringing) across the STFT
+frame and can wrap around the frame boundary. At the default 43 ms size
+(2048 at 48 kHz), transitions at least ~200 Hz wide (about 8-10 bins; roughly
+<= 48 dB/oct above 2 kHz or <= 24 dB/oct around 500 Hz) keep circular
+wrap-around below -60 dB and -40 dB pre-ringing under ~4 ms. Brick-wall steps
+spread to +-21 ms at -60 dB (-50 dB wrap-around) and narrow < 100 Hz notches
+or bandpasses wrap across the frame (-17 to -29 dB); use a larger :FFT-SIZE or
+wider transitions on percussive material.
+
+Polymorphic: accepts a SOUND (returning a lazy piece-by-piece :LOCAL SOUND,
+optionally scoped by :REGION with :CROSSFADE) or a SPECTRAL (returning a lazy
+SPECTRAL; :REGION, :FFT-SIZE, :HOP, and :WINDOW signal SOUND-ERROR on SPECTRAL
+input). Regions, marks, labels, and loops stay in place (or remain dropped if
+upstream was synthetic). PCM exactness is dropped.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.25d0 -0.25d0) :sample-rate 48000 :format :f64))
+       (f (filter-spectrum s '((0 1.0) (24000 1.0)) :fft-size 64 :hop 16)))
+  (list (soundp f) (sound-frames f)))
+=> (T 4)
+```
+
 ### find-label
 
 `(sound name)`

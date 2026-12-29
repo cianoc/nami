@@ -32,12 +32,12 @@
     (max 64 (min 65536 (ash 1 (round (log target 2.0d0)))))))
 
 (defun %resolve-spectral-input (input who fft-size fft-size-p hop hop-p window window-p region
-                                &key (default-by-time nil))
+                                &key (default-by-time nil) (default-ms 85.0d0))
   "Validates polymorphic INPUT (SOUND or SPECTRAL) for WHO.
 When INPUT is SPECTRAL, signals SOUND-ERROR if SOUND-only options (:REGION,
 :FFT-SIZE, :HOP, :WINDOW) were supplied. When DEFAULT-BY-TIME is true and
-:FFT-SIZE was omitted on a SOUND, chooses the power of two nearest 85 ms.
-Returns (VALUES PARENT-SPECTRAL RETURN-SOUND-P)."
+:FFT-SIZE was omitted on a SOUND, chooses the power of two nearest DEFAULT-MS
+(default 85 ms). Returns (VALUES PARENT-SPECTRAL RETURN-SOUND-P)."
   (cond
     ((spectralp input)
      (when region
@@ -51,7 +51,10 @@ Returns (VALUES PARENT-SPECTRAL RETURN-SOUND-P)."
     ((soundp input)
      (let* ((eff-size (cond
                         (fft-size-p fft-size)
-                        (default-by-time (%default-spectral-fft-size (sound-rate input)))
+                        (default-by-time
+                         (let ((target (max 64.0d0 (* 1.0d-3 (float default-ms 1.0d0)
+                                                      (float (sound-rate input) 1.0d0)))))
+                           (max 64 (min 65536 (ash 1 (round (log target 2.0d0)))))))
                         (t (or fft-size 2048))))
             (eff-hop (or hop (if (and (integerp eff-size) (>= eff-size 4))
                                  (floor eff-size 4)

@@ -102,7 +102,7 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                         (ref-edit (list ,@sources) (lambda ,sources ,model-form) :by-name ,by-name)
                       (return-from %random-real-s2a-step
                         (values new-s new-m lost warnings ,name ,drops-exact))))))
-      (case (random 20 rng)
+      (case (random 23 rng)
         (0 ;; resynthesise(analyse(s)) — in-place identity-map
          (edit :resynthesise (m)
                (resynthesise (analyse s :size 64 :hop 16 :window :hann))
@@ -261,6 +261,28 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                     :at (fr (random (max 1 n) rng))
                     :duration (fr out-n))
                    85.0d0))
+                 (ref-new out-n (ref-channels m)))))
+        (20 ;; filter-spectrum whole-sound (in-place identity-map)
+         (edit :filter-spectrum (m)
+               (filter-spectrum s '((0 1.0) (500 0.5) (2000 0.0)) :fft-size 64 :hop 16)
+               m))
+        (21 ;; filter-spectrum :region (in-place inside region)
+         (when (> n 4)
+           (edit :filter-spectrum-region (m)
+                 (filter-spectrum s '((0 1.0) (500 0.5)) :fft-size 64 :hop 16
+                                  :region (span a b) :crossfade 0)
+                 (ref-replace m a b (ref-slice m a b))
+                 :by-name t)))
+        (22 ;; spectral chain: analyse -> filter -> freeze -> filter -> resynthesise (stays :synthetic)
+         (let ((out-n (if small (+ 30 (random 80 rng)) (max 10 (floor n 2)))))
+           (edit :spectral-chain-filter-freeze (m)
+                 (resynthesise
+                  (filter-spectrum
+                   (freeze-spectrum
+                    (filter-spectrum (analyse s :size 64 :hop 16) '((0 1.0) (1000 0.5)))
+                    :at (fr (random (max 1 n) rng))
+                    :duration (fr out-n))
+                   '((0 0.0) (1000 -6.0)) :unit :db))
                  (ref-new out-n (ref-channels m)))))))))
 
 (define-test s2a-real-ops-reference-model-tests

@@ -1468,8 +1468,10 @@ version. METHOD selects the algorithm:
   gain smoothing that releases on attacks and note leaps, oversampled period
   estimation at <= 32 kHz so bright 8 and 16 kHz tones track cleanly,
   per-channel envelopes blended by spectral similarity under :CHANNEL-LINK T so
-  different high notes on L and R stay balanced, envelope level held below the
-  lowest partial after smoothing, and never mixing original audio back in).
+  different high notes on L and R stay balanced (alike stereo shares one joint
+  envelope, while dense unlike stereo estimates per-channel envelopes and takes
+  about 1.6x as long), envelope level held below the lowest partial after
+  smoothing, and never mixing original audio back in).
   Formant correction fades out locally per bin for sparse partials spaced
   700-1000 Hz apart so high notes behave like :SHIFT even while a lower note
   plays underneath and equal-level high dyads keep both notes. :FORMANTS :KEEP

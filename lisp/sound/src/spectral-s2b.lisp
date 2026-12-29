@@ -874,3 +874,651 @@ Examples (engine):
       (if return-sound-p
           (resynthesise gated)
           gated))))
+
+;;;; ---------------------------------------------------------------------------
+;;;; S2b Task 5: TRACE-PARTIALS
+;;;; ---------------------------------------------------------------------------
+
+(defstruct (%trace-track (:copier %copy-trace-track))
+  "One tracked spectral partial for TRACE-PARTIALS."
+  (bin 1.0d0 :type double-float)
+  (v-bin 0.0d0 :type double-float)
+  (sm-pow 0.0d0 :type double-float)
+  (weight 0.0d0 :type double-float)
+  (l-bin 1 :type fixnum)
+  (r-bin 1 :type fixnum)
+  (active-p t :type boolean)
+  (miss-frames 0 :type fixnum))
+
+(defstruct %trace-peak
+  "One detected STFT magnitude peak with parabolic bin/dBFS estimate and mainlobe span."
+  (k 1 :type fixnum)
+  (bin 1.0d0 :type double-float)
+  (amp 0.0d0 :type double-float)
+  (db -300.0d0 :type double-float)
+  (l-bin 1 :type fixnum)
+  (r-bin 1 :type fixnum))
+
+(defun %validate-trace-options (count lo hi floor hysteresis attack release)
+  (unless (and (integerp count) (>= count 1))
+    (error 'sound-error
+           :message (format nil "trace-partials: COUNT must be a positive integer, got ~S." count)))
+  (unless (and (%finite-real-p lo) (>= (float lo 1.0d0) 0.0d0) (<= (float lo 1.0d0) 1.0d9))
+    (error 'sound-error
+           :message (format nil "trace-partials: :LO must be a finite real in [0, 1e9] Hz, got ~S." lo)))
+  (when hi
+    (unless (and (%finite-real-p hi)
+                 (> (float hi 1.0d0) (float lo 1.0d0))
+                 (<= (float hi 1.0d0) 1.0d9))
+      (error 'sound-error
+             :message (format nil "trace-partials: :HI must be NIL or a finite real > :LO in Hz, got ~S." hi))))
+  (when floor
+    (unless (and (%finite-real-p floor) (<= -1000.0d0 (float floor 1.0d0) 1000.0d0))
+      (error 'sound-error
+             :message (format nil "trace-partials: :FLOOR must be NIL or a finite real in [-1000, 1000] dBFS, got ~S." floor))))
+  (unless (and (%finite-real-p hysteresis) (<= 0.0d0 (float hysteresis 1.0d0) 1000.0d0))
+    (error 'sound-error
+           :message (format nil "trace-partials: :HYSTERESIS must be a finite real in [0, 1000] dB, got ~S." hysteresis)))
+  (unless (and (%finite-real-p attack) (<= 0.0d0 (float attack 1.0d0) 1.0d6))
+    (error 'sound-error
+           :message (format nil "trace-partials: :ATTACK must be a finite real in [0, 1e6] seconds, got ~S." attack)))
+  (unless (and (%finite-real-p release) (<= 0.0d0 (float release 1.0d0) 1.0d6))
+    (error 'sound-error
+           :message (format nil "trace-partials: :RELEASE must be a finite real in [0, 1e6] seconds, got ~S." release))))
+
+(defun %trace-window-lobe-params (window)
+  "Returns (VALUES MAX-LOBE-RADIUS MAINLOBE-CUTOFF-RATIO) tuned to WINDOW's mainlobe width
+so monotonic mainlobe masking captures the full sinusoid mainlobe (zero hop-rate beating)
+without bleeding into first sidelobes."
+  (let ((wname (if (consp window) (car window) window)))
+    (case wname
+      (:rect (values 2 0.08d0))
+      ((:hann :hamming :tukey) (values 3 0.04d0))
+      (otherwise (values 4 0.015d0)))))
+
+(defun %trace-find-peaks (mag nbins lo-bin hi-bin floor-db max-rad lobe-cut)
+  "Detects all local magnitude maxima in [LO-BIN .. HI-BIN] (excluding DC bin 0 and
+Nyquist bin NBINS-1). Exact equal-bin plateaus (such as half-bin sinusoids) yield a
+single peak. Parabolic log-magnitude interpolation estimates sub-bin frequency and
+scalloping-compensated dBFS level; each peak records its monotonic mainlobe [L-BIN..R-BIN]."
+  (declare (type (simple-array double-float (*)) mag)
+           (type fixnum nbins lo-bin hi-bin max-rad)
+           (type double-float lobe-cut))
+  (let ((peaks nil)
+        (k (max 1 lo-bin))
+        (last-k (min hi-bin (- nbins 2))))
+    (declare (type fixnum k last-k))
+    (when (<= k last-k)
+      (loop while (<= k last-k)
+            do (let ((mk (aref mag k))
+                     (left-m (if (= k 1) (* 2.0d0 (aref mag 0)) (aref mag (1- k)))))
+                 (declare (type double-float mk left-m))
+                 (if (and (> mk 1.0d-12)
+                          (> mk left-m))
+                     (let ((j k))
+                       (declare (type fixnum j))
+                       (loop while (and (< j last-k) (= (aref mag (1+ j)) mk))
+                             do (incf j))
+                       (let ((right-m (if (= j (- nbins 2))
+                                          (* 2.0d0 (aref mag (1- nbins)))
+                                          (aref mag (1+ j)))))
+                         (declare (type double-float right-m))
+                         (if (> mk right-m)
+                             (let* ((c (ash (+ k j) -1))
+                                    (mc (aref mag c))
+                                    (fbin (float c 1.0d0))
+                                    (pamp mc))
+                               (declare (type fixnum c)
+                                        (type double-float mc fbin pamp))
+                               (when (and (> c 0) (< c (1- nbins)))
+                                 (let* ((ml (max 1.0d-15 (if (= c 1) (* 2.0d0 (aref mag 0)) (aref mag (1- c)))))
+                                        (m0 (max 1.0d-15 mc))
+                                        (mr (max 1.0d-15 (if (= c (- nbins 2)) (* 2.0d0 (aref mag (1- nbins))) (aref mag (1+ c)))))
+                                        (la (log ml))
+                                        (lb (log m0))
+                                        (lc (log mr))
+                                        (den (+ la (* -2.0d0 lb) lc)))
+                                   (declare (type double-float ml m0 mr la lb lc den))
+                                   (when (< den -1.0d-12)
+                                     (let ((delta (max -0.5d0
+                                                       (min 0.5d0
+                                                            (/ (* 0.5d0 (- la lc)) den)))))
+                                       (setf fbin (+ (float c 1.0d0) delta)
+                                             pamp (exp (- lb (* 0.25d0 (- la lc) delta))))))))
+                               (let ((pdb (* 20.0d0 (log (max pamp 1.0d-15) 10.0d0))))
+                                 (declare (type double-float pdb))
+                                 (when (or (null floor-db) (>= pdb (the double-float floor-db)))
+                                   (let ((l k)
+                                         (r j)
+                                         (cut (* lobe-cut mc)))
+                                     (declare (type fixnum l r)
+                                              (type double-float cut))
+                                     (loop while (and (> l 1)
+                                                      (< (- k l) max-rad)
+                                                      (< (aref mag (1- l)) (aref mag l))
+                                                      (>= (aref mag (1- l)) cut))
+                                           do (decf l))
+                                     (loop while (and (< r (- nbins 2))
+                                                      (< (- r j) max-rad)
+                                                      (< (aref mag (1+ r)) (aref mag r))
+                                                      (>= (aref mag (1+ r)) cut))
+                                           do (incf r))
+                                     (push (make-%trace-peak :k c :bin fbin :amp pamp :db pdb
+                                                             :l-bin l :r-bin r)
+                                           peaks))))
+                               (setf k (1+ j)))
+                             (setf k (1+ j)))))
+                     (incf k)))))
+    (nreverse peaks)))
+
+(defun %trace-copy-state (state)
+  "Deep-copies partial tracker state (VECTOR of (TRACK-LIST . SM-MAG-OR-NIL) per slot)."
+  (let* ((slots (length state))
+         (copy (make-array slots)))
+    (dotimes (s slots copy)
+      (let ((cell (aref state s)))
+        (setf (aref copy s)
+              (cons (mapcar #'%copy-trace-track (car cell))
+                    (when (cdr cell)
+                      (copy-seq (the (simple-array double-float (*)) (cdr cell))))))))))
+
+(defun %trace-make-initial-state (slots nbins use-sm-p)
+  (let ((st (make-array slots)))
+    (dotimes (s slots st)
+      (setf (aref st s)
+            (cons nil
+                  (when use-sm-p
+                    (make-array nbins :element-type 'double-float :initial-element 0.0d0)))))))
+
+(defun %trace-step-frame! (in-mags in-phases out-mags out-phases
+                           state det-mag mask
+                           nch nbins inv-wsum scale-int
+                           eff-count lo-bin hi-bin floor-db
+                           hyst-db a-atk a-rel a-rk
+                           max-rad lobe-cut linked-p)
+  "Advances partial tracking STATE by one STFT frame from IN-MAGS.
+Detects parabolic-interpolated peaks in [LO-BIN..HI-BIN] above FLOOR-DB, performs
+velocity-assisted greedy frequency matching to active and releasing tracks, ranks
+candidates with +HYST-DB incumbency bonus and 40 ms RMS level steadying (when
+HYST-DB > 0), updates exponential attack/release track weights, and when OUT-MAGS
+and OUT-PHASES are non-NIL applies the full monotonic mainlobe mask zero-phase."
+  (declare (type simple-vector in-mags state)
+           (type (simple-array double-float (*)) det-mag mask)
+           (type fixnum nch nbins eff-count lo-bin hi-bin max-rad)
+           (type double-float inv-wsum scale-int hyst-db a-atk a-rel a-rk lobe-cut))
+  (let ((slots (if linked-p 1 nch))
+        (last-bin (1- nbins))
+        (one-m-atk (- 1.0d0 a-atk))
+        (one-m-rk (- 1.0d0 a-rk))
+        (use-sm-p (> a-rk 0.0d0)))
+    (declare (type fixnum slots last-bin)
+             (type double-float one-m-atk one-m-rk))
+    (dotimes (s slots)
+      ;; 1. Coherent window-gain calibrated magnitude (max across channels when linked
+      ;;    so hard-panned mono in stereo matches mono identically).
+      (if linked-p
+          (progn
+            (let ((m0 0.0d0) (mn 0.0d0))
+              (declare (type double-float m0 mn))
+              (dotimes (c nch)
+                (let* ((mc (the (simple-array double-float (*)) (aref in-mags c)))
+                       (a0 (* (aref mc 0) inv-wsum))
+                       (an (* (aref mc last-bin) inv-wsum)))
+                  (when (> a0 m0) (setf m0 a0))
+                  (when (> an mn) (setf mn an))))
+              (setf (aref det-mag 0) m0
+                    (aref det-mag last-bin) mn))
+            (loop for k from 1 below last-bin
+                  do (let ((mk 0.0d0))
+                       (declare (type double-float mk))
+                       (dotimes (c nch)
+                         (let* ((mc (the (simple-array double-float (*)) (aref in-mags c)))
+                                (a (* (aref mc k) scale-int)))
+                           (when (> a mk) (setf mk a))))
+                       (setf (aref det-mag k) mk))))
+          (let ((mc (the (simple-array double-float (*)) (aref in-mags s))))
+            (setf (aref det-mag 0) (* (aref mc 0) inv-wsum)
+                  (aref det-mag last-bin) (* (aref mc last-bin) inv-wsum))
+            (loop for k from 1 below last-bin
+                  do (setf (aref det-mag k) (* (aref mc k) scale-int)))))
+      ;; 2. Update per-bin 40 ms RMS ranking reference (only when hysteresis > 0)
+      (let* ((cell (aref state s))
+             (tracks (car cell))
+             (sm-mag (cdr cell)))
+        (when use-sm-p
+          (let ((sm (the (simple-array double-float (*)) sm-mag)))
+            (loop for k from 1 below last-bin
+                  for mk = (aref det-mag k)
+                  for sp = (aref sm k)
+                  do (setf (aref sm k) (sqrt (+ (* a-rk sp sp) (* one-m-rk mk mk)))))))
+        ;; 3. Detect local peaks in [LO-BIN..HI-BIN]
+        (let* ((peaks (%trace-find-peaks det-mag nbins lo-bin hi-bin floor-db max-rad lobe-cut))
+               (pvec (coerce peaks 'vector))
+               (np (length pvec))
+               (tvec (coerce tracks 'vector))
+               (nt (length tvec))
+               (peak-used (make-array np :element-type 'bit :initial-element 0))
+               (trk-match (make-array nt :initial-element nil))
+               (pairs nil))
+          ;; 4. Velocity-assisted frequency matching (active tracks preferred over releasing)
+          (dotimes (ti nt)
+            (let* ((tr (aref tvec ti))
+                   (pred (+ (%trace-track-bin tr) (* 0.7d0 (%trace-track-v-bin tr))))
+                   (rad (max 1.8d0 (* 0.06d0 (%trace-track-bin tr)))))
+              (declare (type double-float pred rad))
+              (dotimes (pi-idx np)
+                (let* ((pk (aref pvec pi-idx))
+                       (dist (abs (- (%trace-peak-bin pk) pred))))
+                  (declare (type double-float dist))
+                  (when (<= dist rad)
+                    (let ((cost (+ (/ dist rad) (if (%trace-track-active-p tr) 0.0d0 0.25d0))))
+                      (push (list cost ti pi-idx) pairs)))))))
+          (when pairs
+            (setf pairs (sort pairs #'< :key #'first))
+            (dolist (pr pairs)
+              (let ((ti (second pr))
+                    (pi-idx (third pr)))
+                (when (and (null (aref trk-match ti)) (zerop (sbit peak-used pi-idx)))
+                  (setf (aref trk-match ti) pi-idx
+                        (sbit peak-used pi-idx) 1)))))
+          ;; 5. Score matched tracks (with hysteresis bonus + track-following RMS EMA)
+          ;;    and unmatched candidate peaks (damped on 1-frame spikes via SM-MAG)
+          (let ((cands nil))
+            (dotimes (ti nt)
+              (let ((pi-idx (aref trk-match ti)))
+                (when pi-idx
+                  (let* ((tr (aref tvec ti))
+                         (pk (aref pvec pi-idx))
+                         (amp (%trace-peak-amp pk))
+                         (p-inst (* amp amp))
+                         (new-smp (if use-sm-p
+                                      (+ (* a-rk (%trace-track-sm-pow tr)) (* one-m-rk p-inst))
+                                      p-inst))
+                         (rk-db (* 10.0d0 (log (max new-smp 1.0d-30) 10.0d0)))
+                         (bonus (if (%trace-track-active-p tr) hyst-db (* 0.5d0 hyst-db))))
+                    (push (list (+ rk-db bonus) :track ti pi-idx new-smp) cands)))))
+            (dotimes (pi-idx np)
+              (when (zerop (sbit peak-used pi-idx))
+                (let* ((pk (aref pvec pi-idx))
+                       (amp (%trace-peak-amp pk))
+                       (p-inst (* amp amp))
+                       (cdb (if use-sm-p
+                                (let ((smv (aref (the (simple-array double-float (*)) sm-mag)
+                                                 (%trace-peak-k pk))))
+                                  (min (%trace-peak-db pk)
+                                       (* 20.0d0 (log (max smv 1.0d-15) 10.0d0))))
+                                (%trace-peak-db pk))))
+                  (push (list cdb :new nil pi-idx p-inst) cands))))
+            (when cands
+              (setf cands (sort cands #'> :key #'first)))
+            ;; 6. Promote top EFF-COUNT winners; smoothly release unmatched/evicted tracks
+            (let ((win-trks (make-array nt :element-type 'bit :initial-element 0))
+                  (new-tracks nil)
+                  (n-active 0))
+              (dolist (c cands)
+                (when (< n-active eff-count)
+                  (let ((kind (second c))
+                        (ti (third c))
+                        (pi-idx (fourth c))
+                        (smp (fifth c)))
+                    (let ((pk (aref pvec pi-idx)))
+                      (incf n-active)
+                      (if (eq kind :track)
+                          (let* ((tr (aref tvec ti))
+                                 (dv (- (%trace-peak-bin pk) (%trace-track-bin tr)))
+                                 (nw (+ (* a-atk (%trace-track-weight tr)) one-m-atk)))
+                            (setf (sbit win-trks ti) 1
+                                  (%trace-track-v-bin tr) (+ (* 0.5d0 (%trace-track-v-bin tr)) (* 0.5d0 dv))
+                                  (%trace-track-bin tr) (%trace-peak-bin pk)
+                                  (%trace-track-sm-pow tr) smp
+                                  (%trace-track-weight tr) nw
+                                  (%trace-track-l-bin tr) (%trace-peak-l-bin pk)
+                                  (%trace-track-r-bin tr) (%trace-peak-r-bin pk)
+                                  (%trace-track-active-p tr) t
+                                  (%trace-track-miss-frames tr) 0)
+                            (push tr new-tracks))
+                          (push (make-%trace-track :bin (%trace-peak-bin pk)
+                                                   :v-bin 0.0d0
+                                                   :sm-pow smp
+                                                   :weight one-m-atk
+                                                   :l-bin (%trace-peak-l-bin pk)
+                                                   :r-bin (%trace-peak-r-bin pk)
+                                                   :active-p t
+                                                   :miss-frames 0)
+                                new-tracks))))))
+              (dotimes (ti nt)
+                (when (zerop (sbit win-trks ti))
+                  (let* ((tr (aref tvec ti))
+                         (nw (* a-rel (%trace-track-weight tr))))
+                    (when (> nw 1.0d-4)
+                      (let ((misses (1+ (%trace-track-miss-frames tr))))
+                        (setf (%trace-track-active-p tr) nil
+                              (%trace-track-miss-frames tr) misses
+                              (%trace-track-weight tr) nw)
+                        ;; Coast predicted frequency for up to 2 frames so crossing partials re-lock
+                        (when (<= misses 2)
+                          (setf (%trace-track-bin tr)
+                                (max 1.0d0
+                                     (min (float (- nbins 2) 1.0d0)
+                                          (+ (%trace-track-bin tr) (* 0.5d0 (%trace-track-v-bin tr)))))))
+                        (push tr new-tracks))))))
+              (setf (car cell) (nreverse new-tracks)))))
+        ;; 7. When writing output, build full monotonic mainlobe mask & apply zero-phase
+        (when (and out-mags out-phases)
+          (fill mask 0.0d0)
+          (dolist (tr (car cell))
+            (let ((w (%trace-track-weight tr))
+                  (lb (%trace-track-l-bin tr))
+                  (rb (%trace-track-r-bin tr)))
+              (declare (type double-float w)
+                       (type fixnum lb rb))
+              (loop for b from lb to rb
+                    do (when (> w (aref mask b))
+                         (setf (aref mask b) w)))))
+          (if linked-p
+              (dotimes (c nch)
+                (let ((im (the (simple-array double-float (*)) (aref in-mags c)))
+                      (ip (the (simple-array double-float (*)) (aref in-phases c)))
+                      (om (the (simple-array double-float (*)) (aref out-mags c)))
+                      (op (the (simple-array double-float (*)) (aref out-phases c))))
+                  (dotimes (k nbins)
+                    (setf (aref om k) (* (aref im k) (aref mask k))
+                          (aref op k) (aref ip k)))
+                  (%sanitize-dc-nyquist-polar om op nbins)))
+              (let ((im (the (simple-array double-float (*)) (aref in-mags s)))
+                    (ip (the (simple-array double-float (*)) (aref in-phases s)))
+                    (om (the (simple-array double-float (*)) (aref out-mags s)))
+                    (op (the (simple-array double-float (*)) (aref out-phases s))))
+                (dotimes (k nbins)
+                  (setf (aref om k) (* (aref im k) (aref mask k))
+                        (aref op k) (aref ip k)))
+                (%sanitize-dc-nyquist-polar om op nbins))))))))
+
+(defun %make-traced-spectral (parent count lo hi floor hysteresis attack release channel-link)
+  (let* ((spec-id (next-spectral-id))
+         (nch (spectral-channels parent))
+         (nbins (spectral-bin-count parent))
+         (fft-size (spectral-fft-size parent))
+         (hop (spectral-hop parent))
+         (sr (spectral-rate parent))
+         (out-frames (spectral-audio-frames parent))
+         (mcount (spectral-frame-count parent))
+         (fmt (spectral-format parent))
+         (win-spec (spectral-window parent))
+         (eff-count (min count (max 1 (floor nbins 2))))
+         (bin-hz (/ (float sr 1.0d0) (float fft-size 1.0d0)))
+         (lo-hz (float lo 1.0d0))
+         (hi-hz (if hi (float hi 1.0d0) (* 0.5d0 (float sr 1.0d0))))
+         (lo-bin (max 1 (ceiling (/ lo-hz bin-hz))))
+         (hi-bin (min (- nbins 2) (floor (/ hi-hz bin-hz))))
+         (floor-db (when floor (float floor 1.0d0)))
+         (hyst-db (float hysteresis 1.0d0))
+         (atk-s (float attack 1.0d0))
+         (rel-s (float release 1.0d0))
+         (dt (/ (float hop 1.0d0) (float sr 1.0d0)))
+         (a-atk (if (> atk-s 1.0d-9) (exp (- (/ dt atk-s))) 0.0d0))
+         (a-rel (if (> rel-s 1.0d-9) (exp (- (/ dt rel-s))) 0.0d0))
+         (a-rk  (if (> hyst-db 1.0d-9) (exp (- (/ dt 0.040d0))) 0.0d0))
+         (use-sm-p (> a-rk 0.0d0))
+         (stateful-p (or (> a-atk 0.0d0) (> a-rel 0.0d0) use-sm-p))
+         (linked-p (and channel-link (> nch 1)))
+         (slots (if linked-p 1 nch))
+         (analyse-p (eq (spectral-stream-kind parent) :analyse))
+         (parent-frame-fn (spectral-frame-fn parent))
+         (stateless-up-p (or analyse-p parent-frame-fn))
+         (src-sound (spectral-source-sound parent))
+         (op-desc (list :trace-partials eff-count
+                        :lo lo-hz :hi (when hi hi-hz) :floor floor-db
+                        :hysteresis hyst-db :attack atk-s :release rel-s
+                        :channel-link (if channel-link t nil)))
+         (ckpt-bytes (* slots (+ (if use-sm-p (* nbins 8) 0) (* (min eff-count 64) 64))))
+         (bps (if (eq fmt :f64) 8 4)))
+    (multiple-value-bind (max-rad lobe-cut) (%trace-window-lobe-params win-spec)
+      (labels ((window-cal ()
+                 (multiple-value-bind (win-vec denom) (%ensure-spectral-window parent)
+                   (declare (ignore denom))
+                   (let ((wsum 0.0d0))
+                     (declare (type double-float wsum))
+                     (dotimes (i (length win-vec))
+                       (incf wsum (aref win-vec i)))
+                     (let ((inv (if (> wsum 1.0d-12) (/ 1.0d0 wsum) 1.0d0)))
+                       (values win-vec inv (* 2.0d0 inv))))))
+               (fill-parent-frame (frame-idx in-m in-p reader win-vec x-buf re im)
+                 (if parent-frame-fn
+                     (dotimes (c nch)
+                       (funcall parent-frame-fn c frame-idx (aref in-m c) (aref in-p c)))
+                     (let ((start (%stft-frame-start frame-idx fft-size hop)))
+                       (%reader-ensure-range reader start (+ start fft-size) nil)
+                       (dotimes (c nch)
+                         (%reader-fill-windowed-frame reader start fft-size win-vec c x-buf nil)
+                         (nami-engine/measure:fft-real x-buf re im)
+                         (%cartesian->polar re im (aref in-m c) (aref in-p c) nbins)))))
+               (compute-trace-block (block-idx want-channel)
+                 (multiple-value-bind (win-vec inv-wsum scale-int) (window-cal)
+                   (let* ((bsz +spectral-cache-block-frames+)
+                          (f-start (* block-idx bsz))
+                          (f-end (min mcount (+ f-start bsz)))
+                          (len (- f-end f-start))
+                          (reader (unless parent-frame-fn
+                                    (%new-audio-window-reader src-sound fft-size)))
+                          (x-buf (unless parent-frame-fn
+                                   (make-array fft-size :element-type 'double-float :initial-element 0.0d0)))
+                          (re (unless parent-frame-fn
+                                (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+                          (im (unless parent-frame-fn
+                                (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+                          (in-m (allocate-f64-channels nch nbins))
+                          (in-p (allocate-f64-channels nch nbins))
+                          (out-m (allocate-f64-channels nch nbins))
+                          (out-p (allocate-f64-channels nch nbins))
+                          (det-mag (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+                          (mask (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+                          (st nil))
+                     (if (or (= block-idx 0) (not stateful-p))
+                         (setf st (%trace-make-initial-state slots nbins use-sm-p))
+                         (let ((b0 block-idx)
+                               (found nil))
+                           (loop while (and (> b0 0) (not found))
+                                 do (multiple-value-bind (ck hit)
+                                        (cache-get (list :trace-ckpt spec-id b0))
+                                      (if hit
+                                          (setf found ck)
+                                          (decf b0))))
+                           (setf st (if found
+                                        (%trace-copy-state found)
+                                        (%trace-make-initial-state slots nbins use-sm-p)))
+                           (loop for b from b0 below block-idx
+                                 do (let* ((cs (* b bsz))
+                                           (ce (min mcount (+ cs bsz))))
+                                      (loop for m from cs below ce
+                                            do (%check-cancel nil)
+                                               (fill-parent-frame m in-m in-p reader win-vec x-buf re im)
+                                               (%trace-step-frame! in-m in-p nil nil
+                                                                   st det-mag mask
+                                                                   nch nbins inv-wsum scale-int
+                                                                   eff-count lo-bin hi-bin floor-db
+                                                                   hyst-db a-atk a-rel a-rk
+                                                                   max-rad lobe-cut linked-p))
+                                      (cache-put (list :trace-ckpt spec-id (1+ b))
+                                                 (%trace-copy-state st)
+                                                 ckpt-bytes)))))
+                     (let ((mags-by-ch (make-array nch))
+                           (phases-by-ch (make-array nch)))
+                       (dotimes (c nch)
+                         (setf (aref mags-by-ch c) (make-array len)
+                               (aref phases-by-ch c) (make-array len)))
+                       (dotimes (i len)
+                         (%check-cancel nil)
+                         (let ((m (+ f-start i)))
+                           (fill-parent-frame m in-m in-p reader win-vec x-buf re im)
+                           (%trace-step-frame! in-m in-p out-m out-p
+                                               st det-mag mask
+                                               nch nbins inv-wsum scale-int
+                                               eff-count lo-bin hi-bin floor-db
+                                               hyst-db a-atk a-rel a-rk
+                                               max-rad lobe-cut linked-p)
+                           (dotimes (c nch)
+                             (setf (aref (aref mags-by-ch c) i) (%store-polar-array (aref out-m c) fmt)
+                                   (aref (aref phases-by-ch c) i) (%store-polar-array (aref out-p c) fmt)))))
+                       (when (and stateful-p (< f-end mcount))
+                         (cache-put (list :trace-ckpt spec-id (1+ block-idx))
+                                    (%trace-copy-state st)
+                                    ckpt-bytes))
+                       (let ((blk-bytes (* len nbins 2 bps)))
+                         (dotimes (c nch)
+                           (unless (= c want-channel)
+                             (cache-put (list :spectral-block spec-id c block-idx)
+                                        (cons (aref mags-by-ch c) (aref phases-by-ch c))
+                                        blk-bytes))))
+                       (cons (aref mags-by-ch want-channel)
+                             (aref phases-by-ch want-channel)))))))
+        (%make-spectral
+         :id spec-id
+         :source-sound src-sound
+         :parent parent
+         :operation op-desc
+         :rate sr
+         :channels nch
+         :audio-frames out-frames
+         :fft-size fft-size
+         :hop hop
+         :window win-spec
+         :frame-count mcount
+         :bin-count nbins
+         :format fmt
+         :map-kind (spectral-map-kind parent)
+         :stream-kind :trace-partials
+         :stream-maker
+         (lambda (cancel-check)
+           (multiple-value-bind (win-vec inv-wsum scale-int) (window-cal)
+             (declare (ignore win-vec))
+             (let ((up (%make-spectral-stream parent cancel-check))
+                   (in-m (allocate-f64-channels nch nbins))
+                   (in-p (allocate-f64-channels nch nbins))
+                   (st (%trace-make-initial-state slots nbins use-sm-p))
+                   (det-mag (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+                   (mask (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+               (lambda (frame-idx out-mags out-phases)
+                 (funcall up frame-idx in-m in-p)
+                 (%trace-step-frame! in-m in-p out-mags out-phases
+                                     st det-mag mask
+                                     nch nbins inv-wsum scale-int
+                                     eff-count lo-bin hi-bin floor-db
+                                     hyst-db a-atk a-rel a-rk
+                                     max-rad lobe-cut linked-p)))))
+         :block-fn
+         (when stateless-up-p
+           (lambda (spec channel block-idx)
+             (declare (ignore spec))
+             (compute-trace-block block-idx channel)))
+         :frame-fn
+         (when stateless-up-p
+           (lambda (channel frame-idx dst-mag dst-phase)
+             (let* ((bsz +spectral-cache-block-frames+)
+                    (block-idx (floor frame-idx bsz))
+                    (offset (- frame-idx (* block-idx bsz)))
+                    (key (list :spectral-block spec-id channel block-idx))
+                    (blk (multiple-value-bind (hit found-p) (cache-get key)
+                           (if found-p
+                               hit
+                               (let* ((computed (compute-trace-block block-idx channel))
+                                      (blk-bytes (* (length (car computed)) nbins 2 bps)))
+                                 (cache-put key computed blk-bytes))))))
+               (let ((src-m (aref (car blk) offset))
+                     (src-p (aref (cdr blk) offset)))
+                 (if (typep src-m '(simple-array single-float (*)))
+                     (dotimes (k nbins)
+                       (setf (aref dst-mag k) (float (aref src-m k) 1.0d0)
+                             (aref dst-phase k) (float (aref src-p k) 1.0d0)))
+                     (progn
+                       (replace dst-mag src-m)
+                       (replace dst-phase src-p)))))))
+         :window-vec (spectral-window-vec parent)
+         :wola-denom-period (spectral-wola-denom-period parent))))))
+
+(defun trace-partials (input count &key (lo 0.0d0)
+                                        (hi nil)
+                                        (floor nil)
+                                        (hysteresis 3.0d0)
+                                        (attack 0.020d0)
+                                        (release 0.040d0)
+                                        (channel-link t)
+                                        (fft-size nil fft-size-p)
+                                        (hop nil hop-p)
+                                        (window :hann window-p)
+                                        region (crossfade *default-crossfade*))
+  "Retains only the COUNT strongest tracked spectral partials in each STFT frame
+while zeroing all other bins and keeping phases untouched (zero-phase, preserving
+stereo imaging).
+
+In most musical signals the strongest partials are the lowest ones (fundamentals
+and lower harmonics); use :LO and :HI (in Hz) to restrict tracking to a higher
+register or narrower band.
+
+Peak detection, tracking, and anti-flicker protections:
+- Parabolic log-magnitude peak detection (excluding DC and Nyquist) with full
+  monotonic mainlobe masking captures each partial's complete window mainlobe,
+  eliminating hop-rate amplitude beating on off-bin sinusoids.
+- :LO (default 0 Hz, finite real >= 0) and :HI (default NIL = Nyquist, must be
+  > :LO when given) limit partial search to [LO, HI] Hz.
+- :FLOOR (default NIL = no floor, or finite real in [-1000, 1000] dBFS) ignores
+  peaks weaker than :FLOOR using coherent window-gain calibration (a 0 dBFS
+  sinusoid reads 0 dBFS regardless of :FFT-SIZE or :WINDOW).
+- :HYSTERESIS (default 3.0 dB, finite real in [0, 1000]) gives active tracked
+  partials a frequency-matched incumbency bonus (with velocity-assisted matching
+  across glides, vibrato, and crossings plus 40 ms RMS level steadying) so
+  equally loud chord notes and competing harmonics do not flicker in and out.
+- :ATTACK (default 0.020 s, >= 0) and :RELEASE (default 0.040 s, >= 0) apply
+  smooth exponential birth and death ramps when partials enter or leave.
+- :CHANNEL-LINK T (default) tracks partials from the maximum calibrated magnitude
+  across channels and applies one shared mask so stereo ILD/ITD stay locked and
+  hard-panned sources match mono identically.
+
+When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 85 ms
+(2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with :HOP FFT-SIZE/4
+for high frequency resolution on low notes and close chords. Computes piece by
+piece (:LOCAL) using cached 64-frame checkpoints when upstream supports random
+frame access. Polymorphic: accepts a SOUND (optionally scoped by :REGION with
+:CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION, :FFT-SIZE, :HOP,
+and :WINDOW signal SOUND-ERROR on SPECTRAL input). Regions, marks, labels, and
+loops stay in place (or remain dropped if upstream was synthetic). PCM exactness
+is dropped.
+
+Examples (engine):
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.25d0 -0.25d0) :sample-rate 48000 :format :f64))
+       (tr (trace-partials s 4 :fft-size 64 :hop 16)))
+  (list (soundp tr) (sound-frames tr)))
+=> (T 4)"
+  (%validate-trace-options count lo hi floor hysteresis attack release)
+  (when (and (soundp input) region)
+    (let* ((eff-size (if fft-size-p fft-size (%default-pv-fft-size (sound-rate input) 85.0d0)))
+           (eff-hop (or hop (if (and (integerp eff-size) (>= eff-size 4))
+                                (floor eff-size 4)
+                                (max 1 (if (integerp eff-size) (floor eff-size 2) 1))))))
+      (%validate-fft-size-and-hop eff-size eff-hop "trace-partials")
+      (%validate-window-spec window)
+      (return-from trace-partials
+        (apply-to-region
+         input region
+         (lambda (sub)
+           (trace-partials sub count
+                           :lo lo
+                           :hi hi
+                           :floor floor
+                           :hysteresis hysteresis
+                           :attack attack
+                           :release release
+                           :channel-link channel-link
+                           :fft-size eff-size
+                           :hop eff-hop
+                           :window window))
+         :crossfade crossfade))))
+  (multiple-value-bind (parent return-sound-p)
+      (%resolve-spectral-input input "trace-partials"
+                               fft-size fft-size-p hop hop-p window window-p region
+                               :default-by-time t :default-ms 85.0d0)
+    (let ((traced (%make-traced-spectral parent count lo hi floor
+                                         hysteresis attack release channel-link)))
+      (if return-sound-p
+          (resynthesise traced)
+          traced))))

@@ -2749,6 +2749,56 @@ Examples:
 => 2
 ```
 
+### trace-partials
+
+`(input count &key (lo 0.0d0) (hi nil) (floor nil) (hysteresis 3.0d0) (attack 0.02d0) (release 0.04d0) (channel-link t) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+
+Retains only the COUNT strongest tracked spectral partials in each STFT frame
+while zeroing all other bins and keeping phases untouched (zero-phase, preserving
+stereo imaging).
+
+In most musical signals the strongest partials are the lowest ones (fundamentals
+and lower harmonics); use :LO and :HI (in Hz) to restrict tracking to a higher
+register or narrower band.
+
+Peak detection, tracking, and anti-flicker protections:
+- Parabolic log-magnitude peak detection (excluding DC and Nyquist) with full
+  monotonic mainlobe masking captures each partial's complete window mainlobe,
+  eliminating hop-rate amplitude beating on off-bin sinusoids.
+- :LO (default 0 Hz, finite real >= 0) and :HI (default NIL = Nyquist, must be
+  > :LO when given) limit partial search to [LO, HI] Hz.
+- :FLOOR (default NIL = no floor, or finite real in [-1000, 1000] dBFS) ignores
+  peaks weaker than :FLOOR using coherent window-gain calibration (a 0 dBFS
+  sinusoid reads 0 dBFS regardless of :FFT-SIZE or :WINDOW).
+- :HYSTERESIS (default 3.0 dB, finite real in [0, 1000]) gives active tracked
+  partials a frequency-matched incumbency bonus (with velocity-assisted matching
+  across glides, vibrato, and crossings plus 40 ms RMS level steadying) so
+  equally loud chord notes and competing harmonics do not flicker in and out.
+- :ATTACK (default 0.020 s, >= 0) and :RELEASE (default 0.040 s, >= 0) apply
+  smooth exponential birth and death ramps when partials enter or leave.
+- :CHANNEL-LINK T (default) tracks partials from the maximum calibrated magnitude
+  across channels and applies one shared mask so stereo ILD/ITD stay locked and
+  hard-panned sources match mono identically.
+
+When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 85 ms
+(2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with :HOP FFT-SIZE/4
+for high frequency resolution on low notes and close chords. Computes piece by
+piece (:LOCAL) using cached 64-frame checkpoints when upstream supports random
+frame access. Polymorphic: accepts a SOUND (optionally scoped by :REGION with
+:CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION, :FFT-SIZE, :HOP,
+and :WINDOW signal SOUND-ERROR on SPECTRAL input). Regions, marks, labels, and
+loops stay in place (or remain dropped if upstream was synthetic). PCM exactness
+is dropped.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.25d0 -0.25d0) :sample-rate 48000 :format :f64))
+       (tr (trace-partials s 4 :fft-size 64 :hop 16)))
+  (list (soundp tr) (sound-frames tr)))
+=> (T 4)
+```
+
 ### trim
 
 `(sound start end)`

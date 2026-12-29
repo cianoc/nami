@@ -53,9 +53,9 @@ Try to break the implementation and check whether the tests catch real faults:
   - [x] Implement `gate-spectrum` (coherent dBFS calibration, `:mode :db`/`:relative`, `:floor -18.0d0`, `:knee 6.0d0`, `:release 0.060d0`, `:freq-smooth 2`, 45 ms detector power steadying with `[T .. T + 4 dB]` fast-open blend, `:channel-link t`, default `nearest-pow2(43 ms)`, `:local` + 64-frame checkpoints; `:attack` removed after ablation showed 0.0 dB anti-chirp gain and −0.4 to −0.6 dB hit loss vs instant opening + WOLA overlap).
   - [x] Test all 7 signal classes **plus quiet hit after silence and reverb tail** + musical-noise ablations vs hard gate + checkpoints + random-chain tests + mutation checks; listening files in `~/Projects/nami-s2b-listening/03-gate/`.
 
-- [ ] **Task 5 (`L`): `trace-partials` [Cian fresh-Gemini review]**
-  - [ ] Implement `trace-partials` (parabolic peak + full monotonic mainlobe masking, frequency-matched tracking with `:hysteresis`, `:attack`/`:release` birth/death ramps, `:lo`/`:hi`, `:floor`, `:channel-link t`, default `nearest-pow2(85 ms)`, 64-frame checkpoints). Docstring notes strongest partials are usually lowest and `:lo`/`:hi` help.
-  - [ ] Test all 7 signal classes + zero hop-rate beating + zero rank-N flicker + checkpoints + random-chain tests + mutation checks; listening files in `~/Projects/nami-s2b-listening/04-trace/`.
+- [x] **Task 5 (`L`): `trace-partials` [Cian fresh-Gemini review]**
+  - [x] Implement `trace-partials` (parabolic peak + full monotonic mainlobe masking, frequency-matched tracking with `:hysteresis`, `:attack`/`:release` birth/death ramps, `:lo`/`:hi`, `:floor`, `:channel-link t`, default `nearest-pow2(85 ms)`, 64-frame checkpoints). Docstring notes strongest partials are usually lowest and `:lo`/`:hi` help.
+  - [x] Test all 7 signal classes + zero hop-rate beating + zero rank-N flicker + checkpoints + random-chain tests + mutation checks; listening files in `~/Projects/nami-s2b-listening/04-trace/`.
 
 - [ ] **Task 6 (`M`): `average-spectrum`**
   - [ ] Implement `average-spectrum` (single sound/`spectral` or weighted list → one steady sound/`spectral`; ignores silent frames `< −60 dB` from peak by default; $O(N)$ streaming, $O(1)$ `spectral-frame`, `:local` resynthesis, `:synthetic` provenance, default `nearest-pow2(85 ms)`). Docstring explains resulting pitch when two notes share a bin.

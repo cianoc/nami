@@ -102,7 +102,7 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                         (ref-edit (list ,@sources) (lambda ,sources ,model-form) :by-name ,by-name)
                       (return-from %random-real-s2a-step
                         (values new-s new-m lost warnings ,name ,drops-exact))))))
-      (case (random 26 rng)
+      (case (random 29 rng)
         (0 ;; resynthesise(analyse(s)) — in-place identity-map
          (edit :resynthesise (m)
                (resynthesise (analyse s :size 64 :hop 16 :window :hann))
@@ -305,6 +305,28 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                     :at (fr (random (max 1 n) rng))
                     :duration (fr out-n))
                    -24.0d0 :mode :relative))
+                 (ref-new out-n (ref-channels m)))))
+        (26 ;; trace-partials whole-sound (in-place identity-map)
+         (edit :trace-partials (m)
+               (trace-partials s 4 :fft-size 64 :hop 16)
+               m))
+        (27 ;; trace-partials :region (in-place inside region)
+         (when (> n 4)
+           (edit :trace-partials-region (m)
+                 (trace-partials s 4 :lo 100.0d0 :fft-size 64 :hop 16
+                                 :region (span a b) :crossfade 0)
+                 (ref-replace m a b (ref-slice m a b))
+                 :by-name t)))
+        (28 ;; spectral chain: analyse -> trace -> freeze -> trace -> resynthesise (stays :synthetic)
+         (let ((out-n (if small (+ 30 (random 80 rng)) (max 10 (floor n 2)))))
+           (edit :spectral-chain-trace-freeze (m)
+                 (resynthesise
+                  (trace-partials
+                   (freeze-spectrum
+                    (trace-partials (analyse s :size 64 :hop 16) 4)
+                    :at (fr (random (max 1 n) rng))
+                    :duration (fr out-n))
+                   2))
                  (ref-new out-n (ref-channels m)))))))))
 
 (define-test s2a-real-ops-reference-model-tests
@@ -352,7 +374,8 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                   :pv-pitch-shift :pv-pitch-shift-region
                   :shift-spectrum :shift-spectrum-region :spectral-chain-freeze-shift
                   :filter-spectrum :filter-spectrum-region :spectral-chain-filter-freeze
-                  :gate-spectrum :gate-spectrum-region :spectral-chain-gate-freeze))
+                  :gate-spectrum :gate-spectrum-region :spectral-chain-gate-freeze
+                  :trace-partials :trace-partials-region :spectral-chain-trace-freeze))
       (true (> (gethash op op-counts 0) 30)
             "Expected > 30 steps of ~S, got ~D" op (gethash op op-counts 0)))
     (clear-cache)))

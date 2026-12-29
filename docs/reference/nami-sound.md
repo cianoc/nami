@@ -2759,27 +2759,38 @@ Examples:
 
 Retains only the COUNT strongest tracked spectral partials in each STFT frame
 while zeroing all other bins and keeping phases untouched (zero-phase, preserving
-stereo imaging).
+stereo imaging). COUNT must be a positive integer (clamped internally to at most
+half the bin count).
 
 In most musical signals the strongest partials are the lowest ones (fundamentals
 and lower harmonics); use :LO and :HI (in Hz) to restrict tracking to a higher
-register or narrower band.
+register or narrower band. Tracing many partials on noisy speech consonants or
+broadband cymbals can sound watery because narrow peaks are picked out of noise.
 
 Peak detection, tracking, and anti-flicker protections:
 - Parabolic log-magnitude peak detection (excluding DC and Nyquist) with full
   monotonic mainlobe masking captures each partial's complete window mainlobe,
-  eliminating hop-rate amplitude beating on off-bin sinusoids.
-- :LO (default 0 Hz, finite real >= 0) and :HI (default NIL = Nyquist, must be
-  > :LO when given) limit partial search to [LO, HI] Hz.
+  eliminating hop-rate amplitude beating on off-bin sinusoids. Tones within 1-2
+  bins of DC or Nyquist (~12-24 Hz at the default frame size) overlap DC/Nyquist
+  skirts on wide-mainlobe windows such as :BLACKMAN-HARRIS.
+- :LO (default 0 Hz, finite real in [0, 1e9] Hz) and :HI (default NIL = Nyquist,
+  finite real in (:LO, 1e9] Hz) filter partials by their parabolic measured
+  frequency in [LO, HI] Hz.
 - :FLOOR (default NIL = no floor, or finite real in [-1000, 1000] dBFS) ignores
   peaks weaker than :FLOOR using coherent window-gain calibration (a 0 dBFS
-  sinusoid reads 0 dBFS regardless of :FFT-SIZE or :WINDOW).
-- :HYSTERESIS (default 3.0 dB, finite real in [0, 1000]) gives active tracked
-  partials a frequency-matched incumbency bonus (with velocity-assisted matching
-  across glides, vibrato, and crossings plus 40 ms RMS level steadying) so
-  equally loud chord notes and competing harmonics do not flicker in and out.
-- :ATTACK (default 0.020 s, >= 0) and :RELEASE (default 0.040 s, >= 0) apply
-  smooth exponential birth and death ramps when partials enter or leave.
+  sinusoid reads 0 dBFS regardless of :FFT-SIZE or :WINDOW; note that :RECT and
+  :TUKEY read off-bin :FLOOR levels less accurately than smooth bell windows).
+- :HYSTERESIS (default 3.0 dB, finite real in [0, 1000]) gives established
+  tracked partials a bounded incumbency bonus with unified amplitude-EMA
+  strength (20 ms rise / 12 ms fall) across active, releasing, and silent
+  waiting tracks. Incumbency builds over ~60 ms from 0 on new partials, coasts
+  for up to 2 missed frames across partial crossings, drops immediately when a
+  sounding partial loses its slot, and drains against any rival staying at least
+  1.5 dB louder (min(1.5, 0.5 * :HYSTERESIS) dB) so a clearly louder rival wins
+  within ~80 ms. A rival less than 1.5 dB louder may be kept waiting.
+- :ATTACK (default 0.020 s, finite real in [0, 1e6]) and :RELEASE (default
+  0.040 s, finite real in [0, 1e6]) apply smooth exponential birth and death
+  ramps when partials enter or leave.
 - :CHANNEL-LINK T (default) tracks partials from the maximum calibrated magnitude
   across channels and applies one shared mask so stereo ILD/ITD stay locked and
   hard-panned sources match mono identically.

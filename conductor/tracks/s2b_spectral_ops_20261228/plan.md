@@ -50,7 +50,7 @@ Try to break the implementation and check whether the tests catch real faults:
   - [x] Test all 7 signal classes + `:region` + `spectral` chains + random-chain property tests + mutation checks; listening files in `~/Projects/nami-s2b-listening/02-filter/`.
 
 - [x] **Task 4 (`M`): `gate-spectrum` [Cian fresh-Gemini review]**
-  - [x] Implement `gate-spectrum` (coherent dBFS calibration, `:mode :db`/`:relative`, `:floor`, `:knee`, `:release`, `:freq-smooth`, `:channel-link t`, default `nearest-pow2(43 ms)`, `:local` + 64-frame checkpoints; `:attack` removed after ablation showed 0.0 dB anti-chirp gain and −0.4 to −0.6 dB hit loss vs instant opening + WOLA overlap).
+  - [x] Implement `gate-spectrum` (coherent dBFS calibration, `:mode :db`/`:relative`, `:floor -18.0d0`, `:knee 6.0d0`, `:release 0.060d0`, `:freq-smooth 2`, 45 ms detector power steadying with `[T .. T + 4 dB]` fast-open blend, `:channel-link t`, default `nearest-pow2(43 ms)`, `:local` + 64-frame checkpoints; `:attack` removed after ablation showed 0.0 dB anti-chirp gain and −0.4 to −0.6 dB hit loss vs instant opening + WOLA overlap).
   - [x] Test all 7 signal classes **plus quiet hit after silence and reverb tail** + musical-noise ablations vs hard gate + checkpoints + random-chain tests + mutation checks; listening files in `~/Projects/nami-s2b-listening/03-gate/`.
 
 - [ ] **Task 5 (`L`): `trace-partials` [Cian fresh-Gemini review]**

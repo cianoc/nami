@@ -27,7 +27,7 @@
    - `:unit :linear` (default, `>= 0`) or `:unit :db` (`<= -120` → `0.0`).
    - Measure hit time-spread and frame wrap-around on a hit with a steep edge, and state in the docstring how steep is safe at the default frame size (`nearest-pow2(43 ms)`).
 4. **`gate-spectrum`:**
-   - Coherent window-gain dBFS calibration (`:mode :db` or `:relative`), `:floor -80.0d0`, `:knee 6.0d0`, `:release 0.060d0`, `:freq-smooth 1`, `:channel-link t`, default `nearest-pow2(43 ms)`. (`:attack` removed after ablation showed zero anti-chirp gain vs instant opening + WOLA overlap while costing hit attacks.)
+   - Coherent window-gain dBFS calibration (`:mode :db` or `:relative`), `:floor -18.0d0`, `:knee 6.0d0`, `:release 0.060d0`, `:freq-smooth 2`, 45 ms detector power steadying near/below threshold (with `[T .. T + 4 dB]` fast-open blend for attacks), `:channel-link t`, default `nearest-pow2(43 ms)`. (`:attack` removed after ablation showed zero anti-chirp gain vs instant opening + WOLA overlap while costing hit attacks; `:floor -18.0d0`, `:freq-smooth 2`, and 45 ms steadying landed after listening check eliminated stray noise-peak ringing on hiss.)
    - Must test a **quiet hit after silence** and a **reverb tail**, as well as noise (an attack that opens late loses the hit).
 5. **`trace-partials`:**
    - Parabolic peak + full monotonic mainlobe masking, frequency-matched tracking with `:hysteresis 3.0d0` dB, smooth `:attack 0.020d0` / `:release 0.040d0` birth/death ramps, `:lo 0.0d0`, `:hi nil`, `:floor nil`, `:channel-link t`, default `nearest-pow2(85 ms)`.

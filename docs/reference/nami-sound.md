@@ -826,27 +826,35 @@ Examples:
 
 ### gate-spectrum
 
-`(input threshold &key (mode :db) (floor -80.0d0) (knee 6.0d0) (release 0.06d0) (freq-smooth 1) (channel-link t) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+`(input threshold &key (mode :db) (floor -18.0d0) (knee 6.0d0) (release 0.06d0) (freq-smooth 2) (channel-link t) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
 
 Attenuates quiet STFT bins below THRESHOLD (in dB) while leaving louder bins
 and all phases untouched (zero-phase, preserving stereo imaging).
 
 Bin levels are calibrated by coherent window gain (a 0 dBFS full-scale sinusoid
 reads 0 dBFS regardless of :FFT-SIZE or :WINDOW):
-- :MODE :DB (default) compares each bin directly against THRESHOLD in dBFS.
+- :MODE :DB (default) compares each bin directly against THRESHOLD in dBFS
+  (finite real in [-1000, 1000]).
 - :MODE :RELATIVE compares each bin against (frame-peak-dBFS + THRESHOLD), so
   negative values (e.g. -24) keep bins within 24 dB of each frame's loudest bin.
 
-Musical-noise (chirping) and tail-breakup protections:
-- :FLOOR (default -80 dB, must be <= 0) sets maximum attenuation (<= -120 dB
-  maps to exact 0.0; 0 dB leaves the signal unchanged).
-- :KNEE (default 6 dB, must be >= 0) applies a C1-smooth quadratic soft knee
-  over [THRESHOLD - KNEE/2, THRESHOLD + KNEE/2] joining 0 dB above the knee to
-  a smooth downward-expansion slope (24 / KNEE dB/dB, i.e. 4 dB/dB at default
-  6 dB, -3 dB at THRESHOLD) down to :FLOOR. :KNEE 0 selects a hard binary gate.
-- :FREQ-SMOOTH (default 1, non-negative integer) applies a triangular-weighted
-  power average over +-FREQ-SMOOTH bins on the detector before thresholding to
-  suppress isolated single-bin noise spikes.
+Musical-noise (ringing) and tail-breakup protections:
+- :FLOOR (default -18 dB, finite real in [-1000, 0]) sets maximum attenuation
+  so an even low bed of original noise masks stray peaks instead of exposing
+  them against silence (pass -80 or <= -120 for deep gating; <= -120 dB maps to
+  exact 0.0; 0 dB leaves the signal unchanged).
+- :KNEE (default 6 dB, finite real in [0, 1000]) applies a C1-smooth quadratic
+  soft knee over [THRESHOLD - KNEE/2, THRESHOLD + KNEE/2] joining 0 dB above
+  the knee to a smooth downward-expansion slope (24 / KNEE dB/dB, i.e. 4 dB/dB
+  at default 6 dB, -3 dB at THRESHOLD) down to :FLOOR. :KNEE 0 selects a hard
+  binary gate.
+- :FREQ-SMOOTH (default 2, non-negative integer, clamped to bin-count - 1)
+  applies a triangular-weighted power average over +-FREQ-SMOOTH bins on the
+  detector before thresholding to suppress isolated single-bin noise spikes.
+- Steadier detector (45 ms power EMA when :RELEASE > 0) averages bin power over
+  a few frames when near or below threshold so stray hiss peaks do not ring,
+  while blending smoothly to instantaneous power over [THRESHOLD .. THRESHOLD +
+  4 dB] so hits and onsets open immediately.
 - :RELEASE (default 0.060 s, must be >= 0) applies exponential linear-gain decay
   when bins close so noise does not chatter and reverb tails or word endings
   fade smoothly. Opening is immediate (no attack lag, relying on WOLA window

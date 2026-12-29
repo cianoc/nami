@@ -453,24 +453,28 @@ Examples (engine):
             (setf (aref dst k) (/ acc ws)))))))
 
 (defun %gate-step-frame! (in-mags in-phases out-mags out-phases
-                          g-state det-pow sm-pow
+                          g-state p-state det-pow sm-pow
                           nch nbins inv-wsum scale-int
-                          thr-db mode floor-db g-floor knee-db a-rel
+                          thr-db mode floor-db g-floor knee-db a-rel a-det
                           freq-smooth linked-p)
-  "Advances spectral gate state G-STATE by one STFT frame from IN-MAGS (coherent
-window-gain calibrated via INV-WSUM and SCALE-INT = 2*INV-WSUM). Instant opening
-preserves quiet hit attacks; exponential linear-gain release (A-REL) prevents
-chirping and smooths decaying tails. When OUT-MAGS and OUT-PHASES are non-NIL,
-writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
-  (declare (type simple-vector in-mags g-state)
+  "Advances spectral gate state (G-STATE, P-STATE) by one STFT frame from IN-MAGS
+(coherent window-gain calibrated via INV-WSUM and SCALE-INT = 2*INV-WSUM).
+When A-DET > 0, steadies detector power via a 45 ms EMA near/below threshold to
+prevent stray noise peaks from ringing while blending smoothly to instantaneous
+power over [THR .. THR + 4 dB] so hits and onsets open immediately. Exponential
+linear-gain release (A-REL) smooths closing tails. When OUT-MAGS and OUT-PHASES
+are non-NIL, writes gated magnitudes with untouched phases and DC/Nyquist real
+invariant."
+  (declare (type simple-vector in-mags g-state p-state)
            (type (simple-array double-float (*)) det-pow sm-pow)
            (type fixnum nch nbins freq-smooth)
-           (type double-float inv-wsum scale-int thr-db floor-db g-floor knee-db a-rel))
+           (type double-float inv-wsum scale-int thr-db floor-db g-floor knee-db a-rel a-det))
   (let ((slots (if linked-p 1 nch))
         (last-bin (1- nbins))
-        (one-m-rel (- 1.0d0 a-rel)))
+        (one-m-rel (- 1.0d0 a-rel))
+        (one-m-det (- 1.0d0 a-det)))
     (declare (type fixnum slots last-bin)
-             (type double-float one-m-rel))
+             (type double-float one-m-rel one-m-det))
     (dotimes (s slots)
       ;; 1. Coherent window-gain calibrated detector power (max across channels when linked
       ;;    so hard-panned mono in stereo reads the exact same dBFS level as mono).
@@ -508,7 +512,8 @@ writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
                        (setf (aref det-pow k) (* a a))))))
       ;; 2. Frequency smoothing on detector power
       (%gate-smooth-power-1d det-pow sm-pow nbins freq-smooth)
-      ;; 3. Threshold (absolute dBFS or relative to frame peak) & instant-open / exponential-release EMA
+      ;; 3. Threshold (absolute dBFS or relative to frame peak), steadied detector near
+      ;;    threshold with instant fast-open well above threshold, & exponential release
       (let ((eff-thr thr-db)
             (silent-rel-p nil))
         (declare (type double-float eff-thr))
@@ -521,12 +526,28 @@ writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
             (if (<= pk 1.0d-28)
                 (setf silent-rel-p t)
                 (setf eff-thr (+ (* 10.0d0 (log pk 10.0d0)) thr-db)))))
-        (let ((st (the (simple-array double-float (*)) (aref g-state s))))
+        (let ((st (the (simple-array double-float (*)) (aref g-state s)))
+              (ps (the (simple-array double-float (*)) (aref p-state s))))
           (dotimes (k nbins)
-            (let* ((tg (if silent-rel-p
-                           g-floor
-                           (let* ((p (aref sm-pow k))
-                                  (lvl (if (> p 1.0d-30) (* 10.0d0 (log p 10.0d0)) -300.0d0))
+            (let* ((p-inst (aref sm-pow k))
+                   (tg (if silent-rel-p
+                           (progn
+                             (when (> a-det 0.0d0)
+                               (setf (aref ps k) (* a-det (aref ps k))))
+                             g-floor)
+                           (let* ((lvl-inst (if (> p-inst 1.0d-30)
+                                                (* 10.0d0 (log p-inst 10.0d0))
+                                                -300.0d0))
+                                  (p-eff (if (> a-det 0.0d0)
+                                             (let* ((wf (%smoothstep (* 0.25d0 (- lvl-inst eff-thr))))
+                                                    (np (+ (* a-det (aref ps k)) (* one-m-det p-inst)))
+                                                    (pe (+ (* (- 1.0d0 wf) np) (* wf p-inst))))
+                                               (setf (aref ps k) (if (> wf 0.5d0) (max np pe) np))
+                                               pe)
+                                             p-inst))
+                                  (lvl (if (> p-eff 1.0d-30)
+                                           (* 10.0d0 (log p-eff 10.0d0))
+                                           -300.0d0))
                                   (gdb (%gate-eval-gain-db lvl eff-thr floor-db knee-db)))
                              (if (<= gdb -120.0d0) 0.0d0 (expt 10.0d0 (/ gdb 20.0d0))))))
                    (pg (aref st k))
@@ -573,6 +594,7 @@ writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
          (g-floor (if (<= floor-db -120.0d0) 0.0d0 (expt 10.0d0 (/ floor-db 20.0d0))))
          (dt (/ (float hop 1.0d0) (float sr 1.0d0)))
          (a-rel (if (> rel-s 1.0d-9) (exp (- (/ dt rel-s))) 0.0d0))
+         (a-det (if (> rel-s 1.0d-9) (exp (- (/ dt 0.045d0))) 0.0d0))
          (eff-freq-smooth (min freq-smooth (1- nbins)))
          (linked-p (and channel-link (> nch 1)))
          (slots (if linked-p 1 nch))
@@ -584,7 +606,7 @@ writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
                         :mode mode :floor floor-db :knee knee-db
                         :release rel-s :freq-smooth eff-freq-smooth
                         :channel-link (if channel-link t nil)))
-         (ckpt-bytes (* slots nbins 8))
+         (ckpt-bytes (* 2 slots nbins 8))
          (bps (if (eq fmt :f64) 8 4)))
     (labels ((window-cal ()
                (multiple-value-bind (win-vec denom) (%ensure-spectral-window parent)
@@ -628,10 +650,12 @@ writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
                         (out-p (allocate-f64-channels nch nbins))
                         (det-pow (make-array nbins :element-type 'double-float :initial-element 0.0d0))
                         (sm-pow (make-array nbins :element-type 'double-float :initial-element 0.0d0))
-                        (g-state nil))
-                   ;; Obtain starting gate state for BLOCK-IDX
+                        (g-state nil)
+                        (p-state nil))
+                   ;; Obtain starting gate state (g-state, p-state) for BLOCK-IDX
                    (if (or (= block-idx 0) (zerop a-rel))
-                       (setf g-state (%gate-make-initial-state slots nbins g-floor))
+                       (setf g-state (%gate-make-initial-state slots nbins g-floor)
+                             p-state (%gate-make-initial-state slots nbins 0.0d0))
                        (let ((b0 block-idx)
                              (found nil))
                          (loop while (and (> b0 0) (not found))
@@ -641,8 +665,11 @@ writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
                                         (setf found ck)
                                         (decf b0))))
                          (setf g-state (if found
-                                           (%gate-copy-state found)
-                                           (%gate-make-initial-state slots nbins g-floor)))
+                                           (%gate-copy-state (car found))
+                                           (%gate-make-initial-state slots nbins g-floor))
+                               p-state (if found
+                                           (%gate-copy-state (cdr found))
+                                           (%gate-make-initial-state slots nbins 0.0d0)))
                          ;; Catch up checkpoints from b0 to block-idx - 1 (no polar allocation)
                          (loop for b from b0 below block-idx
                                do (let* ((cs (* b bsz))
@@ -651,12 +678,13 @@ writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
                                           do (%check-cancel nil)
                                              (fill-parent-frame m in-m in-p reader win-vec x-buf re im)
                                              (%gate-step-frame! in-m in-p nil nil
-                                                                g-state det-pow sm-pow
+                                                                g-state p-state det-pow sm-pow
                                                                 nch nbins inv-wsum scale-int
-                                                                thr-db mode floor-db g-floor knee-db a-rel
+                                                                thr-db mode floor-db g-floor knee-db a-rel a-det
                                                                 eff-freq-smooth linked-p))
                                     (cache-put (list :gate-ckpt spec-id (1+ b))
-                                               (%gate-copy-state g-state)
+                                               (cons (%gate-copy-state g-state)
+                                                     (%gate-copy-state p-state))
                                                ckpt-bytes)))))
                    ;; Compute target block across all channels
                    (let ((mags-by-ch (make-array nch))
@@ -669,9 +697,9 @@ writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
                        (let ((m (+ f-start i)))
                          (fill-parent-frame m in-m in-p reader win-vec x-buf re im)
                          (%gate-step-frame! in-m in-p out-m out-p
-                                            g-state det-pow sm-pow
+                                            g-state p-state det-pow sm-pow
                                             nch nbins inv-wsum scale-int
-                                            thr-db mode floor-db g-floor knee-db a-rel
+                                            thr-db mode floor-db g-floor knee-db a-rel a-det
                                             eff-freq-smooth linked-p)
                          (dotimes (c nch)
                            (setf (aref (aref mags-by-ch c) i) (%store-polar-array (aref out-m c) fmt)
@@ -679,7 +707,8 @@ writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
                      ;; Save next checkpoint (if release > 0 and more blocks follow)
                      (when (and (> a-rel 0.0d0) (< f-end mcount))
                        (cache-put (list :gate-ckpt spec-id (1+ block-idx))
-                                  (%gate-copy-state g-state)
+                                  (cons (%gate-copy-state g-state)
+                                        (%gate-copy-state p-state))
                                   ckpt-bytes))
                      ;; Cache sibling channels so stereo reads never recompute the block
                      (let ((blk-bytes (* len nbins 2 bps)))
@@ -714,14 +743,15 @@ writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
                  (in-m (allocate-f64-channels nch nbins))
                  (in-p (allocate-f64-channels nch nbins))
                  (g-state (%gate-make-initial-state slots nbins g-floor))
+                 (p-state (%gate-make-initial-state slots nbins 0.0d0))
                  (det-pow (make-array nbins :element-type 'double-float :initial-element 0.0d0))
                  (sm-pow (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
              (lambda (frame-idx out-mags out-phases)
                (funcall up frame-idx in-m in-p)
                (%gate-step-frame! in-m in-p out-mags out-phases
-                                  g-state det-pow sm-pow
+                                  g-state p-state det-pow sm-pow
                                   nch nbins inv-wsum scale-int
-                                  thr-db mode floor-db g-floor knee-db a-rel
+                                  thr-db mode floor-db g-floor knee-db a-rel a-det
                                   eff-freq-smooth linked-p)))))
        :block-fn
        (when stateless-up-p
@@ -754,10 +784,10 @@ writes gated magnitudes with untouched phases and DC/Nyquist real invariant."
        :wola-denom-period (spectral-wola-denom-period parent)))))
 
 (defun gate-spectrum (input threshold &key (mode :db)
-                                           (floor -80.0d0)
+                                           (floor -18.0d0)
                                            (knee 6.0d0)
                                            (release 0.060d0)
-                                           (freq-smooth 1)
+                                           (freq-smooth 2)
                                            (channel-link t)
                                            (fft-size nil fft-size-p)
                                            (hop nil hop-p)
@@ -768,20 +798,28 @@ and all phases untouched (zero-phase, preserving stereo imaging).
 
 Bin levels are calibrated by coherent window gain (a 0 dBFS full-scale sinusoid
 reads 0 dBFS regardless of :FFT-SIZE or :WINDOW):
-- :MODE :DB (default) compares each bin directly against THRESHOLD in dBFS.
+- :MODE :DB (default) compares each bin directly against THRESHOLD in dBFS
+  (finite real in [-1000, 1000]).
 - :MODE :RELATIVE compares each bin against (frame-peak-dBFS + THRESHOLD), so
   negative values (e.g. -24) keep bins within 24 dB of each frame's loudest bin.
 
-Musical-noise (chirping) and tail-breakup protections:
-- :FLOOR (default -80 dB, must be <= 0) sets maximum attenuation (<= -120 dB
-  maps to exact 0.0; 0 dB leaves the signal unchanged).
-- :KNEE (default 6 dB, must be >= 0) applies a C1-smooth quadratic soft knee
-  over [THRESHOLD - KNEE/2, THRESHOLD + KNEE/2] joining 0 dB above the knee to
-  a smooth downward-expansion slope (24 / KNEE dB/dB, i.e. 4 dB/dB at default
-  6 dB, -3 dB at THRESHOLD) down to :FLOOR. :KNEE 0 selects a hard binary gate.
-- :FREQ-SMOOTH (default 1, non-negative integer) applies a triangular-weighted
-  power average over +-FREQ-SMOOTH bins on the detector before thresholding to
-  suppress isolated single-bin noise spikes.
+Musical-noise (ringing) and tail-breakup protections:
+- :FLOOR (default -18 dB, finite real in [-1000, 0]) sets maximum attenuation
+  so an even low bed of original noise masks stray peaks instead of exposing
+  them against silence (pass -80 or <= -120 for deep gating; <= -120 dB maps to
+  exact 0.0; 0 dB leaves the signal unchanged).
+- :KNEE (default 6 dB, finite real in [0, 1000]) applies a C1-smooth quadratic
+  soft knee over [THRESHOLD - KNEE/2, THRESHOLD + KNEE/2] joining 0 dB above
+  the knee to a smooth downward-expansion slope (24 / KNEE dB/dB, i.e. 4 dB/dB
+  at default 6 dB, -3 dB at THRESHOLD) down to :FLOOR. :KNEE 0 selects a hard
+  binary gate.
+- :FREQ-SMOOTH (default 2, non-negative integer, clamped to bin-count - 1)
+  applies a triangular-weighted power average over +-FREQ-SMOOTH bins on the
+  detector before thresholding to suppress isolated single-bin noise spikes.
+- Steadier detector (45 ms power EMA when :RELEASE > 0) averages bin power over
+  a few frames when near or below threshold so stray hiss peaks do not ring,
+  while blending smoothly to instantaneous power over [THRESHOLD .. THRESHOLD +
+  4 dB] so hits and onsets open immediately.
 - :RELEASE (default 0.060 s, must be >= 0) applies exponential linear-gain decay
   when bins close so noise does not chatter and reverb tails or word endings
   fade smoothly. Opening is immediate (no attack lag, relying on WOLA window

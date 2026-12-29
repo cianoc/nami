@@ -252,3 +252,67 @@
              (v (aref (sound-samples (pitch-shift s 5 :method :phase-vocoder :formants :keep)) 0)))
         (is = nf (length v))
         (false (some (lambda (x) (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))) v))))))
+
+(define-test s2b-t1-stereo-drift-no-click-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; Channels drift smoothly alike -> different -> alike under :channel-link t.
+  ;; Channel L plays a continuous steady 223.7 Hz formant voice throughout;
+  ;; Channel R crossfades from the same voice to 1568 Hz and back.
+  ;; Transitions between joint and separate envelopes must not click or jump.
+  (let* ((sr 48000)
+         (dur 2.0d0)
+         (n (round (* dur sr)))
+         (voice (%t5-make-formant-voice 223.7d0 dur sr))
+         (hi (%s2b-t1-norm-rms (%s2b-t1-make-harmonic 1568.0d0 dur sr) 0.25d0))
+         (r-arr (make-array n :element-type 'double-float)))
+    (dotimes (i n)
+      (let* ((tsec (/ (float i 1.0d0) sr))
+             (w-hi (cond
+                     ((< tsec 0.60d0) 0.0d0)
+                     ((< tsec 0.80d0) (* 0.5d0 (- 1.0d0 (cos (* pi (/ (- tsec 0.60d0) 0.20d0))))))
+                     ((< tsec 1.20d0) 1.0d0)
+                     ((< tsec 1.40d0) (* 0.5d0 (+ 1.0d0 (cos (* pi (/ (- tsec 1.20d0) 0.20d0))))))
+                     (t 0.0d0))))
+        (setf (aref r-arr i) (+ (* (- 1.0d0 w-hi) (aref voice i)) (* w-hi (aref hi i))))))
+    (let* ((s-st (make-sound-from-arrays (list voice r-arr) :sample-rate sr :format :f64))
+           (s-mo (make-sound-from-arrays voice :sample-rate sr :format :f64))
+           (out-st (sound-samples (pitch-shift s-st 7 :method :phase-vocoder :formants :keep :channel-link t)))
+           (out-mo (aref (sound-samples (pitch-shift s-mo 7 :method :phase-vocoder :formants :keep)) 0))
+           (out-l (aref out-st 0))
+           (out-r (aref out-st 1))
+           ;; Compare 20 ms windowed RMS of L vs steady mono reference across [0.20..1.80s]
+           (win 960)
+           (step 480)
+           (max-dev-db 0.0d0)
+           (max-step-db 0.0d0)
+           (prev-db nil)
+           ;; Also check no sudden sample-level click spike on L (|diff| <= 4x mono ref max |diff|)
+           (ref-max-diff (loop for i from 9600 below (- n 9600)
+                               maximize (abs (- (aref out-mo i) (aref out-mo (1- i))))))
+           (got-max-diff (loop for i from 9600 below (- n 9600)
+                               maximize (abs (- (aref out-l i) (aref out-l (1- i)))))))
+      (loop for pos from 9600 to (- n 9600 win) by step
+            do (let* ((db (%s2b-t1-db (%rms-slice out-l pos (+ pos win))
+                                      (%rms-slice out-mo pos (+ pos win)))))
+                 (when (> (abs db) max-dev-db) (setf max-dev-db (abs db)))
+                 (when prev-db
+                   (let ((st (abs (- db prev-db))))
+                     (when (> st max-step-db) (setf max-step-db st))))
+                 (setf prev-db db)))
+      ;; Also check R stays well-behaved in its 1568 Hz middle section [0.90..1.10s],
+      ;; and compare L's peak sample jump against :shift :channel-link t (since PV
+      ;; phase linking already modulates L's derivative slightly when R plays 1568 Hz).
+      (let* ((out-sh-l (aref (sound-samples (pitch-shift s-st 7 :method :phase-vocoder :formants :shift :channel-link t)) 0))
+             (sh-max-diff (loop for i from 9600 below (- n 9600)
+                                maximize (abs (- (aref out-sh-l i) (aref out-sh-l (1- i))))))
+             (r-mid-db (%s2b-t1-db (%rms-slice out-r 43200 52800) (%rms-slice hi 43200 52800)))
+             (diff-ratio (/ got-max-diff (max ref-max-diff sh-max-diff 1.0d-12))))
+        (format t "~&; S2b T1 stereo drift (alike->diff->alike): L max-dev=~,2FdB max-step=~,2FdB diff-ratio=~,2Fx | R-mid=~,2@FdB~%"
+                max-dev-db max-step-db diff-ratio r-mid-db)
+        (false (some (lambda (x) (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))) out-l))
+        (false (some (lambda (x) (or (sb-ext:float-nan-p x) (sb-ext:float-infinity-p x))) out-r))
+        (true (<= max-dev-db 1.0d0) "Stereo drift L deviation ~,2F dB > 1.0" max-dev-db)
+        (true (<= max-step-db 0.8d0) "Stereo drift L step jump ~,2F dB > 0.8" max-step-db)
+        (true (<= diff-ratio 1.8d0) "Stereo drift L click ratio ~,2Fx > 1.8" diff-ratio)
+        (true (<= (abs r-mid-db) 1.0d0) "Stereo drift R mid level ~,2F dB > 1.0" r-mid-db)))))

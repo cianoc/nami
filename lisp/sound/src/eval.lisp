@@ -69,12 +69,13 @@
 
 (defun make-local-sound (parent operation map op-fn
                          &rest options
-                         &key frames rate channels format (pull-parent-p t) exact-bits none-bits)
+                         &key frames rate channels format (pull-parent-p t)
+                              exact-bits none-bits extra-metadata)
   "Creates a lazy :LOCAL sound derived from PARENT through segment map MAP. When
 PULL-PARENT-P is true (default), OP-FN is called as (FUNCALL OP-FN IN-CHANNELS
 START END) with the matching slice of PARENT; when NIL, IN-CHANNELS is NIL and
 OP-FN pulls its own inputs."
-  (declare (ignore frames rate channels format pull-parent-p exact-bits none-bits))
+  (declare (ignore frames rate channels format pull-parent-p exact-bits none-bits extra-metadata))
   (%announce (apply #'%derive-sound parent operation map :op-kind :local :op-fn op-fn options)))
 
 (defun make-analyse-local-sound (parent operation map analysis-fn op-fn)
@@ -96,13 +97,14 @@ map. The evaluator copies the samples, so every segment keeps its values."
                                 &key (frames (sound-frames parent))
                                      (rate (sound-rate parent))
                                      (channels (sound-channels parent))
+                                     (format (sound-format parent))
                                      exact-bits none-bits extra-metadata)
   "Creates a lazy :WHOLE-BUFFER sound derived from PARENT through segment map MAP.
 OP-FN is called once as (FUNCALL OP-FN PARENT CANCEL-CHECK-FN) returning a vector
 of f64 channel arrays of length FRAMES. The version holds the result, outside the
 chunk cache, and it's freed with the version."
   (%announce (%derive-sound parent operation map
-                            :frames frames :rate rate :channels channels
+                            :frames frames :rate rate :channels channels :format format
                             :op-kind :whole-buffer :op-fn op-fn
                             :exact-bits exact-bits :none-bits none-bits
                             :extra-metadata extra-metadata)))
@@ -457,6 +459,11 @@ Examples:
          (e (if end (time->frames end sr) (sound-frames sound))))
     (pull-frames sound s e)))
 
+(defvar *pre-eval-async-hook* nil
+  "Optional function of (SOUND) called synchronously on the caller's thread by
+EVAL-ASYNC before spawning the background thread (used to pre-load native
+libraries such as the harness library safely before concurrent futures start).")
+
 (defun eval-async (sound &key (start 0) end)
   "Starts background evaluation of SOUND over [START, END) and returns a
 SOUND-FUTURE. Use AWAIT-SOUND to get the channel arrays, FUTURE-PROGRESS to
@@ -476,6 +483,8 @@ Examples:
              :region-spec (list start end)
              :message (format nil "Frame range [~D, ~D) out of bounds for sound with ~D frames."
                               s e (sound-frames sound))))
+    (when *pre-eval-async-hook*
+      (funcall *pre-eval-async-hook* sound))
     (start-sound-future
      (lambda (progress-fn cancel-check-fn)
        (pull-frames sound s e

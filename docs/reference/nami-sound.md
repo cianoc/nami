@@ -69,6 +69,28 @@ Examples:
 => 1
 ```
 
+### analyse
+
+`(sound &key (size 2048) (hop nil hop-p) (window :hann) (format (sound-format sound)))`
+
+Creates an immutable, lazy SPECTRAL (STFT) analysis of SOUND using FFT size
+SIZE (power of two, default 2048), hop size HOP (default SIZE/4), analysis
+window WINDOW (default :HANN, any window accepted by NAMI-ENGINE/MEASURE:WINDOW),
+and storage FORMAT (:F32 or :F64, defaulting to SOUND's format).
+
+Frames use full-overlap zero-padded boundaries so every sample in [0, FRAMES)
+receives the complete WOLA overlap, including sounds shorter than SIZE. Signals
+SOUND-ERROR if SIZE, HOP, WINDOW, or WOLA overlap is invalid.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0d0 0.5d0 -0.5d0 0.25d0) :format :f64))
+       (sp (analyse s :size 64 :hop 16 :window :hann)))
+  (list (spectral-fft-size sp) (spectral-hop sp) (spectral-bin-count sp)))
+=> (64 16 33)
+```
+
 ### apply-synth
 
 `(sound synthdef &key args (tail 0) region (crossfade *default-crossfade*) (block-size 64) (simd t))`
@@ -160,6 +182,44 @@ Examples:
        (f (eval-async s)))
   (length (aref (await-sound f) 0)))
 => 2
+```
+
+### blur-spectrum
+
+`(input duration &key (channel-link t) (seed 20261220) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+
+Blurs INPUT in time over DURATION (any time spec accepted by TIME->FRAMES)
+by averaging RMS magnitudes and power-weighted instantaneous frequencies across
+a causal sliding window of STFT frames. Looks backwards only, so its result
+arrives late by about half the blur time.
+
+Steady tonal partials carry their tracked frequency forward (keeping exact pitch
+in decaying tails and 0 dB steady-tone level), while transients and noise bins
+smoothly transition to deterministic seeded random phases (from :SEED, default
+20261220) so hits smear cleanly without hop-rate repetition and noise stays
+free of steady tones.
+
+When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 85 ms
+(2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with :HOP FFT-SIZE/4;
+at 44.1/48 kHz use :FFT-SIZE 8192 for close steady notes (about 23-33 Hz apart,
+which can otherwise turn to noise) and for single notes up to about 60 Hz.
+
+Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped by
+:REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION,
+:FFT-SIZE, :HOP, and :WINDOW signal SOUND-ERROR on SPECTRAL input).
+:CHANNEL-LINK T (default) shares tonality detection, frequency advance, and
+blurred inter-channel phase differences across channels.
+
+Regions, marks, labels, and loops stay in place (or remain dropped if upstream
+was frozen). PCM exactness is dropped.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.25d0 -0.25d0) :sample-rate 48000 :format :f64))
+       (b (blur-spectrum s 0.05d0 :fft-size 64 :hop 16)))
+  (list (soundp b) (sound-frames b)))
+=> (T 4)
 ```
 
 ### cache-stats
@@ -630,6 +690,58 @@ Examples:
 ```lisp
 (frames->seconds 24000 48000)
 => 1/2
+```
+
+### freeze-spectrum
+
+`(input &key (at 0) (duration nil) (span 0) (phase :coherent) (seed 20261220) (channel-link t) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+
+Freezes the spectrum of INPUT at time AT (any time spec accepted by
+TIME->FRAMES, default 0; relative to the start of the region when :REGION is
+given) for DURATION (defaults to INPUT's duration).
+:SPAN (default 0) optionally averages RMS magnitudes and tracked frequencies
+over a small time span around AT.
+
+To avoid zero-padded boundary frames (which attenuate level and skew tracked
+frequencies), capture clamps to the first/last fully filled STFT frame. At the
+default :FFT-SIZE 4096 and :HOP 1024 (48 kHz), :AT 0 captures about 64 ms in
+(skipping the first ~21 ms; the end behaves the same way). Pass a smaller
+:FFT-SIZE to capture closer to the start or end.
+
+:PHASE selects how synthesis phases evolve:
+- :COHERENT (default) — ties each tonal peak's mainlobe to the peak's tracked
+  instantaneous frequency while preserving starting phase differences (steady
+  envelope and exact pitch without inter-bin beating), and smoothly blends
+  non-tonal/noisy bins to seeded random phases (from :SEED) so noise stays
+  diffuse without ringing;
+- :RANDOM — assigns deterministic uniform random phases from :SEED (SplitMix64)
+  across all bins for a diffuse texture.
+:CHANNEL-LINK T (default) preserves inter-channel phase differences across
+channels in both :COHERENT and :RANDOM modes.
+
+When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 85 ms
+(2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with :HOP FFT-SIZE/4;
+at 44.1/48 kHz use :FFT-SIZE 8192 for close steady notes (about 23-33 Hz apart,
+which can otherwise turn to noise) and for single notes up to about 60 Hz.
+
+Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped by
+:REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL with
+O(1) closed-form SPECTRAL-FRAME; :REGION, :FFT-SIZE, :HOP, and :WINDOW signal
+SOUND-ERROR on SPECTRAL input).
+
+Whole-sound freeze drops regions, marks, labels, exactness, and emits one
+warning for dropped loops. Inside :REGION, prefix annotations stay in place,
+suffix annotations shift by the length change, interior annotations are dropped,
+straddling regions/labels split at the frozen region, and any loop touching the
+frozen region drops with one warning.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (f (freeze-spectrum s :at 0.02d0 :duration 0.25d0 :fft-size 64 :hop 16)))
+  (list (soundp f) (sound-frames f)))
+=> (T 12000)
 ```
 
 ### future-progress
@@ -1270,20 +1382,52 @@ Examples:
 
 ### pitch-shift
 
-`(sound amount &key (unit :semitones) (method :rubberband) (formants :shift) (grain-size 0.05d0) (jitter 0.01d0) (block-size 0.015d0) (seed 20261220) region (crossfade *default-crossfade*))`
+`(sound amount &key (unit :semitones) (method :rubberband) (formants :shift formants-p) (grain-size 0.05d0 grain-size-p) (jitter 0.01d0 jitter-p) (block-size 0.015d0 block-size-p) (seed 20261220 seed-p) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) (phase-locking :identity phase-locking-p) (transient-reset nil transient-reset-p) (channel-link t channel-link-p) region (crossfade *default-crossfade*))`
 
 Shifts the pitch of SOUND (or REGION) by AMOUNT in UNIT (:SEMITONES default,
 :CENTS, or :RATIO) without changing duration, returning a new lazy SOUND
 version. METHOD selects the algorithm:
 - :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback
-  (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
-  slightly from later ones);
+  (:FORMANTS :SHIFT or :KEEP);
+- :PHASE-VOCODER — Nami's phase vocoder time-stretch followed by libsamplerate
+  :BEST resampling back to exact duration (:FORMANTS :SHIFT or :KEEP;
+  :FFT-SIZE scales with sample rate, defaulting to the power of two nearest
+  85 ms for :FORMANTS :SHIFT [2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at
+  96 kHz] and nearest 43 ms for :FORMANTS :KEEP [1024 at 22.05 kHz, 2048 at
+  44.1/48 kHz, 4096 at 96 kHz]; use 2048 for voice and percussion, 4096 for
+  bass and notes below about 100 Hz — including :FFT-SIZE 4096 with :FORMANTS
+  :KEEP for bass — and a larger :FFT-SIZE for notes below about 50 Hz;
+  :HOP defaults to FFT-SIZE/4 and scales down below -12 semitones to keep input
+  hop <= FFT-SIZE/2 when :HOP is omitted; :WINDOW default :HANN,
+  :PHASE-LOCKING :IDENTITY or :NONE, :TRANSIENT-RESET default NIL, T for
+  percussive auto-detection (can miss drum hits too, such as kicks and full-kit
+  hits, as well as soft or tonal attacks), or a list of hit times in the
+  original sound (with :REGION too; hits outside the region are ignored so all
+  of a sound's marks can be passed), :CHANNEL-LINK T or NIL).
+  Without a hit-time list (:TRANSIENT-RESET NIL), a hit's loudest point can
+  land off time because input steps round to the STFT hop grid (measured across
+  12 positions: -44 to +55 ms at -24 semitones, -12 to +24 ms at -12 semitones,
+  and 0 to +10 ms at -5 semitones); an explicit hit-time list keeps error around
+  0.5 ms.
+  Shifting up anti-aliases cleanly via sinc resampling without foldback.
+  Shifting down rolls off smoothly over the top 15% below Nyquist*ratio instead
+  of leaving a brick-wall silence cliff (and does not refill above the cutoff
+  from the original). With :FORMANTS :KEEP, the shifted sound is filtered by the
+  ratio of original to shifted pitch-following Röbel & Rodet (2005) true
+  envelopes (with 20 ms gain smoothing that releases on attacks, envelope level
+  held below the lowest partial, and never mixing original audio back in).
+  Formant correction fades smoothly out for pitches between 700 and 1000 Hz so
+  the highest notes behave like :SHIFT. :FORMANTS :KEEP can make a note up to
+  several dB louder when its lowest partial is the strongest; it suits single
+  voices and solo instruments, while at large shifts of a full mix or piano
+  :METHOD :RUBBERBAND is recommended. A shift of 0 returns the input almost
+  unchanged.
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — block drop/repeat stretch + zero-order resample (:BLOCK-SIZE);
-- :ZERO-ORDER — zero-order pitch shift with no interpolation at all.
-FORMANTS is :SHIFT (default) or :KEEP (for :RUBBERBAND).
+- :ZERO-ORDER — zero-order pitch shift with no interpolation (:BLOCK-SIZE).
 
+Supplying an option that does not apply to the chosen METHOD signals SOUND-ERROR.
 Duration, regions, marks, labels, and loops stay in place. Exactness is dropped.
 
 Examples:
@@ -1291,6 +1435,15 @@ Examples:
 ```lisp
 (let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
        (ps (pitch-shift s 7 :unit :semitones)))
+  (sound-frames ps))
+=> 4800
+```
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (ps (pitch-shift s 7 :method :phase-vocoder :formants :keep)))
   (sound-frames ps))
 => 4800
 ```
@@ -1676,6 +1829,28 @@ Examples:
 => (0 24000 NIL)
 ```
 
+### resynthesise
+
+`(spec)`
+
+Rebuilds a lazy SOUND from SPECTRAL object SPEC by symmetric weighted
+overlap-add (WOLA) using the engine's IFFT and windows. Unmodified spectra
+reconstruct the original sound within floating-point precision (including empty
+and short sounds).
+
+Regions, marks, labels, and loops follow SPEC's segment map (in place for
+ANALYSE and in-place transforms; dropped with one loop warning after
+FREEZE-SPECTRUM). PCM exactness is dropped.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.25d0 -0.5d0 0.75d0 -0.25d0) :format :f64))
+       (r (resynthesise (analyse s :size 64 :hop 16 :window :hann))))
+  (< (getf (compare-sounds s r) :max-abs-diff) 1.0d-12))
+=> T
+```
+
 ### reverse-sound
 
 `(sound &key region (crossfade *default-crossfade*))`
@@ -1770,6 +1945,40 @@ Examples:
 ```lisp
 (selection-start (make-selection 10 20))
 => 10
+```
+
+### shift-spectrum
+
+`(input hz &key (fft-size 2048 fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+
+Shifts all frequencies of INPUT linearly by HZ Hz (positive shifts up,
+negative shifts down, producing an inharmonic frequency shift rather than a
+musical pitch transposition). Uses analytic-signal STFT modulation with exact
+global sample-index phase so fractional and sub-1-Hz shifts stay phase-continuous
+across frames without bin-quantization artifacts.
+
+Content pushed below 0 Hz (when HZ < 0) or above Nyquist (when HZ > 0) is
+smoothly attenuated to silence over a 2-bin boundary taper before modulation so
+it does not fold back (alias) into the audible band. A shift of 0 Hz returns
+the input unchanged; shifting up and then down by the same amount restores all
+content that was not pushed out of range.
+
+Needs no earlier frames: when applied to a SOUND, ANALYSE, FREEZE-SPECTRUM, or
+another SHIFT-SPECTRUM, resynthesis runs piece by piece as a :LOCAL chunked
+sound. Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped
+by :REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION,
+:FFT-SIZE, :HOP, and :WINDOW signal SOUND-ERROR on SPECTRAL input).
+
+Regions, marks, labels, and loops stay in place (or remain dropped if upstream
+was frozen). PCM exactness is dropped.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (sh (shift-spectrum s 85.0d0 :fft-size 64 :hop 16)))
+  (list (soundp sh) (sound-frames sh)))
+=> (T 4800)
 ```
 
 ### snapshot
@@ -2047,6 +2256,194 @@ Examples:
 => (T NIL)
 ```
 
+### spectral-audio-frames
+
+`(instance)`
+
+Returns the audio length in sample frames that RESYNTHESISE produces for SPECTRAL.
+
+Examples:
+
+```lisp
+(spectral-audio-frames (analyse (make-sound-from-arrays #(0 1 2 3)) :size 64 :hop 16))
+=> 4
+```
+
+### spectral-bin-count
+
+`(instance)`
+
+Returns the number of frequency bins (1 + FFT-SIZE / 2) in each frame of SPECTRAL.
+
+Examples:
+
+```lisp
+(spectral-bin-count (analyse (make-sound-from-arrays #(0 1)) :size 256 :hop 64))
+=> 129
+```
+
+### spectral-channels
+
+`(instance)`
+
+Returns the number of audio channels of SPECTRAL.
+
+Examples:
+
+```lisp
+(spectral-channels (analyse (make-sound-from-arrays (list #(0 1) #(1 0))) :size 64 :hop 16))
+=> 2
+```
+
+### spectral-duration
+
+`(spec)`
+
+Returns the exact duration in seconds (a rational) that RESYNTHESISE produces for SPEC.
+
+Examples:
+
+```lisp
+(spectral-duration (analyse (make-silence (nami:samples 24000) :sample-rate 48000) :size 64 :hop 16))
+=> 1/2
+```
+
+### spectral-fft-size
+
+`(instance)`
+
+Returns the FFT size (power of two) of SPECTRAL.
+
+Examples:
+
+```lisp
+(spectral-fft-size (analyse (make-sound-from-arrays #(0 1)) :size 512 :hop 128))
+=> 512
+```
+
+### spectral-format
+
+`(instance)`
+
+Returns the storage format (:F32 or :F64) of SPECTRAL.
+
+Examples:
+
+```lisp
+(spectral-format (analyse (make-sound-from-arrays #(0 1) :format :f64) :size 64 :hop 16))
+=> :F64
+```
+
+### spectral-frame
+
+`(spec channel frame-index)`
+
+Returns (VALUES MAGNITUDES PHASES) for CHANNEL and STFT FRAME-INDEX of SPEC.
+Each returned array is a fresh (SIMPLE-ARRAY DOUBLE-FLOAT (BIN-COUNT)) with
+strictly real DC and Nyquist phases (0 or pi). Computed frame blocks are cached
+in *AUDIO-CACHE* under *CACHE-BUDGET-MB*.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-sound-from-arrays #(1.0d0 0.0d0 0.0d0 0.0d0) :format :f64))
+       (sp (analyse s :size 64 :hop 16)))
+  (multiple-value-bind (mags phases) (spectral-frame sp 0 0)
+    (list (length mags) (length phases))))
+=> (33 33)
+```
+
+### spectral-frame-count
+
+`(instance)`
+
+Returns the number of STFT frames in SPECTRAL.
+
+Examples:
+
+```lisp
+(spectral-frame-count (analyse (make-sound-from-arrays #(0 1 2 3)) :size 64 :hop 16))
+=> 4
+```
+
+### spectral-hop
+
+`(instance)`
+
+Returns the analysis/synthesis hop size in samples of SPECTRAL.
+
+Examples:
+
+```lisp
+(spectral-hop (analyse (make-sound-from-arrays #(0 1)) :size 512 :hop 128))
+=> 128
+```
+
+### spectral-operation
+
+`(instance)`
+
+Returns the operation descriptor list that produced SPECTRAL.
+
+Examples:
+
+```lisp
+(first (spectral-operation (analyse (make-sound-from-arrays #(0 1)) :size 64 :hop 16)))
+=> :ANALYSE
+```
+
+### spectral-parent
+
+`(instance)`
+
+Returns the parent SPECTRAL object that produced SPECTRAL, or NIL for ANALYSE.
+
+Examples:
+
+```lisp
+(spectral-parent (analyse (make-sound-from-arrays #(0 1)) :size 64 :hop 16))
+=> NIL
+```
+
+### spectral-rate
+
+`(instance)`
+
+Returns the sample rate in Hz of SPECTRAL.
+
+Examples:
+
+```lisp
+(spectral-rate (analyse (make-sound-from-arrays #(0 1) :sample-rate 44100) :size 64 :hop 16))
+=> 44100
+```
+
+### spectral-window
+
+`(instance)`
+
+Returns the window specification of SPECTRAL (keyword or (keyword parameter)).
+
+Examples:
+
+```lisp
+(spectral-window (analyse (make-sound-from-arrays #(0 1)) :size 64 :hop 16 :window :hamming))
+=> :HAMMING
+```
+
+### spectralp
+
+`(object)`
+
+Returns T if OBJECT is a SPECTRAL object, else NIL.
+
+Examples:
+
+```lisp
+(list (spectralp (analyse (make-sound-from-arrays #(0 1)) :size 64 :hop 16)) (spectralp 42))
+=> (T NIL)
+```
+
 ### splice
 
 `(a b &key (crossfade *default-crossfade*))`
@@ -2118,7 +2515,7 @@ Examples:
 
 ### time-stretch
 
-`(sound ratio &key (method :rubberband) (grain-size 0.05d0) (jitter 0.01d0) (block-size 0.015d0) (seed 20261220) region (crossfade *default-crossfade*))`
+`(sound ratio &key (method :rubberband) (grain-size 0.05d0 grain-size-p) (jitter 0.01d0 jitter-p) (block-size 0.015d0 block-size-p) (seed 20261220 seed-p) (fft-size nil fft-size-p) (min-fft-size 512 min-fft-size-p) (max-fft-size 65536 max-fft-size-p) (hop nil hop-p) (window :hann window-p) (phase-locking :identity phase-locking-p) (transient-reset nil transient-reset-p) (channel-link t channel-link-p) region (crossfade *default-crossfade*))`
 
 Changes the duration of SOUND (or REGION) by RATIO without changing pitch,
 returning a new lazy SOUND version. RATIO > 1 lengthens; 0 < RATIO < 1 shortens.
@@ -2126,11 +2523,61 @@ METHOD selects the algorithm:
 - :RUBBERBAND (default) — offline two-pass R3 Finer with R2 Faster fallback
   (R3 repeats exactly; on macOS, R2's first stretch in a process can differ
   slightly from later ones);
+- :PHASE-VOCODER — streaming STFT phase vocoder using the engine's FFT/IFFT and
+  windows (:FFT-SIZE defaults to the power of two nearest 43 ms — 1024 at
+  22.05 kHz, 2048 at 44.1/48 kHz, 4096 at 96 kHz; use 2048 for voice and
+  percussion, 4096 for bass and notes below about 100 Hz, and a larger
+  :FFT-SIZE for notes below about 50 Hz; :HOP defaults to FFT-SIZE/4 when
+  RATIO >= 0.5 and scales to round(RATIO * FFT-SIZE/2) when RATIO < 0.5 so
+  input steps stay <= FFT-SIZE/2 and short hits are not skipped; :WINDOW default
+  :HANN, :PHASE-LOCKING :IDENTITY [default] or :NONE, :TRANSIENT-RESET NIL
+  [default], T, or a list of hit times, :CHANNEL-LINK T [default] or NIL).
+  Hop limits: :PHASE-LOCKING :NONE requires HOP <= FFT-SIZE/4; :IDENTITY allows
+  up to FFT-SIZE/2, though hops above FFT-SIZE/4 degrade moving pitches (glides
+  and vibrato); :RECT at HOP = FFT-SIZE is refused. An explicit :HOP is always
+  honoured even when HOP/RATIO >= FFT-SIZE (which can attenuate or skip short
+  hits); for crisp heavy shortening, :METHOD :RUBBERBAND is recommended. With
+  :PHASE-LOCKING :NONE, steady tones can lose level (e.g. ~6 dB at 2x) across
+  abrupt starts or onsets because unlocked adjacent bins drift out of phase;
+  :IDENTITY avoids this.
+  Timing (:TRANSIENT-RESET):
+  - NIL (default): straight stretch.
+  - T: automatic multi-band SuperFlux detection (85 ms Hann window, hits closer
+    than about 60 ms are not separated). Meant for drums and percussion, though
+    it can miss drum hits too (e.g. kicks and full-kit hits), miss hits near
+    the start, weaken hits in the first 20 ms, place hits late on bass and
+    keys, and miss soft or tonal attacks. Pass an explicit hit-time list when
+    every hit matters.
+  - A list of hit times in the original sound (any time unit accepted by
+    TIME->FRAMES, e.g. seconds or NAMI:SAMPLES): passed straight to the time
+    map with no detection. With :REGION, times still refer to the original
+    sound and hits outside the region are ignored so all of a sound's marks
+    can be passed. Bad or out-of-range times (for the original sound) signal
+    SOUND-ERROR.
+  Detected or supplied hits run through short 1:1 zones so hits land on time while
+  audio between hits may shift by up to |RATIO - 1| times the zone length; zones
+  shrink or drop so local stretch/compression never exceeds 2.5x the requested
+  RATIO. Regions, marks, labels, and loops always follow the straight scaled map.
+  Stereo: :CHANNEL-LINK T preserves inter-channel phase differences across
+  channels but pulls detuned channels toward each other; :CHANNEL-LINK NIL
+  avoids this while still sharing one transient time map so channels do not
+  drift apart;
+- :PAULSTRETCH — large-window extreme stretcher with deterministic SplitMix64
+  random phases and incoherent-RMS WOLA (:FFT-SIZE default 16384, :WINDOW
+  default :HANN, :SEED default 20261220, :CHANNEL-LINK T [default, preserves
+  input IPD] or NIL [decorrelates channels]);
+- :NESSSTRETCH — multi-resolution octave-band stretcher combining parallel
+  powers-of-two FFT bands from :MIN-FFT-SIZE (default 512, top octave) up to
+  :MAX-FFT-SIZE (default 65536, bottom band down to DC) with power-complementary
+  sin/cos crossovers (:WINDOW default :HANN, :SEED default 20261220,
+  :CHANNEL-LINK T or NIL), preserving sharp high-frequency timing while
+  resolving closely spaced low partials;
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — drops or repeats whole blocks (:BLOCK-SIZE, default 15 ms);
 - :ZERO-ORDER — zero-order sample drop/repeat with no interpolation.
 
+Supplying an option that does not apply to the chosen METHOD signals SOUND-ERROR.
 Regions, marks, labels, and loops scale with the length change; regions
 straddling a :REGION-scoped stretch continue across its boundaries. Exactness
 is dropped.
@@ -2142,6 +2589,18 @@ Examples:
        (st (time-stretch s 1.5d0)))
   (sound-frames st))
 => 7200
+```
+
+Examples (engine):
+
+```lisp
+(let* ((s (add-mark (make-silence 0.2d0 :sample-rate 48000 :format :f64)
+                    :hit 0.05d0))
+       (hits (mapcar (lambda (m) (nami:samples (mark-position m)))
+                     (sound-marks s)))
+       (st (time-stretch s 1.5d0 :method :phase-vocoder :transient-reset hits)))
+  (sound-frames st))
+=> 14400
 ```
 
 ### to-mono
@@ -2892,6 +3351,21 @@ Examples:
   (prog1 (sound-future-p f)
     (await-sound f)))
 => T
+```
+
+### spectral
+
+An immutable, lazy spectral (STFT) representation of a SOUND.
+Frames are streamed on demand through the engine's FFT/IFFT and windows rather
+than materialising the entire spectrogram in memory.
+
+Examples:
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.0d0 0.5d0 -0.5d0 0.25d0) :format :f64))
+       (sp (analyse s :size 64 :hop 16)))
+  (list (spectralp sp) (spectral-fft-size sp) (spectral-bin-count sp)))
+=> (T 64 33)
 ```
 
 ---

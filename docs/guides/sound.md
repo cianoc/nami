@@ -280,8 +280,10 @@ speed and pitch together (`:resample`, `:tape`, `:zero-order`):
 
 `time-stretch` and `pitch-shift` decouple duration and pitch via `librubberband`
 (the default `:rubberband`, with `:formants :keep` to preserve vocal/timbral
-resonances or `:formants :shift` to scale them with pitch), and also provide
-characterful lo-fi methods (`:granular`, `:ola`, `:drop-repeat`, `:zero-order`):
+resonances or `:formants :shift` to scale them with pitch), Nami's own spectral
+stretchers (`:phase-vocoder`, `:paulstretch`, `:nessstretch` for `time-stretch`;
+`:phase-vocoder` for `pitch-shift`), and characterful lo-fi methods (`:granular`,
+`:ola`, `:drop-repeat`, `:zero-order`):
 
 ```lisp
 (sound-frames (time-stretch *v2* 1.5d0 :method :rubberband))
@@ -289,8 +291,122 @@ characterful lo-fi methods (`:granular`, `:ola`, `:drop-repeat`, `:zero-order`):
 ```
 
 ```lisp
+(let ((st (time-stretch *v2* 1.5d0 :method :phase-vocoder)))
+  (list (sound-frames st) (> (getf (stat st) :peak) 0.0d0)))
+=> (36000 T)
+```
+
+```lisp
 (sound-frames (pitch-shift *v2* 7 :unit :semitones :formants :keep))
 => 24000
+```
+
+```lisp
+(let ((ps (pitch-shift *v2* 7 :method :phase-vocoder :formants :keep)))
+  (list (sound-frames ps) (> (getf (stat ps) :peak) 0.0d0)))
+=> (24000 T)
+```
+
+### Choosing a method and frame size
+
+`:rubberband` stays the default for both `time-stretch` and `pitch-shift`.
+**Rubber Band is the better choice** for general-purpose transparent stretching
+and pitch shifting, for **piano and full mixes** (especially with `:formants
+:keep` at large shifts, where `:phase-vocoder` can sound weak or ring on
+decaying polyphonic notes), and for **crisp heavy shortening** below `0.5x`.
+
+When you choose Nami's spectral methods (`:phase-vocoder`, `:paulstretch`,
+`:nessstretch`), frame sizes scale with the sample rate (the values below are
+for 44.1/48 kHz; halve at 22.05 kHz, double at 96 kHz):
+
+| Material / goal | Recommended method & settings | Notes |
+|---|---|---|
+| **Drums & percussion** | `:rubberband`, or `:phase-vocoder` (`:fft-size 2048` default) with `:transient-reset t` or explicit hit times | Wrap `detect-onsets` frames with `(mapcar #'samples (detect-onsets s))` (on drums `detect-onsets` is ~1.3–2.7 ms off) or convert marks with `(mapcar (lambda (m) (samples (mark-position m))) (sound-marks s))`; `:transient-reset t` can miss drum hits too (kicks, full-kit hits) as well as soft or early hits. |
+| **Voice** | `:rubberband`, or `:phase-vocoder` (`2048` default for both `time-stretch` and `pitch-shift :formants :keep`) | `2048` (~43 ms) keeps consonants clear while pitch-following true envelopes preserve vowel formants. |
+| **Bass & notes below ~100 Hz** | `:rubberband`, or `:phase-vocoder` with `:fft-size 4096` | `pitch-shift :formants :shift` defaults to `4096` (~85 ms); pass `:fft-size 4096` explicitly for `time-stretch` and `pitch-shift :formants :keep` on bass. Notes below ~50 Hz need a larger `:fft-size`. |
+| **Piano & decaying chords** | **`:rubberband` is better** for pitch shifting; for `time-stretch`, `:rubberband` or `:phase-vocoder :fft-size 4096` with `:transient-reset nil` | `:phase-vocoder :formants :keep` can thin or ring on decaying polyphonic chords. |
+| **Full mixes** | **`:rubberband` is better** (above all for `pitch-shift :formants :keep` at large shifts); for `time-stretch`, `:rubberband` or `:phase-vocoder` (`2048`–`4096`, `:transient-reset nil`) | With `:channel-link t` (default), stereo image stays stable; `:channel-link nil` avoids pulling detuned stereo channels together. |
+| **Very large stretches (20x–200x)** | `:paulstretch` (`:fft-size 16384`) for smooth ambient washes; `:nessstretch` (`:min-fft-size 512 :max-fft-size 65536`) to keep sharp high timing alongside separated low partials | Both stream piece by piece (`:local`), so pulling a 1 s slice from a 200x stretch computes only the requested range. |
+| **Heavy shortening (< 0.5x)** | **`:rubberband` is better** for crisp attacks; `:phase-vocoder` automatically reduces its default hop below `0.5x` so short hits are not skipped | An explicit `:hop` overrides the adaptive hop. |
+
+Pass explicit hit times from `detect-onsets` or `sound-marks` by converting frame indices with `samples` and marks with `mark-position` (with `:region`, hit times still refer to the original sound and hits outside the region are ignored):
+
+```lisp
+(let* ((hits-from-onsets (mapcar #'samples (detect-onsets *v2* :fft-size 1024 :hop 256)))
+       (hits-from-marks (mapcar (lambda (m) (samples (mark-position m)))
+                                (sound-marks *annotated*)))
+       (st-o (time-stretch *v2* 1.5d0 :method :phase-vocoder :transient-reset hits-from-onsets))
+       (st-m (time-stretch *annotated* 1.5d0 :method :phase-vocoder
+                           :transient-reset hits-from-marks :region '(0.1d0 0.4d0))))
+  (list (sound-frames st-o)
+        (> (getf (stat st-o) :peak) 0.0d0)
+        (> (getf (stat st-m) :peak) 0.0d0)))
+=> (36000 T T)
+```
+
+```lisp
+(let ((ps (time-stretch *v2* 20.0d0 :method :paulstretch :fft-size 2048 :seed 1))
+      (ns (time-stretch *v2* 20.0d0 :method :nessstretch
+                        :min-fft-size 256 :max-fft-size 2048 :seed 1)))
+  (list (sound-frames ps)
+        (sound-frames ns)
+        (> (getf (stat (trim ps 0 0.25d0)) :peak) 0.0d0)
+        (> (getf (stat (trim ns 0 0.25d0)) :peak) 0.0d0)))
+=> (480000 480000 T T)
+```
+
+## Spectral processing (`analyse`, `blur-spectrum`, `freeze-spectrum`, `shift-spectrum`)
+
+`analyse` returns an immutable, lazy `spectral` object that streams STFT frames
+on demand through the engine harness rather than holding the full spectrogram
+in memory. `resynthesise` rebuilds a `sound` by symmetric WOLA with exact
+reconstruction when unchanged. `spectral-frame` reads any frame's magnitude and
+phase arrays (`(values mag phase)`), caching 64-frame blocks under the LRU
+budget.
+
+`blur-spectrum`, `freeze-spectrum`, and `shift-spectrum` are polymorphic: pass a
+`sound` to get a lazy `sound` (with `:region` and `:crossfade`), or pass a
+`spectral` object to chain operations without intermediate IFFT/FFT round-trips.
+`blur-spectrum` and `freeze-spectrum` default to an 85 ms `:fft-size` (`4096` at
+44.1/48 kHz; use `:fft-size 8192` for close notes about 23–33 Hz apart and for
+single notes up to about 60 Hz). `shift-spectrum` defaults to `2048` and runs
+piece by piece (`:local`), linearly shifting all frequencies in Hz (inharmonic
+shift) and muting content pushed past 0 Hz or Nyquist.
+
+```lisp
+(defparameter *spec* (analyse *v2* :size 1024 :hop 256))
+(let ((rebuilt (resynthesise *spec*)))
+  (list (spectralp *spec*)
+        (spectral-fft-size *spec*)
+        (sound-frames rebuilt)
+        (< (getf (compare-sounds *v2* rebuilt) :max-abs-diff) 1.0d-12)))
+=> (T 1024 24000 T)
+```
+
+```lisp
+(defparameter *spec-chain*
+  (resynthesise
+    (shift-spectrum
+      (blur-spectrum *spec* 0.04d0)
+      50.0d0)))
+(list (sound-frames *spec-chain*) (> (getf (stat *spec-chain*) :peak) 0.0d0))
+=> (24000 T)
+```
+
+`freeze-spectrum` holds a moment (`:at`, relative to the region when `:region`
+is given) for `:duration` (carrying tonal partials' phases coherently by
+default, or `:phase :random` with a `:seed`). To avoid zero-padded boundary
+frames, capture clamps to the first/last full STFT frame — at the default
+`:fft-size 4096`, `:at 0` captures about 64 ms in (pass a smaller `:fft-size`
+to get closer to the start or end). Because frozen audio no longer maps back to
+source timeline positions, `freeze-spectrum` drops regions, marks, and labels
+and emits one warning when dropping loops; `blur-spectrum` and `shift-spectrum`
+keep annotations in place:
+
+```lisp
+(let ((fr (freeze-spectrum *v2* :at 0.25d0 :duration 0.4d0 :fft-size 1024 :hop 256)))
+  (list (sound-frames fr) (> (getf (stat fr) :peak) 0.0d0)))
+=> (19200 T)
 ```
 
 ## Stream processes and auditioning

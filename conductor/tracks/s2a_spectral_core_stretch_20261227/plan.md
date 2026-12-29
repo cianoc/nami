@@ -1,0 +1,92 @@
+# Plan: S2a — Spectral Core, Phase Vocoder, Blur, Freeze & Stretch/Pitch
+
+Approved with changes by Cian on 2026-12-27. **Medium tier** on branch `sound-s2a`: direct TDD implementation, **one Claude review checkpoint after Task 2** (covering core, phase-tracking kernel, and segment maps — nothing after Task 2 is built until it passes), listening checks after Tasks 3, 4, and 5, Linux VM check in `nami-linux`, CI, and one whole-branch Claude review at the end.
+
+> **Stop gate:** Wait for Cian to say `nami-engine/measure:ifft-real` is on `main`, then merge `upstream/main` into `sound-s2a` and build with `make engine client harness` before starting Task 1.
+
+---
+
+## Pre-Coding Answers (Confirmed 2026-12-27)
+
+1. **Regions, labels & loops through a spectral chain containing `freeze-spectrum` (without editing `segments.lisp`):**
+   *(Internal, S2a-only; S2b's two-sound chains will need more.)*
+   Every `spectral` object carries an internal cumulative `map-kind` relative to its root `source-sound` `s0`: `analyse` starts at `:identity`; in-place ops (`blur-spectrum`, `shift-spectrum`) preserve `map-kind`; `freeze-spectrum` always transitions `map-kind` to `:synthetic` (absorbing everything upstream) and any later op on the frozen `spectral` keeps `:synthetic`. At `(resynthesise sp)`, the single resulting `sound` uses unmodified `segments.lisp` maps (`kept = nil` always): `:identity` → `(identity-map s0)`, `:scaled` → `(scaled-map s0 out-frames)`, `:synthetic` → `(list (%segment nil 0 out-frames 0))`. With `source = nil`, `%derive-sound` drops regions, marks, and labels, drops every loop on `s0` with one warning, and drops exactness. Inside `:region` (`apply-to-region` / `%as-one-edit`), prefix annotations stay in place, suffix annotations shift by `delta`, annotations inside the region are dropped, straddling regions/labels split at the frozen region (matching `ref-replace` with `ref-new`), and any loop touched by the frozen region drops with one warning.
+2. **`spectral-frame` on a blurred or frozen object (replay & cost):**
+   - `freeze-spectrum`: **$O(1)$ closed-form, no replay.** The frozen magnitudes, tracked frequencies $\hat{\omega}_k$, and initial phases $\phi_{k,0}$ are computed once from the small slice around `:at`. Coherent mode computes $\psi_k[f] = \operatorname{princarg}(\phi_{k,0} + f H \hat{\omega}_k)$ directly; `:phase :random` uses stateless SplitMix64 keyed by `(seed, channel, frame, bin)`. Cost per random frame query: $O(N)$.
+   - `blur-spectrum`: **checkpointed forward carry.** Because synthesis phase integrates the blurred tracked frequencies cumulatively from frame 0, frames are cached in 64-frame blocks in `*audio-cache*` along with end-of-block phase checkpoints (~8 KB/checkpoint). Sequential access is $O(1)$ amortized (zero replay); repeated/nearby queries hit cache or replay $< 64$ frames; a cold jump to frame $f$ replays from the nearest cached prior checkpoint (frame 0 initially), costing $O(f \cdot N \log N)$ time and $O(W \cdot N)$ transient memory (~1–2 MB), populating checkpoints as it goes. **Actual replay cost will be measured in Task 3** (the engine's FFT computes sines/cosines on every call; if FFT time turns out to matter, report it to Cian for the engine side rather than working around it).
+3. **Sources and licences (NessStretch above all):**
+   Every algorithm is implemented cleanly from scratch under **GPL-3.0-or-later** from published descriptions; **no external source code is copied**:
+   - **WOLA STFT/ISTFT:** Griffin & Lim (1984, IEEE TASSP) — from scratch, using `nami-engine/measure` `fft-real`/`ifft-real`/`window`.
+   - **Phase vocoder & identity phase locking:** Flanagan & Golden (1966); Laroche & Dolson (1999, IEEE TSAP) — from scratch.
+   - **Bin-selective attack reset:** Röbel (2003, DAFx-03) — from scratch.
+   - **Blur & freeze:** Standard STFT temporal smoothing & phase-coherent freeze (Wishart, *Audible Design*; CDP conceptual manuals) — from scratch; no CDP source (LGPL-2.1/mixed) studied or copied.
+   - **Paulstretch:** Nasca Octavian Paul (2006) published algorithm description (`paulnasca/paulstretch_python` and `paulstretch_cpp` are GPL-2.0-or-later, compatible; still implemented cleanly from scratch).
+   - **NessStretch:** Alex Ness & Sam Pluta, *"The NessStretch: This Paul Stretch Goes to 9"* (ICMC). **Audit:** `spluta/TimeStretch` and `spluta/ness_stretch` on GitHub have **no root `LICENSE` file** (all rights reserved), and the crates.io `ness_stretch` crate is **GPL-3.0** (GPL-3.0-only, incompatible with copying into a GPL-3.0-or-later project). **No code from those repos or crate will be read or copied**; implemented strictly from scratch from the published ICMC multi-resolution octave-band description. Any detail left open by the published paper is decided by us and documented as our choice — never checked against the repositories.
+   - **PV pitch shift & cepstral formants:** PV stretch + existing `libsamplerate` `:best` + Oppenheim & Schafer real-cepstrum liftering — from scratch.
+   - **Linear frequency shift (`shift-spectrum`):** Analytic-signal STFT modulation via real/Hilbert `ifft-real` with global sample-index phase $\theta_m[n] = 2\pi \Delta f (s_m + n)/f_s$ and DC/Nyquist edge muting (explicitly documented in `shift-spectrum`'s docstring) — from scratch.
+4. **Confirmed roadmap dates:** **S2a: Jan 2**; **S2b (draft): Jan 7**.
+
+---
+
+## Phase 1: Spectral Core & Phase-Tracking Kernel (Gated by Claude Review)
+
+- [x] **Task 1 (`M`): Spectral core — `spectral` object, `analyse`, `resynthesise`, `spectral-frame`, WOLA & streaming**
+  - [x] Merge `upstream/main` into `sound-s2a` once Cian says `ifft-real` is on `main`, and build with `make engine client harness`; verify `nami-engine/measure:ifft-real` signature and `1/n` scaling.
+  - [x] Write failing unit & integration tests (off-bin multi-tones `437.3 + 1511.7 + 3917.9 Hz`, impulses, noise, DC, stereo, empty `0` and short `1`, `7`, `513`-sample sounds across all 12 engine windows; DC/Nyquist zero-imaginary invariant; laziness, immutability, harness pre-load before `eval-async`, `identity-map` & exactness drop via reference model).
+  - [x] Measure WOLA error amplification under modified frames across all 12 engine windows and hops; **propose stricter NOLA window/hop limit and measured reconstruction bounds to Cian** before locking them in (`+wola-min-overlap-ratio+ = 0.15d0`, `:f64` max ≤ `1e-14` / rms ≤ `1e-15`, `:f32` max ≤ `1e-7`, fastest-of-5 `T(4s)/T(1s) <= 6.0`, after-run overhead ≤ 256 KB, mid-run growth ≤ 1 MB — approved).
+  - [x] Implement `lisp/sound/src/spectral-core.lisp`: `spectral` struct + accessors + cumulative `map-kind`, `analyse`, `resynthesise`, `spectral-frame` with 64-frame LRU block cache, symmetric WOLA with full-overlap zero-padded boundaries, reusable scratch buffers, DC/Nyquist cleanup, harness pre-loading, progress & cancellation.
+  - [x] Mutation checks (corrupt WOLA denominator, remove boundary padding, relax NOLA floor, leak nonzero `im[0]`/`im[N/2]`, set `kept t`, plus both retained and build-and-drop spectrogram memory faults) & 5-min 48 kHz stereo 2 GB heap run (18.84 s, peak 718.9 MB).
+
+- [x] **Task 2 (`L`): Phase-tracking kernel & `time-stretch :method :phase-vocoder`**
+  - [x] Write failing tests (exact frame counts, off-bin Goertzel pitch accuracy, `:phase-locking :identity` vs `:none`, bin-selective attack reset on sustained 437.3 Hz note under sharp high-freq drum hit, stereo IPD link on mono-in-stereo & 12-sample delayed stereo, inapplicable-option errors across all `time-stretch` methods, S2a random-chain property tests > 1200 steps).
+  - [x] Implement streaming phase-tracking kernel (`lisp/sound/src/phase-vocoder.lisp`) and wire `:method :phase-vocoder` + strict option validation into `lisp/sound/src/stretch.lisp`.
+  - [x] Measure pitch/transient/click/scaling numbers, run mutation checks, and lock in approved bounds (`<= 0.01 cents`, held-note `amp-dip <= 0.02` & `ph-err <= 0.02 rad`, PV time ratio `<= 6.0`, PV memory `after4 <= 256 KB` & `mid-growth <= 1 MB`). Shorter final S2a-only design text approved to land with Task 6.
+  - [x] **CHECKPOINT: Claude review of Spectral Core + Phase-Tracking Kernel + Segment Maps (Tasks 1–2) & listening check.** (B1 & B2 fixed & re-checked; `:transient-reset` defaulted to `nil` + list-of-times support added & start/end boundary map fixed in `da463ef`; tonal detector deferred to unscheduled roadmap item.)
+
+---
+
+## Phase 2: Spectral Transformations & Stretch/Pitch Extensions
+
+- [x] **Task 3 (`M`): `blur-spectrum` and `freeze-spectrum`**
+  - [x] Write failing tests:
+    - `blur-spectrum`: sharp off-bin `997.0 Hz` tone burst followed by silence — verify time-domain energy extends into the silent tail AND **Goertzel pitch in the tail (after source goes silent) matches `997.0 Hz`** (proving magnitude-weighted frequency averaging + phase carry); Parseval energy check; `spectral-frame` checkpoint consistency (sequential vs cold random jump match bit-for-bit); polymorphic `sound`/`spectral` + `:region`; immutability.
+    - `freeze-spectrum`: two-section sound (`437.3 Hz` then `1511.7 Hz`) — default coherent phase carry keeps exact pitch & steady RMS across 8 slices; `:phase :random` deterministic by `:seed` and differs across seeds; closed-form $O(1)$ `spectral-frame`; `:channel-link t` preserves IPD; polymorphic `sound`/`spectral` + `:region`; loop-loss warning emitted; spectral chain `analyse → blur → freeze → resynthesise` drops annotations and warns once on lost loops.
+    - **Explicit freeze annotation tests against the reference model (`reference-model-tests.lisp`):** whole sound AND `:region`, specifically including a region that **straddles** the frozen part and a loop that **touches / straddles** the frozen part.
+    - Join S2 random-chain property tests (`freeze-spectrum` whole, `:region`, and inside chains; `blur-spectrum` whole & `:region`).
+  - [x] Implement `blur-spectrum` (sliding ring buffer of RMS magnitudes + power-weighted instantaneous frequencies + cross-bin peak-locked phase carry + 64-frame checkpoints) and `freeze-spectrum` (default coherent phase carry + optional seeded `:phase :random`, internal `:synthetic` map-kind).
+  - [x] **Measure actual cold-replay cost of `blur-spectrum`** via `spectral-frame` (3 s mono cold→f150: 57–97 ms, warm: 0.004 ms, ckpt-resume→f200: 23–31 ms; 10 s stereo cold→f900: 642.6 ms total, 246.6 ms / 38.4% raw FFT).
+  - [x] Propose measured bounds to Cian; run mutation checks (unweighted frequency average detuning silent tail, broken checkpoint restore, ignore `:at`, ignore `:seed`, wrong segment map on `freeze` chain) and report by `file:line`.
+  - [x] **Listening check 1 (passed):** `:phase-vocoder` stretch, `blur-spectrum`, `freeze-spectrum` in `~/Projects/nami-s2a-listening/`.
+
+- [x] **Task 4 (`M`): `time-stretch :method :paulstretch` and `:method :nessstretch`**
+  - [x] Write failing tests:
+    - Exact output frame counts at `0.5x`, `2.0x`, `4.0x`, `8.0x`; Goertzel preservation on off-bin `113.7 Hz + 3517.3 Hz`; seeded determinism; `:channel-link t` vs `nil` stereo correlation; DC/Nyquist zero-imaginary check; inapplicable-option errors for `:paulstretch` and `:nessstretch`.
+    - Multi-resolution check: on low doublet (`113.7 Hz + 131.3 Hz`) + 5 ms `4500 Hz` click, `:nessstretch` resolves the low doublet while keeping the high click sharper in time than `:paulstretch`.
+    - Join S2 random-chain property tests (`:paulstretch` & `:nessstretch`, whole & `:region`).
+  - [x] Implement `:paulstretch` (large-window 50%-overlap WOLA, stateless SplitMix64 phases, `:channel-link`) and `:nessstretch` (multi-resolution octave-band parallel STFT stretcher from published ICMC description, band-limited & summed; record any design detail left open by the paper explicitly as our choice and never look at the NessStretch repositories) and wire strict option validation into `time-stretch`.
+  - [x] Propose measured bounds to Cian; run mutation checks (zero one octave band, ignore `:seed`, break band summing, ignore `:channel-link`, wrong stretch map) and report by `file:line`.
+  - [x] **Listening check 2 (passed):** 20×/50×/200× Paulstretch & NessStretch and 0.4×/0.25× PV shortening in `~/Projects/nami-s2a-listening/`.
+
+- [x] **Task 5 (`M`): `pitch-shift :method :phase-vocoder` (with `:formants :keep`) and `shift-spectrum`**
+  - [x] Write failing tests:
+    - `pitch-shift :method :phase-vocoder`: exact frame count preserved; Goertzel pitch accuracy on off-bin `997.0 Hz` (`-24`, `-12`, `-5`, `0`, `+7`, `+12`, `+24` st, `+100 cents`, `1.5` ratio); multi-formant voice (`113.7`, `223.7`, `443.1`, `587.3 Hz`, low & high notes, up & down, sparse high-note harmonic check); noise & `/s/` consonant preservation under `:formants :keep`; anti-aliasing up, smooth down-shift top edge & `:keep` air/tonal separation; stereo image (`:shift` & `:keep`); `:transient-reset` (`nil` default, `t`, hit-time list); inapplicable-option errors on `pitch-shift` for all methods.
+    - `shift-spectrum`: independent whole-sound SSB FFT reference across whole-bin, fractional, sub-1-Hz, and negative shifts; `0 Hz` exact passthrough; up-then-down round-trip; DC/Nyquist edge muting; hit, noise, glide; piece-by-piece `:local` streaming, `:region`, concurrency, upstream-once, `blur`/`freeze` chains.
+    - Join S2 random-chain property tests (`pitch-shift :method :phase-vocoder` and `shift-spectrum`, whole & `:region`, plus `freeze → shift` chains).
+  - [x] Implement `pitch-shift :method :phase-vocoder` (PV stretch + `libsamplerate` `:best` + peak-connected/voiced-unvoiced formant preservation for `:formants :keep` + down-shift top-edge handling + strict option validation) and `shift-spectrum` (analytic-signal STFT modulation via real/Hilbert `ifft-real` with global sample-index phase $\theta_m[n] = 2\pi \Delta f (s_m + n)/f_s$, 2-bin anti-foldover edge taper, and `:local` streaming).
+  - [x] Measure numbers, run 7 planted-fault mutation checks (M1–M7 all failing), and propose measured bounds to Cian by `file:line`.
+  - [x] **Listening check 3 & limit approval (passed):** `~/Projects/nami-s2a-listening/pitch-final/` (voice, bass at 4096, piano — before/after Items 3 & 4 vs Rubber Band) passed; limits locked in.
+
+---
+
+## Phase 3: Integration, Scaling, Docs & Final Gate
+
+- [x] **Task 6 (`S`): S2a integration, scaling tests, docs & PR gate**
+  - [x] Write end-to-end `eval-async` tests: harness pre-loaded before spawning futures, monotonic progress & mid-run cancellation without cache poisoning across all S2a ops (whole & `:region`), lazy non-evaluation checks (`lisp/sound/tests/s2a-integration-tests.lisp`).
+  - [x] Time & memory scaling tests verified across all S2a ops (`resynthesise (analyse s)`, `:phase-vocoder`, `:paulstretch`, `:nessstretch`, `blur-spectrum`, `freeze-spectrum`, `pitch-shift :shift` & `:keep`, `shift-spectrum`).
+  - [x] Verify full S2a random-chain property suite (`nami-sound/tests`), all engine/spectral DSP tests (`nami-sound/engine-tests`), docstring `Examples (engine):`, regenerated `docs/reference/nami-sound.md`, S2a section & method/frame-size guide in `docs/guides/sound.md`, approved S2a amendment in `docs/superpowers/specs/2026-12-05-sound-design.md`, and S2a/S2b roadmap rows in `docs/roadmap-patterns.md` & `roadmap.md`.
+  - [x] Run full macOS pass (`lisp/sound/test.sh`, `engine`, `docs`), `nami-linux` VM check, push & open draft PR for **whole-branch Claude review**.
+
+---
+
+## Draft Note: S2b (Deferred Until After S2a Merges)
+S2b (`cross-synthesise`, `morph-spectrum`, `average-spectrum`, `trace-partials`, `filter-spectrum`, `gate-spectrum`, `edit-spectrum`, `compute-spectrogram`, plus two-sound channel/annotation decisions) gets its own proposal and Conductor track after S2a merges. **Provenance note:** S2a's internal `map-kind` handles single-source chains only; S2b chains combining two sounds will need a multi-source map representation.

@@ -824,6 +824,55 @@ Examples:
 => #(1.0d0 -1.0d0)
 ```
 
+### gate-spectrum
+
+`(input threshold &key (mode :db) (floor -80.0d0) (knee 6.0d0) (release 0.06d0) (freq-smooth 1) (channel-link t) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+
+Attenuates quiet STFT bins below THRESHOLD (in dB) while leaving louder bins
+and all phases untouched (zero-phase, preserving stereo imaging).
+
+Bin levels are calibrated by coherent window gain (a 0 dBFS full-scale sinusoid
+reads 0 dBFS regardless of :FFT-SIZE or :WINDOW):
+- :MODE :DB (default) compares each bin directly against THRESHOLD in dBFS.
+- :MODE :RELATIVE compares each bin against (frame-peak-dBFS + THRESHOLD), so
+  negative values (e.g. -24) keep bins within 24 dB of each frame's loudest bin.
+
+Musical-noise (chirping) and tail-breakup protections:
+- :FLOOR (default -80 dB, must be <= 0) sets maximum attenuation (<= -120 dB
+  maps to exact 0.0; 0 dB leaves the signal unchanged).
+- :KNEE (default 6 dB, must be >= 0) applies a C1-smooth quadratic soft knee
+  over [THRESHOLD - KNEE/2, THRESHOLD + KNEE/2] joining 0 dB above the knee to
+  a smooth downward-expansion slope (24 / KNEE dB/dB, i.e. 4 dB/dB at default
+  6 dB, -3 dB at THRESHOLD) down to :FLOOR. :KNEE 0 selects a hard binary gate.
+- :FREQ-SMOOTH (default 1, non-negative integer) applies a triangular-weighted
+  power average over +-FREQ-SMOOTH bins on the detector before thresholding to
+  suppress isolated single-bin noise spikes.
+- :RELEASE (default 0.060 s, must be >= 0) applies exponential linear-gain decay
+  when bins close so noise does not chatter and reverb tails or word endings
+  fade smoothly. Opening is immediate (no attack lag, relying on WOLA window
+  overlap) so quiet hits after silence keep their attack.
+- :CHANNEL-LINK T (default) uses the maximum detector power across channels and
+  applies one shared gain curve so stereo ILD/ITD stay locked and hard-panned
+  sources read the same dBFS level as mono.
+
+When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 43 ms
+(1024 at 22.05 kHz, 2048 at 44.1/48 kHz, 4096 at 96 kHz) with :HOP FFT-SIZE/4.
+Computes piece by piece (:LOCAL) using cached 64-frame checkpoints when upstream
+supports random frame access. Polymorphic: accepts a SOUND (optionally scoped by
+:REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION,
+:FFT-SIZE, :HOP, and :WINDOW signal SOUND-ERROR on SPECTRAL input). Regions,
+marks, labels, and loops stay in place (or remain dropped if upstream was
+synthetic). PCM exactness is dropped.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.25d0 -0.25d0) :sample-rate 48000 :format :f64))
+       (g (gate-spectrum s -40.0d0 :fft-size 64 :hop 16)))
+  (list (soundp g) (sound-frames g)))
+=> (T 4)
+```
+
 ### history
 
 `(sound)`

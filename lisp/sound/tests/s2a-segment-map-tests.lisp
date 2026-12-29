@@ -102,7 +102,7 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                         (ref-edit (list ,@sources) (lambda ,sources ,model-form) :by-name ,by-name)
                       (return-from %random-real-s2a-step
                         (values new-s new-m lost warnings ,name ,drops-exact))))))
-      (case (random 23 rng)
+      (case (random 26 rng)
         (0 ;; resynthesise(analyse(s)) — in-place identity-map
          (edit :resynthesise (m)
                (resynthesise (analyse s :size 64 :hop 16 :window :hann))
@@ -283,6 +283,28 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                     :at (fr (random (max 1 n) rng))
                     :duration (fr out-n))
                    '((0 0.0) (1000 -6.0)) :unit :db))
+                 (ref-new out-n (ref-channels m)))))
+        (23 ;; gate-spectrum whole-sound (in-place identity-map)
+         (edit :gate-spectrum (m)
+               (gate-spectrum s -40.0d0 :fft-size 64 :hop 16)
+               m))
+        (24 ;; gate-spectrum :region (in-place inside region)
+         (when (> n 4)
+           (edit :gate-spectrum-region (m)
+                 (gate-spectrum s -40.0d0 :mode :relative :fft-size 64 :hop 16
+                                :region (span a b) :crossfade 0)
+                 (ref-replace m a b (ref-slice m a b))
+                 :by-name t)))
+        (25 ;; spectral chain: analyse -> gate -> freeze -> gate -> resynthesise (stays :synthetic)
+         (let ((out-n (if small (+ 30 (random 80 rng)) (max 10 (floor n 2)))))
+           (edit :spectral-chain-gate-freeze (m)
+                 (resynthesise
+                  (gate-spectrum
+                   (freeze-spectrum
+                    (gate-spectrum (analyse s :size 64 :hop 16) -40.0d0)
+                    :at (fr (random (max 1 n) rng))
+                    :duration (fr out-n))
+                   -24.0d0 :mode :relative))
                  (ref-new out-n (ref-channels m)))))))))
 
 (define-test s2a-real-ops-reference-model-tests

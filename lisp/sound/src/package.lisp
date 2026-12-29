@@ -217,6 +217,7 @@
    #:freeze-spectrum
    #:shift-spectrum
    #:filter-spectrum
+   #:gate-spectrum
    ;; Stream processes & auditioning (stream.lisp, audition.lisp)
    #:apply-synth
    #:render-sound

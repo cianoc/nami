@@ -455,26 +455,29 @@ Examples (engine):
 (defun %gate-step-frame! (in-mags in-phases out-mags out-phases
                           g-state p-state det-pow sm-pow
                           nch nbins inv-wsum scale-int
-                          thr-db mode floor-db g-floor knee-db a-rel a-det
+                          thr-db mode floor-db g-floor knee-db a-rel a-det-open a-det-close
                           freq-smooth linked-p)
   "Advances spectral gate state (G-STATE, P-STATE) by one STFT frame from IN-MAGS
 (coherent window-gain calibrated via INV-WSUM and SCALE-INT = 2*INV-WSUM).
-When A-DET > 0, steadies detector power via a 45 ms EMA near/below threshold to
-prevent stray noise peaks from ringing while blending smoothly to instantaneous
-power over [THR .. THR + 4 dB] so hits and onsets open immediately. Exponential
-linear-gain release (A-REL) smooths closing tails. When OUT-MAGS and OUT-PHASES
-are non-NIL, writes gated magnitudes with untouched phases and DC/Nyquist real
-invariant."
+When A-DET-OPEN > 0, steadies detector power with an asymmetric power EMA (45 ms
+while rising/opening so stray noise peaks do not ring, 15 ms while falling/closing
+so beating partials stay smooth while hiss tails after loud words settle cleanly),
+blending smoothly to instantaneous power over [THR .. THR + 4 dB] so hits and
+onsets open immediately. Exponential linear-gain release (A-REL) smooths closing
+tails. When OUT-MAGS and OUT-PHASES are non-NIL, writes gated magnitudes with
+untouched phases and DC/Nyquist real invariant."
   (declare (type simple-vector in-mags g-state p-state)
            (type (simple-array double-float (*)) det-pow sm-pow)
            (type fixnum nch nbins freq-smooth)
-           (type double-float inv-wsum scale-int thr-db floor-db g-floor knee-db a-rel a-det))
+           (type double-float inv-wsum scale-int thr-db floor-db g-floor knee-db a-rel a-det-open a-det-close))
   (let ((slots (if linked-p 1 nch))
         (last-bin (1- nbins))
         (one-m-rel (- 1.0d0 a-rel))
-        (one-m-det (- 1.0d0 a-det)))
+        (one-m-open (- 1.0d0 a-det-open))
+        (one-m-close (- 1.0d0 a-det-close))
+        (steady-p (or (> a-det-open 0.0d0) (> a-det-close 0.0d0))))
     (declare (type fixnum slots last-bin)
-             (type double-float one-m-rel one-m-det))
+             (type double-float one-m-rel one-m-open one-m-close))
     (dotimes (s slots)
       ;; 1. Coherent window-gain calibrated detector power (max across channels when linked
       ;;    so hard-panned mono in stereo reads the exact same dBFS level as mono).
@@ -532,17 +535,24 @@ invariant."
             (let* ((p-inst (aref sm-pow k))
                    (tg (if silent-rel-p
                            (progn
-                             (when (> a-det 0.0d0)
-                               (setf (aref ps k) (* a-det (aref ps k))))
+                             (when steady-p
+                               (setf (aref ps k) (* a-det-close (aref ps k))))
                              g-floor)
                            (let* ((lvl-inst (if (> p-inst 1.0d-30)
                                                 (* 10.0d0 (log p-inst 10.0d0))
                                                 -300.0d0))
-                                  (p-eff (if (> a-det 0.0d0)
-                                             (let* ((wf (%smoothstep (* 0.25d0 (- lvl-inst eff-thr))))
-                                                    (np (+ (* a-det (aref ps k)) (* one-m-det p-inst)))
+                                  (p-eff (if steady-p
+                                             (let* ((prev-p (aref ps k))
+                                                    (rising-p (>= p-inst prev-p))
+                                                    (np (if rising-p
+                                                            (+ (* a-det-open prev-p) (* one-m-open p-inst))
+                                                            (+ (* a-det-close prev-p) (* one-m-close p-inst))))
+                                                    (wf (%smoothstep (* 0.25d0 (- lvl-inst eff-thr))))
                                                     (pe (+ (* (- 1.0d0 wf) np) (* wf p-inst))))
-                                               (setf (aref ps k) (if (> wf 0.5d0) (max np pe) np))
+                                               (setf (aref ps k)
+                                                     (if rising-p
+                                                         (if (> wf 0.5d0) (max np pe) np)
+                                                         np))
                                                pe)
                                              p-inst))
                                   (lvl (if (> p-eff 1.0d-30)
@@ -594,7 +604,8 @@ invariant."
          (g-floor (if (<= floor-db -120.0d0) 0.0d0 (expt 10.0d0 (/ floor-db 20.0d0))))
          (dt (/ (float hop 1.0d0) (float sr 1.0d0)))
          (a-rel (if (> rel-s 1.0d-9) (exp (- (/ dt rel-s))) 0.0d0))
-         (a-det (if (> rel-s 1.0d-9) (exp (- (/ dt 0.045d0))) 0.0d0))
+         (a-det-open (if (> rel-s 1.0d-9) (exp (- (/ dt 0.045d0))) 0.0d0))
+         (a-det-close (if (> rel-s 1.0d-9) (exp (- (/ dt 0.015d0))) 0.0d0))
          (eff-freq-smooth (min freq-smooth (1- nbins)))
          (linked-p (and channel-link (> nch 1)))
          (slots (if linked-p 1 nch))
@@ -680,7 +691,7 @@ invariant."
                                              (%gate-step-frame! in-m in-p nil nil
                                                                 g-state p-state det-pow sm-pow
                                                                 nch nbins inv-wsum scale-int
-                                                                thr-db mode floor-db g-floor knee-db a-rel a-det
+                                                                thr-db mode floor-db g-floor knee-db a-rel a-det-open a-det-close
                                                                 eff-freq-smooth linked-p))
                                     (cache-put (list :gate-ckpt spec-id (1+ b))
                                                (cons (%gate-copy-state g-state)
@@ -699,7 +710,7 @@ invariant."
                          (%gate-step-frame! in-m in-p out-m out-p
                                             g-state p-state det-pow sm-pow
                                             nch nbins inv-wsum scale-int
-                                            thr-db mode floor-db g-floor knee-db a-rel a-det
+                                            thr-db mode floor-db g-floor knee-db a-rel a-det-open a-det-close
                                             eff-freq-smooth linked-p)
                          (dotimes (c nch)
                            (setf (aref (aref mags-by-ch c) i) (%store-polar-array (aref out-m c) fmt)
@@ -751,7 +762,7 @@ invariant."
                (%gate-step-frame! in-m in-p out-mags out-phases
                                   g-state p-state det-pow sm-pow
                                   nch nbins inv-wsum scale-int
-                                  thr-db mode floor-db g-floor knee-db a-rel a-det
+                                  thr-db mode floor-db g-floor knee-db a-rel a-det-open a-det-close
                                   eff-freq-smooth linked-p)))))
        :block-fn
        (when stateless-up-p
@@ -804,10 +815,12 @@ reads 0 dBFS regardless of :FFT-SIZE or :WINDOW):
   negative values (e.g. -24) keep bins within 24 dB of each frame's loudest bin.
 
 Musical-noise (ringing) and tail-breakup protections:
-- :FLOOR (default -18 dB, finite real in [-1000, 0]) sets maximum attenuation
-  so an even low bed of original noise masks stray peaks instead of exposing
-  them against silence (pass -80 or <= -120 for deep gating; <= -120 dB maps to
-  exact 0.0; 0 dB leaves the signal unchanged).
+- :FLOOR (default -18 dB, finite real in [-1000, 0]) controls how much hiss or
+  room noise remains in pauses: an even low bed masks stray noise peaks instead
+  of exposing them against silence. Lowering :FLOOR cuts pauses deeper but
+  brings back stray-peak ringing (trade-off: -12 dB is gentler, -24 dB is
+  quieter, -80 or <= -120 dB gives deep/hard silence; <= -120 dB maps to exact
+  0.0; 0 dB leaves the signal unchanged).
 - :KNEE (default 6 dB, finite real in [0, 1000]) applies a C1-smooth quadratic
   soft knee over [THRESHOLD - KNEE/2, THRESHOLD + KNEE/2] joining 0 dB above
   the knee to a smooth downward-expansion slope (24 / KNEE dB/dB, i.e. 4 dB/dB
@@ -816,13 +829,15 @@ Musical-noise (ringing) and tail-breakup protections:
 - :FREQ-SMOOTH (default 2, non-negative integer, clamped to bin-count - 1)
   applies a triangular-weighted power average over +-FREQ-SMOOTH bins on the
   detector before thresholding to suppress isolated single-bin noise spikes.
-- Steadier detector (45 ms power EMA when :RELEASE > 0) averages bin power over
-  a few frames when near or below threshold so stray hiss peaks do not ring,
-  while blending smoothly to instantaneous power over [THRESHOLD .. THRESHOLD +
-  4 dB] so hits and onsets open immediately.
+- Steadier detector (asymmetric power EMA when :RELEASE > 0: 45 ms while opening
+  so stray hiss peaks do not ring, 15 ms while closing so beating partials stay
+  smooth while hiss tails after words settle quickly), blending smoothly to
+  instantaneous power over [THRESHOLD .. THRESHOLD + 4 dB] so hits and onsets
+  open immediately.
 - :RELEASE (default 0.060 s, must be >= 0) applies exponential linear-gain decay
-  when bins close so noise does not chatter and reverb tails or word endings
-  fade smoothly. Opening is immediate (no attack lag, relying on WOLA window
+  when bins close so noise does not chatter and reverb tails or piano fades
+  stay smooth. For noisy speech with crisp pauses and consonants, pass
+  :RELEASE 0.03. Opening is immediate (no attack lag, relying on WOLA window
   overlap) so quiet hits after silence keep their attack.
 - :CHANNEL-LINK T (default) uses the maximum detector power across channels and
   applies one shared gain curve so stereo ILD/ITD stay locked and hard-panned

@@ -839,10 +839,12 @@ reads 0 dBFS regardless of :FFT-SIZE or :WINDOW):
   negative values (e.g. -24) keep bins within 24 dB of each frame's loudest bin.
 
 Musical-noise (ringing) and tail-breakup protections:
-- :FLOOR (default -18 dB, finite real in [-1000, 0]) sets maximum attenuation
-  so an even low bed of original noise masks stray peaks instead of exposing
-  them against silence (pass -80 or <= -120 for deep gating; <= -120 dB maps to
-  exact 0.0; 0 dB leaves the signal unchanged).
+- :FLOOR (default -18 dB, finite real in [-1000, 0]) controls how much hiss or
+  room noise remains in pauses: an even low bed masks stray noise peaks instead
+  of exposing them against silence. Lowering :FLOOR cuts pauses deeper but
+  brings back stray-peak ringing (trade-off: -12 dB is gentler, -24 dB is
+  quieter, -80 or <= -120 dB gives deep/hard silence; <= -120 dB maps to exact
+  0.0; 0 dB leaves the signal unchanged).
 - :KNEE (default 6 dB, finite real in [0, 1000]) applies a C1-smooth quadratic
   soft knee over [THRESHOLD - KNEE/2, THRESHOLD + KNEE/2] joining 0 dB above
   the knee to a smooth downward-expansion slope (24 / KNEE dB/dB, i.e. 4 dB/dB
@@ -851,13 +853,15 @@ Musical-noise (ringing) and tail-breakup protections:
 - :FREQ-SMOOTH (default 2, non-negative integer, clamped to bin-count - 1)
   applies a triangular-weighted power average over +-FREQ-SMOOTH bins on the
   detector before thresholding to suppress isolated single-bin noise spikes.
-- Steadier detector (45 ms power EMA when :RELEASE > 0) averages bin power over
-  a few frames when near or below threshold so stray hiss peaks do not ring,
-  while blending smoothly to instantaneous power over [THRESHOLD .. THRESHOLD +
-  4 dB] so hits and onsets open immediately.
+- Steadier detector (asymmetric power EMA when :RELEASE > 0: 45 ms while opening
+  so stray hiss peaks do not ring, 15 ms while closing so beating partials stay
+  smooth while hiss tails after words settle quickly), blending smoothly to
+  instantaneous power over [THRESHOLD .. THRESHOLD + 4 dB] so hits and onsets
+  open immediately.
 - :RELEASE (default 0.060 s, must be >= 0) applies exponential linear-gain decay
-  when bins close so noise does not chatter and reverb tails or word endings
-  fade smoothly. Opening is immediate (no attack lag, relying on WOLA window
+  when bins close so noise does not chatter and reverb tails or piano fades
+  stay smooth. For noisy speech with crisp pauses and consonants, pass
+  :RELEASE 0.03. Opening is immediate (no attack lag, relying on WOLA window
   overlap) so quiet hits after silence keep their attack.
 - :CHANNEL-LINK T (default) uses the maximum detector power across channels and
   applies one shared gain curve so stereo ILD/ITD stay locked and hard-panned

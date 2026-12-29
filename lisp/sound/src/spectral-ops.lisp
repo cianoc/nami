@@ -1721,6 +1721,48 @@ Returns (VALUES DST-ENV MAX-LV)."
                       (>= mk (aref mag (1- k)))
                       (>= mk (aref mag (1+ k))))
               do (setf k-low k) (return))
+      ;; Step 1c: smoothly bridge empty gaps between spectral peaks when the gap
+      ;; exceeds the cepstral resolution width (~1.25..1.75 * nfft / order). Normal
+      ;; single-voice harmonics (~0.7 * nfft / order) and continuous noise stay
+      ;; untouched so vocal formant valleys remain sharp, while wide polyphonic
+      ;; chasms (e.g. 784+988 Hz or 98+1568 Hz) no longer collapse into the -50 dB floor.
+      (let* ((prev-p nil)
+             (prev-v 0.0d0)
+             (last-in (- nbins 2))
+             (cep-w (/ (float nfft 1.0d0) (float (max 4 order) 1.0d0)))
+             (gap-lo (max 5.0d0 (* 1.45d0 cep-w)))
+             (gap-hi (max (+ gap-lo 2.0d0) (* 2.00d0 cep-w)))
+             (inv-gspan (/ 1.0d0 (- gap-hi gap-lo))))
+        (declare (type double-float prev-v cep-w gap-lo gap-hi inv-gspan)
+                 (type fixnum last-in))
+        (loop for k from 1 to last-in
+              for mk = (aref mag k)
+              when (and (> mk floor-m)
+                        (>= mk (aref mag (1- k)))
+                        (>= mk (aref mag (1+ k))))
+                do (let ((near-max mk)
+                         (lo (max 1 (- k 3)))
+                         (hi (min last-in (+ k 3))))
+                     (loop for j from lo to hi
+                           for mj = (aref mag j)
+                           when (> mj near-max) do (setf near-max mj))
+                     (when (>= mk (* 0.04d0 near-max))
+                       (let ((vk (aref a0-buf k)))
+                         (when prev-p
+                           (let ((gap (float (- k prev-p) 1.0d0)))
+                             (when (> gap gap-lo)
+                               (let* ((w (%smoothstep (* (- gap gap-lo) inv-gspan)))
+                                      (one-m-w (- 1.0d0 w))
+                                      (dv (/ (- vk prev-v) gap)))
+                                 (declare (type double-float w one-m-w dv))
+                                 (loop for j from (1+ prev-p) below k
+                                       for step from 1
+                                       do (let* ((cur (aref a0-buf j))
+                                                 (bv (+ prev-v (* dv (float step 1.0d0)))))
+                                            (when (> bv cur)
+                                              (setf (aref a0-buf j)
+                                                    (+ (* one-m-w cur) (* w bv))))))))))
+                         (setf prev-p k prev-v vk))))))
       ;; Warm-start from previous frame's raw envelope (capped at local peak ceiling) or cold-start
       (if (and prev-env prev-max-lv)
           (let* ((pe (the (simple-array double-float (*)) prev-env))

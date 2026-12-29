@@ -451,6 +451,178 @@ zero-padded FFT of the whole signal (2x power-of-two length, zero circular wrap)
                 (true (< (abs lvl-db) (if (and (eq tag :white) (= st -12)) 4.0d0 3.0d0))
                       "~A ~@Dst lvl ~,2F dB exceeded limit" tag st lvl-db)))))))))
 
+(define-test pv-pitch-shift-high-note-keep-fade-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; High-note :formants :keep tests (PR #37 blocker fix):
+  ;; Pitch follower sees up to min(4500 Hz, Nyquist) and fades formant correction
+  ;; smoothly out across 700..1000 Hz so notes above 1000 Hz behave like :shift.
+  ;;
+  ;; Known overshoot note (accepted for S2a, scheduled as S2b's first task):
+  ;; %pv-true-envelope-log applies its sub-f0 flat hold after cepstral liftering,
+  ;; which leaves a ~+3..+7.6 dB overshoot on pure 1/h tones whose fundamental is
+  ;; the strongest partial. Keeping %pv-true-envelope-log unchanged preserves the
+  ;; approved voice (< 0.01 dB) and bass (0.00 dB) listening results; the asymmetric
+  ;; bounds below (-2.5 dB .. +8.5 dB below 700 Hz; -2.5 dB below min(exp,:shift)
+  ;; .. +4.5 dB above max(exp,:shift) in 700..1000 Hz) catch real level drops without
+  ;; hiding the known overshoot.
+  (flet ((make-1-over-h (f0 dur sr)
+           (let* ((n (round (* dur sr)))
+                  (nyq (* 0.48d0 sr))
+                  (a (make-array n :element-type 'double-float :initial-element 0.0d0))
+                  (max-h (max 1 (floor nyq f0))))
+             (dotimes (i n)
+               (let ((sum 0.0d0) (tsec (/ (float i 1.0d0) sr)))
+                 (loop for h from 1 to max-h
+                       do (incf sum (/ (sin (* 2.0d0 pi f0 h tsec)) (float h 1.0d0))))
+                 (setf (aref a i) (* 0.3d0 sum))))
+             (make-sound-from-arrays a :sample-rate sr :format :f64)))
+         (make-vibrato-1-over-h (f0 cents rate dur sr)
+           (let* ((n (round (* dur sr)))
+                  (nyq (* 0.48d0 sr))
+                  (a (make-array n :element-type 'double-float :initial-element 0.0d0))
+                  (ph 0.0d0)
+                  (max-h (max 1 (floor nyq (* f0 (expt 2.0d0 (/ cents 1200.0d0)))))))
+             (dotimes (i n)
+               (let* ((tsec (/ (float i 1.0d0) sr))
+                      (f (* f0 (expt 2.0d0 (/ (* cents (sin (* 2.0d0 pi rate tsec))) 1200.0d0)))))
+                 (incf ph (/ (* 2.0d0 pi f) sr))
+                 (let ((sum 0.0d0))
+                   (loop for h from 1 to max-h
+                         do (incf sum (/ (sin (* h ph)) (float h 1.0d0))))
+                   (setf (aref a i) (* 0.3d0 sum)))))
+             (make-sound-from-arrays a :sample-rate sr :format :f64)))
+         (make-glide-1-over-h (f-start f-end dur sr)
+           (let* ((n (round (* dur sr)))
+                  (nyq (* 0.48d0 sr))
+                  (a (make-array n :element-type 'double-float :initial-element 0.0d0))
+                  (ph 0.0d0))
+             (dotimes (i n)
+               (let* ((u (/ (float i 1.0d0) (max 1 (1- n))))
+                      (f (* f-start (expt (/ f-end f-start) u)))
+                      (max-h (max 1 (floor nyq f))))
+                 (incf ph (/ (* 2.0d0 pi f) sr))
+                 (let ((sum 0.0d0))
+                   (loop for h from 1 to max-h
+                         do (incf sum (/ (sin (* h ph)) (float h 1.0d0))))
+                   (setf (aref a i) (* 0.3d0 sum)))))
+             (make-sound-from-arrays a :sample-rate sr :format :f64)))
+         (db-ratio (a b)
+           (* 20.0d0 (log (/ (max a 1.0d-12) (max b 1.0d-12)) 10.0d0)))
+         (short-term-stats (in-arr out-arr sr)
+           (let* ((n (length in-arr))
+                  (w (max 32 (round (* 0.050d0 sr))))
+                  (step (max 16 (round (* 0.020d0 sr))))
+                  (margin (max w (round (* 0.080d0 sr))))
+                  (vals '()))
+             (loop for pos from margin to (- n margin w) by step
+                   do (let ((ri (%rms-slice in-arr pos (+ pos w)))
+                            (ro (%rms-slice out-arr pos (+ pos w))))
+                        (when (> ri 1.0d-6)
+                          (push (* 20.0d0 (log (/ (max ro 1.0d-12) ri) 10.0d0)) vals))))
+             (setf vals (nreverse vals))
+             (let ((mn (reduce #'min vals))
+                   (mx (reduce #'max vals))
+                   (max-step 0.0d0))
+               (loop for (a b) on vals while b
+                     do (setf max-step (max max-step (abs (- b a)))))
+               (values mn mx max-step)))))
+    (dolist (sr '(8000 44100 48000 96000))
+      (let* ((low-sr-p (= sr 8000))
+             (hi-lim (if low-sr-p 2.0d0 1.0d0))
+             (b5-levels (make-hash-table))
+             (c6-levels (make-hash-table)))
+        ;; 1. Steady 1/h notes from 400 to 4000 Hz at -5, +3, +7, +12 st
+        (dolist (f0 '(400.3d0 523.3d0 659.3d0 700.3d0
+                      740.3d0 850.3d0 932.3d0 987.8d0
+                      1046.5d0 1568.0d0 2000.3d0 3000.3d0 3999.7d0))
+          (when (< f0 (* 0.45d0 sr))
+            (let* ((s (make-1-over-h f0 0.40d0 sr))
+                   (in-arr (aref (sound-samples s) 0))
+                   (n (length in-arr))
+                   (lo (floor n 5))
+                   (hi (- n lo))
+                   (in-rms (%rms-slice in-arr lo hi)))
+              (dolist (st '(-5 3 7 12))
+                (let* ((ratio (expt 2.0d0 (/ (float st 1.0d0) 12.0d0)))
+                       (exp-db (* -20.0d0 (log ratio 10.0d0))))
+                  (when (< (* f0 ratio) (* 0.45d0 sr))
+                    (let* ((v-kp (aref (sound-samples
+                                        (pitch-shift s st :method :phase-vocoder :formants :keep)) 0))
+                           (kp-db (db-ratio (%rms-slice v-kp lo hi) in-rms)))
+                      (when (= f0 987.8d0) (setf (gethash st b5-levels) kp-db))
+                      (when (= f0 1046.5d0) (setf (gethash st c6-levels) kp-db))
+                      (cond
+                        ;; Below fade (400..700 Hz): error from known answer -20*log10(ratio)
+                        ((<= f0 701.0d0)
+                         (let ((err (- kp-db exp-db)))
+                           (format t "~&; High-note :keep @~5DHz f0=~6,1F ~3@Dst: lvl=~6,2@FdB (exp ~5,2@F, err=~5,2@FdB)~%"
+                                   sr f0 st kp-db exp-db err)
+                           (true (and (>= err -2.5d0) (<= err 8.5d0))
+                                 "@~DHz f0=~,1F ~@Dst err ~,2F dB outside [-2.5, +8.5] (lvl=~,2F, exp=~,2F)"
+                                 sr f0 st err kp-db exp-db)))
+                        ;; Inside fade (700..1000 Hz): between known answer and :shift
+                        ((< f0 1000.0d0)
+                         (let* ((v-sh (aref (sound-samples
+                                             (pitch-shift s st :method :phase-vocoder :formants :shift)) 0))
+                                (sh-db (db-ratio (%rms-slice v-sh lo hi) in-rms))
+                                (lo-b (min exp-db sh-db))
+                                (hi-b (max exp-db sh-db)))
+                           (format t "~&; High-note :keep @~5DHz f0=~6,1F ~3@Dst: lvl=~6,2@FdB (range [~5,2@F..~5,2@F])~%"
+                                   sr f0 st kp-db lo-b hi-b)
+                           (true (and (>= kp-db (- lo-b 2.5d0)) (<= kp-db (+ hi-b 4.5d0)))
+                                 "@~DHz f0=~,1F ~@Dst lvl ~,2F dB outside [~,2F-2.5, ~,2F+4.5]"
+                                 sr f0 st kp-db lo-b hi-b)))
+                        ;; Above fade (> 1000 Hz): behaves like :shift (~0 dB)
+                        (t
+                         (format t "~&; High-note :keep @~5DHz f0=~6,1F ~3@Dst: lvl=~6,2@FdB (lim +-~,1FdB)~%"
+                                 sr f0 st kp-db hi-lim)
+                         (true (<= (abs kp-db) hi-lim)
+                               "@~DHz f0=~,1F ~@Dst |lvl| ~,2F dB > ~,1F dB"
+                               sr f0 st (abs kp-db) hi-lim))))))))))
+        ;; 2. No level jump across 988 Hz (B5) -> 1047 Hz (C6) boundary (<= 0.5 dB)
+        (dolist (st '(-5 3 7 12))
+          (let ((lb (gethash st b5-levels))
+                (lc (gethash st c6-levels)))
+            (when (and lb lc)
+              (let ((jump (abs (- lc lb))))
+                (format t "~&; High-note B5->C6 jump @~5DHz ~3@Dst: B5=~5,2@F C6=~5,2@F jump=~,2F dB~%"
+                        sr st lb lc jump)
+                (true (<= jump 0.5d0)
+                      "@~DHz ~@Dst B5->C6 jump ~,2F dB > 0.5 dB" sr st jump)))))
+        ;; 3. Vibrato (+-50 cents, 5 Hz) around 1000 Hz & slow glide 500 -> 2000 Hz
+        (let* ((sv (make-vibrato-1-over-h 1000.0d0 50.0d0 5.0d0 0.80d0 sr))
+               (va (aref (sound-samples sv) 0))
+               (f-end-g (min 2000.0d0 (* 0.42d0 sr)))
+               (sg (make-glide-1-over-h 500.0d0 f-end-g 1.50d0 sr))
+               (ga (aref (sound-samples sg) 0))
+               (vib-span-lim (if low-sr-p 1.5d0 0.5d0))
+               (vib-step-lim (if low-sr-p 0.75d0 0.25d0))
+               (glide-step-lim (if low-sr-p 2.0d0 1.5d0)))
+          (dolist (st '(-5 3 7 12))
+            (let ((ratio (expt 2.0d0 (/ (float st 1.0d0) 12.0d0))))
+              (when (< (* 1050.0d0 ratio) (* 0.46d0 sr))
+                (let ((out (aref (sound-samples
+                                  (pitch-shift sv st :method :phase-vocoder :formants :keep)) 0)))
+                  (multiple-value-bind (mn mx ms) (short-term-stats va out sr)
+                    (let ((span (- mx mn)))
+                      (format t "~&; High-note vib1000 @~5DHz ~3@Dst: [~5,2@F..~5,2@F] span=~,2F step=~,2F dB~%"
+                              sr st mn mx span ms)
+                      (true (<= span vib-span-lim)
+                            "@~DHz vib1000 ~@Dst span ~,2F dB > ~,2F" sr st span vib-span-lim)
+                      (true (<= ms vib-step-lim)
+                            "@~DHz vib1000 ~@Dst step ~,2F dB > ~,2F" sr st ms vib-step-lim)))))
+              (when (< (* f-end-g ratio) (* 0.46d0 sr))
+                (let ((out (aref (sound-samples
+                                  (pitch-shift sg st :method :phase-vocoder :formants :keep)) 0)))
+                  (multiple-value-bind (mn mx ms) (short-term-stats ga out sr)
+                    (format t "~&; High-note glide   @~5DHz ~3@Dst: [~5,2@F..~5,2@F] step=~,2F dB~%"
+                            sr st mn mx ms)
+                    (true (<= ms glide-step-lim)
+                          "@~DHz glide ~@Dst step ~,2F dB > ~,2F" sr st ms glide-step-lim)
+                    (true (>= mn -6.5d0)
+                          "@~DHz glide ~@Dst min ~,2F dB < -6.5" sr st mn)))))))))))
+
 (define-test pv-pitch-shift-aliasing-top-edge-and-stereo-tests
   :parent nami-sound/engine-tests
   (measure:load-harness-library)

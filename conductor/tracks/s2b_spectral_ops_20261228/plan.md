@@ -40,9 +40,9 @@ Try to break the implementation and check whether the tests catch real faults:
   - [x] Extract clean shared envelope API (`lisp/sound/src/spectral-envelope.lisp`) ready for S2c `cross-synthesise`; add independent tests for all 6 faults + 7 signal classes (leaving existing approved limits and voice tests untouched); run planted-fault mutation checks; write final listening files in `~/Projects/nami-s2b-listening/01-envelope/`.
   - [x] **STOP:** Report all step-by-step numbers, timing, `file:line` tests & mutations, listening file paths, and give Cian the Task 1 review prompt.
 
-- [ ] **Task 2 (`S`): `blur-spectrum` memory & `eval.lisp` stacked progress repairs** *(can run while Cian listens to Task 1)*
-  - [ ] Cap `blur-spectrum` ring buffers to `(min w-frames (max 1 mcount))` and skip allocating IPD rings/sums for mono, unlinked stereo, and channel 0; verify `0.1 s` blurred `600 s` uses `< 1 MB` and bit-identical output.
-  - [ ] Fix stacked progress jumps in `eval.lisp` (`%pull-whole-buffer` / `pull-frames`) across `whole-on-whole`, `whole-on-local`, `local-on-whole`, and `whole-on-file` chains.
+- [x] **Task 2 (`S`): `blur-spectrum` memory & `eval.lisp` stacked progress repairs** *(can run while Cian listens to Task 1)*
+  - [x] Cap `blur-spectrum` ring buffers to `(min w-frames (max 1 mcount))` and skip allocating IPD rings/sums for mono, unlinked stereo, and channel 0; verify `0.1 s` blurred `600 s` uses `< 1 MB` and bit-identical output.
+  - [x] Fix stacked progress jumps in `eval.lisp` (`%pull-whole-buffer` / `pull-frames`) across `whole-on-whole`, `whole-on-local`, `local-on-whole`, and `whole-on-file` chains.
 
 - [ ] **Task 3 (`M`): `filter-spectrum`** *(can run while Cian listens to Task 1)*
   - [ ] Implement `filter-spectrum` (`shape` = breakpoint list, 1-arg / `:time-varying t` 2-arg fn, or `envelope` in Hz; `:unit :linear`/`:db`; `:interp :log`/`:linear`; default `nearest-pow2(43 ms)`; piece-by-piece `:local` via `:frame-fn`).

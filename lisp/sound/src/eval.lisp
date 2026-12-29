@@ -219,9 +219,21 @@ can be cancelled cleanly without leaving partial analysis state."
              (%pull-remap-raw sound chunk-start chunk-end cancel-check-fn)))))
     (channels-f64->storage f64 (sound-format sound))))
 
-(defvar *whole-buffer-child-progress-fn* nil
-  "Dynamically bound inside %PULL-WHOLE-BUFFER so nested PULL-FRAMES calls on
-the parent sound report into the first half of the outer progress range.")
+(defun %segment-map-has-source-p (map)
+  "Returns T if any POS-SEGMENT in MAP references an upstream source sound."
+  (dolist (layer map nil)
+    (dolist (seg layer)
+      (when (pos-segment-source seg)
+        (return-from %segment-map-has-source-p t)))))
+
+(defun %heavy-local-sound-p (sound)
+  "Returns T when SOUND is a :LOCAL node performing heavy per-chunk DSP
+(e.g. piece-by-piece spectral resynthesis or paulstretch/nessstretch) rather
+than a fast samplewise/remapping operation."
+  (and (eq (sound-op-kind sound) :local)
+       (let ((op (sound-operation sound)))
+         (and (consp op)
+              (member (first op) '(:resynthesise :time-stretch) :test #'eq)))))
 
 (defun %collect-pending-heavy-ops (sound start end)
   "Returns a post-order list of unique uncomputed :WHOLE-BUFFER and
@@ -268,8 +280,12 @@ the parent sound report into the first half of the outer progress range.")
                         (if (sound-pull-parent-p s)
                             (when (sound-parent s)
                               (visit (sound-parent s) a b))
-                            (when (sound-segment-map s)
-                              (visit-map s a b))))
+                            (if (%segment-map-has-source-p (sound-segment-map s))
+                                (visit-map s a b)
+                                ;; Synthetic :local sound (e.g. freeze/average resynthesis):
+                                ;; its segment map drops sources, so follow sound-parent directly.
+                                (when (sound-parent s)
+                                  (visit (sound-parent s) 0 (sound-frames (sound-parent s)))))))
                        (:analyse-local
                         (if (sound-analysis-computed-p s)
                             (when (sound-parent s)
@@ -295,23 +311,7 @@ analyses), so results larger than *CACHE-BUDGET-MB* are never recomputed per chu
   (let ((stored
           (bt2:with-lock-held ((sound-whole-lock sound))
             (unless (sound-whole-computed-p sound)
-              (let* ((outer-pf *current-progress-fn*)
-                     (parent-worked nil)
-                     (child-pf (when outer-pf
-                                 (lambda (p)
-                                   (setf parent-worked t)
-                                   (funcall outer-pf
-                                            (* 0.5d0 (max 0.0d0 (min 1.0d0 (float p 1.0d0))))))))
-                     (self-pf (when outer-pf
-                                (lambda (p)
-                                  (let ((cp (max 0.0d0 (min 1.0d0 (float p 1.0d0)))))
-                                    (funcall outer-pf
-                                             (if parent-worked
-                                                 (+ 0.5d0 (* 0.5d0 cp))
-                                                 cp))))))
-                     (*current-cancel-check-fn* (or cancel-check-fn *current-cancel-check-fn*))
-                     (*current-progress-fn* self-pf)
-                     (*whole-buffer-child-progress-fn* child-pf))
+              (let* ((*current-cancel-check-fn* (or cancel-check-fn *current-cancel-check-fn*)))
                 (%check-cancel *current-cancel-check-fn*)
                 (let ((f64 (let ((*in-whole-buffer-dsp* t))
                              (funcall (sound-op-fn sound)
@@ -353,12 +353,13 @@ progress via PROGRESS-FN when supplied."
   (let* ((total (- end start))
          (nch (sound-channels sound))
          (cancel-fn (or cancel-check-fn *current-cancel-check-fn*))
-         (active-progress (cond
-                            (progress-fn (%make-monotonic-progress-fn progress-fn))
-                            (*whole-buffer-child-progress-fn* *whole-buffer-child-progress-fn*)
-                            (t *current-progress-fn*))))
+         ;; Only a caller that explicitly passes :PROGRESS-FN drives progress;
+         ;; nested PULL-FRAMES calls (e.g. pulling a parent inside a whole-buffer
+         ;; op or chunk loop) suppress *CURRENT-PROGRESS-FN* so partial/cached
+         ;; child pulls never jump the outer progress bar.
+         (active-progress (when progress-fn (%make-monotonic-progress-fn progress-fn))))
     (let ((*current-cancel-check-fn* cancel-fn)
-          (*whole-buffer-child-progress-fn* nil))
+          (*current-progress-fn* nil))
       (when (zerop total)
         (%check-cancel cancel-fn)
         (when progress-fn (funcall active-progress 1.0d0))
@@ -380,7 +381,11 @@ progress via PROGRESS-FN when supplied."
           (let ((pending (%collect-pending-heavy-ops sound start end)))
             (when pending
               (let* ((k (length pending))
-                     (heavy-share (if (eq (sound-op-kind sound) :whole-buffer) 1.0d0 0.90d0)))
+                     (heavy-share (cond
+                                    ((eq (sound-op-kind sound) :whole-buffer) 1.0d0)
+                                    ((%heavy-local-sound-p sound)
+                                     (/ (float k 1.0d0) (float (1+ k) 1.0d0)))
+                                    (t 0.90d0))))
                 (loop for op in pending
                       for idx from 0
                       for lo = (* heavy-share (/ (float idx 1.0d0) (float k 1.0d0)))

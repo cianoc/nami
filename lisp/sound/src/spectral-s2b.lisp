@@ -1694,3 +1694,595 @@ Examples (engine):
       (if return-sound-p
           (resynthesise traced)
           traced))))
+
+;;; ============================================================================
+;;; AVERAGE-SPECTRUM (S2b Task 6)
+;;; ============================================================================
+
+(defun %average-frame-window-coverage (frame-idx fft-size hop in-frames win-vec win-e-total)
+  "Returns the fraction in [0, 1] of WIN-VEC's squared energy overlapping [0, IN-FRAMES)."
+  (declare (type fixnum frame-idx fft-size hop in-frames)
+           (type (simple-array double-float (*)) win-vec)
+           (type double-float win-e-total))
+  (let* ((start (%stft-frame-start frame-idx fft-size hop))
+         (lo (max 0 (- start)))
+         (hi (min fft-size (- in-frames start))))
+    (cond
+      ((<= hi lo) 0.0d0)
+      ((and (zerop lo) (= hi fft-size)) 1.0d0)
+      ((<= win-e-total 1.0d-30) 0.0d0)
+      (t
+       (let ((acc 0.0d0))
+         (declare (type double-float acc))
+         (loop for n from lo below hi
+               do (let ((w (aref win-vec n)))
+                    (incf acc (* w w))))
+         (/ acc win-e-total))))))
+
+(defun %average-peak-frame-power (parent pwin cancel-check)
+  "Streaming O(N) time, O(fft-size) memory pass returning the maximum frame
+Parseval power across all frames of PARENT. For :ANALYSE parents, computes
+time-domain windowed energy directly without running FFTs."
+  (let* ((nch (spectral-channels parent))
+         (nbins (spectral-bin-count parent))
+         (fft-size (spectral-fft-size parent))
+         (hop (spectral-hop parent))
+         (mcount (spectral-frame-count parent))
+         (peak 0.0d0))
+    (declare (type fixnum nch nbins fft-size hop mcount)
+             (type double-float peak))
+    (when (zerop mcount)
+      (return-from %average-peak-frame-power 0.0d0))
+    (if (eq (spectral-stream-kind parent) :analyse)
+        (let ((reader (%new-audio-window-reader (spectral-source-sound parent) fft-size))
+              (buf (make-array fft-size :element-type 'double-float :initial-element 0.0d0)))
+          (dotimes (f mcount peak)
+            (%check-cancel cancel-check)
+            (let ((start (%stft-frame-start f fft-size hop))
+                  (e 0.0d0))
+              (declare (type double-float e))
+              (%reader-ensure-range reader start (+ start fft-size) cancel-check)
+              (dotimes (c nch)
+                (%reader-fill-windowed-frame reader start fft-size pwin c buf cancel-check)
+                (dotimes (n fft-size)
+                  (let ((v (aref buf n)))
+                    (incf e (* v v)))))
+              (when (> e peak) (setf peak e)))))
+        (let ((stepper (%make-spectral-stream parent cancel-check))
+              (m-vec (allocate-f64-channels nch nbins))
+              (p-vec (allocate-f64-channels nch nbins))
+              (inv-n (/ 1.0d0 (float fft-size 1.0d0)))
+              (last (1- nbins)))
+          (dotimes (f mcount peak)
+            (%check-cancel cancel-check)
+            (funcall stepper f m-vec p-vec)
+            (let ((e 0.0d0))
+              (declare (type double-float e))
+              (dotimes (c nch)
+                (let ((mc (the (simple-array double-float (*)) (aref m-vec c))))
+                  (let ((m0 (aref mc 0))
+                        (ml (aref mc last)))
+                    (incf e (+ (* m0 m0) (* ml ml))))
+                  (loop for k from 1 below last
+                        do (let ((mk (aref mc k)))
+                             (incf e (* 2.0d0 mk mk))))))
+              (setf e (* e inv-n))
+              (when (> e peak) (setf peak e))))))))
+
+(defun %compute-average-snapshot (parents norm-weights silence-db channel-link seed64 cancel-check)
+  "Streams each SPECTRAL in PARENTS in O(N) time and O(nbins) working memory to
+compute the weighted RMS magnitude spectrum, power-weighted instantaneous
+frequencies, and power-weighted cross-channel IPDs, skipping silent frames
+below SILENCE-DB relative to each input's peak frame power (when SILENCE-DB is
+non-NIL). Builds a %FREEZE-SNAPSHOT reusing FREEZE-SPECTRUM's tonality map and
+peak-tied phase handling, with centered-window mainlobe phase alignment so
+averaged partials never beat, pulse at the hop rate, or drift apart."
+  (let* ((first-p (first parents))
+         (nch (spectral-channels first-p))
+         (nbins (spectral-bin-count first-p))
+         (fft-size (spectral-fft-size first-p))
+         (hop (spectral-hop first-p))
+         (last (1- nbins))
+         (link-p (and channel-link (> nch 1)))
+         (two-pi-n (/ (* 2.0d0 pi) (float fft-size 1.0d0)))
+         (inv-hop (/ 1.0d0 (float hop 1.0d0)))
+         (inv-n (/ 1.0d0 (float fft-size 1.0d0))))
+    (multiple-value-bind (pwin pdenom) (%ensure-spectral-window first-p)
+      (let* ((incoh-g (%wola-incoherent-gain pwin pdenom))
+             (win-dphi (%window-centroid-phase-step pwin))
+             (win-e-total (loop for n below fft-size sum (let ((w (aref pwin n))) (* w w))))
+             ;; Global weighted accumulators across inputs
+             (tot-m2  (allocate-f64-channels nch nbins))
+             (tot-m2v (allocate-f64-channels nch nbins))
+             (tot-m2w (allocate-f64-channels nch nbins))
+             (tot-ir  (when link-p (allocate-f64-channels nch nbins)))
+             (tot-ii  (when link-p (allocate-f64-channels nch nbins)))
+             ;; Reusable per-input accumulators & frame buffers
+             (in-m2   (allocate-f64-channels nch nbins))
+             (in-m2v  (allocate-f64-channels nch nbins))
+             (in-m2w  (allocate-f64-channels nch nbins))
+             (in-ir   (when link-p (allocate-f64-channels nch nbins)))
+             (in-ii   (when link-p (allocate-f64-channels nch nbins)))
+             (cur-m   (allocate-f64-channels nch nbins))
+             (cur-p   (allocate-f64-channels nch nbins))
+             (prev-m  (allocate-f64-channels nch nbins))
+             (prev-p  (allocate-f64-channels nch nbins))
+             (buf     (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
+             (re      (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+             (im      (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+        (flet ((zero-ch (vecs)
+                 (when vecs
+                   (dotimes (c nch) (fill (aref vecs c) 0.0d0)))))
+          (loop for parent in parents
+                for weight in norm-weights
+                do (%check-cancel cancel-check)
+                   (let ((mcount (spectral-frame-count parent))
+                         (in-frames (spectral-audio-frames parent)))
+                     (when (and (> weight 0.0d0) (plusp mcount) (plusp in-frames))
+                       (let* ((peak-e (if silence-db
+                                          (%average-peak-frame-power parent pwin cancel-check)
+                                          1.0d0))
+                              (thr-e (if (and silence-db (> peak-e 1.0d-30))
+                                         (* peak-e (expt 10.0d0 (/ silence-db 10.0d0)))
+                                         0.0d0)))
+                         (when (or (null silence-db) (> peak-e 1.0d-30))
+                           (zero-ch in-m2)
+                           (zero-ch in-m2v)
+                           (zero-ch in-m2w)
+                           (zero-ch in-ir)
+                           (zero-ch in-ii)
+                           (let* ((analyse-p (eq (spectral-stream-kind parent) :analyse))
+                                  (reader (when analyse-p
+                                            (%new-audio-window-reader (spectral-source-sound parent) fft-size)))
+                                  (stepper (unless analyse-p
+                                             (%make-spectral-stream parent cancel-check)))
+                                  (active-cov 0.0d0)
+                                  (has-prev nil))
+                             (declare (type double-float active-cov))
+                             (dotimes (f mcount)
+                               (%check-cancel cancel-check)
+                               (if analyse-p
+                                   (let ((start (%stft-frame-start f fft-size hop)))
+                                     (%reader-ensure-range reader start (+ start fft-size) cancel-check)
+                                     (dotimes (c nch)
+                                       (%reader-fill-windowed-frame reader start fft-size pwin c buf cancel-check)
+                                       (nami-engine/measure:fft-real buf re im)
+                                       (%cartesian->polar re im (aref cur-m c) (aref cur-p c) nbins)))
+                                   (funcall stepper f cur-m cur-p))
+                               ;; Frame Parseval power (exact match to Pass 1)
+                               (let ((e 0.0d0))
+                                 (declare (type double-float e))
+                                 (when silence-db
+                                   (dotimes (c nch)
+                                     (let ((mc (the (simple-array double-float (*)) (aref cur-m c))))
+                                       (let ((m0 (aref mc 0))
+                                             (ml (aref mc last)))
+                                         (incf e (+ (* m0 m0) (* ml ml))))
+                                       (loop for k from 1 below last
+                                             do (let ((mk (aref mc k)))
+                                                  (incf e (* 2.0d0 mk mk))))))
+                                   (setf e (* e inv-n)))
+                                 (when (or (null silence-db) (>= e thr-e))
+                                   (let ((cov (%average-frame-window-coverage
+                                               f fft-size hop in-frames pwin win-e-total)))
+                                     (when (> cov 0.0d0)
+                                       (incf active-cov cov)
+                                       (dotimes (c nch)
+                                         (let ((cm  (the (simple-array double-float (*)) (aref cur-m c)))
+                                               (cp  (the (simple-array double-float (*)) (aref cur-p c)))
+                                               (pm  (the (simple-array double-float (*)) (aref prev-m c)))
+                                               (pp  (the (simple-array double-float (*)) (aref prev-p c)))
+                                               (sm2 (the (simple-array double-float (*)) (aref in-m2 c)))
+                                               (smv (the (simple-array double-float (*)) (aref in-m2v c)))
+                                               (smw (the (simple-array double-float (*)) (aref in-m2w c))))
+                                           (dotimes (k nbins)
+                                             (let* ((mk (aref cm k))
+                                                    (m2 (* mk mk)))
+                                               (incf (aref sm2 k) m2)
+                                               (when (and has-prev (> k 0) (< k last))
+                                                 (let ((w-om (* mk (aref pm k))))
+                                                   (when (> w-om 1.0d-30)
+                                                     (let* ((om-bin (* two-pi-n (float k 1.0d0)))
+                                                            (om (+ om-bin
+                                                                   (* inv-hop
+                                                                      (%princarg (- (aref cp k) (aref pp k)
+                                                                                    (* om-bin hop)))))))
+                                                       (incf (aref smv k) w-om)
+                                                       (incf (aref smw k) (* w-om om))))))))
+                                           (when (and link-p (> c 0))
+                                             (let ((cm0 (the (simple-array double-float (*)) (aref cur-m 0)))
+                                                   (cp0 (the (simple-array double-float (*)) (aref cur-p 0)))
+                                                   (sir (the (simple-array double-float (*)) (aref in-ir c)))
+                                                   (sii (the (simple-array double-float (*)) (aref in-ii c))))
+                                               (dotimes (k nbins)
+                                                 (let ((w-ipd (* (aref cm k) (aref cm0 k))))
+                                                   (when (> w-ipd 1.0d-30)
+                                                     (let ((d (- (aref cp k) (aref cp0 k))))
+                                                       (incf (aref sir k) (* w-ipd (cos d)))
+                                                       (incf (aref sii k) (* w-ipd (sin d))))))))))))))
+                               ;; Always advance prev-m/prev-p so phase diffs stay 1-hop accurate
+                               (dotimes (c nch)
+                                 (replace (aref prev-m c) (aref cur-m c))
+                                 (replace (aref prev-p c) (aref cur-p c)))
+                               (setf has-prev t)))
+                             ;; Merge this input's coverage-normalized averages into global pool
+                             (when (> active-cov 1.0d-30)
+                               (let ((scale (/ weight active-cov)))
+                                 (declare (type double-float scale))
+                                 (dotimes (c nch)
+                                   (let ((tm2 (the (simple-array double-float (*)) (aref tot-m2 c)))
+                                         (tmv (the (simple-array double-float (*)) (aref tot-m2v c)))
+                                         (tmw (the (simple-array double-float (*)) (aref tot-m2w c)))
+                                         (sm2 (the (simple-array double-float (*)) (aref in-m2 c)))
+                                         (smv (the (simple-array double-float (*)) (aref in-m2v c)))
+                                         (smw (the (simple-array double-float (*)) (aref in-m2w c))))
+                                     (dotimes (k nbins)
+                                       (incf (aref tm2 k) (* scale (aref sm2 k)))
+                                       (incf (aref tmv k) (* scale (aref smv k)))
+                                       (incf (aref tmw k) (* scale (aref smw k)))))
+                                   (when (and link-p (> c 0))
+                                     (let ((tir (the (simple-array double-float (*)) (aref tot-ir c)))
+                                           (tii (the (simple-array double-float (*)) (aref tot-ii c)))
+                                           (sir (the (simple-array double-float (*)) (aref in-ir c)))
+                                           (sii (the (simple-array double-float (*)) (aref in-ii c))))
+                                       (dotimes (k nbins)
+                                         (incf (aref tir k) (* scale (aref sir k)))
+                                         (incf (aref tii k) (* scale (aref sii k))))))))))))))))
+        ;; Finalize snapshot arrays
+        (let ((mags  (allocate-f64-channels nch nbins))
+              (phi0  (allocate-f64-channels nch nbins))
+              (omega (allocate-f64-channels nch nbins))
+              (alpha (allocate-f64-channels nch nbins))
+              (ipd   (allocate-f64-channels nch nbins))
+              (peaks (make-array nbins :element-type 'fixnum :initial-element 0))
+              (flanks (make-array 12 :element-type 'double-float :initial-element 0.0d0))
+              (owner (make-array nbins :element-type 'fixnum :initial-element -1)))
+          (dotimes (c nch)
+            (let ((mg  (the (simple-array double-float (*)) (aref mags c)))
+                  (om  (the (simple-array double-float (*)) (aref omega c)))
+                  (tm2 (the (simple-array double-float (*)) (aref tot-m2 c)))
+                  (tmv (the (simple-array double-float (*)) (aref tot-m2v c)))
+                  (tmw (the (simple-array double-float (*)) (aref tot-m2w c))))
+              (dotimes (k nbins)
+                (let ((s2 (max 0.0d0 (aref tm2 k)))
+                      (sv (aref tmv k)))
+                  (setf (aref mg k) (sqrt s2)
+                        (aref om k) (cond
+                                      ((zerop k) 0.0d0)
+                                      ((= k last) (if (oddp hop) (* pi inv-hop) 0.0d0))
+                                      ((> sv 1.0d-30) (/ (aref tmw k) sv))
+                                      (t (* two-pi-n (float k 1.0d0)))))))))
+          (cond
+            (link-p
+             (let ((jm (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+                   (jom (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+                   (ja (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+               (dotimes (k nbins)
+                 (let ((ptot 0.0d0) (acc 0.0d0))
+                   (dotimes (c nch)
+                     (let* ((mk (aref (the (simple-array double-float (*)) (aref mags c)) k))
+                            (p (* mk mk)))
+                       (incf ptot p)
+                       (incf acc (* p (aref (the (simple-array double-float (*)) (aref omega c)) k)))))
+                   (setf (aref jm k) (sqrt ptot)
+                         (aref jom k) (if (> ptot 1.0d-30)
+                                          (/ acc ptot)
+                                          (aref (the (simple-array double-float (*)) (aref omega 0)) k)))))
+               (%compute-tonality-map jm jom fft-size peaks flanks ja owner :skirt-max 4)
+               ;; Extend lowest peak skirt down to bin 1 for 30-50 Hz low notes
+               (when (and (> nbins 3)
+                          (>= (aref owner 2) 0)
+                          (>= (aref ja 2) 0.5d0)
+                          (<= (aref jm 1) (aref jm 2))
+                          (> (aref jm 1) 1.0d-12))
+                 (setf (aref owner 1) (aref owner 2)
+                       (aref ja 1) (aref ja 2)))
+               ;; Finalize IPDs relative to channel 0
+               (loop for c from 1 below nch
+                     do (let ((ic  (the (simple-array double-float (*)) (aref ipd c)))
+                              (tir (the (simple-array double-float (*)) (aref tot-ir c)))
+                              (tii (the (simple-array double-float (*)) (aref tot-ii c))))
+                          (dotimes (k nbins)
+                            (let ((ir (aref tir k))
+                                  (ii (aref tii k)))
+                              (setf (aref ic k)
+                                    (if (> (+ (* ir ir) (* ii ii)) 1.0d-30)
+                                        (atan ii ir)
+                                        0.0d0))))))
+               ;; Tie peak skirts to peak omega & align mainlobe phi0 with centered-window step
+               (loop for k from 1 below last
+                     do (let* ((own (aref owner k))
+                               (om-k (if (>= own 0) (aref jom own) (aref jom k)))
+                               (ak (aref ja k)))
+                          (dotimes (c nch)
+                            (setf (aref (the (simple-array double-float (*)) (aref omega c)) k) om-k
+                                  (aref (the (simple-array double-float (*)) (aref alpha c)) k) ak))
+                          (when (>= own 0)
+                            (let* ((phi-p (%blur-seed-phase-u64 seed64 0 0 own))
+                                   (ph0 (%princarg (+ phi-p (* (float (- k own) 1.0d0) win-dphi)))))
+                              (setf (aref (the (simple-array double-float (*)) (aref phi0 0)) k) ph0)
+                              (loop for c from 1 below nch
+                                    do (setf (aref (the (simple-array double-float (*)) (aref phi0 c)) k)
+                                             (%princarg (+ ph0
+                                                           (aref (the (simple-array double-float (*)) (aref ipd c)) own)))))))))))
+            (t
+             (dotimes (c nch)
+               (let ((mg (the (simple-array double-float (*)) (aref mags c)))
+                     (om (the (simple-array double-float (*)) (aref omega c)))
+                     (al (the (simple-array double-float (*)) (aref alpha c)))
+                     (p0 (the (simple-array double-float (*)) (aref phi0 c))))
+                 (%compute-tonality-map mg om fft-size peaks flanks al owner :skirt-max 4)
+                 ;; Extend lowest peak skirt down to bin 1 for 30-50 Hz low notes
+                 (when (and (> nbins 3)
+                            (>= (aref owner 2) 0)
+                            (>= (aref al 2) 0.5d0)
+                            (<= (aref mg 1) (aref mg 2))
+                            (> (aref mg 1) 1.0d-12))
+                   (setf (aref owner 1) (aref owner 2)
+                         (aref al 1) (aref al 2)))
+                 (let ((om-orig (copy-seq om)))
+                   (loop for k from 1 below last
+                         do (let ((own (aref owner k)))
+                              (when (>= own 0)
+                                (setf (aref om k) (aref om-orig own))
+                                (let ((phi-p (%blur-seed-phase-u64 seed64 c 0 own)))
+                                  (setf (aref p0 k)
+                                        (%princarg (+ phi-p (* (float (- k own) 1.0d0) win-dphi)))))))))))))
+          (dotimes (c nch)
+            (%sanitize-dc-nyquist-polar (aref mags c) (aref phi0 c) nbins))
+          (%make-freeze-snapshot :mags mags :phi0 phi0 :omega omega
+                                 :alpha alpha :ipd ipd :incoh-gain incoh-g))))))
+
+(defun %make-averaged-spectral (parents norm-weights out-frames silence-db phase-mode seed channel-link)
+  (let* ((first-p (first parents))
+         (nch (spectral-channels first-p))
+         (nbins (spectral-bin-count first-p))
+         (fft-size (spectral-fft-size first-p))
+         (hop (spectral-hop first-p))
+         (mcount (%stft-frame-count out-frames fft-size hop))
+         (seed64 (logand seed #xFFFFFFFFFFFFFFFF))
+         (link-p (and channel-link (> nch 1)))
+         (snap-lock (bt2:make-lock :name "average-spectrum snapshot"))
+         (snap-cache nil))
+    (flet ((ensure-snap (cancel-check)
+             (or snap-cache
+                 (bt2:with-lock-held (snap-lock)
+                   (or snap-cache
+                       (setf snap-cache
+                             (%compute-average-snapshot parents norm-weights silence-db
+                                                        channel-link seed64 cancel-check)))))))
+      (%make-spectral
+       :source-sound (spectral-source-sound first-p)
+       :parent first-p
+       :operation (list :average-spectrum
+                        :inputs (length parents) :frames out-frames
+                        :weights norm-weights :silence-db silence-db
+                        :phase phase-mode :seed seed :channel-link (and channel-link t))
+       :rate (spectral-rate first-p)
+       :channels nch
+       :audio-frames out-frames
+       :fft-size fft-size
+       :hop hop
+       :window (spectral-window first-p)
+       :frame-count mcount
+       :bin-count nbins
+       :format (spectral-format first-p)
+       ;; Average ALWAYS transitions map-kind to :SYNTHETIC (drops annotations & warns on loops)
+       :map-kind :synthetic
+       :stream-kind :average
+       :stream-maker
+       (lambda (cancel-check)
+         (let ((snap (ensure-snap cancel-check)))
+           (lambda (frame-idx out-mags out-phases)
+             (dotimes (c nch)
+               (%freeze-fill-frame snap c frame-idx hop phase-mode seed64 link-p
+                                   (aref out-mags c) (aref out-phases c))))))
+       :frame-fn
+       (lambda (channel frame-idx dst-mag dst-phase)
+         (let ((snap (ensure-snap nil)))
+           (%freeze-fill-frame snap channel frame-idx hop phase-mode seed64 link-p
+                               dst-mag dst-phase)))
+       :window-vec (spectral-window-vec first-p)
+       :wola-denom-period (spectral-wola-denom-period first-p)))))
+
+(defun %validate-average-weights (weights n who)
+  "Validates WEIGHTS (NIL = equal weights, or a proper list of N non-negative
+finite reals with positive sum) and returns a list of N DOUBLE-FLOAT weights
+summing to 1.0d0."
+  (if (null weights)
+      (let ((w (/ 1.0d0 (float n 1.0d0))))
+        (make-list n :initial-element w))
+      (progn
+        (unless (and (consp weights) (null (cdr (last weights))))
+          (error 'sound-error
+                 :message (format nil "~A: :WEIGHTS must be NIL or a proper list of ~D numbers, got ~S."
+                                  who n weights)))
+        (unless (= (length weights) n)
+          (error 'sound-error
+                 :message (format nil "~A: :WEIGHTS length (~D) must match input count (~D)."
+                                  who (length weights) n)))
+        (let ((vals '())
+              (sum 0.0d0))
+          (dolist (w weights)
+            (let ((d (%check-finite-real w who ":WEIGHTS element")))
+              (when (< d 0.0d0)
+                (error 'sound-error
+                       :message (format nil "~A: :WEIGHTS elements must be >= 0, got ~S." who w)))
+              (incf sum d)
+              (push d vals)))
+          (unless (> sum 0.0d0)
+            (error 'sound-error
+                   :message (format nil "~A: :WEIGHTS must have at least one positive weight." who)))
+          (mapcar (lambda (d) (/ d sum)) (nreverse vals))))))
+
+(defun average-spectrum (input &key (duration nil)
+                                    (weights nil)
+                                    (silence-db -60.0d0)
+                                    (phase :coherent)
+                                    (seed 20261220)
+                                    (channel-link t)
+                                    (fft-size nil fft-size-p)
+                                    (hop nil hop-p)
+                                    (window :hann window-p)
+                                    region (crossfade *default-crossfade*))
+  "Averages the spectrum of INPUT over time (or across a list of inputs) into a
+single steady sound or SPECTRAL of length DURATION (defaulting to INPUT's
+duration, or the first input's duration when INPUT is a list).
+
+INPUT may be a single SOUND, a single SPECTRAL, a non-empty list of SOUNDs
+(sharing sample rate and channel count), or a non-empty list of SPECTRALs
+(sharing sample rate, channel count, FFT size, hop, and window). Optional
+:WEIGHTS is a list of non-negative reals matching the number of inputs (default
+equal weight per input, normalized to sum to 1).
+
+By default, frames quieter than :SILENCE-DB (default -60.0 dB, finite real <= 0)
+relative to each input's peak frame power are skipped so pauses and trailing
+silence do not lower the averaged level. Pass :SILENCE-DB NIL to include every
+frame.
+
+Resynthesis reuses FREEZE-SPECTRUM's phase handling (:PHASE :COHERENT default
+or :RANDOM, :SEED, :CHANNEL-LINK T default) with centered-window mainlobe phase
+alignment so tonal partials stay steady without inter-bin beating, hop-rate
+pulsing, or audible loops, while noisy/percussive bands stay diffuse. If two
+notes fall into the same frequency bin (either at different times in one sound
+or across pooled inputs), the resulting bin's pitch is the power-weighted mean
+of their tracked instantaneous frequencies.
+
+When INPUT is a SOUND (or list of SOUNDs), :FFT-SIZE defaults to the power of
+two nearest 85 ms (2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with
+:HOP FFT-SIZE/4. Streaming analysis uses O(N) time and O(FFT-SIZE) working
+memory; SPECTRAL-FRAME is O(1) closed-form and resynthesis streams piece by
+piece (:LOCAL).
+
+Whole-sound averaging drops regions, marks, labels, exactness, and emits one
+warning for dropped loops. Inside :REGION (single SOUND input only), prefix
+annotations stay in place, suffix annotations shift by the length change,
+interior annotations are dropped, straddling regions/labels split at the region,
+and any loop touching the region drops with one warning.
+
+Examples (engine):
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (a (average-spectrum s :duration 0.25d0 :fft-size 64 :hop 16)))
+  (list (soundp a) (sound-frames a)))
+=> (T 12000)"
+  (unless (member phase '(:coherent :random))
+    (error 'sound-error
+           :message (format nil "average-spectrum: :PHASE must be :COHERENT or :RANDOM, got ~S." phase)))
+  (unless (integerp seed)
+    (error 'sound-error
+           :message (format nil "average-spectrum: :SEED must be an integer, got ~S." seed)))
+  (let ((eff-silence-db
+          (when silence-db
+            (let ((d (%check-finite-real silence-db "average-spectrum" ":SILENCE-DB")))
+              (when (> d 0.0d0)
+                (error 'sound-error
+                       :message (format nil "average-spectrum: :SILENCE-DB must be <= 0 or NIL, got ~S."
+                                        silence-db)))
+              d))))
+    ;; Single SOUND with :REGION delegates to APPLY-TO-REGION
+    (when (and (soundp input) region)
+      (when weights
+        (%validate-average-weights weights 1 "average-spectrum"))
+      (let* ((eff-size (if fft-size-p fft-size (%default-pv-fft-size (sound-rate input) 85.0d0)))
+             (eff-hop (or hop (if (and (integerp eff-size) (>= eff-size 4))
+                                  (floor eff-size 4)
+                                  (max 1 (if (integerp eff-size) (floor eff-size 2) 1))))))
+        (%validate-fft-size-and-hop eff-size eff-hop "average-spectrum")
+        (%validate-window-spec window)
+        (return-from average-spectrum
+          (apply-to-region
+           input region
+           (lambda (sub)
+             (average-spectrum sub
+                               :duration duration
+                               :weights weights
+                               :silence-db eff-silence-db
+                               :phase phase
+                               :seed seed
+                               :channel-link channel-link
+                               :fft-size eff-size
+                               :hop eff-hop
+                               :window window))
+           :crossfade crossfade))))
+    ;; Resolve single input or list of inputs
+    (multiple-value-bind (parents return-sound-p)
+        (cond
+          ((or (soundp input) (spectralp input))
+           (multiple-value-bind (p ret-p)
+               (%resolve-spectral-input input "average-spectrum"
+                                        fft-size fft-size-p hop hop-p window window-p region
+                                        :default-by-time t :default-ms 85.0d0)
+             (values (list p) ret-p)))
+          ((and (consp input) (null (cdr (last input))))
+           (when region
+             (error 'sound-error
+                    :message "average-spectrum: :REGION applies only to a single SOUND input, not a list."))
+           (let ((all-sounds (every #'soundp input))
+                 (all-specs  (every #'spectralp input)))
+             (unless (or all-sounds all-specs)
+               (error 'sound-error
+                      :message "average-spectrum: list INPUT must contain all SOUNDs or all SPECTRALs."))
+             (if all-sounds
+                 (let* ((first-s (first input))
+                        (sr (sound-rate first-s))
+                        (nch (sound-channels first-s)))
+                   (dolist (s (rest input))
+                     (unless (= (sound-rate s) sr)
+                       (error 'sound-error
+                              :message (format nil "average-spectrum: all input SOUNDs must share sample rate (~D vs ~D)."
+                                               sr (sound-rate s))))
+                     (unless (= (sound-channels s) nch)
+                       (error 'sound-error
+                              :message (format nil "average-spectrum: all input SOUNDs must share channel count (~D vs ~D)."
+                                               nch (sound-channels s)))))
+                   (let* ((eff-size (if fft-size-p fft-size (%default-pv-fft-size sr 85.0d0)))
+                          (eff-hop (or hop (if (and (integerp eff-size) (>= eff-size 4))
+                                               (floor eff-size 4)
+                                               (max 1 (if (integerp eff-size) (floor eff-size 2) 1))))))
+                     (%validate-fft-size-and-hop eff-size eff-hop "average-spectrum")
+                     (%validate-window-spec window)
+                     (values (mapcar (lambda (s)
+                                       (analyse s :size eff-size :hop eff-hop :window window))
+                                     input)
+                             t)))
+                 (progn
+                   (when (or fft-size-p hop-p window-p)
+                     (error 'sound-error
+                            :message "average-spectrum: :FFT-SIZE, :HOP, and :WINDOW apply only to SOUND inputs, not SPECTRAL inputs."))
+                   (let* ((first-p (first input))
+                          (sr (spectral-rate first-p))
+                          (nch (spectral-channels first-p))
+                          (sz (spectral-fft-size first-p))
+                          (hp (spectral-hop first-p))
+                          (wn (spectral-window first-p)))
+                     (dolist (p (rest input))
+                       (unless (and (= (spectral-rate p) sr)
+                                    (= (spectral-channels p) nch)
+                                    (= (spectral-fft-size p) sz)
+                                    (= (spectral-hop p) hp)
+                                    (equal (spectral-window p) wn))
+                         (error 'sound-error
+                                :message "average-spectrum: all input SPECTRALs must share rate, channels, fft-size, hop, and window.")))
+                     (values input nil))))))
+          (t
+           (error 'sound-error
+                  :message (format nil "average-spectrum: expected a SOUND, SPECTRAL, or non-empty list thereof, got ~S."
+                                   input))))
+      (let* ((norm-weights (%validate-average-weights weights (length parents) "average-spectrum"))
+             (first-p (first parents))
+             (sr (spectral-rate first-p))
+             (out-frames (if (null duration)
+                             (spectral-audio-frames first-p)
+                             (handler-case (time->frames duration sr)
+                               (error (e)
+                                 (error 'sound-error
+                                        :message (format nil "average-spectrum: invalid :DURATION ~S: ~A"
+                                                         duration e)))))))
+        (when (< out-frames 0)
+          (error 'sound-error
+                 :message (format nil "average-spectrum: :DURATION must be non-negative, got ~S." duration)))
+        (let ((averaged (%make-averaged-spectral parents norm-weights out-frames
+                                                 eff-silence-db phase seed channel-link)))
+          (if return-sound-p
+              (resynthesise averaged)
+              averaged))))))

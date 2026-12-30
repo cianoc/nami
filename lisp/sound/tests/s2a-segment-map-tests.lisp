@@ -102,7 +102,7 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                         (ref-edit (list ,@sources) (lambda ,sources ,model-form) :by-name ,by-name)
                       (return-from %random-real-s2a-step
                         (values new-s new-m lost warnings ,name ,drops-exact))))))
-      (case (random 29 rng)
+      (case (random 32 rng)
         (0 ;; resynthesise(analyse(s)) — in-place identity-map
          (edit :resynthesise (m)
                (resynthesise (analyse s :size 64 :hop 16 :window :hann))
@@ -327,6 +327,31 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                     :at (fr (random (max 1 n) rng))
                     :duration (fr out-n))
                    2))
+                 (ref-new out-n (ref-channels m)))))
+        (29 ;; average-spectrum whole-sound (synthetic: drops annotations & warns on loops)
+         (let ((out-n (if small (+ 30 (random 80 rng)) (max 10 (floor n 2)))))
+           (edit :average-spectrum (m)
+                 (average-spectrum s :duration (fr out-n) :fft-size 64 :hop 16)
+                 (ref-new out-n (ref-channels m)))))
+        (30 ;; average-spectrum :region (replaces region with synthetic ref-new)
+         (when (> n 4)
+           (let* ((sub-n (- b a))
+                  (out-sub (if small (+ 5 (random 40 rng)) (max 4 (min sub-n (+ 4 (random (max 1 sub-n) rng)))))))
+             (edit :average-spectrum-region (m)
+                   (average-spectrum s :duration (fr out-sub)
+                                       :fft-size 64 :hop 16
+                                       :region (span a b) :crossfade 0)
+                   (ref-replace m a b (ref-new out-sub (ref-channels m)))
+                   :by-name t))))
+        (31 ;; spectral chain: analyse -> filter -> average -> filter -> resynthesise (stays :synthetic)
+         (let ((out-n (if small (+ 30 (random 80 rng)) (max 10 (floor n 2)))))
+           (edit :spectral-chain-average (m)
+                 (resynthesise
+                  (filter-spectrum
+                   (average-spectrum
+                    (filter-spectrum (analyse s :size 64 :hop 16) '((0 1.0) (1000 0.5)))
+                    :duration (fr out-n))
+                   '((0 0.0) (1000 -6.0)) :unit :db))
                  (ref-new out-n (ref-channels m)))))))))
 
 (define-test s2a-real-ops-reference-model-tests

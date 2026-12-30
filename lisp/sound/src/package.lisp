@@ -219,6 +219,7 @@
    #:filter-spectrum
    #:gate-spectrum
    #:trace-partials
+   #:average-spectrum
    ;; Stream processes & auditioning (stream.lisp, audition.lisp)
    #:apply-synth
    #:render-sound

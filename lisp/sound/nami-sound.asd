@@ -105,6 +105,7 @@ against the reference model, logs of two versions of the code to compare, and ti
                (:file "filter-spectrum-tests")
                (:file "gate-spectrum-tests")
                (:file "trace-partials-tests")
+               (:file "average-spectrum-tests")
                (:file "s2a-integration-tests"))
   :perform (test-op (o c)
              (let ((report (uiop:symbol-call :parachute :test :nami-sound/engine-tests)))

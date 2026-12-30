@@ -532,3 +532,142 @@
       (format t "~&; S2b T1 DC-offset voice (+0.5 DC, 0.05 RMS 187.3Hz +7st): clean-RMSE=~,2FdB dc-RMSE=~,2FdB~%"
               rmse0 rmsed)
       (true (<= rmsed 3.0d0) "DC-offset voice formant RMSE ~,2F dB > 3.0 (clean ~,2F dB)" rmsed rmse0))))
+
+(defun %s2b-t9-trace-stereo-envelope-modes (sound semitones)
+  "Runs PITCH-SHIFT :METHOD :PHASE-VOCODER :FORMANTS :KEEP :CHANNEL-LINK T and
+returns (VALUES SAMPLES MODES) where MODES is a vector of per-frame envelope
+estimation counts during %PV-PITCH-POST-PASS (1 = joint envelope, 2 = separate
+per-channel envelopes, 0 = quiet frame)."
+  (let* ((orig-est (symbol-function 'nami-sound::%spectral-envelope-est-period))
+         (orig-chk (symbol-function 'nami-sound::%check-cancel))
+         (orig-post (symbol-function 'nami-sound::%pv-pitch-post-pass))
+         (in-post nil)
+         (cur-count nil)
+         (frames nil)
+         (out nil))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'nami-sound::%pv-pitch-post-pass)
+                 (lambda (&rest args)
+                   (setf in-post t cur-count nil frames nil)
+                   (unwind-protect (apply orig-post args)
+                     (when cur-count (push cur-count frames))
+                     (setf in-post nil))))
+           (setf (symbol-function 'nami-sound::%check-cancel)
+                 (lambda (&rest args)
+                   (when in-post
+                     (when cur-count (push cur-count frames))
+                     (setf cur-count 0))
+                   (apply orig-chk args)))
+           (setf (symbol-function 'nami-sound::%spectral-envelope-est-period)
+                 (lambda (&rest args)
+                   (when (and in-post cur-count)
+                     (incf cur-count))
+                   (apply orig-est args)))
+           (setf out (sound-samples
+                      (pitch-shift sound semitones
+                                   :method :phase-vocoder
+                                   :formants :keep
+                                   :channel-link t))))
+      (setf (symbol-function 'nami-sound::%spectral-envelope-est-period) orig-est
+            (symbol-function 'nami-sound::%check-cancel) orig-chk
+            (symbol-function 'nami-sound::%pv-pitch-post-pass) orig-post))
+    ;; Drop trailing non-frame %check-cancel calls from WOLA normalization loop
+    (let ((active (remove-if #'zerop (nreverse frames))))
+      (values out (coerce active 'vector)))))
+
+(defun %s2b-t9-count-mode-flips (modes &key (start 0) (end (length modes)))
+  "Counts transitions between joint (1) and separate (> 1) modes in MODES[START..END)."
+  (let ((flips 0)
+        (prev nil))
+    (loop for i from start below (min end (length modes))
+          for m = (aref modes i)
+          when (plusp m)
+            do (let ((kind (if (= m 1) :joint :separate)))
+                 (when (and prev (not (eq kind prev)))
+                   (incf flips))
+                 (setf prev kind)))
+    flips))
+
+(define-test s2b-t9-stereo-similarity-hysteresis-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; Stereo pitch-shift :formants :keep :channel-link t hysteresis around 0.70:
+  ;; When inter-channel similarity hovers in [0.66..0.74] around 0.70,
+  ;; processing must NOT flip repeatedly between one joint envelope and two
+  ;; separate ones, whether entering the hover from correlated (0.90) or
+  ;; uncorrelated (0.15) stereo. A full excursion (1.0 -> 0.15 -> 1.0) must
+  ;; still transition cleanly joint -> separate -> joint (2 flips).
+  (let* ((sr 48000)
+         (dur 2.0d0)
+         (n (round (* dur sr)))
+         (voice (%t5-make-formant-voice 223.7d0 dur sr))
+         (v-rms (%rms-slice voice 4800 (- n 4800)))
+         (hi (%s2b-t1-norm-rms (%s2b-t1-make-harmonic 1568.0d0 dur sr) v-rms))
+         (r-from-hi (make-array n :element-type 'double-float))
+         (r-from-lo (make-array n :element-type 'double-float))
+         (r-full    (make-array n :element-type 'double-float))
+         (fhi-out (* 1568.0d0 (expt 2.0d0 (/ 7.0d0 12.0d0)))))
+    (dotimes (i n)
+      (let* ((tsec (/ (float i 1.0d0) sr))
+             ;; Start correlated (sim ~ 0.94), ramp into [0.66..0.74] 6 Hz hover
+             (c-hi (cond ((< tsec 0.20d0) 0.90d0)
+                         ((< tsec 0.30d0) (+ 0.90d0 (* (- 0.635d0 0.90d0) (/ (- tsec 0.20d0) 0.10d0))))
+                         (t (+ 0.635d0 (* 0.035d0 (sin (* 2.0d0 pi 6.0d0 (- tsec 0.30d0))))))))
+             (s-hi (sqrt (max 0.0d0 (- 1.0d0 (* c-hi c-hi)))))
+             ;; Start unlike (sim ~ 0.22), ramp into same [0.66..0.74] 6 Hz hover
+             (c-lo (cond ((< tsec 0.20d0) 0.15d0)
+                         ((< tsec 0.30d0) (+ 0.15d0 (* (- 0.635d0 0.15d0) (/ (- tsec 0.20d0) 0.10d0))))
+                         (t (+ 0.635d0 (* 0.035d0 (sin (* 2.0d0 pi 6.0d0 (- tsec 0.30d0))))))))
+             (s-lo (sqrt (max 0.0d0 (- 1.0d0 (* c-lo c-lo)))))
+             ;; Full excursion: correlated -> unlike -> correlated
+             (c-fu (cond ((< tsec 0.50d0) 1.0d0)
+                         ((< tsec 0.70d0) (+ 1.0d0 (* -0.90d0 (/ (- tsec 0.50d0) 0.20d0))))
+                         ((< tsec 1.30d0) 0.10d0)
+                         ((< tsec 1.50d0) (+ 0.10d0 (* 0.90d0 (/ (- tsec 1.30d0) 0.20d0))))
+                         (t 1.0d0)))
+             (s-fu (sqrt (max 0.0d0 (- 1.0d0 (* c-fu c-fu))))))
+        (setf (aref r-from-hi i) (+ (* c-hi (aref voice i)) (* s-hi (aref hi i)))
+              (aref r-from-lo i) (+ (* c-lo (aref voice i)) (* s-lo (aref hi i)))
+              (aref r-full i)    (+ (* c-fu (aref voice i)) (* s-fu (aref hi i))))))
+    (let ((s-hi (make-sound-from-arrays (list voice r-from-hi) :sample-rate sr :format :f64))
+          (s-lo (make-sound-from-arrays (list voice r-from-lo) :sample-rate sr :format :f64))
+          (s-fu (make-sound-from-arrays (list voice r-full)    :sample-rate sr :format :f64)))
+      ;; 1. Hover entering from correlated stereo (must stay joint: 0 flips in hover [35..175])
+      (multiple-value-bind (out-hi modes-hi) (%s2b-t9-trace-stereo-envelope-modes s-hi 7)
+        (let* ((flips-hi (%s2b-t9-count-mode-flips modes-hi :start 35 :end 175))
+               (rh-vals (loop for pos from 19200 to (- n 9600 960) by 480
+                              collect (%s2b-t1-db (%goertzel-complex (aref out-hi 1) sr fhi-out :start pos :end (+ pos 960))
+                                                  (%goertzel-complex r-from-hi sr 1568.0d0 :start pos :end (+ pos 960)))))
+               (rh-span (- (reduce #'max rh-vals) (reduce #'min rh-vals)))
+               (rh-step (loop for (a b) on rh-vals while b maximize (abs (- b a)))))
+          (format t "~&; S2b T9 hover-from-joint: flips=~D (mode@80=~D) R-1568 span=~,2FdB step=~,2FdB~%"
+                  flips-hi (aref modes-hi 80) rh-span rh-step)
+          (is = 0 flips-hi "Hovering from joint flipped ~D times around 0.70 (R-1568 span=~,2FdB)" flips-hi rh-span)
+          (is = 1 (aref modes-hi 80) "Expected joint mode (1) during hover from joint")
+          (true (<= rh-span 0.25d0) "Hover-from-joint R-1568 span ~,2F dB > 0.25 dB" rh-span)
+          (true (<= rh-step 0.15d0) "Hover-from-joint R-1568 step ~,2F dB > 0.15 dB" rh-step)))
+      ;; 2. Hover entering from unlike stereo (must stay separate: 0 flips in hover [35..175])
+      (multiple-value-bind (out-lo modes-lo) (%s2b-t9-trace-stereo-envelope-modes s-lo 7)
+        (let* ((flips-lo (%s2b-t9-count-mode-flips modes-lo :start 35 :end 175))
+               (rl-vals (loop for pos from 19200 to (- n 9600 960) by 480
+                              collect (%s2b-t1-db (%goertzel-complex (aref out-lo 1) sr fhi-out :start pos :end (+ pos 960))
+                                                  (%goertzel-complex r-from-lo sr 1568.0d0 :start pos :end (+ pos 960)))))
+               (rl-span (- (reduce #'max rl-vals) (reduce #'min rl-vals)))
+               (rl-step (loop for (a b) on rl-vals while b maximize (abs (- b a)))))
+          (format t "~&; S2b T9 hover-from-separate: flips=~D (mode@80=~D) R-1568 span=~,2FdB step=~,2FdB~%"
+                  flips-lo (aref modes-lo 80) rl-span rl-step)
+          (is = 0 flips-lo "Hovering from separate flipped ~D times around 0.70 (R-1568 span=~,2FdB)" flips-lo rl-span)
+          (is = 2 (aref modes-lo 80) "Expected separate mode (2) during hover from separate")
+          (true (<= rl-span 1.50d0) "Hover-from-separate R-1568 span ~,2F dB > 1.50 dB" rl-span)
+          (true (<= rl-step 0.40d0) "Hover-from-separate R-1568 step ~,2F dB > 0.40 dB" rl-step)))
+      ;; 3. Full excursion 1.0 -> 0.15 -> 1.0 must transition cleanly joint -> separate -> joint (2 flips)
+      (multiple-value-bind (_out modes-fu) (%s2b-t9-trace-stereo-envelope-modes s-fu 7)
+        (declare (ignore _out))
+        (let ((flips-fu (%s2b-t9-count-mode-flips modes-fu :start 10 :end (- (length modes-fu) 10))))
+          (format t "~&; S2b T9 full excursion (1.0->0.15->1.0): flips=~D (start=~D mid=~D end=~D)~%"
+                  flips-fu (aref modes-fu 20) (aref modes-fu 95) (aref modes-fu (- (length modes-fu) 20)))
+          (is = 2 flips-fu "Expected exactly 2 transitions on full excursion, got ~D" flips-fu)
+          (is = 1 (aref modes-fu 20))
+          (is = 2 (aref modes-fu 95))
+          (is = 1 (aref modes-fu (- (length modes-fu) 20))))))))

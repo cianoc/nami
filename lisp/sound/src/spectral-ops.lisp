@@ -1640,10 +1640,12 @@ Examples (engine):
   per-bin 700-1000 Hz formant fade-out, 20 ms gain smoothing that releases on
   broadband attacks and note leaps (smooth overlapping bands + pitch-jump check),
   and flat envelope hold below the lowest partial. With :CHANNEL-LINK T, computes
-  inter-channel spectral similarity first: alike channels (>= 0.70) share one
-  joint envelope, while unlike channels use per-channel envelopes blended by
-  similarity with synced EMA state on transitions so stereo image stays locked
-  without cross-channel cancellation.
+  inter-channel spectral similarity first with Schmitt-trigger hysteresis
+  (enter joint >= 0.75, exit joint < 0.60, initial active frame >= 0.70):
+  alike channels share one joint envelope, while unlike channels use per-channel
+  envelopes blended by similarity (smoothstep 0.35..0.75) with synced EMA state
+  on transitions so stereo image stays locked without cross-channel cancellation
+  or mode flipping around 0.70.
 - When SCALE < 1 (shifting down): applies a smooth raised-cosine roll-off over
   [0.85..1.0]*Nyquist*SCALE and zeroes above the cutoff (no refill from original)."
   (multiple-value-bind (win-vec denom-period)
@@ -1718,6 +1720,11 @@ Examples (engine):
            (joint-mo (when (and keep-p linked-p) (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
            (joint-ms (when (and keep-p linked-p) (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
            (was-joint-p nil)
+           (stereo-mode-init-p nil)
+           (sim-exit 0.60d0)
+           (sim-enter 0.75d0)
+           (sim-init 0.70d0)
+           (lw-denom (- 0.75d0 0.35d0))
            (prev-eo-ch (when keep-p (allocate-f64-channels slots nbins)))
            (prev-es-ch (when keep-p (allocate-f64-channels slots nbins)))
            (prev-lo-ch (when keep-p (make-array slots :initial-element nil)))
@@ -1919,11 +1926,13 @@ Examples (engine):
               ;; 2. Pure filtering of shifted spectrum (never mix original audio!)
               (cond
                 ((and keep-p linked-p)
-                 ;; Compute inter-channel spectral similarity FIRST from mag-o-ch:
-                 ;; when channels are alike (min-sim >= 0.70, lw = 1.0), run ONE joint
-                 ;; envelope (matching S2a runtime); when channels differ, run per-channel
-                 ;; envelopes and blend smoothly by lw while syncing EMA state on mode
-                 ;; transitions so drifting stereo never clicks or jumps.
+                 ;; Compute inter-channel spectral similarity FIRST from mag-o-ch,
+                 ;; using Schmitt-trigger hysteresis (enter joint >= 0.75, exit < 0.60,
+                 ;; initial active frame >= 0.70; silent frames hold current mode) so
+                 ;; channels hovering near 0.70 stay locked in one mode without chatter.
+                 ;; Joint mode runs ONE envelope (matching S2a runtime); separate mode
+                 ;; runs per-channel envelopes blended by lw = smoothstep(0.35..0.75)
+                 ;; while syncing EMA state on mode transitions.
                  (let ((p-sum 0.0d0)
                        (min-sim 1.0d0))
                    (dotimes (c nch)
@@ -1953,112 +1962,120 @@ Examples (engine):
                                          do (incf dot (* (aref mo-ref k) (aref moc k))))
                                    (let ((sim (/ dot (* n-ref nc))))
                                      (when (< sim min-sim) (setf min-sim sim)))))))))))
-                   (if (>= min-sim 0.70d0)
-                       ;; Fast joint path (lw = 1.0): one joint envelope across all channels
-                       (progn
-                         ;; Transition separate -> joint: seed slot 0 from power-weighted mean
-                         ;; of active channels so smooth-de/order/kw stay C0 continuous.
-                         (when (and (not was-joint-p) (aref primed-ch 0) (> p-sum 1.0d-24))
-                           (let ((inv-p (/ 1.0d0 p-sum))
-                                 (sm0 (aref smooth-de-ch 0))
-                                 (kw0 (aref cur-kw-ch 0))
-                                 (ord-o-acc 0.0d0)
-                                 (ord-s-acc 0.0d0))
-                             (declare (type (simple-array double-float (*)) sm0 kw0))
+                   (let ((joint-p
+                           (cond
+                             ((<= p-sum 1.0d-24) (if stereo-mode-init-p was-joint-p t))
+                             ((not stereo-mode-init-p)
+                              (setf stereo-mode-init-p t)
+                              (>= min-sim sim-init))
+                             (was-joint-p (>= min-sim sim-exit))
+                             (t (>= min-sim sim-enter)))))
+                     (if joint-p
+                         ;; Fast joint path (lw = 1.0): one joint envelope across all channels
+                         (progn
+                           ;; Transition separate -> joint: seed slot 0 from power-weighted mean
+                           ;; of active channels so smooth-de/order/kw stay C0 continuous.
+                           (when (and (not was-joint-p) (aref primed-ch 0) (> p-sum 1.0d-24))
+                             (let ((inv-p (/ 1.0d0 p-sum))
+                                   (sm0 (aref smooth-de-ch 0))
+                                   (kw0 (aref cur-kw-ch 0))
+                                   (ord-o-acc 0.0d0)
+                                   (ord-s-acc 0.0d0))
+                               (declare (type (simple-array double-float (*)) sm0 kw0))
+                               (dotimes (c nch)
+                                 (let ((wc (* (aref ch-pow c) inv-p)))
+                                   (incf ord-o-acc (* wc (aref cur-ord-ch c)))
+                                   (incf ord-s-acc (* wc (aref cur-ords-ch c)))))
+                               (setf (aref cur-ord-ch 0) ord-o-acc
+                                     (aref cur-ords-ch 0) ord-s-acc
+                                     (aref prev-lo-ch 0) nil
+                                     (aref prev-ls-ch 0) nil
+                                     (aref prev-rms-ch 0) 0.0d0)
+                               (dotimes (k nbins)
+                                 (let ((d-acc 0.0d0)
+                                       (k-acc 0.0d0))
+                                   (dotimes (c nch)
+                                     (let ((wc (* (aref ch-pow c) inv-p)))
+                                       (incf d-acc (* wc (aref (the (simple-array double-float (*))
+                                                                    (aref smooth-de-ch c)) k)))
+                                       (incf k-acc (* wc (aref (the (simple-array double-float (*))
+                                                                    (aref cur-kw-ch c)) k)))))
+                                   (setf (aref sm0 k) d-acc
+                                         (aref kw0 k) k-acc)))))
+                           (setf was-joint-p t)
+                           (dotimes (k nbins)
+                             (let ((po 0.0d0)
+                                   (ps 0.0d0))
+                               (dotimes (c nch)
+                                 (let ((mo-k (aref (the (simple-array double-float (*)) (aref mag-o-ch c)) k))
+                                       (ms-k (aref (the (simple-array double-float (*)) (aref mag-s-ch c)) k)))
+                                   (incf po (* mo-k mo-k))
+                                   (incf ps (* ms-k ms-k))))
+                               (setf (aref joint-mo k) (sqrt po)
+                                     (aref joint-ms k) (sqrt ps))))
+                           (let ((sm0 (update-gain joint-mo joint-ms 0)))
+                             (declare (type (simple-array double-float (*)) sm0))
                              (dotimes (c nch)
-                               (let ((wc (* (aref ch-pow c) inv-p)))
-                                 (incf ord-o-acc (* wc (aref cur-ord-ch c)))
-                                 (incf ord-s-acc (* wc (aref cur-ords-ch c)))))
-                             (setf (aref cur-ord-ch 0) ord-o-acc
-                                   (aref cur-ords-ch 0) ord-s-acc
+                               (let ((re-s (aref re-s-ch c))
+                                     (im-s (aref im-s-ch c)))
+                                 (declare (type (simple-array double-float (*)) re-s im-s))
+                                 (dotimes (k nbins)
+                                   (let ((g (* (exp (aref sm0 k)) (aref roll-w k))))
+                                     (setf (aref re-s k) (* (aref re-s k) g)
+                                           (aref im-s k) (* (aref im-s k) g))))
+                                 (setf (aref im-s 0) 0.0d0 (aref im-s last-bin) 0.0d0)))))
+                         ;; Separate/blended path: per-channel envelopes blended by lw = smoothstep(0.35..sim-enter)
+                         (let ((lw (%smoothstep (/ (- min-sim 0.35d0) lw-denom))))
+                           ;; Transition joint -> separate: copy slot 0's continuous EMA state
+                           ;; to channels 1..nch-1 and clear prev-rms/warm-start for clean handoff.
+                           (when was-joint-p
+                             (setf was-joint-p nil
                                    (aref prev-lo-ch 0) nil
                                    (aref prev-ls-ch 0) nil
                                    (aref prev-rms-ch 0) 0.0d0)
-                             (dotimes (k nbins)
-                               (let ((d-acc 0.0d0)
-                                     (k-acc 0.0d0))
-                                 (dotimes (c nch)
-                                   (let ((wc (* (aref ch-pow c) inv-p)))
-                                     (incf d-acc (* wc (aref (the (simple-array double-float (*))
-                                                                  (aref smooth-de-ch c)) k)))
-                                     (incf k-acc (* wc (aref (the (simple-array double-float (*))
-                                                                  (aref cur-kw-ch c)) k)))))
-                                 (setf (aref sm0 k) d-acc
-                                       (aref kw0 k) k-acc)))))
-                         (setf was-joint-p t)
-                         (dotimes (k nbins)
-                           (let ((po 0.0d0)
-                                 (ps 0.0d0))
+                             (let ((lring0 (aref leap-ring-ch 0))
+                                   (t0ring0 (aref leap-t0-ring-ch 0))
+                                   (lcnt0 (aref leap-count-ch 0)))
+                               (loop for c from 1 below nch
+                                     do (replace (aref smooth-de-ch c) (aref smooth-de-ch 0))
+                                        (replace (aref cur-kw-ch c) (aref cur-kw-ch 0))
+                                        (setf (aref cur-ord-ch c) (aref cur-ord-ch 0)
+                                              (aref cur-ords-ch c) (aref cur-ords-ch 0)
+                                              (aref primed-ch c) (aref primed-ch 0)
+                                              (aref prev-lo-ch c) nil
+                                              (aref prev-ls-ch c) nil
+                                              (aref prev-rms-ch c) 0.0d0
+                                              (aref leap-count-ch c) lcnt0)
+                                        (replace (aref leap-t0-ring-ch c) t0ring0)
+                                        (let ((lringc (aref leap-ring-ch c)))
+                                          (dotimes (r leap-ring-len)
+                                            (dotimes (b leap-bands)
+                                              (setf (aref lringc r b) (aref lring0 r b))))))))
+                           (dotimes (c nch)
+                             (update-gain (aref mag-o-ch c) (aref mag-s-ch c) c))
+                           (when (> lw 1.0d-6)
+                             (if (> p-sum 1.0d-24)
+                                 (let ((inv-p (/ 1.0d0 p-sum)))
+                                   (dotimes (k nbins)
+                                     (let ((acc 0.0d0))
+                                       (dotimes (c nch)
+                                         (incf acc (* (aref ch-pow c)
+                                                      (aref (the (simple-array double-float (*))
+                                                                 (aref smooth-de-ch c)) k))))
+                                       (setf (aref shared-de k) (* acc inv-p)))))
+                                 (fill shared-de 0.0d0)))
+                           (let ((one-m-lw (- 1.0d0 lw)))
                              (dotimes (c nch)
-                               (let ((mo-k (aref (the (simple-array double-float (*)) (aref mag-o-ch c)) k))
-                                     (ms-k (aref (the (simple-array double-float (*)) (aref mag-s-ch c)) k)))
-                                 (incf po (* mo-k mo-k))
-                                 (incf ps (* ms-k ms-k))))
-                             (setf (aref joint-mo k) (sqrt po)
-                                   (aref joint-ms k) (sqrt ps))))
-                         (let ((sm0 (update-gain joint-mo joint-ms 0)))
-                           (declare (type (simple-array double-float (*)) sm0))
-                           (dotimes (c nch)
-                             (let ((re-s (aref re-s-ch c))
-                                   (im-s (aref im-s-ch c)))
-                               (declare (type (simple-array double-float (*)) re-s im-s))
-                               (dotimes (k nbins)
-                                 (let ((g (* (exp (aref sm0 k)) (aref roll-w k))))
-                                   (setf (aref re-s k) (* (aref re-s k) g)
-                                         (aref im-s k) (* (aref im-s k) g))))
-                               (setf (aref im-s 0) 0.0d0 (aref im-s last-bin) 0.0d0)))))
-                       ;; Separate/blended path (min-sim < 0.70): per-channel envelopes blended by lw
-                       (let ((lw (%smoothstep (/ (- min-sim 0.35d0) 0.35d0))))
-                         ;; Transition joint -> separate: copy slot 0's continuous EMA state
-                         ;; to channels 1..nch-1 and clear prev-rms/warm-start for clean handoff.
-                         (when was-joint-p
-                           (setf was-joint-p nil
-                                 (aref prev-lo-ch 0) nil
-                                 (aref prev-ls-ch 0) nil
-                                 (aref prev-rms-ch 0) 0.0d0)
-                           (let ((lring0 (aref leap-ring-ch 0))
-                                 (t0ring0 (aref leap-t0-ring-ch 0))
-                                 (lcnt0 (aref leap-count-ch 0)))
-                             (loop for c from 1 below nch
-                                   do (replace (aref smooth-de-ch c) (aref smooth-de-ch 0))
-                                      (replace (aref cur-kw-ch c) (aref cur-kw-ch 0))
-                                      (setf (aref cur-ord-ch c) (aref cur-ord-ch 0)
-                                            (aref cur-ords-ch c) (aref cur-ords-ch 0)
-                                            (aref primed-ch c) (aref primed-ch 0)
-                                            (aref prev-lo-ch c) nil
-                                            (aref prev-ls-ch c) nil
-                                            (aref prev-rms-ch c) 0.0d0
-                                            (aref leap-count-ch c) lcnt0)
-                                      (replace (aref leap-t0-ring-ch c) t0ring0)
-                                      (let ((lringc (aref leap-ring-ch c)))
-                                        (dotimes (r leap-ring-len)
-                                          (dotimes (b leap-bands)
-                                            (setf (aref lringc r b) (aref lring0 r b))))))))
-                         (dotimes (c nch)
-                           (update-gain (aref mag-o-ch c) (aref mag-s-ch c) c))
-                         (when (> lw 1.0d-6)
-                           (if (> p-sum 1.0d-24)
-                               (let ((inv-p (/ 1.0d0 p-sum)))
+                               (let ((sm (aref smooth-de-ch c))
+                                     (re-s (aref re-s-ch c))
+                                     (im-s (aref im-s-ch c)))
+                                 (declare (type (simple-array double-float (*)) sm re-s im-s))
                                  (dotimes (k nbins)
-                                   (let ((acc 0.0d0))
-                                     (dotimes (c nch)
-                                       (incf acc (* (aref ch-pow c)
-                                                    (aref (the (simple-array double-float (*))
-                                                               (aref smooth-de-ch c)) k))))
-                                     (setf (aref shared-de k) (* acc inv-p)))))
-                               (fill shared-de 0.0d0)))
-                         (let ((one-m-lw (- 1.0d0 lw)))
-                           (dotimes (c nch)
-                             (let ((sm (aref smooth-de-ch c))
-                                   (re-s (aref re-s-ch c))
-                                   (im-s (aref im-s-ch c)))
-                               (declare (type (simple-array double-float (*)) sm re-s im-s))
-                               (dotimes (k nbins)
-                                 (let* ((de (+ (* one-m-lw (aref sm k)) (* lw (aref shared-de k))))
-                                        (g (* (exp de) (aref roll-w k))))
-                                   (setf (aref re-s k) (* (aref re-s k) g)
-                                         (aref im-s k) (* (aref im-s k) g))))
-                               (setf (aref im-s 0) 0.0d0 (aref im-s last-bin) 0.0d0))))))))
+                                   (let* ((de (+ (* one-m-lw (aref sm k)) (* lw (aref shared-de k))))
+                                          (g (* (exp de) (aref roll-w k))))
+                                     (setf (aref re-s k) (* (aref re-s k) g)
+                                           (aref im-s k) (* (aref im-s k) g))))
+                                 (setf (aref im-s 0) 0.0d0 (aref im-s last-bin) 0.0d0)))))))))
                 (keep-p
                  (dotimes (c nch)
                    (let ((sm (update-gain (aref mag-o-ch c) (aref mag-s-ch c) c))

@@ -375,7 +375,7 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                  (resynthesise
                   (edit-spectrum
                    (freeze-spectrum (analyse s :size 64 :hop 16) :at (fr (random (max 1 n) rng)) :duration (fr out-n))
-                   (lambda (mg ph info) (declare (ignore mg ph info)))
+                   (lambda () (lambda (mg ph info) (declare (ignore mg ph info))))
                    :stateful t))
                  (ref-new out-n (ref-channels m)))))))))
 

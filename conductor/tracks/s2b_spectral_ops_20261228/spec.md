@@ -37,9 +37,10 @@
    - **Ignores silent frames by default** (below about `−60 dB` from the sound's peak) so pauses do not lower the averaged level (configurable threshold/opt-out).
    - Docstring explains what pitch results if two notes in the same bin are averaged (power-weighted mean of their tracked frequencies).
 7. **`edit-spectrum`:**
-   - Calls `(funcall fn mags phases info)` where `info` is `(:frame :time :channel :channels :rate :fft-size :hop :bin-hz :frame-count)`.
+   - Without `:stateful t` (default), `fn` is a pure 3-arg function `(mags phases info)` where `info` is `(:frame :time :channel :channels :rate :fft-size :hop :bin-hz :frame-count)`.
+   - With `:stateful t`, `fn` is a 0-arg maker `() -> (lambda (mags phases info) ...)` called once at frame 0 for each sequential run so every run starts with fresh, isolated state without retaining frame buffers outside `*cache-budget-mb*`. A mismatch between `fn` and `:stateful` signals `sound-error` stating what to pass instead.
    - Clamps negative magnitudes to `0.0d0`; signals `sound-error` on `NaN` and `±Inf`; enforces DC/Nyquist real invariant.
-   - Docstring states that `fn` may run on another thread, in any order, and more than once for the same frame unless `:stateful t` is passed. Default `nearest-pow2(43 ms)`.
+   - Docstring, reference, and guide document both forms side by side, when to use each, why `:stateful t` takes a maker, the mistake of allocating state outside the maker, that `fn` may run more than once and on another thread (and in any order without `:stateful t`), and that random access (`spectral-frame`) on a `:stateful t` `spectral` replays from frame 0. Default `nearest-pow2(43 ms)`.
 8. **`compute-spectrogram`:**
    - Plain synchronous function returning a plist (like `peak-overview`); **no `:async`, `:progress-fn`, or `:cancel-check-fn`**.
    - Coherent window-gain calibrated (`:scale :db` default, `:linear`, `:power`; `:floor-db -120.0d0`; `:channel nil`; `:columns nil`; `:format :f32`; `:region` on sound; default `nearest-pow2(43 ms)`).

@@ -409,6 +409,96 @@ keep annotations in place:
 => (19200 T)
 ```
 
+### Averaging a spectrum (`average-spectrum`)
+
+`average-spectrum` collapses a sound (or a `:weights`-weighted list of sounds or
+`spectral` objects) into one steady sound of `:duration`, skipping frames more
+than 60 dB below each input's peak by default (`:silence-db -60.0d0`; pass
+`:silence-db nil` to include silence). It reuses `freeze-spectrum`'s phase
+handling and `:synthetic` provenance.
+
+Keep four physical properties in mind:
+- Averaged bass and narrow low-frequency bands waver naturally like stationary
+  Gaussian noise of the same spectrum.
+- If two notes fall in the same FFT bin, their combined pitch is the in-bin
+  power-weighted mean of their tracked frequencies, which leans up to about
+  `0.5 Hz` towards the bin's centre.
+- At the default 85 ms `:fft-size`, tones in sounds shorter than about `0.5 s`
+  read low in single-frequency peak level because of boundary-frame window
+  truncation (total RMS stays accurate).
+- Averaging a whole spoken recording turns it into voice-shaped noise, and
+  moving bass or melodic lines blend into a slow swell; for a steady pitched
+  drone, average a single held vowel or sustained note with `:region`.
+
+```lisp
+(let ((avg (average-spectrum *v2* :duration 0.25d0 :fft-size 1024 :hop 256)))
+  (list (sound-frames avg) (> (getf (stat avg) :peak) 0.0d0)))
+=> (12000 T)
+```
+
+### Custom frame edits (`edit-spectrum`)
+
+`edit-spectrum` runs your own function on every STFT frame and channel in-place,
+clamping negative magnitudes to `0.0d0`, rejecting `NaN`/`±Inf` with
+`sound-error`, and enforcing real DC/Nyquist phases. Choose between its two
+forms depending on whether a frame depends only on itself or on earlier frames:
+
+- **Stateless (default, `:stateful nil`):** pass a pure 3-argument function
+  `(lambda (mags phases info) ...)`. Use this whenever each frame depends only
+  on its own bins and `info` (gains, combs, phase shifts, robotization). It
+  streams piece by piece (`:local`), so your function may run **on another
+  thread**, **in any frame order**, and **more than once** for the same frame
+  (under chunk overlap or cache eviction).
+- **Stateful (`:stateful t`):** pass a **0-argument maker function**
+  `(lambda () (let ((state ...)) (lambda (mags phases info) ...)))`. Use this
+  when the edit carries state from earlier frames (decay tails, smoothers,
+  trackers). It takes a maker so every sequential run from frame 0 gets fresh,
+  isolated state without storing every frame in memory: repeated reads, retries
+  after an error or cancellation, and concurrent threads never interfere with
+  each other. Your maker and frame function may still run **more than once**
+  and **on another thread** (for instance when read twice or under
+  `eval-async`), and random-access `spectral-frame` on a `spectral` object
+  replays from frame 0 on cache misses.
+
+> **Common mistake:** never allocate mutable state *outside* the maker
+> (`(let ((prev nil)) (edit-spectrum s (lambda () (lambda ...)) :stateful t))`).
+> Putting `prev` outside shares one mutated buffer across replays, retries, and
+> threads; always allocate state inside `(lambda () (let ((prev nil)) ...))`.
+
+Passing a 3-argument function with `:stateful t`, or a 0-argument maker without
+`:stateful t`, signals `sound-error` telling you which form to use.
+
+```lisp
+;; Stateless (default): pure 3-argument (mags phases info) function
+(let ((comb (edit-spectrum *v2*
+                           (lambda (mags phases info)
+                             (declare (ignore phases))
+                             (let ((df (getf info :bin-hz)))
+                               (dotimes (k (length mags))
+                                 (let ((g (* 0.5d0 (+ 1.0d0 (cos (* 2.0d0 pi (/ (* k df) 220.0d0)))))))
+                                   (setf (aref mags k) (* (aref mags k) g g))))))
+                           :fft-size 1024 :hop 256)))
+  (list (sound-frames comb) (> (getf (stat comb) :peak) 0.0d0)))
+=> (24000 T)
+```
+
+```lisp
+;; Stateful (:stateful t): 0-argument maker allocating fresh per-run state inside
+(let ((tail (edit-spectrum *v2*
+                           (lambda ()
+                             (let ((prev nil))
+                               (lambda (mags phases info)
+                                 (declare (ignore phases info))
+                                 (if prev
+                                     (dotimes (k (length mags))
+                                       (let ((v (max (aref mags k) (* 0.85d0 (aref prev k)))))
+                                         (setf (aref mags k) v (aref prev k) v)))
+                                     (setf prev (copy-seq mags))))))
+                           :stateful t :fft-size 1024 :hop 256)))
+  (list (sound-frames tail) (> (getf (stat tail) :peak) 0.0d0)))
+=> (24000 T)
+```
+
 ## Stream processes and auditioning
 
 `apply-synth` runs any Nami ugen or synthdef offline through the harness,

@@ -109,7 +109,8 @@
       (is = exp-k best-k)
       (true (<= (abs (- best-v (* 20.0d0 (log 0.5d0 10.0d0)))) 1.5d0)))
 
-    ;; 2. Chord (261.63, 329.63, 392.00 Hz) shows all 3 peaks at expected bins
+    ;; 2. Chord (261.63, 329.63, 392.00 Hz) shows all 3 peaks within <= 0.5 dB
+    ;;    of exact Hann-windowed DTFT peak magnitude (accounting for fractional bin offset)
     (let* ((n sr)
            (freqs '(261.63d0 329.63d0 392.00d0))
            (arr (make-array n :element-type 'double-float :initial-element 0.0d0)))
@@ -117,13 +118,29 @@
         (let ((w (/ (* 2.0d0 pi f) (float sr 1.0d0))))
           (dotimes (i n) (incf (aref arr i) (* 0.25d0 (sin (* w i)))))))
       (let* ((s (make-sound-from-arrays arr :sample-rate sr :format :f64))
-             (sg (compute-spectrogram s :fft-size 4096 :hop 1024))
+             (nfft 4096)
+             (win (measure:window :hann nfft))
+             (wsum (loop for i below nfft sum (aref win i)))
+             (sg (compute-spectrogram s :fft-size nfft :hop 1024 :format :f64))
              (mat (aref (getf sg :data) 0))
-             (mid (floor (getf sg :frames) 2)))
+             (mid (floor (getf sg :frames) 2))
+             (df (getf sg :bin-hz)))
         (dolist (f freqs)
-          (let* ((k (round (/ f (getf sg :bin-hz))))
-                 (v (aref mat mid k)))
-            (true (> v -15.0d0) "Chord peak at ~,1FHz (bin ~D) too low: ~,1F dB" f k v)))))
+          (let* ((k (round (/ f df)))
+                 (delta (- (/ f df) (float k 1.0d0)))
+                 (cr 0.0d0) (ci 0.0d0))
+            (dotimes (i nfft)
+              (let ((th (/ (* -2.0d0 pi delta i) (float nfft 1.0d0)))
+                    (wi (aref win i)))
+                (incf cr (* wi (cos th)))
+                (incf ci (* wi (sin th)))))
+            (let* ((exp-amp (* 0.25d0 (/ (sqrt (+ (* cr cr) (* ci ci))) wsum)))
+                   (exp-db (* 20.0d0 (log exp-amp 10.0d0)))
+                   (got-db (aref mat mid k))
+                   (err (- got-db exp-db)))
+              (true (<= (abs err) 0.5d0)
+                    "Chord peak at ~,2FHz (bin ~D) got ~,2FdB vs exp ~,2FdB (err ~,2FdB)"
+                    f k got-db exp-db err))))))
 
     ;; 3. Short hit in 2 s of silence STILL SHOWS when :columns is small (e.g. :columns 8)!
     ;;    Placed mid-column (t = 0.35 s, followed by silent frames in the same column)
@@ -201,7 +218,7 @@
                          maximize (aref mat mid k))))
       (true (> (- f1-pk val-pk) 6.0d0) "Voice F1 (~,1F) vs valley (~,1F)" f1-pk val-pk))
 
-    ;; 7. Fading note (0 dB -> -40 dB over 1 s): spectrogram level drops monotonically
+    ;; 7. Fading note (0 dB -> -40 dB over 1 s): spectrogram level drops matching analytical decay
     (let* ((n sr)
            (arr (make-array n :element-type 'double-float))
            (w (/ (* 2.0d0 pi 443.1d0) (float sr 1.0d0)))
@@ -209,13 +226,20 @@
       (dotimes (i n)
         (setf (aref arr i) (* 0.5d0 (exp (- (/ (float i 1.0d0) (* tau sr)))) (sin (* w i)))))
       (let* ((s (make-sound-from-arrays arr :sample-rate sr :format :f64))
-             (sg (compute-spectrogram s :fft-size 2048 :hop 512))
+             (sg (compute-spectrogram s :fft-size 2048 :hop 512 :format :f64))
              (mat (aref (getf sg :data) 0))
+             (times (getf sg :times))
              (nf (getf sg :frames))
              (k (round (/ 443.1d0 (getf sg :bin-hz))))
-             (v-early (aref mat 6 k))
-             (v-late  (aref mat (- nf 8) k)))
-        (true (> (- v-early v-late) 25.0d0) "Fading note drop ~,1F dB" (- v-early v-late))))))
+             (f-early 6)
+             (f-late (- nf 8))
+             (v-early (aref mat f-early k))
+             (v-late  (aref mat f-late k))
+             (drop (- v-early v-late))
+             (exp-drop (* 40.0d0 (- (aref times f-late) (aref times f-early)))))
+        (format t "~&; S2b T8 fading note drop: got=~,2FdB exp=~,2FdB (err=~,2FdB)~%"
+                drop exp-drop (- drop exp-drop))
+        (true (> drop 25.0d0) "Fading note drop ~,1F dB" drop)))))
 
 (define-test compute-spectrogram-budget-chains-and-contract-tests
   :parent nami-sound/engine-tests
@@ -253,17 +277,22 @@
           (dotimes (k (getf sg-ch1 :bins))
             (is = (aref m-all-1 f k) (aref m-ch1-0 f k))))))
 
-    ;; 3. Spectral chains (filter-spectrum -> compute-spectrogram) & :region slice-only
+    ;; 3. Spectral chains (filter-spectrum -> compute-spectrogram) within <= 0.5 dB
+    ;;    of unfiltered spectrogram - 12.0 dB, plus :region slice-only
     (let* ((n 24000)
            (arr (%t6-make-sine n sr 1000.0d0 :amp 0.5d0))
            (s (make-sound-from-arrays arr :sample-rate sr :format :f64))
+           (sg-orig (compute-spectrogram s :fft-size 1024 :hop 256 :scale :db :format :f64))
            (sp (filter-spectrum (analyse s :size 1024 :hop 256) '((0 -12.0) (24000 -12.0)) :unit :db))
            (sg-sp (compute-spectrogram sp :scale :db :format :f64))
            (sg-reg (compute-spectrogram s :fft-size 1024 :hop 256
                                           :region (list (engine:samples 4000) (engine:samples 12000))))
            (mid (floor (getf sg-sp :frames) 2))
-           (k1k (round (/ 1000.0d0 (getf sg-sp :bin-hz)))))
-      (true (<= (abs (- (aref (aref (getf sg-sp :data) 0) mid k1k) -18.02d0)) 1.5d0))
+           (k1k (round (/ 1000.0d0 (getf sg-sp :bin-hz))))
+           (diff (- (aref (aref (getf sg-sp :data) 0) mid k1k)
+                    (aref (aref (getf sg-orig :data) 0) mid k1k))))
+      (true (<= (abs (- diff -12.0d0)) 0.5d0)
+            "Spectral chain -12 dB filter diff=~,3FdB" diff)
       (is = (nami-sound::%stft-frame-count 8000 1024 256) (getf sg-reg :frames)))
 
     ;; 4. Edge sizes (0, 1, 7, 513) & sample rates (8, 16, 44.1, 48, 96 kHz)

@@ -189,10 +189,16 @@ frame.
 Resynthesis reuses FREEZE-SPECTRUM's phase handling (:PHASE :COHERENT default
 or :RANDOM, :SEED, :CHANNEL-LINK T default) with centered-window mainlobe phase
 alignment so tonal partials stay steady without inter-bin beating, hop-rate
-pulsing, or audible loops, while noisy/percussive bands stay diffuse. If two
-notes fall into the same frequency bin (either at different times in one sound
-or across pooled inputs), the resulting bin's pitch is the power-weighted mean
-of their tracked instantaneous frequencies. Note that averaging a whole spoken
+pulsing, or audible loops, while noisy/percussive bands stay diffuse. Averaged
+bass and narrow low-frequency bands waver naturally like stationary Gaussian
+noise of the same spectrum. If two notes fall into the same frequency bin
+(either at different times in one sound or across pooled inputs), the resulting
+bin's pitch is the power-weighted mean of their tracked instantaneous
+frequencies, which leans up to about 0.5 Hz towards the bin's centre because
+in-bin windowed power weights notes nearer the bin centre slightly higher.
+Note that tones in sounds shorter than about 0.5 s (at the default 85 ms
+:FFT-SIZE) read low in single-frequency peak level due to boundary-frame
+window truncation (total RMS stays accurate). Averaging a whole spoken
 recording turns it into voice-shaped noise, and moving bass or melodic notes
 blend into a slow swell; for a steady pitched drone, average a single held
 vowel or sustained note using :REGION.
@@ -512,22 +518,35 @@ Examples:
 `(input fn &key (stateful nil) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
 
 Applies user callback FN in-place to every STFT frame and channel of INPUT.
-FN is called as (FUNCALL FN MAGS PHASES INFO), where MAGS and PHASES are
-mutable (SIMPLE-ARRAY DOUBLE-FLOAT (BIN-COUNT)) vectors for the current frame
-and channel, and INFO is a property list:
+
+Two modes:
+- Stateless (default, :STATEFUL NIL): pass a pure 3-argument function
+  (LAMBDA (MAGS PHASES INFO) ...) when each frame depends only on its own
+  bins and INFO. MAGS and PHASES are mutable
+  (SIMPLE-ARRAY DOUBLE-FLOAT (BIN-COUNT)) vectors and INFO is the plist
   (:FRAME :TIME :CHANNEL :CHANNELS :RATE :FFT-SIZE :HOP :BIN-HZ :FRAME-COUNT).
+  Without :STATEFUL T, FN may run on another thread, in any frame order, and
+  more than once for the same frame (under :LOCAL chunked resynthesis or cache
+  eviction).
+- Stateful (:STATEFUL T): pass a 0-argument maker function
+  (LAMBDA () (LET ((STATE ...)) (LAMBDA (MAGS PHASES INFO) ...)))
+  when the edit carries state from earlier frames (such as an exponential
+  spectral tail or moving smoother). The maker is called once at frame 0 for
+  each sequential run so every run starts with fresh, isolated state — retries
+  after errors or cancellation, repeated reads, and concurrent threads never
+  corrupt each other, and streaming memory stays O(FFT-SIZE).
+  IMPORTANT: allocate mutable state INSIDE the maker, not outside it; creating
+  shared mutable state outside the maker breaks replay, retries, and thread
+  safety. On a SPECTRAL object, random-access SPECTRAL-FRAME replays from
+  frame 0 with a fresh maker call on cache misses.
 
-After FN returns, negative magnitudes are clamped to 0.0d0, any NaN or +-Inf
-in MAGS or PHASES signals SOUND-ERROR, and the DC/Nyquist zero-imaginary
-invariant (phase 0 or pi) is enforced. Errors signalled by FN propagate
-cleanly without poisoning the cache.
+A mismatch between FN and :STATEFUL (e.g. a 3-argument function with
+:STATEFUL T, or a 0-argument maker without :STATEFUL T) signals SOUND-ERROR.
 
-IMPORTANT (concurrency & replay): Unless :STATEFUL T is passed, FN may be
-called on another thread, in any frame order, and more than once for the same
-frame (for example under chunked :LOCAL resynthesis or after cache eviction),
-so FN must be pure and thread-safe. Pass :STATEFUL T when FN keeps state
-across frames; resynthesis then runs sequentially in ascending frame order
-(0 .. FRAME-COUNT-1), calling FN once per (frame, channel).
+After the frame function returns, negative magnitudes are clamped to 0.0d0,
+any NaN or +-Inf in MAGS or PHASES signals SOUND-ERROR, and the DC/Nyquist
+zero-imaginary invariant (phase 0 or pi) is enforced. Errors signalled by FN
+propagate cleanly without poisoning the cache.
 
 When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 43 ms
 (1024 at 22.05 kHz, 2048 at 44.1/48 kHz, 4096 at 96 kHz) with :HOP FFT-SIZE/4.
@@ -540,12 +559,28 @@ synthetic). PCM exactness is dropped.
 Examples (engine):
 
 ```lisp
+;; Stateless (default): pure 3-argument (mags phases info) function
 (let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.25d0 -0.25d0) :sample-rate 48000 :format :f64))
        (e (edit-spectrum s (lambda (mags phases info)
                              (declare (ignore phases info))
                              (dotimes (k (length mags))
                                (setf (aref mags k) (* 0.5d0 (aref mags k)))))
                          :fft-size 64 :hop 16)))
+  (list (soundp e) (sound-frames e)))
+=> (T 4)
+
+;; Stateful (:stateful t): 0-argument maker returning a fresh (mags phases info) function
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.25d0 -0.25d0) :sample-rate 48000 :format :f64))
+       (e (edit-spectrum s (lambda ()
+                             (let ((prev nil))
+                               (lambda (mags phases info)
+                                 (declare (ignore phases info))
+                                 (if prev
+                                     (dotimes (k (length mags))
+                                       (let ((v (max (aref mags k) (* 0.8d0 (aref prev k)))))
+                                         (setf (aref mags k) v (aref prev k) v)))
+                                     (setf prev (copy-seq mags))))))
+                         :stateful t :fft-size 64 :hop 16)))
   (list (soundp e) (sound-frames e)))
 => (T 4)
 ```

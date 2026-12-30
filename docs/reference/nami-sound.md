@@ -857,7 +857,8 @@ Musical-noise (ringing) and tail-breakup protections:
   so stray hiss peaks do not ring, 15 ms while closing so beating partials stay
   smooth while hiss tails after words settle quickly), blending smoothly to
   instantaneous power over [THRESHOLD .. THRESHOLD + 4 dB] so hits and onsets
-  open immediately.
+  open immediately. Very quiet hits only a few dB above THRESHOLD after silence
+  can still be softened on their attack while opening steadying blends out.
 - :RELEASE (default 0.060 s, must be >= 0) applies exponential linear-gain decay
   when bins close so noise does not chatter and reverb tails or piano fades
   stay smooth. For noisy speech with crisp pauses and consonants, pass
@@ -2770,9 +2771,12 @@ broadband cymbals can sound watery because narrow peaks are picked out of noise.
 Peak detection, tracking, and anti-flicker protections:
 - Parabolic log-magnitude peak detection (excluding DC and Nyquist) with full
   monotonic mainlobe masking captures each partial's complete window mainlobe,
-  eliminating hop-rate amplitude beating on off-bin sinusoids. Tones within 1-2
-  bins of DC or Nyquist (~12-24 Hz at the default frame size) overlap DC/Nyquist
-  skirts on wide-mainlobe windows such as :BLACKMAN-HARRIS.
+  eliminating hop-rate amplitude beating on off-bin sinusoids. To guarantee
+  clean rejection of DC and Nyquist boundary edges, bin 1 and the bin below
+  Nyquist (~12 Hz from DC/Nyquist at the default frame size) can flicker on
+  cosine-phased frames. Partials closer than about 4 bins (~47 Hz at the default
+  4096/48 kHz size) overlap in the mainlobe and cannot be followed separately; a
+  higher COUNT helps keep close or colliding partials from fighting over one slot.
 - :LO (default 0 Hz, finite real in [0, 1e9] Hz) and :HI (default NIL = Nyquist,
   finite real in (:LO, 1e9] Hz) filter partials by their parabolic measured
   frequency in [LO, HI] Hz.

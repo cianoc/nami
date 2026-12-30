@@ -607,6 +607,7 @@ untouched phases and DC/Nyquist real invariant."
          (a-rel (if (> rel-s 1.0d-9) (exp (- (/ dt rel-s))) 0.0d0))
          (a-det-open (if (> rel-s 1.0d-9) (exp (- (/ dt 0.045d0))) 0.0d0))
          (a-det-close (if (> rel-s 1.0d-9) (exp (- (/ dt 0.015d0))) 0.0d0))
+         (stateful-p (or (> a-rel 0.0d0) (> a-det-open 0.0d0) (> a-det-close 0.0d0)))
          (eff-freq-smooth (min freq-smooth (1- nbins)))
          (linked-p (and channel-link (> nch 1)))
          (slots (if linked-p 1 nch))
@@ -665,7 +666,7 @@ untouched phases and DC/Nyquist real invariant."
                         (g-state nil)
                         (p-state nil))
                    ;; Obtain starting gate state (g-state, p-state) for BLOCK-IDX
-                   (if (or (= block-idx 0) (zerop a-rel))
+                   (if (or (= block-idx 0) (not stateful-p))
                        (setf g-state (%gate-make-initial-state slots nbins g-floor)
                              p-state (%gate-make-initial-state slots nbins 0.0d0))
                        (let ((b0 block-idx)
@@ -716,8 +717,8 @@ untouched phases and DC/Nyquist real invariant."
                          (dotimes (c nch)
                            (setf (aref (aref mags-by-ch c) i) (%store-polar-array (aref out-m c) fmt)
                                  (aref (aref phases-by-ch c) i) (%store-polar-array (aref out-p c) fmt)))))
-                     ;; Save next checkpoint (if release > 0 and more blocks follow)
-                     (when (and (> a-rel 0.0d0) (< f-end mcount))
+                     ;; Save next checkpoint whenever any temporal smoothing is active and more blocks follow
+                     (when (and stateful-p (< f-end mcount))
                        (cache-put (list :gate-ckpt spec-id (1+ block-idx))
                                   (cons (%gate-copy-state g-state)
                                         (%gate-copy-state p-state))
@@ -834,7 +835,8 @@ Musical-noise (ringing) and tail-breakup protections:
   so stray hiss peaks do not ring, 15 ms while closing so beating partials stay
   smooth while hiss tails after words settle quickly), blending smoothly to
   instantaneous power over [THRESHOLD .. THRESHOLD + 4 dB] so hits and onsets
-  open immediately.
+  open immediately. Very quiet hits only a few dB above THRESHOLD after silence
+  can still be softened on their attack while opening steadying blends out.
 - :RELEASE (default 0.060 s, must be >= 0) applies exponential linear-gain decay
   when bins close so noise does not chatter and reverb tails or piano fades
   stay smooth. For noisy speech with crisp pauses and consonants, pass
@@ -970,9 +972,9 @@ mainlobe [L-BIN..R-BIN]."
     (when (<= k last-k)
       (loop while (<= k last-k)
             do (let ((mk (aref mag k))
-                     ;; Compare bin 1 / nbins-2 against 1.5*DC / 1.5*Nyquist (raw DC skirt sits
-                     ;; at det-mag[1] == det-mag[0], while a Hann bin-1 cosine sits at 2.0*det-mag[0]).
-                     (left-m (if (= k 1) (* 1.5d0 (aref mag 0)) (aref mag (1- k)))))
+                     ;; Compare bin 1 / nbins-2 against 2.0*DC / 2.0*Nyquist so zero-padded
+                     ;; boundary edges of pure DC / Nyquist signals never leak a fake partial.
+                     (left-m (if (= k 1) (* 2.0d0 (aref mag 0)) (aref mag (1- k)))))
                  (declare (type double-float mk left-m))
                  (if (and (> mk 1.0d-12)
                           (> mk left-m))
@@ -981,7 +983,7 @@ mainlobe [L-BIN..R-BIN]."
                        (loop while (and (< j last-k) (= (aref mag (1+ j)) mk))
                              do (incf j))
                        (let ((right-m (if (= j (- nbins 2))
-                                          (* 1.5d0 (aref mag (1- nbins)))
+                                          (* 2.0d0 (aref mag (1- nbins)))
                                           (aref mag (1+ j)))))
                          (declare (type double-float right-m))
                          (if (> mk right-m)
@@ -1120,8 +1122,9 @@ mask zero-phase."
              (trk-match (make-array nt :initial-element nil))
              (pairs nil))
         ;; 3. Velocity-assisted greedy matching (priority: active -> coasting -> releasing/waiting).
-        ;;    Skip tiny peaks (> 20 dB below an active/coasting track's amp) so a track whose peak
-        ;;    merged at a crossing coasts instead of latching onto a nearby window sidelobe.
+        ;;    Skip tiny peaks (> 20 dB below track amp) on coasting tracks or off-bin matches
+        ;;    (dist > 0.5 bins) so a crossing track coasts instead of latching onto a sidelobe,
+        ;;    while an active partial dropping steeply in place keeps its track cleanly.
         (dotimes (ti nt)
           (let* ((tr (aref tvec ti))
                  (pred (+ (%trace-track-bin tr) (* 0.7d0 (%trace-track-v-bin tr))))
@@ -1140,7 +1143,8 @@ mask zero-phase."
                      (dist (abs (- (%trace-peak-bin pk) pred))))
                 (declare (type double-float dist))
                 (when (and (<= dist rad)
-                           (>= (%trace-peak-amp pk) min-amp))
+                           (or (and (not coasting-p) (<= dist 0.5d0))
+                               (>= (%trace-peak-amp pk) min-amp)))
                   (push (list (+ (/ dist rad) tier) ti pi-idx) pairs))))))
         (when pairs
           (setf pairs (sort pairs #'< :key #'first))
@@ -1221,7 +1225,7 @@ mask zero-phase."
                                                ((<= deficit 0.0d0)
                                                 (min 1.0d0 (+ old-hold build-step)))
                                                ((>= deficit db-min)
-                                                (max 0.0d0 (- old-hold (* drain-step (/ deficit 1.5d0)))))
+                                                (max 0.0d0 (- old-hold (* drain-step (/ deficit (max db-min 1.0d-9))))))
                                                (t old-hold)))
                                            0.0d0)))
                         (setf (sbit win-trks ti) 1
@@ -1614,9 +1618,12 @@ broadband cymbals can sound watery because narrow peaks are picked out of noise.
 Peak detection, tracking, and anti-flicker protections:
 - Parabolic log-magnitude peak detection (excluding DC and Nyquist) with full
   monotonic mainlobe masking captures each partial's complete window mainlobe,
-  eliminating hop-rate amplitude beating on off-bin sinusoids. Tones within 1-2
-  bins of DC or Nyquist (~12-24 Hz at the default frame size) overlap DC/Nyquist
-  skirts on wide-mainlobe windows such as :BLACKMAN-HARRIS.
+  eliminating hop-rate amplitude beating on off-bin sinusoids. To guarantee
+  clean rejection of DC and Nyquist boundary edges, bin 1 and the bin below
+  Nyquist (~12 Hz from DC/Nyquist at the default frame size) can flicker on
+  cosine-phased frames. Partials closer than about 4 bins (~47 Hz at the default
+  4096/48 kHz size) overlap in the mainlobe and cannot be followed separately; a
+  higher COUNT helps keep close or colliding partials from fighting over one slot.
 - :LO (default 0 Hz, finite real in [0, 1e9] Hz) and :HI (default NIL = Nyquist,
   finite real in (:LO, 1e9] Hz) filter partials by their parabolic measured
   frequency in [LO, HI] Hz.

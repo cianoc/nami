@@ -780,6 +780,22 @@ Returns (VALUES MAX-UPWARD-JUMP-DB MAX-STEP-DB)."
       (multiple-value-bind (cm cp) (spectral-frame dsp 0 65)
         (is equalp (aref sm 0) cm)
         (is equalp (aref sp-ph 0) cp)))
+    ;; Tiny :release (1e-5 s) where a-rel underflows to 0.0d0 while a-det-open/close
+    ;; remain active: 64-frame checkpoint carry-over at frame 64 must still match stream-maker!
+    (let* ((tiny-a (let ((x (make-array 64000 :element-type 'double-float :initial-element 0.0d0)))
+                     (dotimes (i 64000 x)
+                       (let ((amp (if (< i 30500) 0.25d0 0.010d0))) ; -12 dBFS -> -40 dBFS near thr=-38
+                         (setf (aref x i) (* amp (sin (/ (* 2.0d0 pi 468.75d0 i) sr))))))))
+           (ts (make-sound-from-arrays tiny-a :sample-rate sr :format :f64))
+           (tsp (gate-spectrum (analyse ts :size 2048 :hop 512) -38.0d0 :release 1.0d-5 :floor -80.0d0))
+           (stepper (nami-sound::%make-spectral-stream tsp nil))
+           (sm (nami-sound::allocate-f64-channels 1 1025))
+           (sp-ph (nami-sound::allocate-f64-channels 1 1025)))
+      (dotimes (f 65) (funcall stepper f sm sp-ph)) ; frame 64 in sm[0]
+      (clear-cache)
+      (multiple-value-bind (cm cp) (spectral-frame tsp 0 64)
+        (is equalp (aref sm 0) cm)
+        (is equalp (aref sp-ph 0) cp)))
     ;; Concurrent eval-async chunk reads across different checkpoint blocks
     (clear-cache)
     (let* ((g1 (gate-spectrum s -40.0d0))

@@ -743,31 +743,28 @@ and approved flicker limits on slow-fading beating notes and glides with rivals.
                        (when (< d worst-drop) (setf worst-drop d))))))
         (true (>= worst-drop -0.5d0) "Zombie partial dropped 443.1 Hz by ~,2F dB" worst-drop)))
 
-    ;; 3. Review Blocker 3: Bin 1 and Bin (N/2 - 1) on Hann 4096 have zero phase toggling
-    (let* ((n sr)
-           (f1 (/ 48000.0d0 4096.0d0))
-           (fn (- 24000.0d0 f1))
-           (a1 (let ((x (make-array n :element-type 'double-float)))
-                 (dotimes (i n x) (setf (aref x i) (* 0.5d0 (cos (/ (* 2.0d0 pi f1 i) sr)))))))
-           (an (let ((x (make-array n :element-type 'double-float)))
-                 (dotimes (i n x) (setf (aref x i) (* 0.5d0 (cos (/ (* 2.0d0 pi fn i) sr)))))))
-           (sp1 (analyse (make-sound-from-arrays a1 :sample-rate sr :format :f64) :size 4096 :hop 1024))
-           (spn (analyse (make-sound-from-arrays an :sample-rate sr :format :f64) :size 4096 :hop 1024))
-           (tr1 (trace-partials sp1 1))
-           (trn (trace-partials spn 1)))
-      (loop for f from 8 to 15
-            do (multiple-value-bind (mi1 p1) (spectral-frame sp1 0 f)
-                 (declare (ignore p1))
-                 (multiple-value-bind (mo1 p2) (spectral-frame tr1 0 f)
-                   (declare (ignore p2))
-                   (true (>= (aref mo1 1) (* 0.99d0 (aref mi1 1)))
-                         "Bin-1 toggled off at f=~D (~,1F vs ~,1F)" f (aref mo1 1) (aref mi1 1))))
-               (multiple-value-bind (min pn1) (spectral-frame spn 0 f)
-                 (declare (ignore pn1))
-                 (multiple-value-bind (mon pn2) (spectral-frame trn 0 f)
-                   (declare (ignore pn2))
-                   (true (>= (aref mon 2047) (* 0.99d0 (aref min 2047)))
-                         "Bin-(N/2-1) toggled off at f=~D (~,1F vs ~,1F)" f (aref mon 2047) (aref min 2047))))))
+    ;; 3. Pure DC and pure Nyquist rejection over the WHOLE output (edges included):
+    ;;    Factor 2.0 against bin 0 / Nyquist guarantees exact 0.0 on :hann and :blackman
+    ;;    (zero boundary thump/scream) and keeps :blackman-harris free of bin-1 leaks.
+    (let* ((n (round (* 0.5d0 sr)))
+           (dc (make-array n :element-type 'double-float :initial-element 0.8d0))
+           (nyq (let ((x (make-array n :element-type 'double-float)))
+                  (dotimes (i n x) (setf (aref x i) (if (evenp i) 0.5d0 -0.5d0)))))
+           (s-dc (make-sound-from-arrays dc :sample-rate sr :format :f64))
+           (s-nyq (make-sound-from-arrays nyq :sample-rate sr :format :f64)))
+      (dolist (win '(:hann :blackman))
+        (let ((v-dc (aref (sound-samples (trace-partials s-dc 4 :window win)) 0))
+              (v-nyq (aref (sound-samples (trace-partials s-nyq 4 :window win)) 0)))
+          (true (<= (%peak-slice v-dc 0 n) 1.0d-12)
+                "Pure DC leaked on ~S: peak=~,4F" win (%peak-slice v-dc 0 n))
+          (true (<= (%peak-slice v-nyq 0 n) 1.0d-12)
+                "Pure Nyquist leaked on ~S: peak=~,4F" win (%peak-slice v-nyq 0 n))))
+      (let ((v-dc (aref (sound-samples (trace-partials s-dc 4 :window :blackman-harris)) 0))
+            (v-nyq (aref (sound-samples (trace-partials s-nyq 4 :window :blackman-harris)) 0)))
+        (true (<= (%peak-slice v-dc 0 n) 0.02d0)
+              "Pure DC bin-1 leaked on :blackman-harris: peak=~,4F" (%peak-slice v-dc 0 n))
+        (true (<= (%peak-slice v-nyq 0 n) 0.02d0)
+              "Pure Nyquist bin-(N/2-1) leaked on :blackman-harris: peak=~,4F" (%peak-slice v-nyq 0 n))))
 
     ;; 4. Review Blocker 4: :LO/:HI judge by measured parabolic frequency, not discrete bin
     (let* ((n sr)
@@ -954,11 +951,14 @@ and approved flicker limits on slow-fading beating notes and glides with rivals.
             (true (> eh 4.5d0))))
         (multiple-value-bind (ed bd md) (%t5-tp-measure-flicker vvd sr)
           (multiple-value-bind (eh bh mh) (%t5-tp-measure-flicker vvh sr)
-            (format t "~&; S2b T5 vibrato+rivals (cnt=3): def=~,1F/~,1F/~,0Fms | hyst=0=~,1F/~,1F/~,0Fms~%"
+            (format t "~&; S2b T5 vibrato+rivals 440/505 (cnt=3): def=~,1F/~,1F/~,0Fms | hyst=0=~,1F/~,1F/~,0Fms~%"
                     ed bd md eh bh mh)
-            ;; Sanity check only until vibrato limits are approved:
-            (true (< ed eh))
-            (true (> md mh))))))
+            ;; Approved 440/505 Hz vibrato-with-rivals limits:
+            (true (<= ed 7.0d0))
+            (true (<= bd 1.2d0))
+            (true (>= md 750.0d0))
+            (true (> eh 7.0d0))
+            (true (< mh 750.0d0))))))
 
     ;; 11. Evicted sounding partial loses its hold at once:
     ;;     Tone A (-15 dBFS, 443.1 Hz) owns slot 1; Tone B (1000 Hz) enters at -6 dBFS
@@ -984,4 +984,121 @@ and approved flicker limits on slow-fading beating notes and glides with rivals.
              (a-post (%t5-tp-db (%goertzel-complex v sr 443.1d0 :start 26400 :end 43200)
                                 (%goertzel-complex a sr 443.1d0 :start 26400 :end 43200))))
         (true (<= (abs b-post) 0.5d0) "Evicted hold leaked: Tone B lost slot (~,1F dB)" b-post)
-        (true (<= a-post -35.0d0) "Evicted Tone A reclaimed slot (~,1F dB)" a-post)))))
+        (true (<= a-post -35.0d0) "Evicted Tone A reclaimed slot (~,1F dB)" a-post)))
+
+    ;; 12. Fast -36 dB step drop in place must NOT detach an active partial from its own bin:
+    ;;     Solo 468.75 Hz (bin 40) drops -6 -> -42 dBFS at t=0.5 s; output must stay >= 0.99*in
+    ;;     across the transition even with slow :attack 0.080 :release 0.0.
+    (let* ((n sr)
+           (a (make-array n :element-type 'double-float))
+           (a-hi (expt 10.0d0 (/ -6.0d0 20.0d0)))
+           (a-lo (expt 10.0d0 (/ -42.0d0 20.0d0))))
+      (dotimes (i n)
+        (let ((amp (if (< i 24000) a-hi a-lo)))
+          (setf (aref a i) (* amp (sin (/ (* 2.0d0 pi 468.75d0 i) sr))))))
+      (let* ((sp (analyse (make-sound-from-arrays a :sample-rate sr :format :f64) :size 4096 :hop 1024))
+             (tr-def (trace-partials sp 1))
+             (tr-slow (trace-partials sp 1 :attack 0.080d0 :release 0.0d0)))
+        (loop for f from 22 to 32
+              do (multiple-value-bind (mi p0) (spectral-frame sp 0 f)
+                   (declare (ignore p0))
+                   (multiple-value-bind (md p1) (spectral-frame tr-def 0 f)
+                     (declare (ignore p1))
+                     (true (>= (aref md 40) (* 0.99d0 (aref mi 40)))
+                           "Fast -36 dB drop detached (default) at f=~D (~,2F vs ~,2F)" f (aref md 40) (aref mi 40)))
+                   (multiple-value-bind (ms p2) (spectral-frame tr-slow 0 f)
+                     (declare (ignore p2))
+                     (true (>= (aref ms 40) (* 0.99d0 (aref mi 40)))
+                           "Fast -36 dB drop detached (atk=80ms) at f=~D (~,2F vs ~,2F)" f (aref ms 40) (aref mi 40)))))))
+
+    ;; 13. T9 guard: Brand-new :new rival arriving right during a crossing merge
+    ;;     (not previously waiting) must start at hold=0 and NOT keep the slot over the
+    ;;     returning coasted partial!
+    (let* ((n (round (* 1.5d0 sr)))
+           (a (make-array n :element-type 'double-float :initial-element 0.0d0))
+           (p1 0.0d0) (p2 0.0d0))
+      (dotimes (i n)
+        (let* ((tm (/ (float i 1.0d0) sr))
+               (u (/ (float i 1.0d0) n))
+               (f1 (+ 300.0d0 (* 600.0d0 u)))
+               (f2 (- 900.0d0 (* 600.0d0 u)))
+               ;; Frame 35 ends at sample 36864 (36*1024), so 1300 Hz has 0 samples in f=35
+               ;; (never a waiting track) and enters as a brand-new :new candidate on merge
+               ;; frame f=36. With correct :hold 0.0 on :new, the returning coasted glide
+               ;; reclaims the slot (-83.7 dB); with wrong :hold 1.0 (T9), 1300 Hz keeps it (0 dB).
+               (rv (cond ((< i 36864) 0.0d0)
+                         ((< i 38912) (* 0.30d0 (sin (* 2.0d0 pi 1300.0d0 tm))))
+                         (t           (* 0.195d0 (sin (* 2.0d0 pi 1300.0d0 tm)))))))
+          (incf p1 (/ (* 2.0d0 pi f1) sr))
+          (incf p2 (/ (* 2.0d0 pi f2) sr))
+          (setf (aref a i) (+ (* 0.20d0 (sin p1)) (* 0.20d0 (sin p2)) rv))))
+      (let* ((s (make-sound-from-arrays a :sample-rate sr :format :f64))
+             (vd (aref (sound-samples (trace-partials s 2)) 0))
+             (rv-post (%t5-tp-db (%goertzel-complex vd sr 1300.0d0 :start 48000 :end 67200)
+                                 (%goertzel-complex a sr 1300.0d0 :start 48000 :end 67200))))
+        (true (<= rv-post -35.0d0)
+              "T9: brand-new rival arriving during crossing kept slot (~,1F dB)" rv-post)))
+
+    ;; 14. Hold drain scales relative to db-min (not fixed 1.5 dB) when :hysteresis is small:
+    ;;     With :hysteresis 0.5 dB (db-min = 0.25 dB), a rival +0.35 dB louder (> db-min)
+    ;;     must drain hold in ~80 ms and take over within <= 160 ms (dividing by fixed 1.5
+    ;;     took ~350 ms).
+    (let* ((n (round (* 1.2d0 sr)))
+           (a (make-array n :element-type 'double-float))
+           (a1 (expt 10.0d0 (/ -15.0d0 20.0d0)))
+           (a2 (expt 10.0d0 (/ -14.65d0 20.0d0)))
+           (t0 (round (* 0.40d0 sr))))
+      (dotimes (i n)
+        (let* ((tm (/ (float i 1.0d0) sr))
+               (g2 (if (>= i t0) a2 0.0d0)))
+          (setf (aref a i) (+ (* a1 (sin (* 2.0d0 pi 443.1d0 tm)))
+                              (* g2 (sin (* 2.0d0 pi 1000.0d0 tm)))))))
+      (let* ((s (make-sound-from-arrays a :sample-rate sr :format :f64))
+             (v (aref (sound-samples (trace-partials s 1 :hysteresis 0.5d0)) 0))
+             (takeover-ms 999.0d0))
+        (loop for ms from 0 to 500 by 10
+              for i0 = (+ t0 (round (* (/ ms 1000.0d0) sr)))
+              for d443 = (%t5-tp-db (%goertzel-complex v sr 443.1d0 :start i0 :end (+ i0 960))
+                                    (%goertzel-complex a sr 443.1d0 :start i0 :end (+ i0 960)))
+              when (< d443 -6.0d0) do (setf takeover-ms (float ms 1.0d0)) (return))
+        (true (<= takeover-ms 160.0d0)
+              "Small :hysteresis 0.5 dB rival (+0.35 dB) took ~,0F ms > 160 ms" takeover-ms)))
+
+    ;; 15. Close vibrato pair (440/470 Hz +-80c < 4 bins apart) with two equal steady rivals:
+    ;;     Accepted limit that the unresolved vibrato pair flickers in the leftover slot,
+    ;;     while the two steady rivals (1200 & 1600 Hz) must dip <= 0.5 dB throughout.
+    (dolist (rates '((4.0d0 3.3d0) (5.5d0 5.1d0)))
+      (destructuring-bind (r1 r2) rates
+        (let* ((n (* 2 sr))
+               (a (make-array n :element-type 'double-float :initial-element 0.0d0))
+               (p1 0.0d0) (p2 0.0d0))
+          (dotimes (i n)
+            (let* ((tm (/ (float i 1.0d0) sr))
+                   (f1 (* 440.0d0 (expt 2.0d0 (/ (* 0.8d0 (sin (* 2.0d0 pi r1 tm))) 12.0d0))))
+                   (f2 (* 470.0d0 (expt 2.0d0 (/ (* 0.8d0 (sin (* 2.0d0 pi r2 tm))) 12.0d0))))
+                   (g1 (* 0.20d0 (expt 10.0d0 (/ (* 0.6d0 (sin (* 2.0d0 pi 3.1d0 tm))) 20.0d0))))
+                   (g2 (* 0.20d0 (expt 10.0d0 (/ (* 0.6d0 (sin (* 2.0d0 pi 4.3d0 tm))) 20.0d0))))
+                   (g3 (* 0.20d0 (expt 10.0d0 (/ (* 0.6d0 (sin (* 2.0d0 pi 2.7d0 tm))) 20.0d0))))
+                   (g4 (* 0.20d0 (expt 10.0d0 (/ (* 0.6d0 (sin (* 2.0d0 pi 5.1d0 tm))) 20.0d0)))))
+              (incf p1 (/ (* 2.0d0 pi f1) sr))
+              (incf p2 (/ (* 2.0d0 pi f2) sr))
+              (setf (aref a i) (+ (* g1 (sin p1)) (* g2 (sin p2))
+                                  (* g3 (sin (* 2.0d0 pi 1200.0d0 tm)))
+                                  (* g4 (sin (* 2.0d0 pi 1600.0d0 tm)))))))
+          (let* ((sp (analyse (make-sound-from-arrays a :sample-rate sr :format :f64) :size 4096 :hop 1024))
+                 (tr (trace-partials sp 3))
+                 (nfr (nami-sound::spectral-frame-count sp))
+                 (b12 (round (/ 1200.0d0 (/ 48000.0d0 4096.0d0))))
+                 (b16 (round (/ 1600.0d0 (/ 48000.0d0 4096.0d0))))
+                 (min12 0.0d0) (min16 0.0d0))
+            (loop for f from 6 below (- nfr 4)
+                  do (multiple-value-bind (mi p0) (spectral-frame sp 0 f)
+                       (declare (ignore p0))
+                       (multiple-value-bind (mo p1) (spectral-frame tr 0 f)
+                         (declare (ignore p1))
+                         (let ((d12 (%t5-tp-db (aref mo b12) (aref mi b12)))
+                               (d16 (%t5-tp-db (aref mo b16) (aref mi b16))))
+                           (when (< d12 min12) (setf min12 d12))
+                           (when (< d16 min16) (setf min16 d16))))))
+            (true (>= min12 -0.5d0) "Close vibrato ~,1F/~,1F Hz dipped 1200 Hz by ~,2F dB" r1 r2 min12)
+            (true (>= min16 -0.5d0) "Close vibrato ~,1F/~,1F Hz dipped 1600 Hz by ~,2F dB" r1 r2 min16)))))))

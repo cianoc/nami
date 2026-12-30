@@ -745,7 +745,9 @@ and approved flicker limits on slow-fading beating notes and glides with rivals.
 
     ;; 3. Pure DC and pure Nyquist rejection over the WHOLE output (edges included):
     ;;    Factor 2.0 against bin 0 / Nyquist guarantees exact 0.0 on :hann and :blackman
-    ;;    (zero boundary thump/scream) and keeps :blackman-harris free of bin-1 leaks.
+    ;;    (zero boundary thump/scream); :blackman-harris still leaks ~0.010 from 0.8 DC
+    ;;    at the zero-padded start/end frames via a bin-4 truncated 4-term window sidelobe
+    ;;    (documented in trace-partials's docstring).
     (let* ((n (round (* 0.5d0 sr)))
            (dc (make-array n :element-type 'double-float :initial-element 0.8d0))
            (nyq (let ((x (make-array n :element-type 'double-float)))

@@ -2951,7 +2951,11 @@ Peak detection, tracking, and anti-flicker protections:
   eliminating hop-rate amplitude beating on off-bin sinusoids. To guarantee
   clean rejection of DC and Nyquist boundary edges, bin 1 and the bin below
   Nyquist (~12 Hz from DC/Nyquist at the default frame size) can flicker on
-  cosine-phased frames. Partials closer than about 4 bins (~47 Hz at the default
+  cosine-phased frames. With :BLACKMAN-HARRIS, a raw step-edged pure DC or
+  Nyquist offset still leaks slightly at a sound's zero-padded start and end
+  frames (~0.01 peak from a 0.8 DC offset) because the truncated 4-term window
+  creates a small step-response sidelobe peak at bin 4 (and N/2-4); :HANN and
+  :BLACKMAN reject pure DC and Nyquist to exact 0.0. Partials closer than about 4 bins (~47 Hz at the default
   4096/48 kHz size) overlap in the mainlobe and cannot be followed separately; a
   higher COUNT helps keep close or colliding partials from fighting over one slot.
 - :LO (default 0 Hz, finite real in [0, 1e9] Hz) and :HI (default NIL = Nyquist,

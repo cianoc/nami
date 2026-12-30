@@ -70,6 +70,6 @@ Try to break the implementation and check whether the tests catch real faults:
   - [x] Test all 7 signal classes + exact dBFS calibration + Welch PSD + budget refusal error + `spectral` chains + mutation checks.
 
 - [ ] **Task 9 (`S`): Integration, scaling, docs, Linux VM check, CI & whole-branch Claude review**
-  - [ ] End-to-end `eval-async` progress/cancel & scaling tests across all S2b ops and stacked chains; verify `~/Projects/nami-s2b-listening/`.
-  - [ ] Regenerate `docs/reference/nami-sound.md`, update `docs/guides/sound.md`, apply approved `docs/superpowers/specs/2026-12-05-sound-design.md` text, update `docs/roadmap-patterns.md` & `roadmap.md`.
+  - [x] End-to-end `eval-async` progress/cancel & scaling tests across all S2b ops and stacked chains; verify `~/Projects/nami-s2b-listening/`.
+  - [x] Regenerate `docs/reference/nami-sound.md`, update `docs/guides/sound.md`, apply approved `docs/superpowers/specs/2026-12-05-sound-design.md` text, update `docs/roadmap-patterns.md` & `roadmap.md`.
   - [ ] Full macOS pass, `nami-linux` VM check, push & open PR for whole-branch Claude review.

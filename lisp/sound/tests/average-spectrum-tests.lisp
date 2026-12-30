@@ -94,6 +94,29 @@
             (dotimes (i n) (setf (aref arr i) (* (aref arr i) g))))))
       arr)))
 
+(defun %t6-hpf-100hz (arr sr)
+  "Simple 2nd-order Butterworth high-pass filter at 100 Hz (for removing sub-100 Hz
+1/f wander when measuring 100 ms edge drift on pink noise)."
+  (let* ((n (length arr))
+         (out (make-array n :element-type 'double-float :initial-element 0.0d0))
+         (w0 (* 2.0d0 pi (/ 100.0d0 (float sr 1.0d0))))
+         (c (cos w0))
+         (alpha (/ (sin w0) (sqrt 2.0d0)))
+         (a0 (+ 1.0d0 alpha))
+         (b0 (/ (* 0.5d0 (+ 1.0d0 c)) a0))
+         (b1 (/ (- (+ 1.0d0 c)) a0))
+         (b2 b0)
+         (a1 (/ (* -2.0d0 c) a0))
+         (a2 (/ (- 1.0d0 alpha) a0))
+         (x1 0.0d0) (x2 0.0d0) (y1 0.0d0) (y2 0.0d0))
+    (dotimes (i n out)
+      (let* ((x0 (aref arr i))
+             (y0 (- (+ (* b0 x0) (* b1 x1) (* b2 x2))
+                    (* a1 y1) (* a2 y2))))
+        (setf (aref out i) y0
+              x2 x1 x1 x0
+              y2 y1 y1 y0)))))
+
 (defun %t6-env-metrics (arr sr hop)
   "Measures whole-output steadiness on ARR:
 1. Envelope CV (std/mean of 20 ms RMS blocks across the WHOLE output, edges included),
@@ -212,11 +235,11 @@
           (declare (ignore max-ac))
           (format t "~&; S2b T6 low ~,1FHz: rms-err=~,2FdB pitch=~,2FHz (err ~,2FHz) cv=~,4F edge=~,2FdB hop=~,1FdB~%"
                   f err-db got-f (- got-f f) cv edge-db hop-db)
-          (true (<= (abs err-db) 0.5d0) "Low ~,1FHz RMS err ~,2F dB" f err-db)
-          (true (<= (abs (- got-f f)) 0.35d0) "Low ~,1FHz pitch ~,2F Hz" f got-f)
+          (true (<= (abs err-db) 0.2d0) "Low ~,1FHz RMS err ~,2F dB" f err-db)
+          (true (<= (abs (- got-f f)) 0.2d0) "Low ~,1FHz pitch ~,2F Hz" f got-f)
           (true (<= cv 0.08d0) "Low ~,1FHz CV ~,4F > 0.08" f cv)
           (true (<= edge-db 0.5d0) "Low ~,1FHz edge drift ~,2F dB" f edge-db)
-          (true (<= hop-db -30.0d0) "Low ~,1FHz hop mod ~,1F dB" f hop-db))))
+          (true (<= hop-db -55.0d0) "Low ~,1FHz hop mod ~,1F dB" f hop-db))))
 
     ;; 2. Chord (3 off-bin partials: 261.63, 329.63, 392.00 Hz)
     (let* ((n sr)
@@ -234,10 +257,10 @@
             (declare (ignore _e _h _a))
             (format t "~&; S2b T6 chord: rms-err=~,2FdB cv=~,4F (in-cv=~,4F) edge=~,2FdB hop=~,1FdB~%"
                     err-db cv in-cv edge-db hop-db)
-            (true (<= (abs err-db) 0.35d0) "Chord RMS err ~,2F dB" err-db)
+            (true (<= (abs err-db) 0.2d0) "Chord RMS err ~,2F dB" err-db)
             (true (<= cv (+ in-cv 0.04d0)) "Chord CV ~,4F vs in-cv ~,4F" cv in-cv)
-            (true (<= edge-db 0.35d0) "Chord edge drift ~,2F dB" edge-db)
-            (true (<= hop-db -35.0d0) "Chord hop mod ~,1F dB" hop-db)))
+            (true (<= edge-db 0.5d0) "Chord edge drift ~,2F dB" edge-db)
+            (true (<= hop-db -55.0d0) "Chord hop mod ~,1F dB" hop-db)))
         (dolist (f freqs)
           (let* ((m-in  (%goertzel-complex in sr f :start 4096 :end (- n 4096)))
                  (m-out (%goertzel-complex out sr f :start 4096 :end (- n 4096)))
@@ -258,8 +281,8 @@
                   out-rms cv edge-db hop-db max-ac)
           (true (> out-rms 0.005d0) "Hit average should be non-silent, got ~,6F" out-rms)
           (true (<= cv 0.15d0) "Hit average CV ~,4F > 0.15" cv)
-          (true (<= edge-db 1.5d0) "Hit edge drift ~,2F dB" edge-db)
-          (true (<= hop-db -20.0d0) "Hit hop mod ~,1F dB" hop-db)
+          (true (<= edge-db 0.5d0) "Hit edge drift ~,2F dB" edge-db)
+          (true (<= hop-db -60.0d0) "Hit hop mod ~,1F dB" hop-db)
           (true (<= max-ac 0.35d0) "Hit long-output envelope loop ac ~,3F" max-ac))))
 
     ;; 4. Noise (white and pink, 5-second output to check for audible loops)
@@ -270,16 +293,32 @@
              (s (make-sound-from-arrays in :sample-rate sr :format :f64))
              (out (aref (sound-samples (average-spectrum s :duration 5.0d0)) 0))
              (err-db (%t6-db (%t6-rms out) (%t6-rms in))))
-        (multiple-value-bind (cv edge-db hop-db max-ac) (%t6-env-metrics out sr 1024)
+        (multiple-value-bind (cv edge-db-raw hop-db max-ac) (%t6-env-metrics out sr 1024)
           (multiple-value-bind (in-cv in-edge _h _a) (%t6-env-metrics in sr 1024)
             (declare (ignore _h _a))
-            (format t "~&; S2b T6 ~A noise (5s): rms-err=~,2FdB cv=~,4F (in=~,4F) edge=~,2FdB (in=~,2F) hop=~,1FdB max-ac=~,3F~%"
-                    kind err-db cv in-cv edge-db in-edge hop-db max-ac)
-            (true (<= (abs err-db) 0.5d0) "~A noise RMS err ~,2F dB" kind err-db)
-            (true (<= cv (max 0.12d0 (+ in-cv 0.06d0))) "~A noise CV ~,4F vs in ~,4F" kind cv in-cv)
-            (true (<= edge-db (max 1.0d0 (+ in-edge 1.5d0))) "~A noise edge drift ~,2F dB" kind edge-db)
-            (true (<= hop-db -25.0d0) "~A noise hop mod ~,1F dB" kind hop-db)
-            (true (<= max-ac 0.30d0) "~A noise 5s loop ac ~,3F" kind max-ac)))))
+            (let* ((hp-arr (when (eq kind :pink) (%t6-hpf-100hz out sr)))
+                   (edge-db (if (eq kind :pink)
+                                (multiple-value-bind (_c hp-edge _hp _ha)
+                                    (%t6-env-metrics hp-arr sr 1024)
+                                  (declare (ignore _c _hp _ha))
+                                  hp-edge)
+                                edge-db-raw))
+                   (edge50-db (when (eq kind :pink)
+                                (let* ((nn (length hp-arr))
+                                       (n50 (round (* 0.050d0 sr)))
+                                       (n100 (round (* 0.100d0 sr)))
+                                       (r-mid (%t6-rms hp-arr n100 (- nn n100))))
+                                  (max (abs (%t6-db (%t6-rms hp-arr 0 n50) r-mid))
+                                       (abs (%t6-db (%t6-rms hp-arr (- nn n50) nn) r-mid)))))))
+              (format t "~&; S2b T6 ~A noise (5s): rms-err=~,2FdB cv=~,4F (in=~,4F) edge=~,2FdB~@[ edge50=~,2FdB~] (raw=~,2F in=~,2F) hop=~,1FdB max-ac=~,3F~%"
+                      kind err-db cv in-cv edge-db edge50-db edge-db-raw in-edge hop-db max-ac)
+              (true (<= (abs err-db) 0.2d0) "~A noise RMS err ~,2F dB" kind err-db)
+              (true (<= cv (max 0.12d0 (+ in-cv 0.06d0))) "~A noise CV ~,4F vs in ~,4F" kind cv in-cv)
+              (true (<= edge-db 0.5d0) "~A noise edge drift ~,2F dB" kind edge-db)
+              (when edge50-db
+                (true (<= edge50-db 0.5d0) "~A noise 50ms edge drift ~,2F dB" kind edge50-db))
+              (true (<= hop-db -75.0d0) "~A noise hop mod ~,1F dB" kind hop-db)
+              (true (<= max-ac 0.30d0) "~A noise 5s loop ac ~,3F" kind max-ac))))))
 
     ;; 5. Glide (linear sweep 300 -> 900 Hz over 1 s)
     (let* ((n sr)
@@ -295,10 +334,10 @@
         (multiple-value-bind (cv edge-db hop-db max-ac) (%t6-env-metrics out sr 1024)
           (format t "~&; S2b T6 glide (300-900Hz): rms-err=~,2FdB cv=~,4F edge=~,2FdB hop=~,1FdB max-ac=~,3F~%"
                   err-db cv edge-db hop-db max-ac)
-          (true (<= (abs err-db) 0.75d0) "Glide RMS err ~,2F dB" err-db)
+          (true (<= (abs err-db) 0.25d0) "Glide RMS err ~,2F dB" err-db)
           (true (<= cv 0.15d0) "Glide CV ~,4F" cv)
-          (true (<= edge-db 1.5d0) "Glide edge drift ~,2F dB" edge-db)
-          (true (<= hop-db -20.0d0) "Glide hop mod ~,1F dB" hop-db))))
+          (true (<= edge-db 0.5d0) "Glide edge drift ~,2F dB" edge-db)
+          (true (<= hop-db -60.0d0) "Glide hop mod ~,1F dB" hop-db))))
 
     ;; 6. Voice-like harmonic complex with vibrato (5-second output: check no fast repeat,
     ;;    no hop-rate pulsing, no audible loop!)
@@ -309,10 +348,10 @@
       (multiple-value-bind (cv edge-db hop-db max-ac) (%t6-env-metrics out sr 1024)
         (format t "~&; S2b T6 voice-like (5s): rms-err=~,2FdB cv=~,4F edge=~,2FdB hop=~,1FdB max-ac=~,3F~%"
                 err-db cv edge-db hop-db max-ac)
-        (true (<= (abs err-db) 0.75d0) "Voice-like RMS err ~,2F dB" err-db)
+        (true (<= (abs err-db) 0.25d0) "Voice-like RMS err ~,2F dB" err-db)
         (true (<= cv 0.22d0) "Voice-like CV ~,4F (fast-repeat/beating risk)" cv)
-        (true (<= edge-db 1.0d0) "Voice-like edge drift ~,2F dB" edge-db)
-        (true (<= hop-db -25.0d0) "Voice-like hop mod ~,1F dB" hop-db)
+        (true (<= edge-db 0.5d0) "Voice-like edge drift ~,2F dB" edge-db)
+        (true (<= hop-db -75.0d0) "Voice-like hop mod ~,1F dB" hop-db)
         (true (<= max-ac 0.35d0) "Voice-like 5s envelope loop ac ~,3F" max-ac)))
 
     ;; 7. Fading note (exponential decay 0 dB -> -40 dB over 1 s)
@@ -333,10 +372,10 @@
           (declare (ignore max-ac))
           (format t "~&; S2b T6 fading note: in-rms=~,4F out-rms=~,4F err=~,2FdB cv=~,4F edge=~,2FdB hop=~,1FdB~%"
                   in-rms out-rms err-db cv edge-db hop-db)
-          (true (<= (abs err-db) 0.5d0) "Fading note RMS err ~,2F dB" err-db)
+          (true (<= (abs err-db) 0.2d0) "Fading note RMS err ~,2F dB" err-db)
           (true (<= cv 0.05d0) "Fading note CV ~,4F" cv)
           (true (<= edge-db 0.5d0) "Fading note edge drift ~,2F dB" edge-db)
-          (true (<= hop-db -35.0d0) "Fading note hop mod ~,1F dB" hop-db))))))
+          (true (<= hop-db -55.0d0) "Fading note hop mod ~,1F dB" hop-db))))))
 
 (define-test average-spectrum-silence-weights-and-same-bin-tests
   :parent nami-sound/engine-tests

@@ -81,7 +81,7 @@
              (err-db (- got-db expected-bin-db)))
         (format t "~&; S2b T8 white-noise Welch PSD: got=~,2FdB exp=~,2FdB (err=~,2FdB)~%"
                 got-db expected-bin-db err-db)
-        (true (<= (abs err-db) 0.35d0) "Welch PSD err ~,2F dB" err-db)))))
+        (true (<= (abs err-db) 0.1d0) "Welch PSD err ~,2F dB" err-db)))))
 
 (define-test compute-spectrogram-seven-signal-classes-and-hit-pooling-tests
   :parent nami-sound/engine-tests
@@ -155,7 +155,7 @@
            (p-hi (loop for f from 4 below (- nf 4) sum (aref mat f k-hi)))
            (tilt-db (* 10.0d0 (log (/ (max p-hi 1.0d-30) (max p-lo 1.0d-30)) 10.0d0))))
       (format t "~&; S2b T8 pink-noise 250Hz->4kHz tilt=~,2FdB (exp approx -12dB)~%" tilt-db)
-      (true (and (< tilt-db -8.0d0) (> tilt-db -16.0d0)) "Pink tilt ~,2F dB" tilt-db))
+      (true (<= (abs (- tilt-db -12.0d0)) 1.0d0) "Pink tilt ~,2F dB (exp -12 +- 1)" tilt-db))
 
     ;; 5. Glide (300 -> 1500 Hz): peak bin rises monotonically from early to late frame
     (let* ((n sr)

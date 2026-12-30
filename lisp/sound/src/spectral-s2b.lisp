@@ -2146,7 +2146,10 @@ alignment so tonal partials stay steady without inter-bin beating, hop-rate
 pulsing, or audible loops, while noisy/percussive bands stay diffuse. If two
 notes fall into the same frequency bin (either at different times in one sound
 or across pooled inputs), the resulting bin's pitch is the power-weighted mean
-of their tracked instantaneous frequencies.
+of their tracked instantaneous frequencies. Note that averaging a whole spoken
+recording turns it into voice-shaped noise, and moving bass or melodic notes
+blend into a slow swell; for a steady pitched drone, average a single held
+vowel or sustained note using :REGION.
 
 When INPUT is a SOUND (or list of SOUNDs), :FFT-SIZE defaults to the power of
 two nearest 85 ms (2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with

@@ -102,7 +102,7 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                         (ref-edit (list ,@sources) (lambda ,sources ,model-form) :by-name ,by-name)
                       (return-from %random-real-s2a-step
                         (values new-s new-m lost warnings ,name ,drops-exact))))))
-      (case (random 32 rng)
+      (case (random 35 rng)
         (0 ;; resynthesise(analyse(s)) — in-place identity-map
          (edit :resynthesise (m)
                (resynthesise (analyse s :size 64 :hop 16 :window :hann))
@@ -352,6 +352,31 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                     (filter-spectrum (analyse s :size 64 :hop 16) '((0 1.0) (1000 0.5)))
                     :duration (fr out-n))
                    '((0 0.0) (1000 -6.0)) :unit :db))
+                 (ref-new out-n (ref-channels m)))))
+        (32 ;; edit-spectrum whole-sound (in-place identity-map)
+         (edit :edit-spectrum (m)
+               (edit-spectrum s (lambda (mg ph info)
+                                  (declare (ignore ph info))
+                                  (dotimes (k (length mg)) (setf (aref mg k) (* 0.8d0 (aref mg k)))))
+                              :fft-size 64 :hop 16)
+               m))
+        (33 ;; edit-spectrum :region (in-place inside region)
+         (when (> n 4)
+           (edit :edit-spectrum-region (m)
+                 (edit-spectrum s (lambda (mg ph info)
+                                    (declare (ignore ph info))
+                                    (dotimes (k (length mg)) (setf (aref mg k) (* 0.8d0 (aref mg k)))))
+                                :fft-size 64 :hop 16 :region (span a b) :crossfade 0)
+                 (ref-replace m a b (ref-slice m a b))
+                 :by-name t)))
+        (34 ;; edit-spectrum :stateful t on spectral chain (stays :synthetic after freeze)
+         (let ((out-n (if small (+ 30 (random 80 rng)) (max 10 (floor n 2)))))
+           (edit :spectral-chain-edit-freeze (m)
+                 (resynthesise
+                  (edit-spectrum
+                   (freeze-spectrum (analyse s :size 64 :hop 16) :at (fr (random (max 1 n) rng)) :duration (fr out-n))
+                   (lambda (mg ph info) (declare (ignore mg ph info)))
+                   :stateful t))
                  (ref-new out-n (ref-channels m)))))))))
 
 (define-test s2a-real-ops-reference-model-tests

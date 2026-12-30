@@ -2286,3 +2286,176 @@ Examples (engine):
           (if return-sound-p
               (resynthesise averaged)
               averaged))))))
+
+;;; ============================================================================
+;;; EDIT-SPECTRUM (S2b Task 7)
+;;; ============================================================================
+
+(defun %edit-sanitize-frame! (mags phases nbins who)
+  "Validates and sanitizes MAGS and PHASES after a user callback:
+signals SOUND-ERROR on NaN or +-Inf in either array, clamps negative
+magnitudes to 0.0d0, and enforces DC/Nyquist real invariant."
+  (declare (type (simple-array double-float (*)) mags phases)
+           (type fixnum nbins))
+  (dotimes (k nbins)
+    (let ((m (aref mags k))
+          (p (aref phases k)))
+      (when (or (sb-ext:float-nan-p m) (sb-ext:float-infinity-p m))
+        (error 'sound-error
+               :message (format nil "~A: callback wrote non-finite magnitude ~S at bin ~D." who m k)))
+      (when (or (sb-ext:float-nan-p p) (sb-ext:float-infinity-p p))
+        (error 'sound-error
+               :message (format nil "~A: callback wrote non-finite phase ~S at bin ~D." who p k)))
+      (when (< m 0.0d0)
+        (setf (aref mags k) 0.0d0))))
+  (%sanitize-dc-nyquist-polar mags phases nbins))
+
+(defun %edit-frame-time (frame-idx fft-size hop sr dur)
+  (declare (type fixnum frame-idx fft-size hop sr)
+           (type double-float dur))
+  (let* ((start (%stft-frame-start frame-idx fft-size hop))
+         (center-sec (/ (+ (float start 1.0d0) (* 0.5d0 (float fft-size 1.0d0)))
+                        (float sr 1.0d0))))
+    (max 0.0d0 (min dur center-sec))))
+
+(defun %make-edited-spectral (parent fn stateful)
+  (let* ((nch (spectral-channels parent))
+         (nbins (spectral-bin-count parent))
+         (fft-size (spectral-fft-size parent))
+         (hop (spectral-hop parent))
+         (sr (spectral-rate parent))
+         (out-frames (spectral-audio-frames parent))
+         (mcount (spectral-frame-count parent))
+         (dur (/ (float out-frames 1.0d0) (float sr 1.0d0)))
+         (bin-hz (/ (float sr 1.0d0) (float fft-size 1.0d0)))
+         (analyse-p (eq (spectral-stream-kind parent) :analyse))
+         (parent-frame-fn (spectral-frame-fn parent))
+         (stateless-p (and (not stateful) (or analyse-p parent-frame-fn))))
+    (%make-spectral
+     :source-sound (spectral-source-sound parent)
+     :parent parent
+     :operation (list :edit-spectrum :stateful (and stateful t))
+     :rate sr
+     :channels nch
+     :audio-frames out-frames
+     :fft-size fft-size
+     :hop hop
+     :window (spectral-window parent)
+     :frame-count mcount
+     :bin-count nbins
+     :format (spectral-format parent)
+     :map-kind (spectral-map-kind parent)
+     :stream-kind :edit
+     :stream-maker
+     (lambda (cancel-check)
+       (let ((up (%make-spectral-stream parent cancel-check)))
+         (lambda (frame-idx out-mags out-phases)
+           (funcall up frame-idx out-mags out-phases)
+           (let ((t-sec (%edit-frame-time frame-idx fft-size hop sr dur)))
+             (dotimes (c nch)
+               (let ((m (aref out-mags c))
+                     (p (aref out-phases c))
+                     (info (list :frame frame-idx
+                                 :time t-sec
+                                 :channel c
+                                 :channels nch
+                                 :rate sr
+                                 :fft-size fft-size
+                                 :hop hop
+                                 :bin-hz bin-hz
+                                 :frame-count mcount)))
+                 (funcall fn m p info)
+                 (%edit-sanitize-frame! m p nbins "edit-spectrum")))))))
+     :frame-fn
+     (when stateless-p
+       (lambda (channel frame-idx dst-mag dst-phase)
+         (if parent-frame-fn
+             (funcall parent-frame-fn channel frame-idx dst-mag dst-phase)
+             (let ((x-buf (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
+                   (re (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+                   (im (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+               (%analyse-single-frame parent channel frame-idx dst-mag dst-phase x-buf re im)))
+         (let ((info (list :frame frame-idx
+                           :time (%edit-frame-time frame-idx fft-size hop sr dur)
+                           :channel channel
+                           :channels nch
+                           :rate sr
+                           :fft-size fft-size
+                           :hop hop
+                           :bin-hz bin-hz
+                           :frame-count mcount)))
+           (funcall fn dst-mag dst-phase info)
+           (%edit-sanitize-frame! dst-mag dst-phase nbins "edit-spectrum"))))
+     :window-vec (spectral-window-vec parent)
+     :wola-denom-period (spectral-wola-denom-period parent))))
+
+(defun edit-spectrum (input fn &key (stateful nil)
+                                    (fft-size nil fft-size-p)
+                                    (hop nil hop-p)
+                                    (window :hann window-p)
+                                    region (crossfade *default-crossfade*))
+  "Applies user callback FN in-place to every STFT frame and channel of INPUT.
+FN is called as (FUNCALL FN MAGS PHASES INFO), where MAGS and PHASES are
+mutable (SIMPLE-ARRAY DOUBLE-FLOAT (BIN-COUNT)) vectors for the current frame
+and channel, and INFO is a property list:
+  (:FRAME :TIME :CHANNEL :CHANNELS :RATE :FFT-SIZE :HOP :BIN-HZ :FRAME-COUNT).
+
+After FN returns, negative magnitudes are clamped to 0.0d0, any NaN or +-Inf
+in MAGS or PHASES signals SOUND-ERROR, and the DC/Nyquist zero-imaginary
+invariant (phase 0 or pi) is enforced. Errors signalled by FN propagate
+cleanly without poisoning the cache.
+
+IMPORTANT (concurrency & replay): Unless :STATEFUL T is passed, FN may be
+called on another thread, in any frame order, and more than once for the same
+frame (for example under chunked :LOCAL resynthesis or after cache eviction),
+so FN must be pure and thread-safe. Pass :STATEFUL T when FN keeps state
+across frames; resynthesis then runs sequentially in ascending frame order
+(0 .. FRAME-COUNT-1), calling FN once per (frame, channel).
+
+When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 43 ms
+(1024 at 22.05 kHz, 2048 at 44.1/48 kHz, 4096 at 96 kHz) with :HOP FFT-SIZE/4.
+Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped by
+:REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION,
+:FFT-SIZE, :HOP, and :WINDOW signal SOUND-ERROR on SPECTRAL input). Regions,
+marks, labels, and loops stay in place (or remain dropped if upstream was
+synthetic). PCM exactness is dropped.
+
+Examples (engine):
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.25d0 -0.25d0) :sample-rate 48000 :format :f64))
+       (e (edit-spectrum s (lambda (mags phases info)
+                             (declare (ignore phases info))
+                             (dotimes (k (length mags))
+                               (setf (aref mags k) (* 0.5d0 (aref mags k)))))
+                         :fft-size 64 :hop 16)))
+  (list (soundp e) (sound-frames e)))
+=> (T 4)"
+  (let ((eff-fn (cond
+                  ((functionp fn) fn)
+                  ((and (symbolp fn) (fboundp fn)) (symbol-function fn))
+                  (t (error 'sound-error
+                            :message (format nil "edit-spectrum: FN must be a function, got ~S." fn))))))
+    (when (and (soundp input) region)
+      (let* ((eff-size (if fft-size-p fft-size (%default-pv-fft-size (sound-rate input) 43.0d0)))
+             (eff-hop (or hop (if (and (integerp eff-size) (>= eff-size 4))
+                                  (floor eff-size 4)
+                                  (max 1 (if (integerp eff-size) (floor eff-size 2) 1))))))
+        (%validate-fft-size-and-hop eff-size eff-hop "edit-spectrum")
+        (%validate-window-spec window)
+        (return-from edit-spectrum
+          (apply-to-region
+           input region
+           (lambda (sub)
+             (edit-spectrum sub eff-fn
+                            :stateful stateful
+                            :fft-size eff-size
+                            :hop eff-hop
+                            :window window))
+           :crossfade crossfade))))
+    (multiple-value-bind (parent return-sound-p)
+        (%resolve-spectral-input input "edit-spectrum"
+                                 fft-size fft-size-p hop hop-p window window-p region
+                                 :default-by-time t :default-ms 43.0d0)
+      (let ((edited (%make-edited-spectral parent eff-fn stateful)))
+        (if return-sound-p
+            (resynthesise edited)
+            edited)))))

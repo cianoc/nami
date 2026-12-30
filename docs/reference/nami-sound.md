@@ -537,8 +537,11 @@ Two modes:
   corrupt each other, and streaming memory stays O(FFT-SIZE).
   IMPORTANT: allocate mutable state INSIDE the maker, not outside it; creating
   shared mutable state outside the maker breaks replay, retries, and thread
-  safety. On a SPECTRAL object, random-access SPECTRAL-FRAME replays from
-  frame 0 with a fresh maker call on cache misses.
+  safety. Also keep one state slot per channel indexed by (GETF INFO :CHANNEL),
+  because the frame function is called once per channel on each frame — sharing
+  one buffer across channels leaks one channel's state into the other. On a
+  SPECTRAL object, random-access SPECTRAL-FRAME replays from frame 0 with a
+  fresh maker call on cache misses.
 
 A mismatch between FN and :STATEFUL (e.g. a 3-argument function with
 :STATEFUL T, or a 0-argument maker without :STATEFUL T) signals SOUND-ERROR.
@@ -569,17 +572,21 @@ Examples (engine):
   (list (soundp e) (sound-frames e)))
 => (T 4)
 
-;; Stateful (:stateful t): 0-argument maker returning a fresh (mags phases info) function
+;; Stateful (:stateful t): 0-argument maker with per-channel state
 (let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.25d0 -0.25d0) :sample-rate 48000 :format :f64))
        (e (edit-spectrum s (lambda ()
                              (let ((prev nil))
                                (lambda (mags phases info)
-                                 (declare (ignore phases info))
-                                 (if prev
-                                     (dotimes (k (length mags))
-                                       (let ((v (max (aref mags k) (* 0.8d0 (aref prev k)))))
-                                         (setf (aref mags k) v (aref prev k) v)))
-                                     (setf prev (copy-seq mags))))))
+                                 (declare (ignore phases))
+                                 (unless prev
+                                   (setf prev (make-array (getf info :channels) :initial-element nil)))
+                                 (let* ((c (getf info :channel))
+                                        (pm (aref prev c)))
+                                   (if pm
+                                       (dotimes (k (length mags))
+                                         (let ((v (max (aref mags k) (* 0.8d0 (aref pm k)))))
+                                           (setf (aref mags k) v (aref pm k) v)))
+                                       (setf (aref prev c) (copy-seq mags)))))))
                          :stateful t :fft-size 64 :hop 16)))
   (list (soundp e) (sound-frames e)))
 => (T 4)

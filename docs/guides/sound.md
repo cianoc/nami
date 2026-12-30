@@ -460,10 +460,14 @@ forms depending on whether a frame depends only on itself or on earlier frames:
   `eval-async`), and random-access `spectral-frame` on a `spectral` object
   replays from frame 0 on cache misses.
 
-> **Common mistake:** never allocate mutable state *outside* the maker
-> (`(let ((prev nil)) (edit-spectrum s (lambda () (lambda ...)) :stateful t))`).
-> Putting `prev` outside shares one mutated buffer across replays, retries, and
-> threads; always allocate state inside `(lambda () (let ((prev nil)) ...))`.
+> **Common mistakes:**
+> - Never allocate mutable state *outside* the maker
+>   (`(let ((prev nil)) (edit-spectrum s (lambda () (lambda ...)) :stateful t))`).
+>   Putting `prev` outside shares one mutated buffer across replays, retries, and
+>   threads; always allocate state inside `(lambda () (let ((prev nil)) ...))`.
+> - Keep one state slot per channel indexed by `(getf info :channel)`: the frame
+>   function is called once per channel on each frame, so sharing a single `prev`
+>   across channels leaks one channel's tail into the other on stereo sounds.
 
 Passing a 3-argument function with `:stateful t`, or a 0-argument maker without
 `:stateful t`, signals `sound-error` telling you which form to use.
@@ -483,17 +487,21 @@ Passing a 3-argument function with `:stateful t`, or a 0-argument maker without
 ```
 
 ```lisp
-;; Stateful (:stateful t): 0-argument maker allocating fresh per-run state inside
+;; Stateful (:stateful t): 0-argument maker with per-channel state inside
 (let ((tail (edit-spectrum *v2*
                            (lambda ()
                              (let ((prev nil))
                                (lambda (mags phases info)
-                                 (declare (ignore phases info))
-                                 (if prev
-                                     (dotimes (k (length mags))
-                                       (let ((v (max (aref mags k) (* 0.85d0 (aref prev k)))))
-                                         (setf (aref mags k) v (aref prev k) v)))
-                                     (setf prev (copy-seq mags))))))
+                                 (declare (ignore phases))
+                                 (unless prev
+                                   (setf prev (make-array (getf info :channels) :initial-element nil)))
+                                 (let* ((c (getf info :channel))
+                                        (pm (aref prev c)))
+                                   (if pm
+                                       (dotimes (k (length mags))
+                                         (let ((v (max (aref mags k) (* 0.85d0 (aref pm k)))))
+                                           (setf (aref mags k) v (aref pm k) v)))
+                                       (setf (aref prev c) (copy-seq mags)))))))
                            :stateful t :fft-size 1024 :hop 256)))
   (list (sound-frames tail) (> (getf (stat tail) :peak) 0.0d0)))
 => (24000 T)

@@ -210,12 +210,17 @@
     ;;     - channel switches on stereo spectral give exact per-channel state
     ;;     - reading twice (compute-spectrogram + resynthesise, and resynthesise twice)
     ;;       gives bit-identical results with a fresh maker call per run
-    ;;     - several threads reading concurrently never corrupt each other
+    ;;     - several threads reading concurrently after clearing the cache (with
+    ;;       *cache-budget-mb* bound inside each thread) run the maker > 1 time
+    ;;       and never corrupt each other
     (let* ((n-long 16384)
            (a-long (%t6-make-sine n-long sr 443.1d0 :amp 0.5d0))
            (s-long (make-sound-from-arrays a-long :sample-rate sr :format :f64))
+           (maker-lock (bt2:make-lock))
+           (maker-count 0)
            (sp (edit-spectrum (analyse s-long :size 512 :hop 128)
                               (lambda ()
+                                (bt2:with-lock-held (maker-lock) (incf maker-count))
                                 (let ((counter 0))
                                   (lambda (m p info)
                                     (declare (ignore p info))
@@ -234,25 +239,72 @@
         (is = (aref (aref (getf sg1 :data) 0) 70 1)
               (aref (aref (getf sg2 :data) 0) 70 1))
         (is equalp r1 r2))
-      ;; Concurrent 4-thread reads on stateful spectral under tiny cache budget
-      (let* ((*cache-budget-mb* 0.05d0)
+      ;; Concurrent 4-thread reads on stateful spectral: clear cache first, bind
+      ;; *cache-budget-mb* inside each thread, release all 4 together, and assert
+      ;; the maker actually ran more than once during the threaded section!
+      (clear-cache)
+      (let* ((calls-before (bt2:with-lock-held (maker-lock) maker-count))
+             (gate-lock (bt2:make-lock))
+             (gate-cv (bt2:make-condition-variable))
+             (go-p nil)
              (errs '())
-             (lock (bt2:make-lock))
+             (err-lock (bt2:make-lock))
              (threads
                (loop for tid below 4
                      collect (let ((id tid))
                                (bt2:make-thread
                                 (lambda ()
-                                  (handler-case
-                                      (dolist (f (list (+ 5 id) (+ 64 id) (+ 10 (* id 7))))
-                                        (let ((got (aref (spectral-frame sp 0 f) 1))
-                                              (exp (float (1+ f) 1.0d0)))
-                                          (unless (= got exp)
-                                            (error "Stateful spectral mismatch at f=~D: ~A vs ~A" f got exp))))
-                                    (error (e)
-                                      (bt2:with-lock-held (lock) (push e errs))))))))))
+                                  (let ((*cache-budget-mb* 0.05d0))
+                                    (bt2:with-lock-held (gate-lock)
+                                      (loop until go-p do (bt2:condition-wait gate-cv gate-lock)))
+                                    (handler-case
+                                        ;; Each thread targets a distinct uncached block/frame first
+                                        (dolist (f (list (+ 5 (* id 32)) (+ 64 id) (+ 10 (* id 7))))
+                                          (when (< f (spectral-frame-count sp))
+                                            (let ((got (aref (spectral-frame sp 0 f) 1))
+                                                  (exp (float (1+ f) 1.0d0)))
+                                              (unless (= got exp)
+                                                (error "Stateful spectral mismatch at f=~D: ~A vs ~A" f got exp)))))
+                                      (error (e)
+                                        (bt2:with-lock-held (err-lock) (push e errs)))))))))))
+        (bt2:with-lock-held (gate-lock)
+          (setf go-p t)
+          (bt2:condition-broadcast gate-cv))
         (mapc #'bt2:join-thread threads)
-        (is equal nil errs)))
+        (is equal nil errs)
+        (let ((threaded-runs (- (bt2:with-lock-held (maker-lock) maker-count) calls-before)))
+          (true (> threaded-runs 1)
+                "Expected stateful maker to run > 1 time across 4 threads, ran ~D" threaded-runs))))
+
+    ;; Stereo per-channel tail isolation (documented tail pattern: sound on left, silence on right)
+    (let* ((n-st 9600)
+           (left (make-array n-st :element-type 'double-float :initial-element 0.0d0))
+           (right (make-array n-st :element-type 'double-float :initial-element 0.0d0))
+           (burst (%t6-make-sine 2400 sr 443.1d0 :amp 0.5d0)))
+      (replace left burst :end1 2400)
+      (let* ((st-iso (make-sound-from-arrays (list left right) :sample-rate sr :format :f64))
+             (tailed (edit-spectrum
+                      st-iso
+                      (lambda ()
+                        (let ((prev nil))
+                          (lambda (mags phases info)
+                            (declare (ignore phases))
+                            (unless prev
+                              (setf prev (make-array (getf info :channels) :initial-element nil)))
+                            (let* ((c (getf info :channel))
+                                   (pm (aref prev c)))
+                              (if pm
+                                  (dotimes (k (length mags))
+                                    (let ((v (max (aref mags k) (* 0.85d0 (aref pm k)))))
+                                      (setf (aref mags k) v (aref pm k) v)))
+                                  (setf (aref prev c) (copy-seq mags)))))))
+                      :stateful t :fft-size 512 :hop 128))
+             (out (sound-samples tailed))
+             (out-l (aref out 0))
+             (out-r (aref out 1)))
+        ;; Left channel has a clear tail after sample 2400; right channel stays exact silence!
+        (true (> (%peak-slice out-l 3000 6000) 0.02d0) "Left channel should have a tail")
+        (is = 0.0d0 (%peak-slice out-r 0 n-st))))
 
     ;; Stereo channel switch on stateful spectral produces exact independent channel states
     (let* ((st2 (make-sound-from-arrays (list arr (copy-seq arr)) :sample-rate sr :format :f64))
@@ -396,6 +448,7 @@
   (measure:load-harness-library)
   (let ((sr 48000))
     ;; 1. Small cache budget + 4 concurrent threads reading overlapping chunks
+    ;;    (clear cache first and bind *cache-budget-mb* / *chunk-frames* inside each thread)
     (let* ((n (* 2 sr))
            (in (%t6-make-sine n sr 443.1d0 :amp 0.4d0))
            (s (make-sound-from-arrays in :sample-rate sr :format :f64))
@@ -403,29 +456,30 @@
                                   (declare (ignore p info))
                                   (dotimes (k (length m))
                                     (setf (aref m k) (* 0.75d0 (aref m k)))))))
-           (*cache-budget-mb* 0.05d0)
-           (*chunk-frames* 4096)
            (ref (aref (sound-samples ed) 0))
            (errs '())
-           (lock (bt2:make-lock))
-           (threads
-             (loop for tid below 4
-                   collect (let ((id tid))
-                             (bt2:make-thread
-                              (lambda ()
-                                (handler-case
-                                    (dotimes (iter 10)
-                                      (let* ((a (* (mod (+ id (* iter 3)) 20) 4096))
-                                             (b (min n (+ a 4096)))
-                                             (got (aref (nami-sound::pull-frames ed a b) 0)))
-                                        (loop for i from a below b
-                                              for j from 0
-                                              unless (= (aref got j) (aref ref i))
-                                                do (error "Mismatch at ~D" i))))
-                                  (error (e)
-                                    (bt2:with-lock-held (lock) (push e errs))))))))))
-      (mapc #'bt2:join-thread threads)
-      (is equal nil errs))
+           (lock (bt2:make-lock)))
+      (clear-cache)
+      (let ((threads
+              (loop for tid below 4
+                    collect (let ((id tid))
+                              (bt2:make-thread
+                               (lambda ()
+                                 (let ((*cache-budget-mb* 0.05d0)
+                                       (*chunk-frames* 4096))
+                                   (handler-case
+                                       (dotimes (iter 10)
+                                         (let* ((a (* (mod (+ id (* iter 3)) 20) 4096))
+                                                (b (min n (+ a 4096)))
+                                                (got (aref (nami-sound::pull-frames ed a b) 0)))
+                                           (loop for i from a below b
+                                                 for j from 0
+                                                 unless (= (aref got j) (aref ref i))
+                                                   do (error "Mismatch at ~D" i))))
+                                     (error (e)
+                                       (bt2:with-lock-held (lock) (push e errs)))))))))))
+        (mapc #'bt2:join-thread threads)
+        (is equal nil errs)))
 
     ;; 2. Edge sizes (0, 1, 7, 513) & sample rates (8, 16, 44.1, 48, 96 kHz)
     (dolist (n '(0 1 7 513))

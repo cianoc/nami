@@ -239,7 +239,8 @@
              (exp-drop (* 40.0d0 (- (aref times f-late) (aref times f-early)))))
         (format t "~&; S2b T8 fading note drop: got=~,2FdB exp=~,2FdB (err=~,2FdB)~%"
                 drop exp-drop (- drop exp-drop))
-        (true (> drop 25.0d0) "Fading note drop ~,1F dB" drop)))))
+        (true (<= (abs (- drop exp-drop)) 0.25d0)
+              "Fading note drop ~,2FdB vs exp ~,2FdB (err ~,2FdB)" drop exp-drop (- drop exp-drop))))))
 
 (define-test compute-spectrogram-budget-chains-and-contract-tests
   :parent nami-sound/engine-tests

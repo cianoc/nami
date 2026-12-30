@@ -2459,3 +2459,229 @@ Examples (engine):
         (if return-sound-p
             (resynthesise edited)
             edited)))))
+
+;;; ============================================================================
+;;; COMPUTE-SPECTROGRAM (S2b Task 8)
+;;; ============================================================================
+
+(defun %spectrogram-scale-value (amp scale floor-db)
+  "Converts calibrated linear amplitude AMP (>= 0) into SCALE (:DB, :LINEAR, :POWER)."
+  (declare (type double-float amp floor-db))
+  (ecase scale
+    (:linear amp)
+    (:power (* amp amp))
+    (:db (if (<= amp 1.0d-30)
+             floor-db
+             (max floor-db (* 20.0d0 (log amp 10.0d0)))))))
+
+(defun compute-spectrogram (input &key (scale :db)
+                                       (floor-db -120.0d0)
+                                       (channel nil)
+                                       (columns nil)
+                                       (format :f32)
+                                       (fft-size nil fft-size-p)
+                                       (hop nil hop-p)
+                                       (window :hann window-p)
+                                       region)
+  "Synchronously computes a coherent window-gain calibrated spectrogram of INPUT
+(a SOUND or SPECTRAL) and returns a property list:
+  (:DATA :FRAMES :STFT-FRAMES :BINS :CHANNELS :CHANNEL :RATE :FFT-SIZE :HOP
+   :WINDOW :BIN-HZ :TIMES :FREQS :SCALE :FLOOR-DB :FORMAT :DURATION).
+
+Calibration: every interior bin magnitude is scaled by 2 / sum(window) and DC /
+Nyquist by 1 / sum(window), so a 0 dBFS on-bin sinusoid reads 0.0 dBFS in :DB
+mode (1.0 in :LINEAR and :POWER) regardless of :FFT-SIZE or :WINDOW.
+
+Options:
+- :SCALE (:DB default, :LINEAR, or :POWER).
+- :FLOOR-DB (default -120.0 dB, finite real) clamps values in :DB mode.
+- :CHANNEL (default NIL = all channels, or integer channel index in [0, NCH)).
+  :DATA is always a SIMPLE-VECTOR of length :CHANNELS where each element is a
+  2D (SIMPLE-ARRAY <SINGLE-FLOAT|DOUBLE-FLOAT> (:FRAMES :BINS)) matrix.
+- :COLUMNS (default NIL = all STFT frames, or positive integer) downsamples
+  time columns by max-pooling across STFT frames so short transients and hits
+  remain visible at low zoom levels.
+- :FORMAT (:F32 default or :F64) selects the storage element type of :DATA.
+- :REGION (SOUND input only) restricts analysis to the resolved region slice.
+- :FFT-SIZE (default power of two nearest 43 ms on SOUND), :HOP (default
+  FFT-SIZE/4), and :WINDOW (default :HANN) apply to SOUND input only and signal
+  SOUND-ERROR on SPECTRAL input.
+
+Memory safety: when :COLUMNS is NIL and the resulting :DATA matrices would
+exceed *CACHE-BUDGET-MB*, signals SOUND-ERROR with a suggested :COLUMNS value
+that fits within the budget.
+
+Examples (engine):
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.5d0 -0.5d0) :sample-rate 48000 :format :f64))
+       (sg (compute-spectrogram s :fft-size 64 :hop 16)))
+  (list (getf sg :bins) (getf sg :channels) (getf sg :scale)))
+=> (33 1 :DB)"
+  (unless (member scale '(:db :linear :power))
+    (error 'sound-error
+           :message (format nil "compute-spectrogram: :SCALE must be :DB, :LINEAR, or :POWER, got ~S." scale)))
+  (unless (member format '(:f32 :f64))
+    (error 'sound-error
+           :message (format nil "compute-spectrogram: :FORMAT must be :F32 or :F64, got ~S." format)))
+  (let ((eff-floor (%check-finite-real floor-db "compute-spectrogram" ":FLOOR-DB")))
+    (when (and columns (not (and (integerp columns) (>= columns 1))))
+      (error 'sound-error
+             :message (format nil "compute-spectrogram: :COLUMNS must be NIL or a positive integer, got ~S."
+                              columns)))
+    (when (and channel (not (and (integerp channel) (>= channel 0))))
+      (error 'sound-error
+             :message (format nil "compute-spectrogram: :CHANNEL must be NIL or a non-negative integer, got ~S."
+                              channel)))
+    ;; Resolve input (slice :REGION on SOUND without splicing)
+    (let ((eff-input
+            (if (and (soundp input) region)
+                (multiple-value-bind (r-start r-end r-ch) (resolve-region input region)
+                  (declare (ignore r-ch))
+                  (trim input (engine:samples r-start) (engine:samples r-end)))
+                input)))
+      (multiple-value-bind (parent return-sound-p)
+          (%resolve-spectral-input eff-input "compute-spectrogram"
+                                   fft-size fft-size-p hop hop-p window window-p
+                                   (if (soundp input) nil region)
+                                   :default-by-time t :default-ms 43.0d0)
+        (declare (ignore return-sound-p))
+        (let* ((nch (spectral-channels parent))
+               (nbins (spectral-bin-count parent))
+               (fft-size (spectral-fft-size parent))
+               (hop (spectral-hop parent))
+               (sr (spectral-rate parent))
+               (in-frames (spectral-audio-frames parent))
+               (mcount (spectral-frame-count parent))
+               (dur (/ (float in-frames 1.0d0) (float sr 1.0d0)))
+               (bin-hz (/ (float sr 1.0d0) (float fft-size 1.0d0))))
+          (when (and channel (>= channel nch))
+            (error 'sound-error
+                   :message (format nil "compute-spectrogram: :CHANNEL ~D out of range [0, ~D)."
+                                    channel nch)))
+          (let* ((out-ch (if channel 1 nch))
+                 (out-cols (if (zerop mcount)
+                               0
+                               (if columns (min columns mcount) mcount)))
+                 (bps (if (eq format :f64) 8 4))
+                 (result-bytes (* out-ch out-cols nbins bps))
+                 (budget-bytes (floor (* (float (max 0.0d0 *cache-budget-mb*) 1.0d0)
+                                         1024.0d0 1024.0d0))))
+            ;; Budget guard when :COLUMNS is omitted
+            (when (and (null columns) (> result-bytes budget-bytes))
+              (let ((suggested (max 1 (floor budget-bytes (max 1 (* out-ch nbins bps))))))
+                (error 'sound-error
+                       :message (format nil "compute-spectrogram: result (~,2F MB for ~D frames x ~D bins x ~D ch) exceeds *CACHE-BUDGET-MB* (~,2F MB); pass :COLUMNS ~D (or smaller) to fit."
+                                        (/ (float result-bytes 1.0d0) (* 1024.0d0 1024.0d0))
+                                        mcount nbins out-ch
+                                        (float *cache-budget-mb* 1.0d0)
+                                        suggested))))
+            (%ensure-harness-loaded :if-missing :error)
+            (let* ((eltype (if (eq format :f64) 'double-float 'single-float))
+                   (init-val (if (eq format :f64) 0.0d0 0.0f0))
+                   (data (make-array out-ch))
+                   (times (make-array out-cols :element-type 'double-float :initial-element 0.0d0))
+                   (freqs (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+              (dotimes (k nbins)
+                (setf (aref freqs k) (* (float k 1.0d0) bin-hz)))
+              (dotimes (oc out-ch)
+                (setf (aref data oc)
+                      (make-array (list out-cols nbins) :element-type eltype :initial-element init-val)))
+              (when (plusp out-cols)
+                (multiple-value-bind (pwin pdenom) (%ensure-spectral-window parent)
+                  (declare (ignore pdenom))
+                  (let* ((wsum (loop for n below fft-size sum (aref pwin n)))
+                         (inv-wsum (if (> wsum 1.0d-30) (/ 1.0d0 wsum) 1.0d0))
+                         (scale-int (* 2.0d0 inv-wsum))
+                         (last-bin (1- nbins))
+                         (analyse-p (eq (spectral-stream-kind parent) :analyse))
+                         (reader (when analyse-p
+                                   (%new-audio-window-reader (spectral-source-sound parent) fft-size)))
+                         (stepper (unless analyse-p (%make-spectral-stream parent nil)))
+                         (buf (when analyse-p
+                                (make-array fft-size :element-type 'double-float :initial-element 0.0d0)))
+                         (re (when analyse-p
+                               (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+                         (im (when analyse-p
+                               (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+                         (cur-m (allocate-f64-channels nch nbins))
+                         (cur-p (allocate-f64-channels nch nbins))
+                         (col-init (make-array out-cols :element-type 'bit :initial-element 0))
+                         (col-t-sum (make-array out-cols :element-type 'double-float :initial-element 0.0d0))
+                         (col-t-cnt (make-array out-cols :element-type 'fixnum :initial-element 0))
+                         (ch-indices (if channel (list channel) (loop for c below nch collect c))))
+                    ;; Stream all STFT frames once, max-pooling calibrated linear amplitudes into columns
+                    ;; (or writing directly when out-cols = mcount).
+                    (let ((pool-amp (make-array out-ch)))
+                      (dotimes (oc out-ch)
+                        (setf (aref pool-amp oc)
+                              (make-array (list out-cols nbins) :element-type 'double-float :initial-element 0.0d0)))
+                      (dotimes (f mcount)
+                        (if analyse-p
+                            (let ((start (%stft-frame-start f fft-size hop)))
+                              (%reader-ensure-range reader start (+ start fft-size) nil)
+                              (dolist (c ch-indices)
+                                (%reader-fill-windowed-frame reader start fft-size pwin c buf nil)
+                                (nami-engine/measure:fft-real buf re im)
+                                (%cartesian->polar re im (aref cur-m c) (aref cur-p c) nbins)))
+                            (funcall stepper f cur-m cur-p))
+                        (let* ((col (if (= out-cols mcount)
+                                        f
+                                        (min (1- out-cols) (floor (* f out-cols) mcount))))
+                               (first-p (zerop (sbit col-init col)))
+                               (t-sec (%edit-frame-time f fft-size hop sr dur)))
+                          (incf (aref col-t-sum col) t-sec)
+                          (incf (aref col-t-cnt col))
+                          (loop for c in ch-indices
+                                for oc from 0
+                                do (let ((mc (the (simple-array double-float (*)) (aref cur-m c)))
+                                         (pa (the (simple-array double-float (* *)) (aref pool-amp oc))))
+                                     (let ((a0 (* (aref mc 0) inv-wsum))
+                                           (al (* (aref mc last-bin) inv-wsum)))
+                                       (if first-p
+                                           (setf (aref pa col 0) a0
+                                                 (aref pa col last-bin) al)
+                                           (progn
+                                             (when (> a0 (aref pa col 0)) (setf (aref pa col 0) a0))
+                                             (when (> al (aref pa col last-bin)) (setf (aref pa col last-bin) al)))))
+                                     (loop for k from 1 below last-bin
+                                           do (let ((ak (* (aref mc k) scale-int)))
+                                                (if first-p
+                                                    (setf (aref pa col k) ak)
+                                                    (when (> ak (aref pa col k))
+                                                      (setf (aref pa col k) ak)))))))
+                          (when first-p (setf (sbit col-init col) 1))))
+                      ;; Finalize column times and convert pooled linear amplitudes to requested scale & format
+                      (dotimes (col out-cols)
+                        (let ((cnt (aref col-t-cnt col)))
+                          (setf (aref times col)
+                                (if (plusp cnt) (/ (aref col-t-sum col) (float cnt 1.0d0)) 0.0d0))))
+                      (dotimes (oc out-ch)
+                        (let ((pa (the (simple-array double-float (* *)) (aref pool-amp oc)))
+                              (dst (aref data oc)))
+                          (if (eq format :f64)
+                              (let ((d64 (the (simple-array double-float (* *)) dst)))
+                                (dotimes (col out-cols)
+                                  (dotimes (k nbins)
+                                    (setf (aref d64 col k)
+                                          (%spectrogram-scale-value (aref pa col k) scale eff-floor)))))
+                              (let ((d32 (the (simple-array single-float (* *)) dst)))
+                                (dotimes (col out-cols)
+                                  (dotimes (k nbins)
+                                    (setf (aref d32 col k)
+                                          (float (%spectrogram-scale-value (aref pa col k) scale eff-floor) 1.0f0))))))))))))
+              (list :data data
+                    :frames out-cols
+                    :stft-frames mcount
+                    :bins nbins
+                    :channels out-ch
+                    :channel channel
+                    :rate sr
+                    :fft-size fft-size
+                    :hop hop
+                    :window (spectral-window parent)
+                    :bin-hz bin-hz
+                    :times times
+                    :freqs freqs
+                    :scale scale
+                    :floor-db eff-floor
+                    :format format
+                    :duration dur))))))))

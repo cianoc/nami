@@ -65,9 +65,9 @@ Try to break the implementation and check whether the tests catch real faults:
   - [x] Implement `edit-spectrum` (`(fn mags phases info)` in-place; clamp `< 0` to `0.0d0`, `sound-error` on NaN/Inf, DC/Nyquist real; `:stateful nil` `:local` vs `:stateful t` sequential; default `nearest-pow2(43 ms)`). Docstring warns about thread/order/repeat calls unless `:stateful t`.
   - [x] Test all 7 signal classes + concurrency + `:stateful t` + NaN/Inf/negative + random-chain tests + mutation checks; listening files in `~/Projects/nami-s2b-listening/06-edit/`.
 
-- [ ] **Task 8 (`M`): `compute-spectrogram`**
-  - [ ] Implement plain synchronous `compute-spectrogram` returning plist (no `:async`/`:progress-fn`/`:cancel-check-fn`), coherent window-gain calibrated (`:scale :db`/`:linear`/`:power`, `:floor-db`, `:channel`, `:columns` max-pooled, `:format :f32`/`:f64`, `:region` slice-only, default `nearest-pow2(43 ms)`). Refuse results exceeding `*cache-budget-mb*` unless `:columns` is given, suggesting a `:columns` number.
-  - [ ] Test all 7 signal classes + exact dBFS calibration + Welch PSD + budget refusal error + `spectral` chains + mutation checks.
+- [x] **Task 8 (`M`): `compute-spectrogram`**
+  - [x] Implement plain synchronous `compute-spectrogram` returning plist (no `:async`/`:progress-fn`/`:cancel-check-fn`), coherent window-gain calibrated (`:scale :db`/`:linear`/`:power`, `:floor-db`, `:channel`, `:columns` max-pooled, `:format :f32`/`:f64`, `:region` slice-only, default `nearest-pow2(43 ms)`). Refuse results exceeding `*cache-budget-mb*` unless `:columns` is given, suggesting a `:columns` number.
+  - [x] Test all 7 signal classes + exact dBFS calibration + Welch PSD + budget refusal error + `spectral` chains + mutation checks.
 
 - [ ] **Task 9 (`S`): Integration, scaling, docs, Linux VM check, CI & whole-branch Claude review**
   - [ ] End-to-end `eval-async` progress/cancel & scaling tests across all S2b ops and stacked chains; verify `~/Projects/nami-s2b-listening/`.

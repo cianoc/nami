@@ -221,6 +221,7 @@
    #:trace-partials
    #:average-spectrum
    #:edit-spectrum
+   #:compute-spectrogram
    ;; Stream processes & auditioning (stream.lisp, audition.lisp)
    #:apply-synth
    #:render-sound

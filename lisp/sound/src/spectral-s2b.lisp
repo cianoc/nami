@@ -1823,7 +1823,7 @@ averaged partials never beat, pulse at the hop rate, or drift apart."
                                           (%average-peak-frame-power parent pwin cancel-check)
                                           1.0d0))
                               (thr-e (if (and silence-db (> peak-e 1.0d-30))
-                                         (* peak-e (expt 10.0d0 (/ silence-db 10.0d0)))
+                                         (* peak-e (expt 10.0d0 (/ silence-db 10.0d0)) (- 1.0d0 1.0d-9))
                                          0.0d0)))
                          (when (or (null silence-db) (> peak-e 1.0d-30))
                            (zero-ch in-m2)
@@ -2329,68 +2329,136 @@ magnitudes to 0.0d0, and enforces DC/Nyquist real invariant."
          (sr (spectral-rate parent))
          (out-frames (spectral-audio-frames parent))
          (mcount (spectral-frame-count parent))
+         (fmt (spectral-format parent))
          (dur (/ (float out-frames 1.0d0) (float sr 1.0d0)))
          (bin-hz (/ (float sr 1.0d0) (float fft-size 1.0d0)))
          (analyse-p (eq (spectral-stream-kind parent) :analyse))
          (parent-frame-fn (spectral-frame-fn parent))
-         (stateless-p (and (not stateful) (or analyse-p parent-frame-fn))))
-    (%make-spectral
-     :source-sound (spectral-source-sound parent)
-     :parent parent
-     :operation (list :edit-spectrum :stateful (and stateful t))
-     :rate sr
-     :channels nch
-     :audio-frames out-frames
-     :fft-size fft-size
-     :hop hop
-     :window (spectral-window parent)
-     :frame-count mcount
-     :bin-count nbins
-     :format (spectral-format parent)
-     :map-kind (spectral-map-kind parent)
-     :stream-kind :edit
-     :stream-maker
-     (lambda (cancel-check)
-       (let ((up (%make-spectral-stream parent cancel-check)))
-         (lambda (frame-idx out-mags out-phases)
-           (funcall up frame-idx out-mags out-phases)
-           (let ((t-sec (%edit-frame-time frame-idx fft-size hop sr dur)))
-             (dotimes (c nch)
-               (let ((m (aref out-mags c))
-                     (p (aref out-phases c))
-                     (info (list :frame frame-idx
-                                 :time t-sec
-                                 :channel c
-                                 :channels nch
-                                 :rate sr
-                                 :fft-size fft-size
-                                 :hop hop
-                                 :bin-hz bin-hz
-                                 :frame-count mcount)))
-                 (funcall fn m p info)
-                 (%edit-sanitize-frame! m p nbins "edit-spectrum")))))))
-     :frame-fn
-     (when stateless-p
-       (lambda (channel frame-idx dst-mag dst-phase)
-         (if parent-frame-fn
-             (funcall parent-frame-fn channel frame-idx dst-mag dst-phase)
-             (let ((x-buf (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
-                   (re (make-array nbins :element-type 'double-float :initial-element 0.0d0))
-                   (im (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
-               (%analyse-single-frame parent channel frame-idx dst-mag dst-phase x-buf re im)))
-         (let ((info (list :frame frame-idx
-                           :time (%edit-frame-time frame-idx fft-size hop sr dur)
-                           :channel channel
-                           :channels nch
-                           :rate sr
-                           :fft-size fft-size
-                           :hop hop
-                           :bin-hz bin-hz
-                           :frame-count mcount)))
-           (funcall fn dst-mag dst-phase info)
-           (%edit-sanitize-frame! dst-mag dst-phase nbins "edit-spectrum"))))
-     :window-vec (spectral-window-vec parent)
-     :wola-denom-period (spectral-wola-denom-period parent))))
+         (stateless-p (and (not stateful) (or analyse-p parent-frame-fn)))
+         ;; For :STATEFUL T, a locked incremental sequential cursor ensures FN is
+         ;; called strictly once per (frame, channel) in ascending frame order
+         ;; across SPECTRAL-FRAME block/channel switches, RESYNTHESISE, and
+         ;; multi-consumer pipelines (e.g. COMPUTE-SPECTROGRAM + RESYNTHESISE).
+         (st-lock (when stateful (bt2:make-lock :name "edit-spectrum stateful")))
+         (st-next 0)
+         (st-up nil)
+         (st-mags (when stateful
+                    (let ((v (make-array nch)))
+                      (dotimes (c nch v) (setf (aref v c) (make-array mcount :initial-element nil))))))
+         (st-phases (when stateful
+                      (let ((v (make-array nch)))
+                        (dotimes (c nch v) (setf (aref v c) (make-array mcount :initial-element nil))))))
+         (st-tmp-m (when stateful (allocate-f64-channels nch nbins)))
+         (st-tmp-p (when stateful (allocate-f64-channels nch nbins))))
+    (flet ((ensure-stateful-up-to (target-frame cancel-check)
+             (bt2:with-lock-held (st-lock)
+               (when (< st-next (1+ target-frame))
+                 (unless st-up
+                   (setf st-up (%make-spectral-stream parent cancel-check)))
+                 (loop while (<= st-next target-frame)
+                       do (%check-cancel cancel-check)
+                          (let ((f st-next))
+                            (funcall st-up f st-tmp-m st-tmp-p)
+                            (let ((t-sec (%edit-frame-time f fft-size hop sr dur)))
+                              (dotimes (c nch)
+                                (let ((m (aref st-tmp-m c))
+                                      (p (aref st-tmp-p c))
+                                      (info (list :frame f
+                                                  :time t-sec
+                                                  :channel c
+                                                  :channels nch
+                                                  :rate sr
+                                                  :fft-size fft-size
+                                                  :hop hop
+                                                  :bin-hz bin-hz
+                                                  :frame-count mcount)))
+                                  (funcall fn m p info)
+                                  (%edit-sanitize-frame! m p nbins "edit-spectrum"))))
+                            (dotimes (c nch)
+                              (setf (aref (aref st-mags c) f) (%store-polar-array (aref st-tmp-m c) fmt)
+                                    (aref (aref st-phases c) f) (%store-polar-array (aref st-tmp-p c) fmt)))
+                            (incf st-next)))))))
+      (%make-spectral
+       :source-sound (spectral-source-sound parent)
+       :parent parent
+       :operation (list :edit-spectrum :stateful (and stateful t))
+       :rate sr
+       :channels nch
+       :audio-frames out-frames
+       :fft-size fft-size
+       :hop hop
+       :window (spectral-window parent)
+       :frame-count mcount
+       :bin-count nbins
+       :format fmt
+       :map-kind (spectral-map-kind parent)
+       :stream-kind :edit
+       :stream-maker
+       (if stateful
+           (lambda (cancel-check)
+             (lambda (frame-idx out-mags out-phases)
+               (ensure-stateful-up-to frame-idx cancel-check)
+               (dotimes (c nch)
+                 (replace (aref out-mags c) (%load-polar-array (aref (aref st-mags c) frame-idx)))
+                 (replace (aref out-phases c) (%load-polar-array (aref (aref st-phases c) frame-idx))))))
+           (lambda (cancel-check)
+             (let ((up (%make-spectral-stream parent cancel-check)))
+               (lambda (frame-idx out-mags out-phases)
+                 (funcall up frame-idx out-mags out-phases)
+                 (let ((t-sec (%edit-frame-time frame-idx fft-size hop sr dur)))
+                   (dotimes (c nch)
+                     (let ((m (aref out-mags c))
+                           (p (aref out-phases c))
+                           (info (list :frame frame-idx
+                                       :time t-sec
+                                       :channel c
+                                       :channels nch
+                                       :rate sr
+                                       :fft-size fft-size
+                                       :hop hop
+                                       :bin-hz bin-hz
+                                       :frame-count mcount)))
+                       (funcall fn m p info)
+                       (%edit-sanitize-frame! m p nbins "edit-spectrum"))))))))
+       :block-fn
+       (when stateful
+         (lambda (spec channel block-idx)
+           (declare (ignore spec))
+           (let* ((f-start (* block-idx +spectral-cache-block-frames+))
+                  (f-end (min mcount (+ f-start +spectral-cache-block-frames+)))
+                  (len (- f-end f-start))
+                  (mags (make-array len))
+                  (phases (make-array len)))
+             (when (plusp len)
+               (ensure-stateful-up-to (1- f-end) nil)
+               (let ((cm (aref st-mags channel))
+                     (cp (aref st-phases channel)))
+                 (dotimes (i len)
+                   (setf (aref mags i) (aref cm (+ f-start i))
+                         (aref phases i) (aref cp (+ f-start i))))))
+             (cons mags phases))))
+       :frame-fn
+       (when stateless-p
+         (lambda (channel frame-idx dst-mag dst-phase)
+           (if parent-frame-fn
+               (funcall parent-frame-fn channel frame-idx dst-mag dst-phase)
+               (let ((x-buf (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
+                     (re (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+                     (im (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+                 (%analyse-single-frame parent channel frame-idx dst-mag dst-phase x-buf re im)))
+           (let ((info (list :frame frame-idx
+                             :time (%edit-frame-time frame-idx fft-size hop sr dur)
+                             :channel channel
+                             :channels nch
+                             :rate sr
+                             :fft-size fft-size
+                             :hop hop
+                             :bin-hz bin-hz
+                             :frame-count mcount)))
+             (funcall fn dst-mag dst-phase info)
+             (%edit-sanitize-frame! dst-mag dst-phase nbins "edit-spectrum"))))
+       :window-vec (spectral-window-vec parent)
+       :wola-denom-period (spectral-wola-denom-period parent)))))
 
 (defun edit-spectrum (input fn &key (stateful nil)
                                     (fft-size nil fft-size-p)
@@ -2534,13 +2602,13 @@ Examples (engine):
       (error 'sound-error
              :message (format nil "compute-spectrogram: :CHANNEL must be NIL or a non-negative integer, got ~S."
                               channel)))
-    ;; Resolve input (slice :REGION on SOUND without splicing)
-    (let ((eff-input
-            (if (and (soundp input) region)
-                (multiple-value-bind (r-start r-end r-ch) (resolve-region input region)
-                  (declare (ignore r-ch))
-                  (trim input (engine:samples r-start) (engine:samples r-end)))
-                input)))
+    ;; Resolve input (slice :REGION on SOUND without splicing, keeping any region channel filter)
+    (let ((reg-ch nil)
+          (eff-input input))
+      (when (and (soundp input) region)
+        (multiple-value-bind (r-start r-end r-ch) (resolve-region input region)
+          (setf reg-ch r-ch
+                eff-input (trim input (engine:samples r-start) (engine:samples r-end)))))
       (multiple-value-bind (parent return-sound-p)
           (%resolve-spectral-input eff-input "compute-spectrogram"
                                    fft-size fft-size-p hop hop-p window window-p
@@ -2560,7 +2628,11 @@ Examples (engine):
             (error 'sound-error
                    :message (format nil "compute-spectrogram: :CHANNEL ~D out of range [0, ~D)."
                                     channel nch)))
-          (let* ((out-ch (if channel 1 nch))
+          (let* ((ch-indices (cond
+                               (channel (list channel))
+                               (reg-ch reg-ch)
+                               (t (loop for c below nch collect c))))
+                 (out-ch (length ch-indices))
                  (out-cols (if (zerop mcount)
                                0
                                (if columns (min columns mcount) mcount)))
@@ -2610,67 +2682,66 @@ Examples (engine):
                          (col-init (make-array out-cols :element-type 'bit :initial-element 0))
                          (col-t-sum (make-array out-cols :element-type 'double-float :initial-element 0.0d0))
                          (col-t-cnt (make-array out-cols :element-type 'fixnum :initial-element 0))
-                         (ch-indices (if channel (list channel) (loop for c below nch collect c))))
-                    ;; Stream all STFT frames once, max-pooling calibrated linear amplitudes into columns
-                    ;; (or writing directly when out-cols = mcount).
-                    (let ((pool-amp (make-array out-ch)))
-                      (dotimes (oc out-ch)
-                        (setf (aref pool-amp oc)
-                              (make-array (list out-cols nbins) :element-type 'double-float :initial-element 0.0d0)))
-                      (dotimes (f mcount)
-                        (if analyse-p
-                            (let ((start (%stft-frame-start f fft-size hop)))
-                              (%reader-ensure-range reader start (+ start fft-size) nil)
-                              (dolist (c ch-indices)
-                                (%reader-fill-windowed-frame reader start fft-size pwin c buf nil)
-                                (nami-engine/measure:fft-real buf re im)
-                                (%cartesian->polar re im (aref cur-m c) (aref cur-p c) nbins)))
-                            (funcall stepper f cur-m cur-p))
-                        (let* ((col (if (= out-cols mcount)
-                                        f
-                                        (min (1- out-cols) (floor (* f out-cols) mcount))))
-                               (first-p (zerop (sbit col-init col)))
-                               (t-sec (%edit-frame-time f fft-size hop sr dur)))
-                          (incf (aref col-t-sum col) t-sec)
-                          (incf (aref col-t-cnt col))
-                          (loop for c in ch-indices
-                                for oc from 0
-                                do (let ((mc (the (simple-array double-float (*)) (aref cur-m c)))
-                                         (pa (the (simple-array double-float (* *)) (aref pool-amp oc))))
-                                     (let ((a0 (* (aref mc 0) inv-wsum))
-                                           (al (* (aref mc last-bin) inv-wsum)))
-                                       (if first-p
-                                           (setf (aref pa col 0) a0
-                                                 (aref pa col last-bin) al)
-                                           (progn
-                                             (when (> a0 (aref pa col 0)) (setf (aref pa col 0) a0))
-                                             (when (> al (aref pa col last-bin)) (setf (aref pa col last-bin) al)))))
-                                     (loop for k from 1 below last-bin
-                                           do (let ((ak (* (aref mc k) scale-int)))
-                                                (if first-p
-                                                    (setf (aref pa col k) ak)
-                                                    (when (> ak (aref pa col k))
-                                                      (setf (aref pa col k) ak)))))))
-                          (when first-p (setf (sbit col-init col) 1))))
-                      ;; Finalize column times and convert pooled linear amplitudes to requested scale & format
-                      (dotimes (col out-cols)
-                        (let ((cnt (aref col-t-cnt col)))
-                          (setf (aref times col)
-                                (if (plusp cnt) (/ (aref col-t-sum col) (float cnt 1.0d0)) 0.0d0))))
-                      (dotimes (oc out-ch)
-                        (let ((pa (the (simple-array double-float (* *)) (aref pool-amp oc)))
-                              (dst (aref data oc)))
-                          (if (eq format :f64)
-                              (let ((d64 (the (simple-array double-float (* *)) dst)))
-                                (dotimes (col out-cols)
-                                  (dotimes (k nbins)
-                                    (setf (aref d64 col k)
-                                          (%spectrogram-scale-value (aref pa col k) scale eff-floor)))))
-                              (let ((d32 (the (simple-array single-float (* *)) dst)))
-                                (dotimes (col out-cols)
-                                  (dotimes (k nbins)
-                                    (setf (aref d32 col k)
-                                          (float (%spectrogram-scale-value (aref pa col k) scale eff-floor) 1.0f0))))))))))))
+                         (f64-p (eq format :f64)))
+                    ;; Stream all STFT frames once, writing & max-pooling directly into DATA
+                    ;; (1x peak memory; %SPECTROGRAM-SCALE-VALUE is strictly monotonic on amp >= 0).
+                    (dotimes (f mcount)
+                      (if analyse-p
+                          (let ((start (%stft-frame-start f fft-size hop)))
+                            (%reader-ensure-range reader start (+ start fft-size) nil)
+                            (dolist (c ch-indices)
+                              (%reader-fill-windowed-frame reader start fft-size pwin c buf nil)
+                              (nami-engine/measure:fft-real buf re im)
+                              (%cartesian->polar re im (aref cur-m c) (aref cur-p c) nbins)))
+                          (funcall stepper f cur-m cur-p))
+                      (let* ((col (if (= out-cols mcount)
+                                      f
+                                      (min (1- out-cols) (floor (* f out-cols) mcount))))
+                             (first-p (zerop (sbit col-init col)))
+                             (t-sec (%edit-frame-time f fft-size hop sr dur)))
+                        (incf (aref col-t-sum col) t-sec)
+                        (incf (aref col-t-cnt col))
+                        (loop for c in ch-indices
+                              for oc from 0
+                              do (let ((mc (the (simple-array double-float (*)) (aref cur-m c)))
+                                       (dst (aref data oc)))
+                                   (if f64-p
+                                       (let ((d64 (the (simple-array double-float (* *)) dst))
+                                             (v0 (%spectrogram-scale-value (* (aref mc 0) inv-wsum) scale eff-floor))
+                                             (vl (%spectrogram-scale-value (* (aref mc last-bin) inv-wsum) scale eff-floor)))
+                                         (if first-p
+                                             (setf (aref d64 col 0) v0
+                                                   (aref d64 col last-bin) vl)
+                                             (progn
+                                               (when (> v0 (aref d64 col 0)) (setf (aref d64 col 0) v0))
+                                               (when (> vl (aref d64 col last-bin)) (setf (aref d64 col last-bin) vl))))
+                                         (loop for k from 1 below last-bin
+                                               do (let ((vk (%spectrogram-scale-value (* (aref mc k) scale-int) scale eff-floor)))
+                                                    (if first-p
+                                                        (setf (aref d64 col k) vk)
+                                                        (when (> vk (aref d64 col k))
+                                                          (setf (aref d64 col k) vk))))))
+                                       (let ((d32 (the (simple-array single-float (* *)) dst))
+                                             (v0 (float (%spectrogram-scale-value (* (aref mc 0) inv-wsum) scale eff-floor) 1.0f0))
+                                             (vl (float (%spectrogram-scale-value (* (aref mc last-bin) inv-wsum) scale eff-floor) 1.0f0)))
+                                         (if first-p
+                                             (setf (aref d32 col 0) v0
+                                                   (aref d32 col last-bin) vl)
+                                             (progn
+                                               (when (> v0 (aref d32 col 0)) (setf (aref d32 col 0) v0))
+                                               (when (> vl (aref d32 col last-bin)) (setf (aref d32 col last-bin) vl))))
+                                         (loop for k from 1 below last-bin
+                                               do (let ((vk (float (%spectrogram-scale-value (* (aref mc k) scale-int) scale eff-floor) 1.0f0)))
+                                                    (if first-p
+                                                        (setf (aref d32 col k) vk)
+                                                        (when (> vk (aref d32 col k))
+                                                          (setf (aref d32 col k) vk)))))))))
+                        (when first-p (setf (sbit col-init col) 1))))
+                    ;; Finalize column times
+                    (dotimes (col out-cols)
+                      (let ((cnt (aref col-t-cnt col)))
+                        (setf (aref times col)
+                              (if (plusp cnt) (/ (aref col-t-sum col) (float cnt 1.0d0)) 0.0d0)))))))
               (list :data data
                     :frames out-cols
                     :stft-frames mcount

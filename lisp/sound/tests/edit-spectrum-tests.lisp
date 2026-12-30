@@ -90,6 +90,8 @@
         (true (<= (abs (%t6-db m-261 m-261-in)) 0.25d0) "Passband 261.6Hz err")
         (true (<= (%t6-db m-392 m-261-in) -60.0d0) "Stopband 392Hz attenuation")))))
 
+(defvar *t7-zero* 0.0d0)
+
 (define-test edit-spectrum-callback-safety-and-stateful-tests
   :parent nami-sound/engine-tests
   (measure:load-harness-library)
@@ -108,7 +110,7 @@
       (is = 0.0d0 (%peak-slice out 0 n)))
 
     ;; 2. NaN and +-Inf in mags OR phases signal SOUND-ERROR
-    (let* ((z (locally (declare (notinline identity)) (identity 0.0d0)))
+    (let* ((z *t7-zero*)
            (nan-val (sb-int:with-float-traps-masked (:invalid) (/ z z)))
            (pinf-val (sb-int:with-float-traps-masked (:overflow :divide-by-zero) (/ 1.0d0 z)))
            (ninf-val (sb-int:with-float-traps-masked (:overflow :divide-by-zero) (/ -1.0d0 z))))
@@ -159,8 +161,9 @@
         (true (>= (%t5-snr-db arr out :start 0 :end n) 250.0d0))))
 
     ;; 5. :stateful t runs strictly once per (frame, channel) in ascending frame order
-    ;;    and supports stateful smoothing across frames
-    (let* ((st (make-sound-from-arrays (list arr (copy-seq arr)) :sample-rate sr :format :f64))
+    ;;    even when *chunk-frames* < n (so :local would split chunks and replay boundary frames!)
+    (let* ((*chunk-frames* 1024)
+           (st (make-sound-from-arrays (list arr (copy-seq arr)) :sample-rate sr :format :f64))
            (calls '())
            (prev-m (list nil nil))
            (e-stateless (edit-spectrum st (lambda (m p info) (declare (ignore m p info)))
@@ -196,6 +199,39 @@
       (let ((count-before (length calls)))
         (sound-samples e-stateful)
         (is = count-before (length calls))))
+
+    ;; 5b. B3 regression: :stateful t on SPECTRAL never replays across spectral-frame
+    ;;     blocks, stereo channel switches, or multiple consumers (spectrogram + resynthesise)
+    (let* ((n-long 16384)
+           (a-long (%t6-make-sine n-long sr 443.1d0 :amp 0.5d0))
+           (s-long (make-sound-from-arrays a-long :sample-rate sr :format :f64))
+           (counter 0)
+           (sp (edit-spectrum (analyse s-long :size 512 :hop 128)
+                              (lambda (m p info)
+                                (declare (ignore p info))
+                                (incf counter)
+                                (setf (aref m 1) (float counter 1.0d0)))
+                              :stateful t)))
+      (is = 1.0d0 (aref (spectral-frame sp 0 0) 1))
+      (is = 65.0d0 (aref (spectral-frame sp 0 64) 1))
+      (is = 128 counter)
+      ;; Consuming the same stateful spectral twice (compute-spectrogram + resynthesise)
+      (let ((mcount (spectral-frame-count sp)))
+        (compute-spectrogram sp)
+        (sound-samples (resynthesise sp))
+        (is = mcount counter)))
+    ;; Stereo spectral channel switch does not replay frames 0..63
+    (let* ((st2 (make-sound-from-arrays (list arr (copy-seq arr)) :sample-rate sr :format :f64))
+           (ch-calls 0)
+           (sp2 (edit-spectrum (analyse st2 :size 512 :hop 128)
+                               (lambda (m p info)
+                                 (declare (ignore m p info))
+                                 (incf ch-calls))
+                               :stateful t))
+           (mc2 (spectral-frame-count sp2)))
+      (spectral-frame sp2 0 0)
+      (spectral-frame sp2 1 0)
+      (is = (* 2 (min 64 mc2)) ch-calls))
 
     ;; 6. INFO plist fields verified
     (let ((seen-info nil))

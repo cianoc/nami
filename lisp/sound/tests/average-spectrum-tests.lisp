@@ -398,6 +398,14 @@
         (true (<= (abs d-skip) 0.5d0) "Default silence-skip err ~,2F dB" d-skip)
         (true (<= (abs (- d-all -6.02d0)) 0.6d0) ":silence-db nil err ~,2F dB vs -6.02" d-all)))
 
+    ;; 1b. B2 regression: :silence-db 0.0d0 must keep peak frame(s) despite FFT Parseval rounding
+    (let* ((sine (%t6-make-sine (floor sr 2) sr 443.1d0 :amp 0.5d0))
+           (s (make-sound-from-arrays sine :sample-rate sr :format :f64))
+           (out (aref (sound-samples (average-spectrum s :duration 0.5d0 :silence-db 0.0d0)) 0))
+           (err-db (%t6-db (%t6-rms out) (%t6-rms sine))))
+      (format t "~&; S2b T6 :silence-db 0.0d0 err=~,2FdB~%" err-db)
+      (true (<= (abs err-db) 0.2d0) ":silence-db 0.0d0 err ~,2F dB" err-db))
+
     ;; 2. Multi-sound weighted pool: two distinct tones (311.3 Hz and 739.7 Hz)
     ;;    with unequal durations (0.5s vs 1.5s) and equal vs 3:1 weights!
     (let* ((a1 (%t6-make-sine (floor sr 2) sr 311.3d0 :amp 0.5d0))

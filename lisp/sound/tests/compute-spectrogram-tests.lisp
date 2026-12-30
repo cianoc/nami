@@ -41,15 +41,23 @@
           (true (< (abs (- v0-pow 1.0d0)) 1.0d-3) "1.0 power got ~,6F" v0-pow)
           (true (< (abs (- v12-db -12.0d0)) 0.01d0) "-12 dBFS got ~,4F dB" v12-db))))
 
-    ;; 2. DC offset 0.5 -> exactly -6.0206 dBFS at bin 0
+    ;; 2. DC offset 0.5 -> exactly -6.0206 dBFS at bin 0, and Nyquist 0.5*(-1)^n -> -6.0206 dBFS at last bin
     (let* ((n 8192)
            (dc (make-array n :element-type 'double-float :initial-element 0.5d0))
-           (s (make-sound-from-arrays dc :sample-rate sr :format :f64))
-           (sg (compute-spectrogram s :fft-size 1024 :hop 256 :scale :db :format :f64))
-           (mid (floor (getf sg :frames) 2))
-           (v-dc (aref (aref (getf sg :data) 0) mid 0)))
-      (true (< (abs (- v-dc (* 20.0d0 (log 0.5d0 10.0d0)))) 0.01d0)
-            "DC 0.5 expected -6.02 dBFS, got ~,4F" v-dc))
+           (nyq (make-array n :element-type 'double-float))
+           (exp-db (* 20.0d0 (log 0.5d0 10.0d0))))
+      (dotimes (i n) (setf (aref nyq i) (if (evenp i) 0.5d0 -0.5d0)))
+      (let* ((sg-dc  (compute-spectrogram (make-sound-from-arrays dc :sample-rate sr :format :f64)
+                                          :fft-size 1024 :hop 256 :scale :db :format :f64))
+             (sg-nyq (compute-spectrogram (make-sound-from-arrays nyq :sample-rate sr :format :f64)
+                                          :fft-size 1024 :hop 256 :scale :db :format :f64))
+             (mid (floor (getf sg-dc :frames) 2))
+             (v-dc  (aref (aref (getf sg-dc :data) 0) mid 0))
+             (v-nyq (aref (aref (getf sg-nyq :data) 0) mid (1- (getf sg-nyq :bins)))))
+        (true (< (abs (- v-dc exp-db)) 0.01d0)
+              "DC 0.5 expected -6.02 dBFS, got ~,4F" v-dc)
+        (true (< (abs (- v-nyq exp-db)) 0.01d0)
+              "Nyquist 0.5 expected -6.02 dBFS, got ~,4F" v-nyq)))
 
     ;; 3. Independent Welch PSD check on white noise:
     ;;    E[amp^2] for interior bin = sigma^2 * 4 * S2 / S1^2
@@ -305,4 +313,8 @@
       (fail (compute-spectrogram s :channel 1) sound-error)
       (fail (compute-spectrogram s :floor-db :bad) sound-error)
       (fail (compute-spectrogram sp :fft-size 128) sound-error)
-      (fail (compute-spectrogram sp :region (list (engine:samples 0) (engine:samples 100))) sound-error))))
+      (fail (compute-spectrogram sp :region (list (engine:samples 0) (engine:samples 100))) sound-error)
+      ;; Forbidden async/progress/cancel keywords must not be accepted
+      (fail (apply #'compute-spectrogram s '(:async t)) program-error)
+      (fail (apply #'compute-spectrogram s (list :progress-fn #'identity)) program-error)
+      (fail (apply #'compute-spectrogram s (list :cancel-check-fn (constantly nil))) program-error))))

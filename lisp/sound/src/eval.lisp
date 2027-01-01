@@ -301,16 +301,17 @@ than a fast samplewise/remapping operation."
                         (if (sound-pull-parent-p s)
                             (when (sound-parent s)
                               (visit (sound-parent s) a b))
-                            (if (%segment-map-has-source-p (sound-segment-map s))
-                                (visit-map s a b)
-                                ;; Synthetic :local sound (e.g. freeze/average resynthesis):
-                                ;; its segment map drops sources, so follow its declared
-                                ;; progress-deps (exact source ranges read), or sound-parent.
-                                (if (sound-progress-deps s)
-                                    (dolist (dep (cdr (sound-progress-deps s)))
-                                      (visit (first dep) (second dep) (third dep)))
-                                    (when (sound-parent s)
-                                      (visit (sound-parent s) 0 (sound-frames (sound-parent s)))))))
+                            (cond
+                              ((sound-progress-deps s)
+                               ;; Explicit progress-deps is authoritative (e.g. synthetic :local
+                               ;; or two-sound static bypass whose segment map keeps both sources
+                               ;; for annotations while reading only one).
+                               (dolist (dep (cdr (sound-progress-deps s)))
+                                 (visit (first dep) (second dep) (third dep))))
+                              ((%segment-map-has-source-p (sound-segment-map s))
+                               (visit-map s a b))
+                              ((sound-parent s)
+                               (visit (sound-parent s) 0 (sound-frames (sound-parent s))))))
                         (when (and (sound-analysis-fn s) (not (sound-analysis-computed-p s)))
                           (record-op s)))
                        (:analyse-local

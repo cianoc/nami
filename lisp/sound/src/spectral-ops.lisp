@@ -816,8 +816,10 @@ traversed block so repeated or forward queries do not replay from frame 0."
            :frame-count (spectral-frame-count parent)
            :bin-count nbins
            :format (spectral-format parent)
-           ;; In-place op: preserves upstream map-kind (:identity or :synthetic)
+           ;; In-place op: preserves upstream provenance (:identity, :synthetic, or :multi)
            :map-kind (spectral-map-kind parent)
+           :provenance (spectral-provenance parent)
+           :dropped-sources (spectral-dropped-sources parent)
            :stream-kind :blur
            :stream-maker
            (lambda (cancel-check)
@@ -1276,6 +1278,8 @@ by %COMPUTE-FREEZE-SNAPSHOT when PARENT is an :ANALYSE spectral."
        :format (spectral-format parent)
        ;; Freeze ALWAYS transitions map-kind to :SYNTHETIC (drops annotations & warns on loops)
        :map-kind :synthetic
+       :provenance nil
+       :dropped-sources (%spectral-dropped-sources-for-synthetic (list parent))
        :stream-kind :freeze
        :stream-maker
        (lambda (cancel-check)
@@ -1541,8 +1545,10 @@ modulation with exact global sample-index phase theta_m[n] = 2*pi*DELTA*(s_m+n)/
      :frame-count mcount
      :bin-count nbins
      :format (spectral-format parent)
-     ;; In-place frequency shift preserves upstream map-kind (:identity or :synthetic)
+     ;; In-place frequency shift preserves upstream provenance (:identity, :synthetic, or :multi)
      :map-kind (spectral-map-kind parent)
+     :provenance (spectral-provenance parent)
+     :dropped-sources (spectral-dropped-sources parent)
      :stream-kind :shift
      :stream-maker
      (lambda (cancel-check)

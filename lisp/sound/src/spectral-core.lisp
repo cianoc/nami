@@ -233,10 +233,16 @@ Examples:
   (frame-count 0 :type (integer 0) :read-only t)
   (bin-count 1025 :type (integer 2) :read-only t)
   (format :f32 :type (member :f32 :f64) :read-only t)
-  ;; Internal S2a-only cumulative provenance relative to SOURCE-SOUND:
-  ;; :IDENTITY  -> (identity-map source-sound)
-  ;; :SYNTHETIC -> (list (%segment nil 0 audio-frames 0))
-  (map-kind :identity :type (member :identity :synthetic) :read-only t)
+  ;; Cumulative provenance relative to upstream sounds:
+  ;; :IDENTITY  -> single unmodified source-sound (identity-map source-sound)
+  ;; :SYNTHETIC -> no live source layers (drops annotations & warns on loops)
+  ;; :MULTI     -> multi-layer or clipped provenance in PROVENANCE: ((sound frames) ...)
+  ;; DROPPED-SOURCES lists any upstream sounds whose annotations were dropped by
+  ;; an upstream synthetic op (e.g. freeze-spectrum / average-spectrum) so
+  ;; RESYNTHESISE still warns once for their lost loops.
+  (map-kind :identity :type (member :identity :synthetic :multi) :read-only t)
+  (provenance nil :read-only t)
+  (dropped-sources nil :read-only t)
   ;; Internal streaming & caching fields
   (stream-kind :analyse :type keyword :read-only t)
   (stream-maker nil :read-only t)
@@ -684,55 +690,161 @@ Examples:
          :bin-count (1+ (floor size 2))
          :format format
          :map-kind :identity
+         :provenance (list (list sound nframes))
+         :dropped-sources nil
          :stream-kind :analyse
          :window-vec win-vec
          :wola-denom-period denom)))))
 
+(defun %spectral-provenance-layers (spec)
+  "Returns SPEC's live provenance layers as a list of (SOUND FRAMES) pairs."
+  (ecase (spectral-map-kind spec)
+    (:identity
+     (or (spectral-provenance spec)
+         (let ((src (spectral-source-sound spec)))
+           (when src (list (list src (sound-frames src)))))))
+    (:synthetic nil)
+    (:multi (spectral-provenance spec))))
+
+(defun %spectral-all-ancestor-sources (spec)
+  "Returns the distinct SOUNDs referenced in SPEC's live provenance or
+DROPPED-SOURCES (preserving order)."
+  (let ((seen (make-hash-table :test #'eq))
+        (out nil))
+    (flet ((add (s)
+             (when (and s (not (gethash s seen)))
+               (setf (gethash s seen) t)
+               (push s out))))
+      (dolist (entry (%spectral-provenance-layers spec))
+        (add (first entry)))
+      (dolist (s (spectral-dropped-sources spec))
+        (add s))
+      (add (spectral-source-sound spec)))
+    (nreverse out)))
+
+(defun %spectral-dropped-sources-for-synthetic (specs)
+  "Collects all distinct ancestor SOUNDs from SPECS for a synthetic op that
+drops all live provenance layers."
+  (let ((seen (make-hash-table :test #'eq))
+        (out nil))
+    (dolist (sp specs (nreverse out))
+      (dolist (s (%spectral-all-ancestor-sources sp))
+        (unless (gethash s seen)
+          (setf (gethash s seen) t)
+          (push s out))))))
+
+(defun %combine-spectral-provenance (sp1 sp2 out-frames)
+  "Combines provenance from two SPECTRAL inputs SP1 and SP2 over OUT-FRAMES.
+Returns (VALUES MAP-KIND PROVENANCE DROPPED-SOURCES)."
+  (let ((layers nil)
+        (dropped nil)
+        (seen-drop (make-hash-table :test #'eq)))
+    (flet ((add-layers (sp)
+             (dolist (entry (%spectral-provenance-layers sp))
+               (push (list (first entry) (min (second entry) out-frames)) layers)))
+           (add-drops (sp)
+             (dolist (s (spectral-dropped-sources sp))
+               (unless (gethash s seen-drop)
+                 (setf (gethash s seen-drop) t)
+                 (push s dropped)))))
+      (add-layers sp1)
+      (add-layers sp2)
+      (add-drops sp1)
+      (add-drops sp2))
+    (setf layers (nreverse layers)
+          dropped (nreverse dropped))
+    (values (if layers :multi :synthetic)
+            layers
+            dropped)))
+
 (defun %spectral->segment-map (spec)
-  "Builds the segment map for RESYNTHESISE from SPEC's internal S2a map-kind,
+  "Builds the segment map for RESYNTHESISE from SPEC's provenance,
 using existing SEGMENTS.LISP constructors only (KEPT is always NIL)."
   (let ((src (spectral-source-sound spec))
         (out-frames (spectral-audio-frames spec)))
     (ecase (spectral-map-kind spec)
       (:identity  (identity-map src))
-      (:synthetic (list (%segment nil 0 out-frames 0))))))
+      (:synthetic (list (%segment nil 0 out-frames 0)))
+      (:multi
+       (let ((layers (%spectral-provenance-layers spec)))
+         (if layers
+             (mapcar (lambda (entry)
+                       (%segment (first entry) 0 (second entry) 0))
+                     layers)
+             (list (%segment nil 0 out-frames 0))))))))
+
+(defun %warn-untracked-spectral-loops (spec map)
+  "Emits one loop-loss warning per whole loop of any ancestor SOUND in SPEC
+whose provenance was dropped or clipped to empty and is therefore absent from
+(ADJOIN (SPECTRAL-SOURCE-SOUND SPEC) (%MAP-SOURCES MAP))."
+  (let ((covered (make-hash-table :test #'eq)))
+    (when (spectral-source-sound spec)
+      (setf (gethash (spectral-source-sound spec) covered) t))
+    (dolist (s (%map-sources map))
+      (setf (gethash s covered) t))
+    (dolist (s (%spectral-all-ancestor-sources spec))
+      (unless (gethash s covered)
+        (setf (gethash s covered) t)
+        (dolist (tr (%version-loops s))
+          (%lose-loop tr))))))
 
 (defun %spectral-collect-deps-and-precomputes (spec)
   "Walks SPEC's spectral DAG in post-order (parents before children), returning
 (VALUES PROGRESS-DEPS PRECOMPUTE-FNS).
 PROGRESS-DEPS is either NIL (meaning follow default segment-map/sound-parent)
-or (:DEPS (SOUND START END) ...) listing the exact source ranges read."
-  (let ((seen-spec (make-hash-table :test #'eql))
+or (:DEPS (SOUND START END) ...) listing the exact source ranges read.
+Each entry in SPECTRAL-PROGRESS-DEPS may be:
+- a SPECTRAL (full span);
+- a 2-element list (SPECTRAL MAX-FRAMES) clipping upstream reads to MAX-FRAMES;
+- a 3-element list (SOUND START END)."
+  (let ((seen-spec (make-hash-table :test #'equal))
+        (seen-pre (make-hash-table :test #'eql))
         (seen-dep (make-hash-table :test #'equal))
         (deps '())
         (has-explicit-deps nil)
         (precomputes '()))
-    (labels ((add-dep (s a b)
+    (labels ((combine-limit (a b)
+               (cond ((null a) b)
+                     ((null b) a)
+                     (t (min a b))))
+             (add-dep (s a b)
                (when (and s (< a b))
                  (let ((key (list (sound-id s) a b)))
                    (unless (gethash key seen-dep)
                      (setf (gethash key seen-dep) t)
                      (push (list s a b) deps)))))
-             (walk (sp)
-               (when (and sp (not (gethash (spectral-id sp) seen-spec)))
-                 (setf (gethash (spectral-id sp) seen-spec) t)
-                 (let ((pdeps (spectral-progress-deps sp)))
-                   (cond
-                     (pdeps
-                      (setf has-explicit-deps t)
-                      (dolist (item (cdr pdeps))
-                        (if (spectralp item)
-                            (walk item)
-                            (add-dep (first item) (second item) (third item)))))
-                     ((spectral-parent sp)
-                      (walk (spectral-parent sp)))
-                     (t
-                      (let ((s (spectral-source-sound sp)))
-                        (when s
-                          (add-dep s 0 (sound-frames s)))))))
-                 (when (spectral-precompute-fn sp)
-                   (push (spectral-precompute-fn sp) precomputes)))))
-      (walk spec)
+             (walk (sp limit)
+               (when sp
+                 (let ((skey (cons (spectral-id sp) limit)))
+                   (unless (gethash skey seen-spec)
+                     (setf (gethash skey seen-spec) t)
+                     (let ((pdeps (spectral-progress-deps sp)))
+                       (cond
+                         (pdeps
+                          (setf has-explicit-deps t)
+                          (dolist (item (cdr pdeps))
+                            (cond
+                              ((spectralp item)
+                               (walk item limit))
+                              ((and (consp item) (spectralp (first item)))
+                               (walk (first item) (combine-limit limit (second item))))
+                              (t
+                               (let ((a (second item))
+                                     (b (if limit (min (third item) limit) (third item))))
+                                 (add-dep (first item) a b))))))
+                         ((spectral-parent sp)
+                          (walk (spectral-parent sp) limit))
+                         (t
+                          (let ((s (spectral-source-sound sp)))
+                            (when s
+                              (add-dep s 0 (if limit
+                                               (min (sound-frames s) limit)
+                                               (sound-frames s))))))))
+                     (when (and (spectral-precompute-fn sp)
+                                (not (gethash (spectral-id sp) seen-pre)))
+                       (setf (gethash (spectral-id sp) seen-pre) t)
+                       (push (spectral-precompute-fn sp) precomputes)))))))
+      (walk spec nil)
       (values (when has-explicit-deps (cons :deps (nreverse deps)))
               (nreverse precomputes)))))
 
@@ -839,90 +951,96 @@ Examples (engine):
                                    (when (= r hop) (setf r 0)))))
                              (%report-progress 1.0d0)
                              out))))))
-            (make-local-sound
-             src
-             (list :resynthesise (spectral-operation spec))
-             map
-             (lambda (in-ignored c-start c-end)
-               (declare (ignore in-ignored))
-               (chunk-op c-start c-end))
-             :frames out-frames
-             :rate rate
-             :channels nch
-             :format fmt
-             :pull-parent-p nil
-             :progress-deps progress-deps
-             :analysis-fn (when precomputes
-                            (lambda (parent-ignored)
-                              (declare (ignore parent-ignored))
-                              (%run-spectral-precomputes precomputes *current-cancel-check-fn*)
-                              t))))
-          (make-whole-buffer-sound
-           src
-           (list :resynthesise (spectral-operation spec))
-           map
-           (lambda (parent cancel-check)
-             (declare (ignore parent))
-             (%check-cancel cancel-check)
-             (let ((outer-pf *current-progress-fn*))
-               (when precomputes
-                 (let ((*current-progress-fn* (%scale-progress-fn outer-pf 0.0d0 0.5d0)))
-                   (%run-spectral-precomputes precomputes cancel-check)))
-               (let ((*current-progress-fn* (if precomputes
-                                                (%scale-progress-fn outer-pf 0.5d0 1.0d0)
-                                                outer-pf))
-                     (out (allocate-f64-channels nch out-frames))
-                     (mcount (spectral-frame-count spec)))
-                 (if (or (zerop out-frames) (zerop mcount))
-                     (progn
-                       (%report-progress 1.0d0)
-                       out)
-                     (multiple-value-bind (win-vec denom-period) (%ensure-spectral-window spec)
-                       (let* ((fft-size (spectral-fft-size spec))
-                              (hop (spectral-hop spec))
-                              (nbins (spectral-bin-count spec))
-                              (stepper (%make-spectral-stream spec cancel-check))
-                              (mags-vec (allocate-f64-channels nch nbins))
-                              (phases-vec (allocate-f64-channels nch nbins))
-                              (re (make-array nbins :element-type 'double-float :initial-element 0.0d0))
-                              (im (make-array nbins :element-type 'double-float :initial-element 0.0d0))
-                              (syn (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
-                              (m-total (float mcount 1.0d0))
-                              (init-r (mod (- fft-size hop) hop)))
-                         (declare (type (simple-array double-float (*)) win-vec denom-period re im syn)
-                                  (type fixnum fft-size hop nbins init-r))
-                         (dotimes (m mcount)
-                           (%check-cancel cancel-check)
-                           (when (zerop (logand m 3))
-                             (%report-progress (* 0.95d0 (/ (float m 1.0d0) m-total))))
-                           (funcall stepper m mags-vec phases-vec)
-                           (let* ((start (%stft-frame-start m fft-size hop))
-                                  (lo (max 0 (- start)))
-                                  (hi (min fft-size (- out-frames start))))
-                             (when (< lo hi)
-                               (dotimes (c nch)
-                                 (%polar->cartesian (aref mags-vec c) (aref phases-vec c) re im nbins)
-                                 (nami-engine/measure:ifft-real re im syn)
-                                 (let ((dst (aref out c)))
-                                   (declare (type (simple-array double-float (*)) dst))
-                                   (loop for k from lo below hi
-                                         for idx = (+ start k)
-                                         do (incf (aref dst idx) (* (aref syn k) (aref win-vec k)))))))))
-                         ;; Normalise by the exact periodic WOLA denominator D[(n + N - H) mod H]
-                         (dotimes (c nch)
-                           (%check-cancel cancel-check)
-                           (let ((dst (aref out c))
-                                 (r init-r))
-                             (declare (type (simple-array double-float (*)) dst)
-                                      (type fixnum r))
-                             (dotimes (n out-frames)
-                               (setf (aref dst n) (/ (aref dst n) (aref denom-period r)))
-                               (incf r)
-                               (when (= r hop) (setf r 0)))))
-                         (%report-progress 1.0d0)
-                         out))))))
-           :frames out-frames
-           :rate rate
-           :channels nch
-           :format fmt
-           :progress-deps progress-deps)))))
+          (let ((res
+                  (make-local-sound
+                   src
+                   (list :resynthesise (spectral-operation spec))
+                   map
+                   (lambda (in-ignored c-start c-end)
+                     (declare (ignore in-ignored))
+                     (chunk-op c-start c-end))
+                   :frames out-frames
+                   :rate rate
+                   :channels nch
+                   :format fmt
+                   :pull-parent-p nil
+                   :progress-deps progress-deps
+                   :analysis-fn (when precomputes
+                                  (lambda (parent-ignored)
+                                    (declare (ignore parent-ignored))
+                                    (%run-spectral-precomputes precomputes *current-cancel-check-fn*)
+                                    t)))))
+            (%warn-untracked-spectral-loops spec map)
+            res))
+          (let ((res
+                  (make-whole-buffer-sound
+                   src
+                   (list :resynthesise (spectral-operation spec))
+                   map
+                   (lambda (parent cancel-check)
+                     (declare (ignore parent))
+                     (%check-cancel cancel-check)
+                     (let ((outer-pf *current-progress-fn*))
+                       (when precomputes
+                         (let ((*current-progress-fn* (%scale-progress-fn outer-pf 0.0d0 0.5d0)))
+                           (%run-spectral-precomputes precomputes cancel-check)))
+                       (let ((*current-progress-fn* (if precomputes
+                                                        (%scale-progress-fn outer-pf 0.5d0 1.0d0)
+                                                        outer-pf))
+                             (out (allocate-f64-channels nch out-frames))
+                             (mcount (spectral-frame-count spec)))
+                         (if (or (zerop out-frames) (zerop mcount))
+                             (progn
+                               (%report-progress 1.0d0)
+                               out)
+                             (multiple-value-bind (win-vec denom-period) (%ensure-spectral-window spec)
+                               (let* ((fft-size (spectral-fft-size spec))
+                                      (hop (spectral-hop spec))
+                                      (nbins (spectral-bin-count spec))
+                                      (stepper (%make-spectral-stream spec cancel-check))
+                                      (mags-vec (allocate-f64-channels nch nbins))
+                                      (phases-vec (allocate-f64-channels nch nbins))
+                                      (re (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+                                      (im (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+                                      (syn (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
+                                      (m-total (float mcount 1.0d0))
+                                      (init-r (mod (- fft-size hop) hop)))
+                                 (declare (type (simple-array double-float (*)) win-vec denom-period re im syn)
+                                          (type fixnum fft-size hop nbins init-r))
+                                 (dotimes (m mcount)
+                                   (%check-cancel cancel-check)
+                                   (when (zerop (logand m 3))
+                                     (%report-progress (* 0.95d0 (/ (float m 1.0d0) m-total))))
+                                   (funcall stepper m mags-vec phases-vec)
+                                   (let* ((start (%stft-frame-start m fft-size hop))
+                                          (lo (max 0 (- start)))
+                                          (hi (min fft-size (- out-frames start))))
+                                     (when (< lo hi)
+                                       (dotimes (c nch)
+                                         (%polar->cartesian (aref mags-vec c) (aref phases-vec c) re im nbins)
+                                         (nami-engine/measure:ifft-real re im syn)
+                                         (let ((dst (aref out c)))
+                                           (declare (type (simple-array double-float (*)) dst))
+                                           (loop for k from lo below hi
+                                                 for idx = (+ start k)
+                                                 do (incf (aref dst idx) (* (aref syn k) (aref win-vec k)))))))))
+                                 ;; Normalise by the exact periodic WOLA denominator D[(n + N - H) mod H]
+                                 (dotimes (c nch)
+                                   (%check-cancel cancel-check)
+                                   (let ((dst (aref out c))
+                                         (r init-r))
+                                     (declare (type (simple-array double-float (*)) dst)
+                                              (type fixnum r))
+                                     (dotimes (n out-frames)
+                                       (setf (aref dst n) (/ (aref dst n) (aref denom-period r)))
+                                       (incf r)
+                                       (when (= r hop) (setf r 0)))))
+                                 (%report-progress 1.0d0)
+                                 out))))))
+                   :frames out-frames
+                   :rate rate
+                   :channels nch
+                   :format fmt
+                   :progress-deps progress-deps)))
+            (%warn-untracked-spectral-loops spec map)
+            res)))))

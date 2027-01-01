@@ -38,6 +38,7 @@
                (:file "stretch")
                (:file "envelopes")
                (:file "spectral-s2b")
+               (:file "spectral-s2c")
                (:file "analysis")
                (:file "stream")
                (:file "audition"))
@@ -70,6 +71,7 @@
                (:file "analysis-tests")
                (:file "spectral-core-segment-tests")
                (:file "s2a-segment-map-tests")
+               (:file "s2c-segment-map-tests")
                (:file "audition-tests")
                (:file "doc-tests")
                ;; Last, since it leaves much garbage, and LOUDNESS-TESTS needs most of a 1 GB heap.

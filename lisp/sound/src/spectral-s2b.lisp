@@ -244,8 +244,10 @@ FRAME-IDX across all NBINS into DST-GAINS."
      :frame-count mcount
      :bin-count nbins
      :format (spectral-format parent)
-     ;; In-place spectral filter preserves upstream map-kind (:identity or :synthetic)
+     ;; In-place spectral filter preserves upstream provenance (:identity, :synthetic, or :multi)
      :map-kind (spectral-map-kind parent)
+     :provenance (spectral-provenance parent)
+     :dropped-sources (spectral-dropped-sources parent)
      :stream-kind :filter
      :stream-maker
      (lambda (cancel-check)
@@ -747,6 +749,8 @@ untouched phases and DC/Nyquist real invariant."
        :bin-count nbins
        :format fmt
        :map-kind (spectral-map-kind parent)
+       :provenance (spectral-provenance parent)
+       :dropped-sources (spectral-dropped-sources parent)
        :stream-kind :gate
        :stream-maker
        (lambda (cancel-check)
@@ -1551,6 +1555,8 @@ mask zero-phase."
          :bin-count nbins
          :format fmt
          :map-kind (spectral-map-kind parent)
+         :provenance (spectral-provenance parent)
+         :dropped-sources (spectral-dropped-sources parent)
          :stream-kind :trace-partials
          :stream-maker
          (lambda (cancel-check)
@@ -2122,6 +2128,8 @@ averaged partials never beat, pulse at the hop rate, or drift apart."
        :format (spectral-format first-p)
        ;; Average ALWAYS transitions map-kind to :SYNTHETIC (drops annotations & warns on loops)
        :map-kind :synthetic
+       :provenance nil
+       :dropped-sources (%spectral-dropped-sources-for-synthetic parents)
        :stream-kind :average
        :stream-maker
        (lambda (cancel-check)
@@ -2470,6 +2478,8 @@ the caller what to pass instead on mismatch."
      :bin-count nbins
      :format fmt
      :map-kind (spectral-map-kind parent)
+     :provenance (spectral-provenance parent)
+     :dropped-sources (spectral-dropped-sources parent)
      :stream-kind :edit
      :stream-maker
      (lambda (cancel-check)

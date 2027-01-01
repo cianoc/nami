@@ -815,31 +815,42 @@ Each entry in SPECTRAL-PROGRESS-DEPS may be:
                      (push (list s a b) deps)))))
              (walk (sp limit)
                (when sp
-                 (let ((skey (cons (spectral-id sp) limit)))
+                 ;; Synthetic ops (freeze-spectrum, average-spectrum) do not map
+                 ;; output time to source time, so any downstream length limit
+                 ;; must stop here instead of clipping their source range.
+                 (let* ((eff-limit (if (eq (spectral-map-kind sp) :synthetic) nil limit))
+                        (skey (cons (spectral-id sp) eff-limit)))
                    (unless (gethash skey seen-spec)
                      (setf (gethash skey seen-spec) t)
-                     (let ((pdeps (spectral-progress-deps sp)))
+                     (let ((pdeps (spectral-progress-deps sp))
+                           (win-pad (spectral-fft-size sp)))
                        (cond
                          (pdeps
                           (setf has-explicit-deps t)
                           (dolist (item (cdr pdeps))
                             (cond
                               ((spectralp item)
-                               (walk item limit))
+                               (walk item eff-limit))
                               ((and (consp item) (spectralp (first item)))
-                               (walk (first item) (combine-limit limit (second item))))
+                               (walk (first item) (combine-limit eff-limit (second item))))
                               (t
-                               (let ((a (second item))
-                                     (b (if limit (min (third item) limit) (third item))))
-                                 (add-dep (first item) a b))))))
+                               (let* ((a (second item))
+                                      (b (third item))
+                                      (clipped-b (cond
+                                                   ((null eff-limit) b)
+                                                   ((zerop eff-limit) 0)
+                                                   (t (min b (+ eff-limit win-pad))))))
+                                 (add-dep (first item) a clipped-b))))))
                          ((spectral-parent sp)
-                          (walk (spectral-parent sp) limit))
+                          (walk (spectral-parent sp) eff-limit))
                          (t
                           (let ((s (spectral-source-sound sp)))
                             (when s
-                              (add-dep s 0 (if limit
-                                               (min (sound-frames s) limit)
-                                               (sound-frames s))))))))
+                              (let ((clipped-end (cond
+                                                   ((null eff-limit) (sound-frames s))
+                                                   ((zerop eff-limit) 0)
+                                                   (t (min (sound-frames s) (+ eff-limit win-pad))))))
+                                (add-dep s 0 clipped-end)))))))
                      (when (and (spectral-precompute-fn sp)
                                 (not (gethash (spectral-id sp) seen-pre)))
                        (setf (gethash (spectral-id sp) seen-pre) t)

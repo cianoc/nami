@@ -222,15 +222,28 @@ and laziness can be tested independently of Task 2/3 DSP."
                 (nami-sound::pull-frames parent 0 (sound-frames parent)))))
          (sp1 (analyse s1 :size 32 :hop 8))
          (sp2 (analyse s2 :size 32 :hop 8)))
-    ;; 1. Clipped progress-deps reports [0, 60) for both s1 (100) and s2 (200)
+    ;; 1. Clipped progress-deps includes up to one FFT window (32) past the 60-frame limit:
+    ;;    [0, 92) for both s1 (100) and s2 (200).
     (let* ((comb-both (%make-dummy-two-sound-spectral sp1 sp2 60 :progress-deps :both)))
       (multiple-value-bind (pdeps pre)
           (nami-sound::%spectral-collect-deps-and-precomputes comb-both)
         (is eq nil pre)
         (is eq :deps (first pdeps))
-        (is equal (list (list (nami-sound::sound-id s1) 0 60) (list (nami-sound::sound-id s2) 0 60))
+        (is equal (list (list (nami-sound::sound-id s1) 0 92) (list (nami-sound::sound-id s2) 0 92))
             (mapcar (lambda (d) (list (nami-sound::sound-id (first d)) (second d) (third d)))
                     (rest pdeps)))))
+    ;; 1b. Length limit MUST stop at any :SYNTHETIC spectral (e.g. freeze-spectrum at 150
+    ;;     on a 200-frame sound clipped to 60 output frames must NOT drop its [lo, hi) dep!).
+    (let* ((sp2-fz (freeze-spectrum sp2 :at (nami:samples 150) :duration (nami:samples 200)))
+           (comb-fz (%make-dummy-two-sound-spectral sp1 sp2-fz 60 :progress-deps :both)))
+      (multiple-value-bind (pdeps pre)
+          (nami-sound::%spectral-collect-deps-and-precomputes comb-fz)
+        (declare (ignore pre))
+        (let ((s2-dep (find (nami-sound::sound-id s2) (rest pdeps)
+                            :key (lambda (d) (nami-sound::sound-id (first d))))))
+          (true s2-dep)
+          (true (> (third s2-dep) 150))
+          (true (< (second s2-dep) (third s2-dep))))))
     ;; 2. First-only progress-deps keeps BOTH annotations in segment map, but
     ;;    %COLLECT-PENDING-HEAVY-OPS only schedules s1, never s2!
     (let* ((comb-first (%make-dummy-two-sound-spectral sp1 sp2 60 :progress-deps :first-only))
@@ -280,6 +293,27 @@ and laziness can be tested independently of Task 2/3 DSP."
       (multiple-value-bind (k v) (nami-sound::%validate-s2c-amount env "test")
         (is eq :envelope k)
         (is = 0.5d0 (nami-sound::%eval-s2c-amount k v 0.5d0 "test"))))
+    ;; Fix 2: envelope curve float rounding overshoot clamps to [0, 1], while functions stay strict
+    (let ((env-hi (nami-sound::%make-envelope
+                   :levels (make-array 1 :element-type 'double-float :initial-element (+ 1.0d0 2.220446049250313d-16))
+                   :times (make-array 0 :element-type 'double-float)
+                   :curves #()
+                   :cum-times (make-array 1 :element-type 'double-float :initial-element 0.0d0)))
+          (env-lo (nami-sound::%make-envelope
+                   :levels (make-array 1 :element-type 'double-float :initial-element -1.0d-16)
+                   :times (make-array 0 :element-type 'double-float)
+                   :curves #()
+                   :cum-times (make-array 1 :element-type 'double-float :initial-element 0.0d0))))
+      (is = 1.0d0 (nami-sound::%eval-s2c-amount :envelope env-hi 0.0d0 "test"))
+      (is = 0.0d0 (nami-sound::%eval-s2c-amount :envelope env-lo 0.0d0 "test")))
+    (fail (nami-sound::%eval-s2c-amount :function (lambda (x) (declare (ignore x)) (+ 1.0d0 2.220446049250313d-16)) 0.5d0 "test") sound-error)
+    ;; Fix 4: symbol naming a function is accepted as :AMOUNT; unbound/macro symbols are refused
+    (defun %s2c-test-amount-sym (tsec) (min 1.0d0 (max 0.0d0 tsec)))
+    (multiple-value-bind (k v) (nami-sound::%validate-s2c-amount '%s2c-test-amount-sym "test")
+      (is eq :function k)
+      (is = 0.25d0 (nami-sound::%eval-s2c-amount k v 0.25d0 "test")))
+    (fail (nami-sound::%validate-s2c-amount 'not-a-bound-fn-xyz "test") sound-error)
+    (fail (nami-sound::%validate-s2c-amount 'when "test") sound-error)
     (fail (nami-sound::%eval-s2c-amount :function (lambda (x) (declare (ignore x)) 1.5d0) 0.5d0 "test") sound-error)
     (fail (nami-sound::%eval-s2c-amount :function (lambda (x) (declare (ignore x)) -0.1d0) 0.5d0 "test") sound-error)
     (fail (nami-sound::%eval-s2c-amount :function (lambda (x) (declare (ignore x)) :bad) 0.5d0 "test") sound-error)
@@ -317,4 +351,37 @@ and laziness can be tested independently of Task 2/3 DSP."
                 (is = 20 (sound-frames sa))
                 (is = 20 (sound-frames sb))
                 sa))))
-      (is = 64 (sound-frames r)))))
+      (is = 64 (sound-frames r)))
+    ;; Fix 3: channel-limited region on stereo A keeps untargeted channel bit-identical
+    ;; and lines up B's matching channel (or mono B) with the targeted channel!
+    (let* ((a-l (make-array 64 :element-type 'double-float :initial-element 0.125d0))
+           (a-r (make-array 64 :element-type 'double-float :initial-element 0.25d0))
+           (b-l (make-array 40 :element-type 'double-float :initial-element -0.5d0))
+           (b-r (make-array 40 :element-type 'double-float :initial-element 0.75d0))
+           (st-a (make-sound-from-arrays (list a-l a-r) :sample-rate 48000 :format :f64))
+           (st-b (make-sound-from-arrays (list b-l b-r) :sample-rate 48000 :format :f64))
+           (mono-b (make-sound-from-arrays b-r :sample-rate 48000 :format :f64))
+           (reg-r (make-region :right-only 10 30 :channels '(1)))
+           ;; Stereo B: fn sees ONLY 1-ch right of A and 1-ch right of B (0.75, not -0.5!)
+           (res-st (nami-sound::%apply-two-sound-region
+                    st-a st-b reg-r 0 "test"
+                    (lambda (sa sb)
+                      (is = 1 (sound-channels sa))
+                      (is = 1 (sound-channels sb))
+                      sb)))
+           (ch-st (sound-samples res-st))
+           ;; Mono B: also lines up with channel 1 of stereo A; channel 0 stays bit-identical
+           (res-mo (nami-sound::%apply-two-sound-region
+                    st-a mono-b reg-r 0 "test"
+                    (lambda (sa sb)
+                      (is = 1 (sound-channels sa))
+                      (is = 1 (sound-channels sb))
+                      sb)))
+           (ch-mo (sound-samples res-mo)))
+      (is equalp a-l (aref ch-st 0))
+      (is = 0.25d0 (aref (aref ch-st 1) 9))
+      (is = 0.75d0 (aref (aref ch-st 1) 10))
+      (is = 0.75d0 (aref (aref ch-st 1) 29))
+      (is = 0.25d0 (aref (aref ch-st 1) 30))
+      (is equalp a-l (aref ch-mo 0))
+      (is = 0.75d0 (aref (aref ch-mo 1) 15)))))

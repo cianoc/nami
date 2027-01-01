@@ -27,8 +27,8 @@ Signals SOUND-ERROR on non-real, NaN, +-Inf, or out-of-range values."
 
 (defun %validate-s2c-amount (amount who)
   "Validates :AMOUNT (finite real in [0, 1], ENVELOPE with all levels in [0, 1],
-or 1-arg pure function). Returns (VALUES KIND VALUE) where KIND is
-:SCALAR, :ENVELOPE, or :FUNCTION."
+or 1-arg pure function or symbol naming a function). Returns (VALUES KIND VALUE)
+where KIND is :SCALAR, :ENVELOPE, or :FUNCTION."
   (cond
     ((realp amount)
      (values :scalar (%check-unit-amount amount who ":AMOUNT")))
@@ -39,18 +39,24 @@ or 1-arg pure function). Returns (VALUES KIND VALUE) where KIND is
      (values :envelope amount))
     ((functionp amount)
      (values :function amount))
+    ((and (symbolp amount) (fboundp amount)
+          (not (macro-function amount)) (not (special-operator-p amount)))
+     (values :function (symbol-function amount)))
     (t
      (error 'sound-error
-            :message (format nil "~A: :AMOUNT must be a real in [0, 1], an ENVELOPE, or a 1-arg function, got ~S."
+            :message (format nil "~A: :AMOUNT must be a real in [0, 1], an ENVELOPE, or a 1-arg function (or symbol naming one), got ~S."
                              who amount)))))
 
 (defun %eval-s2c-amount (kind amount time-sec who)
-  "Evaluates validated :AMOUNT at TIME-SEC (double-float), validating that
-envelope and function outputs remain finite and in [0, 1]."
+  "Evaluates validated :AMOUNT at TIME-SEC (double-float).
+Envelope levels are validated eagerly in [0, 1], so curve evaluation clamps
+tiny floating-point rounding drift into [0, 1] (still rejecting NaN/Inf).
+Function return values are checked strictly against [0, 1]."
   (ecase kind
     (:scalar amount)
     (:envelope
-     (%check-unit-amount (envelope-at amount time-sec) who ":AMOUNT envelope value"))
+     (let ((d (%check-finite-real (envelope-at amount time-sec) who ":AMOUNT envelope value")))
+       (max 0.0d0 (min 1.0d0 d))))
     (:function
      (%check-unit-amount (funcall amount time-sec) who ":AMOUNT function return value"))))
 
@@ -161,14 +167,26 @@ Returns (VALUES SP-A SP-B RETURN-SOUND-P OUT-FRAMES OUT-FORMAT)."
 (defun %apply-two-sound-region (a b region crossfade who fn)
   "Applies two-sound operation FN to REGION of SOUND A aligned with the prefix
 of SOUND B, splicing the result back into A with CROSSFADE. Keeps the region's
-exact length; signals SOUND-ERROR if B is shorter than the region."
+exact length; signals SOUND-ERROR if B is shorter than the region. When REGION
+targets a channel subset of A, untargeted channels stay bit-identical and B's
+matching channels (or all of B when B's channel count equals the subset length)
+line up with the targeted channels."
   (unless (and (soundp a) (soundp b))
     (error 'sound-error
            :message (format nil "~A: :REGION applies only when both inputs are SOUNDs." who)))
-  (%check-two-sounds-compatible a b who)
+  (unless (= (sound-rate a) (sound-rate b))
+    (error 'sound-error
+           :message (format nil "~A: sample-rate mismatch (~D Hz vs ~D Hz); use RESAMPLE first."
+                            who (sound-rate a) (sound-rate b))))
   (multiple-value-bind (r-start r-end r-channels) (resolve-region a region)
-    (declare (ignore r-channels))
-    (let ((reg-len (- r-end r-start)))
+    (let* ((reg-len (- r-end r-start))
+           (nch-a (sound-channels a))
+           (nch-b (sound-channels b)))
+      (unless (or (= nch-b nch-a)
+                  (and r-channels (= nch-b (length r-channels))))
+        (error 'sound-error
+               :message (format nil "~A: channel-count mismatch (~D vs ~D); use TO-STEREO or TO-MONO first."
+                                who (if r-channels (length r-channels) nch-a) nch-b)))
       (when (< (sound-frames b) reg-len)
         (error 'sound-error
                :message (format nil "~A: second sound (~D frames) is shorter than region (~D frames)."
@@ -176,5 +194,19 @@ exact length; signals SOUND-ERROR if B is shorter than the region."
       (apply-to-region
        a region
        (lambda (sub-a)
-         (funcall fn sub-a (%subsound-slice b 0 reg-len)))
+         (let ((sub-b (%subsound-slice b 0 reg-len)))
+           (if (null r-channels)
+               (funcall fn sub-a sub-b)
+               (let* ((a-chs (split-channels sub-a))
+                      (target-a (merge-channels (mapcar (lambda (c) (nth c a-chs)) r-channels)))
+                      (target-b (if (= nch-b nch-a)
+                                    (let ((b-chs (split-channels sub-b)))
+                                      (merge-channels (mapcar (lambda (c) (nth c b-chs)) r-channels)))
+                                    sub-b))
+                      (proc-target (funcall fn target-a target-b))
+                      (proc-chs (split-channels proc-target)))
+                 (merge-channels
+                  (loop for c below nch-a
+                        for pos = (position c r-channels)
+                        collect (if pos (nth pos proc-chs) (nth c a-chs))))))))
        :crossfade crossfade))))

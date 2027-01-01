@@ -181,3 +181,59 @@
 
     ;; Source immutability
     (is equalp orig (aref (sound-samples s0) 0))))
+
+(define-test s2b-t2-stacked-progress-no-jump-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  (let* ((sr 48000)
+         (n 48000) ; 1.0 s
+         (arr (make-array n :element-type 'double-float))
+         (tmp-wav (format nil "/tmp/nami-s2b-t2-prog-~D-~D-~D.wav"
+                          (sb-posix:getpid) (get-internal-real-time) (random 1000000))))
+    (dotimes (i n)
+      (setf (aref arr i) (* 0.35d0 (sin (/ (* 2.0d0 pi 443.1d0 i) sr)))))
+    (let ((s (make-sound-from-arrays arr :sample-rate sr :format :f64)))
+      (write-sound s tmp-wav :bit-depth 24)
+      (unwind-protect
+           (let* ((f-snd (read-sound tmp-wav))
+                  (cases
+                    (list
+                     ;; 1. whole-on-whole: pitch-shift on time-stretch (:phase-vocoder)
+                     (cons :whole-on-whole
+                           (pitch-shift (time-stretch s 1.25d0 :method :phase-vocoder :fft-size 2048 :hop 512)
+                                        5 :method :phase-vocoder :formants :keep :fft-size 2048 :hop 512))
+                     ;; 2. whole-on-local: pitch-shift (:keep) on gain & blur on shift-spectrum
+                     (cons :whole-on-gain
+                           (pitch-shift (gain s -3.0d0) 5 :method :phase-vocoder :formants :keep :fft-size 2048 :hop 512))
+                     (cons :whole-on-shift
+                           (blur-spectrum (shift-spectrum s 50.0d0 :fft-size 2048 :hop 512) 0.05d0 :fft-size 2048 :hop 512))
+                     ;; 3. local-on-whole: shift-spectrum on pitch-shift & freeze-spectrum on pitch-shift
+                     (cons :local-shift-on-whole
+                           (shift-spectrum (pitch-shift s 5 :method :phase-vocoder :formants :shift :fft-size 2048 :hop 512)
+                                           50.0d0 :fft-size 2048 :hop 512))
+                     (cons :local-freeze-on-whole
+                           (freeze-spectrum (pitch-shift s 5 :method :phase-vocoder :formants :shift :fft-size 2048 :hop 512)
+                                            :at 0.25d0 :duration 0.5d0 :fft-size 2048 :hop 512))
+                     ;; 4. whole-on-file: pitch-shift (:keep) on file-backed sound
+                     (cons :whole-on-file
+                           (pitch-shift f-snd 5 :method :phase-vocoder :formants :keep :fft-size 2048 :hop 512)))))
+             (dolist (c cases)
+               (destructuring-bind (tag . snd) c
+                 (clear-cache)
+                 (let ((progs '()))
+                   (nami-sound::pull-frames snd 0 (sound-frames snd)
+                                            :progress-fn (lambda (p) (push p progs)))
+                   (let* ((asc (nreverse progs))
+                          (first-pos (find-if #'plusp asc))
+                          (max-jump (loop for (a b) on asc while b maximize (- b a))))
+                     (format t "~&; S2b T2 progress (~22A): n=~3D first+=~,3F max-jump=~,3F last=~,3F~%"
+                             tag (length asc) (or first-pos 0.0d0) max-jump (car (last asc)))
+                     (is = 1.0d0 (car (last asc)))
+                     (true (loop for (a b) on asc while b always (<= a (+ b 1.0d-9)))
+                           "~A progress not monotonic" tag)
+                     (true (and first-pos (<= first-pos 0.20d0))
+                           "~A first positive progress ~,3F jumped > 0.20" tag first-pos)
+                     (true (<= max-jump 0.20d0)
+                           "~A progress jump ~,3F > 0.20" tag max-jump))))))
+        (when (probe-file tmp-wav)
+          (ignore-errors (delete-file tmp-wav)))))))

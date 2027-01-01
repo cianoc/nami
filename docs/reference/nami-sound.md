@@ -167,6 +167,64 @@ Examples:
 => T
 ```
 
+### average-spectrum
+
+`(input &key (duration nil) (weights nil) (silence-db -60.0d0) (phase :coherent) (seed 20261220) (channel-link t) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+
+Averages the spectrum of INPUT over time (or across a list of inputs) into a
+single steady sound or SPECTRAL of length DURATION (defaulting to INPUT's
+duration, or the first input's duration when INPUT is a list).
+
+INPUT may be a single SOUND, a single SPECTRAL, a non-empty list of SOUNDs
+(sharing sample rate and channel count), or a non-empty list of SPECTRALs
+(sharing sample rate, channel count, FFT size, hop, and window). Optional
+:WEIGHTS is a list of non-negative reals matching the number of inputs (default
+equal weight per input, normalized to sum to 1).
+
+By default, frames quieter than :SILENCE-DB (default -60.0 dB, finite real <= 0)
+relative to each input's peak frame power are skipped so pauses and trailing
+silence do not lower the averaged level. Pass :SILENCE-DB NIL to include every
+frame. A completely silent input in a list still counts towards :WEIGHTS (for
+example, a tone averaged equally with silence comes out 3 dB lower).
+
+Resynthesis reuses FREEZE-SPECTRUM's phase handling (:PHASE :COHERENT default
+or :RANDOM, :SEED, :CHANNEL-LINK T default) with centered-window mainlobe phase
+alignment so tonal partials stay steady without inter-bin beating, hop-rate
+pulsing, or audible loops, while noisy/percussive bands stay diffuse. Averaged
+bass and narrow low-frequency bands waver naturally like stationary Gaussian
+noise of the same spectrum. If two notes fall into the same frequency bin
+(either at different times in one sound or across pooled inputs), the resulting
+bin's pitch is the power-weighted mean of their tracked instantaneous
+frequencies, which leans up to about 0.5 Hz towards the bin's centre because
+in-bin windowed power weights notes nearer the bin centre slightly higher.
+Note that tones in sounds shorter than about 0.5 s (at the default 85 ms
+:FFT-SIZE) read low in single-frequency peak level due to boundary-frame
+window truncation (total RMS stays accurate). Averaging a whole spoken
+recording turns it into voice-shaped noise, and moving bass or melodic notes
+blend into a slow swell; for a steady pitched drone, average a single held
+vowel or sustained note using :REGION.
+
+When INPUT is a SOUND (or list of SOUNDs), :FFT-SIZE defaults to the power of
+two nearest 85 ms (2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with
+:HOP FFT-SIZE/4. Streaming analysis uses O(N) time and O(FFT-SIZE) working
+memory; SPECTRAL-FRAME is O(1) closed-form and resynthesis streams piece by
+piece (:LOCAL).
+
+Whole-sound averaging drops regions, marks, labels, exactness, and emits one
+warning for dropped loops. Inside :REGION (single SOUND input only), prefix
+annotations stay in place, suffix annotations shift by the length change,
+interior annotations are dropped, straddling regions/labels split at the region,
+and any loop touching the region drops with one warning.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-silence 0.1d0 :sample-rate 48000 :format :f64))
+       (a (average-spectrum s :duration 0.25d0 :fft-size 64 :hop 16)))
+  (list (soundp a) (sound-frames a)))
+=> (T 12000)
+```
+
 ### await-sound
 
 `(future &key timeout)`
@@ -284,6 +342,52 @@ Examples:
        (s2 (make-sound-from-arrays #(0.0 0.5 -0.5))))
   (getf (compare-sounds s1 s2) :max-abs-diff))
 => 0.0d0
+```
+
+### compute-spectrogram
+
+`(input &key (scale :db) (floor-db -120.0d0) (channel nil) (columns nil) (format :f32) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region)`
+
+Synchronously computes a coherent window-gain calibrated spectrogram of INPUT
+(a SOUND or SPECTRAL) and returns a property list:
+  (:DATA :FRAMES :STFT-FRAMES :BINS :CHANNELS :CHANNEL :RATE :FFT-SIZE :HOP
+   :WINDOW :BIN-HZ :TIMES :FREQS :SCALE :FLOOR-DB :FORMAT :DURATION).
+
+Calibration: every interior bin magnitude is scaled by 2 / sum(window) and DC /
+Nyquist by 1 / sum(window), so a 0 dBFS on-bin sinusoid reads 0.0 dBFS in :DB
+mode (1.0 in :LINEAR and :POWER) regardless of :FFT-SIZE or :WINDOW.
+
+Options:
+- :SCALE (:DB default, :LINEAR, or :POWER).
+- :FLOOR-DB (default -120.0 dB, finite real) clamps values in :DB mode.
+- :CHANNEL (default NIL = all channels, or integer channel index in [0, NCH)).
+  Takes precedence over any channel filter on :REGION (for example, :CHANNEL 1
+  with a :REGION limited to channels 0 and 2 returns channel 1). When :REGION
+  selects a channel subset and :CHANNEL is NIL, :CHANNELS reports the returned
+  channel count while :CHANNEL remains NIL (the plist does not list which
+  original channel indices were selected). :DATA is always a SIMPLE-VECTOR of
+  length :CHANNELS where each element is a
+  2D (SIMPLE-ARRAY <SINGLE-FLOAT|DOUBLE-FLOAT> (:FRAMES :BINS)) matrix.
+- :COLUMNS (default NIL = all STFT frames, or positive integer) downsamples
+  time columns by max-pooling across STFT frames so short transients and hits
+  remain visible at low zoom levels.
+- :FORMAT (:F32 default or :F64) selects the storage element type of :DATA.
+- :REGION (SOUND input only) restricts analysis to the resolved region slice.
+- :FFT-SIZE (default power of two nearest 43 ms on SOUND), :HOP (default
+  FFT-SIZE/4), and :WINDOW (default :HANN) apply to SOUND input only and signal
+  SOUND-ERROR on SPECTRAL input.
+
+Memory safety: when :COLUMNS is NIL and the resulting :DATA matrices would
+exceed *CACHE-BUDGET-MB*, signals SOUND-ERROR with a suggested :COLUMNS value
+that fits within the budget.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.5d0 -0.5d0) :sample-rate 48000 :format :f64))
+       (sg (compute-spectrogram s :fft-size 64 :hop 16)))
+  (list (getf sg :bins) (getf sg :channels) (getf sg :scale)))
+=> (33 1 :DB)
 ```
 
 ### copy
@@ -413,6 +517,87 @@ Examples:
        (d (dither-tpdf s :bits 16)))
   (list (sound-frames d) (first (sound-operation d))))
 => (3 :DITHER)
+```
+
+### edit-spectrum
+
+`(input fn &key (stateful nil) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+
+Applies user callback FN in-place to every STFT frame and channel of INPUT.
+
+Two modes:
+- Stateless (default, :STATEFUL NIL): pass a pure 3-argument function
+  (LAMBDA (MAGS PHASES INFO) ...) when each frame depends only on its own
+  bins and INFO. MAGS and PHASES are mutable
+  (SIMPLE-ARRAY DOUBLE-FLOAT (BIN-COUNT)) vectors reused across frames (so copy
+  them with e.g. COPY-SEQ if a callback retains a previous frame instead of
+  keeping the vector reference), and INFO is the plist
+  (:FRAME :TIME :CHANNEL :CHANNELS :RATE :FFT-SIZE :HOP :BIN-HZ :FRAME-COUNT).
+  Without :STATEFUL T, FN may run on another thread, in any frame order, and
+  more than once for the same frame (under :LOCAL chunked resynthesis or cache
+  eviction).
+- Stateful (:STATEFUL T): pass a 0-argument maker function
+  (LAMBDA () (LET ((STATE ...)) (LAMBDA (MAGS PHASES INFO) ...)))
+  when the edit carries state from earlier frames (such as an exponential
+  spectral tail or moving smoother). The maker is called once at frame 0 for
+  each sequential run so every run starts with fresh, isolated state — retries
+  after errors or cancellation, repeated reads, and concurrent threads never
+  corrupt each other, and streaming memory stays O(FFT-SIZE).
+  IMPORTANT: allocate mutable state INSIDE the maker, not outside it; creating
+  shared mutable state outside the maker breaks replay, retries, and thread
+  safety. Also keep one state slot per channel indexed by (GETF INFO :CHANNEL),
+  because the frame function is called once per channel on each frame — sharing
+  one buffer across channels leaks one channel's state into the other. On a
+  SPECTRAL object, random-access SPECTRAL-FRAME replays from frame 0 with a
+  fresh maker call on cache misses.
+
+A mismatch between FN and :STATEFUL (e.g. a 3-argument function with
+:STATEFUL T, or a 0-argument maker without :STATEFUL T) signals SOUND-ERROR.
+
+After the frame function returns, negative magnitudes are clamped to 0.0d0,
+any NaN or +-Inf in MAGS or PHASES signals SOUND-ERROR, and the DC/Nyquist
+zero-imaginary invariant (phase 0 or pi) is enforced. Errors signalled by FN
+propagate cleanly without poisoning the cache.
+
+When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 43 ms
+(1024 at 22.05 kHz, 2048 at 44.1/48 kHz, 4096 at 96 kHz) with :HOP FFT-SIZE/4.
+Polymorphic: accepts a SOUND (returning a lazy SOUND, optionally scoped by
+:REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION,
+:FFT-SIZE, :HOP, and :WINDOW signal SOUND-ERROR on SPECTRAL input). Regions,
+marks, labels, and loops stay in place (or remain dropped if upstream was
+synthetic). PCM exactness is dropped.
+
+Examples (engine):
+
+```lisp
+;; Stateless (default): pure 3-argument (mags phases info) function
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.25d0 -0.25d0) :sample-rate 48000 :format :f64))
+       (e (edit-spectrum s (lambda (mags phases info)
+                             (declare (ignore phases info))
+                             (dotimes (k (length mags))
+                               (setf (aref mags k) (* 0.5d0 (aref mags k)))))
+                         :fft-size 64 :hop 16)))
+  (list (soundp e) (sound-frames e)))
+=> (T 4)
+
+;; Stateful (:stateful t): 0-argument maker with per-channel state
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.25d0 -0.25d0) :sample-rate 48000 :format :f64))
+       (e (edit-spectrum s (lambda ()
+                             (let ((prev nil))
+                               (lambda (mags phases info)
+                                 (declare (ignore phases))
+                                 (unless prev
+                                   (setf prev (make-array (getf info :channels) :initial-element nil)))
+                                 (let* ((c (getf info :channel))
+                                        (pm (aref prev c)))
+                                   (if pm
+                                       (dotimes (k (length mags))
+                                         (let ((v (max (aref mags k) (* 0.8d0 (aref pm k)))))
+                                           (setf (aref mags k) v (aref pm k) v)))
+                                       (setf (aref prev c) (copy-seq mags)))))))
+                         :stateful t :fft-size 64 :hop 16)))
+  (list (soundp e) (sound-frames e)))
+=> (T 4)
 ```
 
 ### envelope-at
@@ -597,6 +782,56 @@ Examples:
 => 0.0d0
 ```
 
+### filter-spectrum
+
+`(input shape &key (unit :linear) (interp :log) (time-varying nil) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+
+Shapes the magnitude spectrum of INPUT by a zero-phase frequency response
+SHAPE while leaving phases untouched (preserving stereo imaging).
+
+SHAPE may be given in three forms:
+- A non-empty breakpoint list '((FREQ GAIN) ...) with non-decreasing
+  frequencies in Hz (clamped flat outside the endpoints). :INTERP :LOG
+  (default) interpolates along log-frequency (falling back to linear on
+  segments starting at 0 Hz, giving exact dB/octave slopes in :UNIT :DB);
+  :INTERP :LINEAR interpolates linearly in Hz.
+- A NAMI-SOUND:ENVELOPE whose x-axis is frequency in Hz directly (evaluated
+  via ENVELOPE-AT at each bin frequency).
+- A function of (FREQ-HZ) returning the gain at FREQ-HZ, or with
+  :TIME-VARYING T a function of (FREQ-HZ TIME-SEC) evaluated per STFT frame
+  at the frame-centre time in seconds (within the sound or :REGION).
+
+:UNIT is :LINEAR (default; gains must be finite and >= 0) or :DB (finite
+decibels; <= -120 dB maps to 0.0). Non-finite gains (NaN/Inf) or negative
+linear gains signal SOUND-ERROR.
+
+When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 43 ms
+(1024 at 22.05 kHz, 2048 at 44.1/48 kHz, 4096 at 96 kHz) with :HOP FFT-SIZE/4,
+giving ~23 Hz bin spacing at 48 kHz while keeping circular time spread modest.
+Steep edges spread hits symmetrically (pre- and post-ringing) across the STFT
+frame and can wrap around the frame boundary. At the default 43 ms size
+(2048 at 48 kHz), transitions at least ~200 Hz wide (about 8-10 bins; roughly
+<= 48 dB/oct above 2 kHz or <= 24 dB/oct around 500 Hz) keep circular
+wrap-around below -60 dB and -40 dB pre-ringing under ~4 ms. Brick-wall steps
+spread to +-21 ms at -60 dB (-50 dB wrap-around) and narrow < 100 Hz notches
+or bandpasses wrap across the frame (-17 to -29 dB); use a larger :FFT-SIZE or
+wider transitions on percussive material.
+
+Polymorphic: accepts a SOUND (returning a lazy piece-by-piece :LOCAL SOUND,
+optionally scoped by :REGION with :CROSSFADE) or a SPECTRAL (returning a lazy
+SPECTRAL; :REGION, :FFT-SIZE, :HOP, and :WINDOW signal SOUND-ERROR on SPECTRAL
+input). Regions, marks, labels, and loops stay in place (or remain dropped if
+upstream was synthetic). PCM exactness is dropped.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.25d0 -0.25d0) :sample-rate 48000 :format :f64))
+       (f (filter-spectrum s '((0 1.0) (24000 1.0)) :fft-size 64 :hop 16)))
+  (list (soundp f) (sound-frames f)))
+=> (T 4)
+```
+
 ### find-label
 
 `(sound name)`
@@ -772,6 +1007,76 @@ Examples:
 (let ((s (make-sound-from-arrays #(0.5d0 -0.5d0) :format :f64)))
   (aref (sound-samples (gain s 2.0d0 :unit :linear)) 0))
 => #(1.0d0 -1.0d0)
+```
+
+### gate-spectrum
+
+`(input threshold &key (mode :db) (floor -18.0d0) (knee 6.0d0) (release 0.06d0) (freq-smooth 2) (channel-link t) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+
+Attenuates quiet STFT bins below THRESHOLD (in dB) while leaving louder bins
+and all phases untouched (zero-phase, preserving stereo imaging).
+
+Bin levels are calibrated by coherent window gain (a 0 dBFS full-scale sinusoid
+reads 0 dBFS regardless of :FFT-SIZE or :WINDOW):
+- :MODE :DB (default) compares each bin directly against THRESHOLD in dBFS
+  (finite real in [-1000, 1000]).
+- :MODE :RELATIVE compares each bin against (frame-peak-dBFS + THRESHOLD), so
+  negative values (e.g. -24) keep bins within 24 dB of each frame's loudest bin.
+
+Musical-noise (ringing) and tail-breakup protections:
+- :FLOOR (default -18 dB, finite real in [-1000, 0]) controls how much hiss or
+  room noise remains in pauses: an even low bed masks stray noise peaks instead
+  of exposing them against silence. Lowering :FLOOR cuts pauses deeper but
+  brings back stray-peak ringing (trade-off: -12 dB is gentler, -24 dB is
+  quieter, -80 or <= -120 dB gives deep/hard silence; <= -120 dB maps to exact
+  0.0; 0 dB leaves the signal unchanged).
+- :KNEE (default 6 dB, finite real in [0, 1000]) applies a C1-smooth quadratic
+  soft knee over [THRESHOLD - KNEE/2, THRESHOLD + KNEE/2] on the detector level,
+  joining 0 dB above the knee to a smooth downward-expansion slope (24 / KNEE
+  dB/dB, i.e. 4 dB/dB at default 6 dB, -3 dB when the detector is at THRESHOLD)
+  down to :FLOOR. :KNEE 0 selects a hard binary gate.
+- :FREQ-SMOOTH (default 2, non-negative integer, clamped to bin-count - 1)
+  applies a triangular-weighted power average over +-FREQ-SMOOTH bins on the
+  detector before thresholding to suppress isolated single-bin noise spikes.
+  Because this averages a tone's power with its quieter neighbouring bins, at
+  the defaults a steady tone exactly at THRESHOLD loses about 15 dB (about
+  5.8 dB with :FREQ-SMOOTH 0), reaches -3 dB about 4 dB above THRESHOLD, and
+  passes untouched from about 8 dB above THRESHOLD.
+- Steadier detector (asymmetric power EMA when :RELEASE > 0: 45 ms while opening
+  so stray hiss peaks do not ring, 15 ms while closing so beating partials stay
+  smooth while hiss tails after words settle quickly), blending smoothly to
+  instantaneous power over [THRESHOLD .. THRESHOLD + 4 dB] so hits and onsets
+  open immediately. Very quiet hits only a few dB above THRESHOLD after silence
+  can still be softened on their attack while opening steadying blends out.
+- :RELEASE (default 0.060 s, must be >= 0) applies exponential linear-gain decay
+  when bins close so noise does not chatter and reverb tails or piano fades
+  stay smooth. For noisy speech with crisp pauses and consonants, pass
+  :RELEASE 0.03. Opening is immediate (no attack lag, relying on WOLA window
+  overlap) so quiet hits after silence keep their attack.
+- :CHANNEL-LINK T (default) uses the maximum detector power across channels and
+  applies one shared gain curve so stereo ILD/ITD stay locked and hard-panned
+  sources read the same dBFS level as mono.
+
+When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 43 ms
+(1024 at 22.05 kHz, 2048 at 44.1/48 kHz, 4096 at 96 kHz) with :HOP FFT-SIZE/4.
+Computes piece by piece (:LOCAL) using cached 64-frame checkpoints when upstream
+supports random frame access; keep *CACHE-BUDGET-MB* large enough to hold at
+least one 64-frame block (about 0.5 MB at default :FFT-SIZE 2048 in :F32; the
+default 256 MB is ample even at :FFT-SIZE 262144), or every frame misses the
+cache and replays its block from frame 0, making evaluation very slow.
+Polymorphic: accepts a SOUND (optionally scoped by
+:REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION,
+:FFT-SIZE, :HOP, and :WINDOW signal SOUND-ERROR on SPECTRAL input). Regions,
+marks, labels, and loops stay in place (or remain dropped if upstream was
+synthetic). PCM exactness is dropped.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.25d0 -0.25d0) :sample-rate 48000 :format :f64))
+       (g (gate-spectrum s -40.0d0 :fft-size 64 :hop 16)))
+  (list (soundp g) (sound-frames g)))
+=> (T 4)
 ```
 
 ### history
@@ -1414,14 +1719,23 @@ version. METHOD selects the algorithm:
   of leaving a brick-wall silence cliff (and does not refill above the cutoff
   from the original). With :FORMANTS :KEEP, the shifted sound is filtered by the
   ratio of original to shifted pitch-following Röbel & Rodet (2005) true
-  envelopes (with 20 ms gain smoothing that releases on attacks, envelope level
-  held below the lowest partial, and never mixing original audio back in).
-  Formant correction fades smoothly out for pitches between 700 and 1000 Hz so
-  the highest notes behave like :SHIFT. :FORMANTS :KEEP can make a note up to
-  several dB louder when its lowest partial is the strongest; it suits single
-  voices and solo instruments, while at large shifts of a full mix or piano
-  :METHOD :RUBBERBAND is recommended. A shift of 0 returns the input almost
-  unchanged.
+  envelopes (with smooth peak-gap bridging across wide polyphonic chasms, 20 ms
+  gain smoothing that releases on attacks and note leaps, oversampled period
+  estimation at <= 32 kHz so bright 8 and 16 kHz tones track cleanly,
+  per-channel envelopes blended by spectral similarity under :CHANNEL-LINK T so
+  different high notes on L and R stay balanced (alike stereo shares one joint
+  envelope, while dense unlike stereo estimates per-channel envelopes and takes
+  about 1.6x as long), envelope level held below the lowest partial after
+  smoothing, and never mixing original audio back in).
+  Formant correction fades out locally per bin for sparse partials spaced
+  700-1000 Hz apart so high notes behave like :SHIFT even while a lower note
+  plays underneath and equal-level high dyads keep both notes. :FORMANTS :KEEP
+  can still be up to about 8 dB too loud around 400-700 Hz on tones whose lowest
+  partial is the strongest, and on dense polyphonic chords where a low note's
+  upper harmonics come within 16 dB of a simultaneous high note the high note
+  can still lose level; it suits single voices and solo instruments, while for
+  dense chords, full mixes, or piano at large shifts :METHOD :RUBBERBAND is
+  recommended. A shift of 0 returns the input almost unchanged.
 - :GRANULAR — deterministic overlapping Hann grains (:GRAIN-SIZE, :JITTER, :SEED);
 - :OLA — plain overlap-add with no phase alignment (:GRAIN-SIZE);
 - :DROP-REPEAT — block drop/repeat stretch + zero-order resample (:BLOCK-SIZE);
@@ -2631,6 +2945,77 @@ Examples:
 (let ((m (make-sound-from-arrays #(0.5d0 -0.5d0) :format :f64)))
   (sound-channels (to-stereo m)))
 => 2
+```
+
+### trace-partials
+
+`(input count &key (lo 0.0d0) (hi nil) (floor nil) (hysteresis 3.0d0) (attack 0.02d0) (release 0.04d0) (channel-link t) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+
+Retains only the COUNT strongest tracked spectral partials in each STFT frame
+while zeroing all other bins and keeping phases untouched (zero-phase, preserving
+stereo imaging). COUNT must be a positive integer (clamped internally to at most
+half the bin count).
+
+In most musical signals the strongest partials are the lowest ones (fundamentals
+and lower harmonics); use :LO and :HI (in Hz) to restrict tracking to a higher
+register or narrower band. Tracing many partials on noisy speech consonants or
+broadband cymbals can sound watery because narrow peaks are picked out of noise.
+
+Peak detection, tracking, and anti-flicker protections:
+- Parabolic log-magnitude peak detection (excluding DC and Nyquist) with full
+  monotonic mainlobe masking captures each partial's complete window mainlobe,
+  eliminating hop-rate amplitude beating on off-bin sinusoids. To guarantee
+  clean rejection of DC and Nyquist boundary edges, bin 1 and the bin below
+  Nyquist (~12 Hz from DC/Nyquist at the default frame size) can flicker on
+  cosine-phased frames. With :BLACKMAN-HARRIS, a raw step-edged pure DC or
+  Nyquist offset still leaks slightly at a sound's zero-padded start and end
+  frames (~0.018 peak from a 0.8 DC offset) because the truncated 4-term window
+  creates a small step-response sidelobe peak at bin 4 (and N/2-4); :HANN and
+  :BLACKMAN reject pure DC and Nyquist to exact 0.0. Partials closer than about 4 bins (~47 Hz at the default
+  4096/48 kHz size) overlap in the mainlobe and cannot be followed separately; a
+  higher COUNT helps keep close or colliding partials from fighting over one slot.
+- :LO (default 0 Hz, finite real in [0, 1e9] Hz) and :HI (default NIL = Nyquist,
+  finite real in (:LO, 1e9] Hz) filter partials by their parabolic measured
+  frequency in [LO, HI] Hz.
+- :FLOOR (default NIL = no floor, or finite real in [-1000, 1000] dBFS) ignores
+  peaks weaker than :FLOOR using coherent window-gain calibration (a 0 dBFS
+  sinusoid reads 0 dBFS regardless of :FFT-SIZE or :WINDOW; note that :RECT and
+  :TUKEY read off-bin :FLOOR levels less accurately than smooth bell windows).
+- :HYSTERESIS (default 3.0 dB, finite real in [0, 1000]) gives established
+  tracked partials a bounded incumbency bonus with unified amplitude-EMA
+  strength (20 ms rise / 12 ms fall) across active, releasing, and silent
+  waiting tracks. Incumbency builds over ~60 ms from 0 on new partials, coasts
+  for up to 2 missed frames across partial crossings, drops immediately when a
+  sounding partial loses its slot, and drains against any rival staying at least
+  1.5 dB louder (min(1.5, 0.5 * :HYSTERESIS) dB) so a clearly louder rival wins
+  within ~80 ms. A rival less than 1.5 dB louder may be kept waiting.
+- :ATTACK (default 0.020 s, finite real in [0, 1e6]) and :RELEASE (default
+  0.040 s, finite real in [0, 1e6]) apply smooth exponential birth and death
+  ramps when partials enter or leave.
+- :CHANNEL-LINK T (default) tracks partials from the maximum calibrated magnitude
+  across channels and applies one shared mask so stereo ILD/ITD stay locked and
+  hard-panned sources match mono identically.
+
+When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 85 ms
+(2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with :HOP FFT-SIZE/4
+for high frequency resolution on low notes and close chords. Computes piece by
+piece (:LOCAL) using cached 64-frame checkpoints when upstream supports random
+frame access; keep *CACHE-BUDGET-MB* large enough to hold at least one 64-frame
+block (about 1 MB at default :FFT-SIZE 4096 in :F32; the default 256 MB is ample
+even at :FFT-SIZE 262144), or every frame misses the cache and replays its block
+from frame 0, making evaluation very slow. Polymorphic: accepts a SOUND (optionally scoped by :REGION with
+:CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION, :FFT-SIZE, :HOP,
+and :WINDOW signal SOUND-ERROR on SPECTRAL input). Regions, marks, labels, and
+loops stay in place (or remain dropped if upstream was synthetic). PCM exactness
+is dropped.
+
+Examples (engine):
+
+```lisp
+(let* ((s (make-sound-from-arrays #(0.5d0 -0.5d0 0.25d0 -0.25d0) :sample-rate 48000 :format :f64))
+       (tr (trace-partials s 4 :fft-size 64 :hop 16)))
+  (list (soundp tr) (sound-frames tr)))
+=> (T 4)
 ```
 
 ### trim

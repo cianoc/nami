@@ -211,7 +211,7 @@ at RATIO, returning a vector of f64 arrays of exact length OUT-FRAMES."
              ;; Process in chunks so cancellation is checked and output fills cleanly
              (let ((in-pos 0)
                    (out-pos 0)
-                   (chunk-out 16384))
+                   (chunk-out 4096))
                (loop while (< out-pos out-cap)
                      do (%check-cancel cancel-check)
                         (let* ((rem-in (- in-frames in-pos))

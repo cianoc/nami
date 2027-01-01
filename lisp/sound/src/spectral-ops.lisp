@@ -32,12 +32,12 @@
     (max 64 (min 65536 (ash 1 (round (log target 2.0d0)))))))
 
 (defun %resolve-spectral-input (input who fft-size fft-size-p hop hop-p window window-p region
-                                &key (default-by-time nil))
+                                &key (default-by-time nil) (default-ms 85.0d0))
   "Validates polymorphic INPUT (SOUND or SPECTRAL) for WHO.
 When INPUT is SPECTRAL, signals SOUND-ERROR if SOUND-only options (:REGION,
 :FFT-SIZE, :HOP, :WINDOW) were supplied. When DEFAULT-BY-TIME is true and
-:FFT-SIZE was omitted on a SOUND, chooses the power of two nearest 85 ms.
-Returns (VALUES PARENT-SPECTRAL RETURN-SOUND-P)."
+:FFT-SIZE was omitted on a SOUND, chooses the power of two nearest DEFAULT-MS
+(default 85 ms). Returns (VALUES PARENT-SPECTRAL RETURN-SOUND-P)."
   (cond
     ((spectralp input)
      (when region
@@ -51,7 +51,10 @@ Returns (VALUES PARENT-SPECTRAL RETURN-SOUND-P)."
     ((soundp input)
      (let* ((eff-size (cond
                         (fft-size-p fft-size)
-                        (default-by-time (%default-spectral-fft-size (sound-rate input)))
+                        (default-by-time
+                         (let ((target (max 64.0d0 (* 1.0d-3 (float default-ms 1.0d0)
+                                                      (float (sound-rate input) 1.0d0)))))
+                           (max 64 (min 65536 (ash 1 (round (log target 2.0d0)))))))
                         (t (or fft-size 2048))))
             (eff-hop (or hop (if (and (integerp eff-size) (>= eff-size 4))
                                  (floor eff-size 4)
@@ -77,15 +80,6 @@ Returns (VALUES PARENT-SPECTRAL RETURN-SOUND-P)."
                                  #xFFFFFFFFFFFFFFFF)))
          (u (%u64->unit-double h)))
     (- (* 2.0d0 pi u) pi)))
-
-(declaim (inline %smoothstep))
-(defun %smoothstep (x)
-  "Smooth C1 Hermite ramp mapping <=0 to 0.0d0 and >=1 to 1.0d0."
-  (declare (type double-float x))
-  (let ((u (cond ((<= x 0.0d0) 0.0d0)
-                 ((>= x 1.0d0) 1.0d0)
-                 (t x))))
-    (* u u (- 3.0d0 (* 2.0d0 u)))))
 
 (defun %wola-incoherent-gain (win-vec denom-period)
   "Returns sqrt(mean(DENOM-PERIOD) / mean(WIN-VEC^2)), the exact amplitude scale
@@ -261,58 +255,77 @@ onset/offset-safe local stability for single-frame freeze snapshots."
   (ring-m2 #() :type simple-vector :read-only t)
   (ring-m2v #() :type simple-vector :read-only t) ; valid-omega power (0 on frame 0)
   (ring-w  #() :type simple-vector :read-only t)
-  ;; Cross-channel IPD ring buffers (used when channel-link T and nch > 1)
-  (ring-ir #() :type simple-vector :read-only t)
-  (ring-ii #() :type simple-vector :read-only t)
+  ;; Cross-channel IPD ring buffers (allocated only for channels 1..nch-1 when linked)
+  (ring-ir nil :type (or null simple-vector) :read-only t)
+  (ring-ii nil :type (or null simple-vector) :read-only t)
   ;; Per-channel running sums: vector of (simple-array double-float (nbins))
   (sum-m2  #() :type simple-vector :read-only t)
   (sum-m2v #() :type simple-vector :read-only t)
   (sum-m2w #() :type simple-vector :read-only t)
-  (sum-ir  #() :type simple-vector :read-only t)
-  (sum-ii  #() :type simple-vector :read-only t)
+  (sum-ir  nil :type (or null simple-vector) :read-only t)
+  (sum-ii  nil :type (or null simple-vector) :read-only t)
   ;; Per-frame scratch
   (avg-m   #() :type simple-vector :read-only t)
   (avg-om  #() :type simple-vector :read-only t)
-  (joint-m #() :type (simple-array double-float (*)) :read-only t)
-  (joint-om #() :type (simple-array double-float (*)) :read-only t)
+  (joint-m nil :type (or null (simple-array double-float (*))) :read-only t)
+  (joint-om nil :type (or null (simple-array double-float (*))) :read-only t)
   (raw-alpha #() :type (simple-array double-float (*)) :read-only t)
   (owner   #() :type (simple-array fixnum (*)) :read-only t)
   (peaks   #() :type (simple-array fixnum (*)) :read-only t)
   (flanks  #() :type (simple-array double-float (*)) :read-only t))
 
 (defun %new-blur-state (nch nbins fft-size hop w-frames channel-link seed64 incoh-gain win-dphi)
-  (flet ((mk-2d ()
-           (let ((v (make-array nch)))
-             (dotimes (c nch v)
-               (setf (aref v c)
-                     (make-array (list w-frames nbins)
-                                 :element-type 'double-float
-                                 :initial-element 0.0d0))))))
-    (%make-blur-state
-     :nch nch :nbins nbins :fft-size fft-size :hop hop
-     :w-frames w-frames :channel-link (and channel-link (> nch 1))
-     :seed64 seed64 :incoh-gain incoh-gain :win-dphi win-dphi
-     :prev-ph (allocate-f64-channels nch nbins)
-     :syn-ph  (allocate-f64-channels nch nbins)
-     :smooth-alpha (allocate-f64-channels nch nbins)
-     :ring-m2 (mk-2d)
-     :ring-m2v (mk-2d)
-     :ring-w  (mk-2d)
-     :ring-ir (mk-2d)
-     :ring-ii (mk-2d)
-     :sum-m2  (allocate-f64-channels nch nbins)
-     :sum-m2v (allocate-f64-channels nch nbins)
-     :sum-m2w (allocate-f64-channels nch nbins)
-     :sum-ir  (allocate-f64-channels nch nbins)
-     :sum-ii  (allocate-f64-channels nch nbins)
-     :avg-m   (allocate-f64-channels nch nbins)
-     :avg-om  (allocate-f64-channels nch nbins)
-     :joint-m (make-array nbins :element-type 'double-float :initial-element 0.0d0)
-     :joint-om (make-array nbins :element-type 'double-float :initial-element 0.0d0)
-     :raw-alpha (make-array nbins :element-type 'double-float :initial-element 0.0d0)
-     :owner   (make-array nbins :element-type 'fixnum :initial-element -1)
-     :peaks   (make-array nbins :element-type 'fixnum :initial-element 0)
-     :flanks  (make-array 12 :element-type 'double-float :initial-element 0.0d0))))
+  (let ((link-p (and channel-link (> nch 1))))
+    (flet ((mk-2d ()
+             (let ((v (make-array nch)))
+               (dotimes (c nch v)
+                 (setf (aref v c)
+                       (make-array (list w-frames nbins)
+                                   :element-type 'double-float
+                                   :initial-element 0.0d0)))))
+           (mk-ipd-2d ()
+             (when link-p
+               (let ((v (make-array nch :initial-element nil)))
+                 (loop for c from 1 below nch
+                       do (setf (aref v c)
+                                (make-array (list w-frames nbins)
+                                            :element-type 'double-float
+                                            :initial-element 0.0d0)))
+                 v)))
+           (mk-ipd-1d ()
+             (when link-p
+               (let ((v (make-array nch :initial-element nil)))
+                 (loop for c from 1 below nch
+                       do (setf (aref v c)
+                                (make-array nbins
+                                            :element-type 'double-float
+                                            :initial-element 0.0d0)))
+                 v))))
+      (%make-blur-state
+       :nch nch :nbins nbins :fft-size fft-size :hop hop
+       :w-frames w-frames :channel-link link-p
+       :seed64 seed64 :incoh-gain incoh-gain :win-dphi win-dphi
+       :prev-ph (allocate-f64-channels nch nbins)
+       :syn-ph  (allocate-f64-channels nch nbins)
+       :smooth-alpha (allocate-f64-channels nch nbins)
+       :ring-m2 (mk-2d)
+       :ring-m2v (mk-2d)
+       :ring-w  (mk-2d)
+       :ring-ir (mk-ipd-2d)
+       :ring-ii (mk-ipd-2d)
+       :sum-m2  (allocate-f64-channels nch nbins)
+       :sum-m2v (allocate-f64-channels nch nbins)
+       :sum-m2w (allocate-f64-channels nch nbins)
+       :sum-ir  (mk-ipd-1d)
+       :sum-ii  (mk-ipd-1d)
+       :avg-m   (allocate-f64-channels nch nbins)
+       :avg-om  (allocate-f64-channels nch nbins)
+       :joint-m (when link-p (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+       :joint-om (when link-p (make-array nbins :element-type 'double-float :initial-element 0.0d0))
+       :raw-alpha (make-array nbins :element-type 'double-float :initial-element 0.0d0)
+       :owner   (make-array nbins :element-type 'fixnum :initial-element -1)
+       :peaks   (make-array nbins :element-type 'fixnum :initial-element 0)
+       :flanks  (make-array 12 :element-type 'double-float :initial-element 0.0d0)))))
 
 (defun %blur-refresh-sums (st m)
   "Recomputes running sums directly from the ring buffer in canonical oldest-to-newest
@@ -328,32 +341,44 @@ match continuous streaming bit-for-bit."
       (let ((rm2 (aref (%blur-state-ring-m2 st) c))
             (rmv (aref (%blur-state-ring-m2v st) c))
             (rw  (aref (%blur-state-ring-w st) c))
-            (rir (aref (%blur-state-ring-ir st) c))
-            (rii (aref (%blur-state-ring-ii st) c))
             (sm2 (aref (%blur-state-sum-m2 st) c))
             (smv (aref (%blur-state-sum-m2v st) c))
             (smw (aref (%blur-state-sum-m2w st) c))
-            (sir (aref (%blur-state-sum-ir st) c))
-            (sii (aref (%blur-state-sum-ii st) c)))
-        (declare (type (simple-array double-float (* *)) rm2 rmv rw rir rii)
-                 (type (simple-array double-float (*)) sm2 smv smw sir sii))
+            (has-ipd (and link-p (> c 0))))
+        (declare (type (simple-array double-float (* *)) rm2 rmv rw)
+                 (type (simple-array double-float (*)) sm2 smv smw))
         (dotimes (k nbins)
           (setf (aref sm2 k) 0.0d0
                 (aref smv k) 0.0d0
-                (aref smw k) 0.0d0
-                (aref sir k) 0.0d0
-                (aref sii k) 0.0d0))
-        (dotimes (j cnt)
-          (let ((slot (mod (+ start-f j) w)))
-            (dotimes (k nbins)
-              (let ((m2 (aref rm2 slot k))
-                    (mv (aref rmv slot k)))
-                (incf (aref sm2 k) m2)
-                (incf (aref smv k) mv)
-                (incf (aref smw k) (* mv (aref rw slot k)))
-                (when (and link-p (> c 0))
-                  (incf (aref sir k) (aref rir slot k))
-                  (incf (aref sii k) (aref rii slot k)))))))))))
+                (aref smw k) 0.0d0))
+        (if has-ipd
+            (let ((rir (aref (%blur-state-ring-ir st) c))
+                  (rii (aref (%blur-state-ring-ii st) c))
+                  (sir (aref (%blur-state-sum-ir st) c))
+                  (sii (aref (%blur-state-sum-ii st) c)))
+              (declare (type (simple-array double-float (* *)) rir rii)
+                       (type (simple-array double-float (*)) sir sii))
+              (dotimes (k nbins)
+                (setf (aref sir k) 0.0d0
+                      (aref sii k) 0.0d0))
+              (dotimes (j cnt)
+                (let ((slot (mod (+ start-f j) w)))
+                  (dotimes (k nbins)
+                    (let ((m2 (aref rm2 slot k))
+                          (mv (aref rmv slot k)))
+                      (incf (aref sm2 k) m2)
+                      (incf (aref smv k) mv)
+                      (incf (aref smw k) (* mv (aref rw slot k)))
+                      (incf (aref sir k) (aref rir slot k))
+                      (incf (aref sii k) (aref rii slot k)))))))
+            (dotimes (j cnt)
+              (let ((slot (mod (+ start-f j) w)))
+                (dotimes (k nbins)
+                  (let ((m2 (aref rm2 slot k))
+                        (mv (aref rmv slot k)))
+                    (incf (aref sm2 k) m2)
+                    (incf (aref smv k) mv)
+                    (incf (aref smw k) (* mv (aref rw slot k))))))))))))
 
 (defun %blur-push-input-frame (st m in-mags in-phases &key refresh-sums-p)
   "Pushes raw upstream frame M (IN-MAGS, IN-PHASES) into ST's ring buffer and updates
@@ -378,55 +403,82 @@ PREV-PH and running sums without advancing synthesis phase."
             (rm2 (aref (%blur-state-ring-m2 st) c))
             (rmv (aref (%blur-state-ring-m2v st) c))
             (rw  (aref (%blur-state-ring-w st) c))
-            (rir (aref (%blur-state-ring-ir st) c))
-            (rii (aref (%blur-state-ring-ii st) c))
             (sm2 (aref (%blur-state-sum-m2 st) c))
             (smv (aref (%blur-state-sum-m2v st) c))
             (smw (aref (%blur-state-sum-m2w st) c))
-            (sir (aref (%blur-state-sum-ir st) c))
-            (sii (aref (%blur-state-sum-ii st) c)))
-        (declare (type (simple-array double-float (*)) cm cp pph sm2 smv smw sir sii)
-                 (type (simple-array double-float (* *)) rm2 rmv rw rir rii))
-        (dotimes (k nbins)
-          (let* ((mk (aref cm k))
-                 (m2 (* mk mk))
-                 ;; Frame 0 has no prior frame for instantaneous frequency; exclude it from omega average!
-                 (mv (if (zerop m) 0.0d0 m2))
-                 (pk (aref cp k))
-                 (om-bin (* two-pi-n (float k 1.0d0)))
-                 (om (cond
-                       ((zerop k) 0.0d0)
-                       ((= k (1- nbins)) (if (oddp hop) (* pi inv-hop) 0.0d0))
-                       ((zerop m) om-bin)
-                       (t (+ om-bin (* inv-hop (%princarg (- pk (aref pph k) (* om-bin hop))))))))
-                 (ir 0.0d0)
-                 (ii 0.0d0))
-            (when (and link-p (> c 0) (> k 0) (< k (1- nbins)))
-              (let ((wipd (sqrt (* mk (aref m0 k))))
-                    (dipd (- pk (aref p0 k))))
-                (setf ir (* wipd (cos dipd))
-                      ii (* wipd (sin dipd)))))
-            (when evict-p
-              (let ((om2 (aref rm2 slot k))
-                    (omv (aref rmv slot k)))
-                (decf (aref sm2 k) om2)
-                (decf (aref smv k) omv)
-                (decf (aref smw k) (* omv (aref rw slot k)))
-                (when (and link-p (> c 0))
-                  (decf (aref sir k) (aref rir slot k))
-                  (decf (aref sii k) (aref rii slot k)))))
-            (setf (aref rm2 slot k) m2
-                  (aref rmv slot k) mv
-                  (aref rw  slot k) om
-                  (aref rir slot k) ir
-                  (aref rii slot k) ii)
-            (unless refresh-sums-p
-              (incf (aref sm2 k) m2)
-              (incf (aref smv k) mv)
-              (incf (aref smw k) (* mv om))
-              (when (and link-p (> c 0))
-                (incf (aref sir k) ir)
-                (incf (aref sii k) ii)))))
+            (has-ipd (and link-p (> c 0))))
+        (declare (type (simple-array double-float (*)) cm cp pph sm2 smv smw)
+                 (type (simple-array double-float (* *)) rm2 rmv rw))
+        (if has-ipd
+            (let ((rir (aref (%blur-state-ring-ir st) c))
+                  (rii (aref (%blur-state-ring-ii st) c))
+                  (sir (aref (%blur-state-sum-ir st) c))
+                  (sii (aref (%blur-state-sum-ii st) c)))
+              (declare (type (simple-array double-float (* *)) rir rii)
+                       (type (simple-array double-float (*)) sir sii))
+              (dotimes (k nbins)
+                (let* ((mk (aref cm k))
+                       (m2 (* mk mk))
+                       ;; Frame 0 has no prior frame for instantaneous frequency; exclude it from omega average!
+                       (mv (if (zerop m) 0.0d0 m2))
+                       (pk (aref cp k))
+                       (om-bin (* two-pi-n (float k 1.0d0)))
+                       (om (cond
+                             ((zerop k) 0.0d0)
+                             ((= k (1- nbins)) (if (oddp hop) (* pi inv-hop) 0.0d0))
+                             ((zerop m) om-bin)
+                             (t (+ om-bin (* inv-hop (%princarg (- pk (aref pph k) (* om-bin hop))))))))
+                       (ir 0.0d0)
+                       (ii 0.0d0))
+                  (when (and (> k 0) (< k (1- nbins)))
+                    (let ((wipd (sqrt (* mk (aref m0 k))))
+                          (dipd (- pk (aref p0 k))))
+                      (setf ir (* wipd (cos dipd))
+                            ii (* wipd (sin dipd)))))
+                  (when evict-p
+                    (let ((om2 (aref rm2 slot k))
+                          (omv (aref rmv slot k)))
+                      (decf (aref sm2 k) om2)
+                      (decf (aref smv k) omv)
+                      (decf (aref smw k) (* omv (aref rw slot k)))
+                      (decf (aref sir k) (aref rir slot k))
+                      (decf (aref sii k) (aref rii slot k))))
+                  (setf (aref rm2 slot k) m2
+                        (aref rmv slot k) mv
+                        (aref rw  slot k) om
+                        (aref rir slot k) ir
+                        (aref rii slot k) ii)
+                  (unless refresh-sums-p
+                    (incf (aref sm2 k) m2)
+                    (incf (aref smv k) mv)
+                    (incf (aref smw k) (* mv om))
+                    (incf (aref sir k) ir)
+                    (incf (aref sii k) ii)))))
+            (dotimes (k nbins)
+              (let* ((mk (aref cm k))
+                     (m2 (* mk mk))
+                     ;; Frame 0 has no prior frame for instantaneous frequency; exclude it from omega average!
+                     (mv (if (zerop m) 0.0d0 m2))
+                     (pk (aref cp k))
+                     (om-bin (* two-pi-n (float k 1.0d0)))
+                     (om (cond
+                           ((zerop k) 0.0d0)
+                           ((= k (1- nbins)) (if (oddp hop) (* pi inv-hop) 0.0d0))
+                           ((zerop m) om-bin)
+                           (t (+ om-bin (* inv-hop (%princarg (- pk (aref pph k) (* om-bin hop)))))))))
+                (when evict-p
+                  (let ((om2 (aref rm2 slot k))
+                        (omv (aref rmv slot k)))
+                    (decf (aref sm2 k) om2)
+                    (decf (aref smv k) omv)
+                    (decf (aref smw k) (* omv (aref rw slot k)))))
+                (setf (aref rm2 slot k) m2
+                      (aref rmv slot k) mv
+                      (aref rw  slot k) om)
+                (unless refresh-sums-p
+                  (incf (aref sm2 k) m2)
+                  (incf (aref smv k) mv)
+                  (incf (aref smw k) (* mv om))))))
         (replace pph cp)))
     (when refresh-sums-p
       (%blur-refresh-sums st m))))
@@ -533,7 +585,7 @@ frequency forward; hits and noise smoothly transition to seeded random phases."
                  (sii (aref (%blur-state-sum-ii st) c))
                  (om  (aref out-mags c))
                  (op  (aref out-phases c)))
-             (declare (type (simple-array double-float (*)) am sph sa sir sii om op))
+             (declare (type (simple-array double-float (*)) am sph sa om op))
              (setf (aref om 0) (aref am 0)
                    (aref op 0) (aref sph 0)
                    (aref om last) (aref am last)
@@ -550,7 +602,8 @@ frequency forward; hits and noise smoothly transition to seeded random phases."
                            (let* ((rp0 (%blur-seed-phase-u64 seed64 0 m k))
                                   (rp (if (zerop c)
                                           rp0
-                                          (let ((ir (aref sir k)) (ii (aref sii k)))
+                                          (let ((ir (aref (the (simple-array double-float (*)) sir) k))
+                                                (ii (aref (the (simple-array double-float (*)) sii) k)))
                                             (if (> (+ (* ir ir) (* ii ii)) 1.0d-24)
                                                 (%princarg (+ rp0 (atan ii ir)))
                                                 rp0)))))
@@ -854,7 +907,9 @@ Examples (engine):
         (error 'sound-error
                :message (format nil "blur-spectrum: DURATION must be non-negative, got ~S." duration)))
       (let* ((hop-eff (spectral-hop parent))
-             (w-frames (max 1 (1+ (round dur-frames hop-eff))))
+             (mcount (spectral-frame-count parent))
+             (w-frames (min (max 1 mcount)
+                            (max 1 (1+ (round dur-frames hop-eff)))))
              (dur-sec (/ (float dur-frames 1.0d0) (float sr 1.0d0)))
              (blurred (%make-blurred-spectral parent w-frames dur-sec channel-link seed)))
         (if return-sound-p
@@ -1150,6 +1205,35 @@ bins get low alpha so they resynthesise with seeded random phases."
                                     (aref dst-phase k) (atan im re))))))))))
     (%sanitize-dc-nyquist-polar dst-mag dst-phase nbins)))
 
+(defun %freeze-source-sample-range (parent at-samples span-samples)
+  "Returns (VALUES START-FRAME END-FRAME) of PARENT's source sound actually read
+by %COMPUTE-FREEZE-SNAPSHOT when PARENT is an :ANALYSE spectral."
+  (let* ((fft-size (spectral-fft-size parent))
+         (hop (spectral-hop parent))
+         (in-frames (spectral-audio-frames parent))
+         (pmcount (spectral-frame-count parent)))
+    (if (or (zerop in-frames) (zerop pmcount))
+        (values 0 0)
+        (let* ((f-ideal (round (+ at-samples (- (floor fft-size 2) hop)) hop))
+               (f-min-full (1+ (ceiling (- fft-size hop) hop)))
+               (f-max-full (floor (- in-frames hop) hop))
+               (f0 (if (<= f-min-full f-max-full)
+                       (max f-min-full (min f-max-full f-ideal))
+                       (max 0 (min (1- pmcount) f-ideal))))
+               (half-span (if (plusp span-samples)
+                              (max 0 (floor (round span-samples hop) 2))
+                              0))
+               (f-lo (max (if (<= f-min-full f-max-full) f-min-full 0) (- f0 half-span)))
+               (f-hi (min (if (<= f-min-full f-max-full) f-max-full (1- pmcount)) (+ f0 half-span)))
+               (nb-lo (max 0 (- f0 2)))
+               (nb-hi (min (1- pmcount) (+ f0 2)))
+               (f-start (min f-lo nb-lo))
+               (f-end (max f-hi nb-hi))
+               (f-first (max 0 (1- f-start)))
+               (samp-lo (max 0 (%stft-frame-start f-first fft-size hop)))
+               (samp-hi (min in-frames (+ (%stft-frame-start f-end fft-size hop) fft-size))))
+          (values samp-lo samp-hi)))))
+
 (defun %make-frozen-spectral (parent at-samples out-frames span-samples phase-mode seed channel-link)
   (let* ((nch (spectral-channels parent))
          (nbins (spectral-bin-count parent))
@@ -1159,7 +1243,14 @@ bins get low alpha so they resynthesise with seeded random phases."
          (seed64 (logand seed #xFFFFFFFFFFFFFFFF))
          (link-p (and channel-link (> nch 1)))
          (snap-lock (bt2:make-lock :name "freeze-spectrum snapshot"))
-         (snap-cache nil))
+         (snap-cache nil)
+         (prog-deps
+           (if (eq (spectral-stream-kind parent) :analyse)
+               (multiple-value-bind (lo hi)
+                   (%freeze-source-sample-range parent at-samples span-samples)
+                 (cons :deps (when (< lo hi)
+                               (list (list (spectral-source-sound parent) lo hi)))))
+               nil)))
     (flet ((ensure-snap (cancel-check)
              (or snap-cache
                  (bt2:with-lock-held (snap-lock)
@@ -1170,6 +1261,7 @@ bins get low alpha so they resynthesise with seeded random phases."
       (%make-spectral
        :source-sound (spectral-source-sound parent)
        :parent parent
+       :progress-deps prog-deps
        :operation (list :freeze-spectrum
                         :at at-samples :frames out-frames :span span-samples
                         :phase phase-mode :seed seed :channel-link (and channel-link t))
@@ -1571,209 +1663,8 @@ Examples (engine):
 
 ;;; ============================================================================
 ;;; PHASE-VOCODER PITCH SHIFT (True Envelope formants & smooth top roll-off)
+;;; Core envelope routines live in spectral-envelope.lisp (shared with S2c).
 ;;; ============================================================================
-
-(defun %pv-est-period-for-order (mag nfft sr pow-buf im0-buf ac-buf)
-  "Estimates the fundamental period T0 (in samples, 65 Hz to min(4500 Hz, Nyquist))
-from magnitude spectrum MAG via power-spectrum IFFT autocorrelation with
-parabolic lag refinement. Used to set the True Envelope cepstral order and to
-fade :FORMANTS :KEEP out on high notes (700-1000 Hz). For short lags above the
-formant range, requires strong two-period periodicity and low sub-fundamental
-spectral energy so vocal formants and fricative consonants (/s/, /sh/) are never
-mistaken for high pitched notes. Returns NIL when no clear periodicity is present."
-  (declare (type (simple-array double-float (*)) mag pow-buf im0-buf ac-buf)
-           (type fixnum nfft sr))
-  (let* ((nbins (length mag))
-         (lag-min-hi (max 2 (floor sr 4500)))
-         (lag-min-lo (max 16 (floor sr 1000)))
-         (lag-max (min (floor nfft 2) (ceiling sr 65)))
-         (df (/ (float sr 1.0d0) (float nfft 1.0d0)))
-         (p-tot 0.0d0)
-         (max-p 0.0d0)
-         (k-max 0))
-    (when (<= lag-max (+ lag-min-hi 2))
-      (return-from %pv-est-period-for-order nil))
-    (setf (aref pow-buf 0) 0.0d0)
-    (loop for k from 1 below nbins
-          do (let* ((mk (aref mag k))
-                    (pk (* mk mk)))
-               (setf (aref pow-buf k) pk)
-               (incf p-tot pk)
-               (when (> pk max-p)
-                 (setf max-p pk k-max k))))
-    (when (<= p-tot 1.0d-24)
-      (return-from %pv-est-period-for-order nil))
-    (fill im0-buf 0.0d0)
-    (nami-engine/measure:ifft-real pow-buf im0-buf ac-buf)
-    (let ((r0 (aref ac-buf 0)))
-      (when (<= r0 1.0d-24)
-        (return-from %pv-est-period-for-order nil))
-      (let ((inv-r0 (/ 1.0d0 r0)))
-        (flet ((refine-lag (lag)
-                 (let* ((ym (aref ac-buf (1- lag)))
-                        (y0 (aref ac-buf lag))
-                        (yp (aref ac-buf (1+ lag)))
-                        (den (+ ym (* -2.0d0 y0) yp))
-                        (delta (if (< den -1.0d-24)
-                                   (max -0.5d0 (min 0.5d0 (/ (* 0.5d0 (- ym yp)) den)))
-                                   0.0d0)))
-                   (+ (float lag 1.0d0) delta)))
-               (sub-energy-ratio (f-cand)
-                 (let ((k-cut (min (1- nbins) (floor (* 0.65d0 f-cand) df)))
-                       (p-sub 0.0d0))
-                   (loop for k from 1 to k-cut do (incf p-sub (aref pow-buf k)))
-                   (/ p-sub p-tot))))
-          ;; 1. Single-partial high-frequency tone above sr/4 (e.g. 2000..3900 Hz at 8 kHz):
-          ;;    where 2*f0 >= Nyquist, integer-lag autocorrelation can alias onto a period
-          ;;    multiple. Detect a concentrated tonal peak with negligible sub-f0 energy.
-          (let ((f-max (* (float k-max 1.0d0) df)))
-            (when (and (>= f-max (* 0.24d0 (float sr 1.0d0)))
-                       (>= f-max 600.0d0))
-              (let ((p-peak 0.0d0)
-                    (klo (max 1 (- k-max 4)))
-                    (khi (min (1- nbins) (+ k-max 4))))
-                (loop for k from klo to khi do (incf p-peak (aref pow-buf k)))
-                (when (and (>= (/ p-peak p-tot) 0.75d0)
-                           (< (sub-energy-ratio f-max) 0.15d0))
-                  (return-from %pv-est-period-for-order (/ (float sr 1.0d0) f-max))))))
-          ;; 2. First autocorrelation dip < 0.25
-          (let ((dip-lag nil))
-            (loop for lag from 1 below lag-max
-                  when (< (* (aref ac-buf lag) inv-r0) 0.25d0)
-                    do (setf dip-lag lag) (return))
-            (unless dip-lag
-              (return-from %pv-est-period-for-order nil))
-            ;; 3. Short lags (high pitch, lag < lag-min-lo): require strong periodicity
-            ;;    at both t0 and round(2*t0) plus low sub-fundamental energy.
-            (let ((hi-start (max lag-min-hi dip-lag))
-                  (hi-end (min (1- lag-max) (1+ lag-min-lo))))
-              (when (< (1+ hi-start) hi-end)
-                (loop for lag from (1+ hi-start) below hi-end
-                      for v = (* (aref ac-buf lag) inv-r0)
-                      when (and (> v 0.65d0)
-                                (>= v (* (aref ac-buf (1- lag)) inv-r0))
-                                (>= v (* (aref ac-buf (1+ lag)) inv-r0)))
-                        do (let* ((t0 (refine-lag lag))
-                                  (lag2 (round (* 2.0d0 t0)))
-                                  (f0 (/ (float sr 1.0d0) t0)))
-                             (when (and (< lag2 (1- lag-max))
-                                        (> (* (aref ac-buf lag2) inv-r0) 0.55d0)
-                                        (< (sub-energy-ratio f0) 0.15d0))
-                               (return-from %pv-est-period-for-order t0))))))
-            ;; 4. Standard pitch range [lag-min-lo, lag-max) (65..1000 Hz)
-            (let ((start-lag (max lag-min-lo dip-lag))
-                  (best-lag nil)
-                  (best-val 0.0d0))
-              (loop for lag from (1+ start-lag) below (1- lag-max)
-                    for v = (* (aref ac-buf lag) inv-r0)
-                    when (and (> v 0.35d0)
-                              (>= v (* (aref ac-buf (1- lag)) inv-r0))
-                              (>= v (* (aref ac-buf (1+ lag)) inv-r0)))
-                      do (when (> v best-val)
-                           (setf best-val v best-lag lag)))
-              (when best-lag
-                ;; Prefer the first peak >= 80% of the global max to avoid subharmonic doubling.
-                (let ((chosen best-lag))
-                  (loop for lag from (1+ start-lag) below best-lag
-                        for v = (* (aref ac-buf lag) inv-r0)
-                        when (and (>= v (* 0.80d0 best-val))
-                                  (>= v (* (aref ac-buf (1- lag)) inv-r0))
-                                  (>= v (* (aref ac-buf (1+ lag)) inv-r0)))
-                          do (setf chosen lag) (return))
-                  (refine-lag chosen))))))))))
-
-(defun %pv-true-envelope-log (mag nfft order dst-env raw-save a0-buf a-buf im0-buf cep-buf im-out
-                              &key (prev-env nil) (prev-max-lv nil))
-  "Computes the Röbel & Rodet (2005) accelerated true log-magnitude spectral
-envelope of MAG into DST-ENV at full FFT resolution with cepstral order ORDER
-(in samples at the sound's sample rate), using engine FFT/IFFT.
-Warm-starts from the previous frame's raw envelope PREV-ENV (shifted by peak
-level change and capped by the current frame's local peak ceiling so disappeared
-partials drop immediately) with accelerated update (lambda = 1.8, max 10
-iterations, early stop at 0.08 nepers on audible bins). Saves the raw converged
-envelope into RAW-SAVE, then holds DST-ENV flat below the lowest significant
-partial peak so the envelope does not fall into the sub-fundamental gap.
-Returns (VALUES DST-ENV MAX-LV)."
-  (declare (type (simple-array double-float (*)) mag dst-env raw-save a0-buf a-buf im0-buf cep-buf im-out)
-           (type fixnum nfft order))
-  (let* ((nbins (length mag))
-         (max-m (loop for k below nbins maximize (aref mag k)))
-         (floor-m (max 1.0d-14 (* max-m 3.16d-3)))
-         (max-lv (log (max max-m 1.0d-14))))
-    (when (<= max-m 1.0d-14)
-      (fill dst-env (log 1.0d-14))
-      (fill raw-save (log 1.0d-14))
-      (return-from %pv-true-envelope-log (values dst-env (log 1.0d-14))))
-    (dotimes (k nbins)
-      (setf (aref a0-buf k) (log (max (aref mag k) floor-m))))
-    ;; Lowest significant partial peak (-26 dB below frame peak)
-    (let ((k-low nil)
-          (thr (* max-m 0.05d0)))
-      (loop for k from 1 below (1- nbins)
-            for mk = (aref mag k)
-            when (and (>= mk thr)
-                      (>= mk (aref mag (1- k)))
-                      (>= mk (aref mag (1+ k))))
-              do (setf k-low k) (return))
-      ;; Warm-start from previous frame's raw envelope (capped at local peak ceiling) or cold-start
-      (if (and prev-env prev-max-lv)
-          (let* ((pe (the (simple-array double-float (*)) prev-env))
-                 (dlv (- max-lv (the double-float prev-max-lv)))
-                 (hw (max 2 (min 24 (floor nfft (* 2 (max 4 order))))))
-                 (last-k (1- nbins)))
-            (declare (type fixnum hw last-k) (type double-float dlv))
-            (dotimes (k nbins)
-              (let ((l (max 0 (- k hw)))
-                    (r (min last-k (+ k hw)))
-                    (cm (aref a0-buf k)))
-                (declare (type fixnum l r) (type double-float cm))
-                (loop for j from l to r
-                      do (let ((vj (aref a0-buf j))) (when (> vj cm) (setf cm vj))))
-                (let* ((v0 (aref a0-buf k))
-                       (pw (+ (aref pe k) dlv))
-                       (init (if (> pw (+ cm 0.05d0))
-                                 v0
-                                 (+ (* 0.90d0 (min cm (- pw 0.05d0))) (* 0.10d0 v0)))))
-                  (setf (aref a-buf k) (if (> v0 init) v0 init))))))
-          (replace a-buf a0-buf))
-      (fill im0-buf 0.0d0)
-      (let* ((q-hi (max 4 (min (1- (floor nfft 2)) order)))
-             (q-lo (max 2 (floor (* q-hi 3) 4)))
-             (span (float (max 1 (- q-hi q-lo)) 1.0d0))
-             (sig-lv (- max-lv 3.45d0)))
-        (declare (type fixnum q-hi q-lo) (type double-float span sig-lv))
-        (dotimes (iter 10)
-          (nami-engine/measure:ifft-real a-buf im0-buf cep-buf)
-          (loop for i from q-lo below nfft
-                do (let ((dist (min i (- nfft i))))
-                     (cond
-                       ((< dist q-lo) nil)
-                       ((>= dist q-hi) (setf (aref cep-buf i) 0.0d0))
-                       (t (let ((w (* 0.5d0 (+ 1.0d0 (cos (* pi (/ (float (- dist q-lo) 1.0d0) span)))))))
-                            (setf (aref cep-buf i) (* (aref cep-buf i) w)))))))
-          (nami-engine/measure:fft-real cep-buf dst-env im-out)
-          (let ((max-diff 0.0d0))
-            (declare (type double-float max-diff))
-            (dotimes (k nbins)
-              (let* ((v0 (aref a0-buf k))
-                     (vc (min max-lv (aref dst-env k)))
-                     (va (aref a-buf k))
-                     (d (- v0 vc)))
-                (when (and (>= v0 sig-lv) (> d max-diff))
-                  (setf max-diff d))
-                (let* ((vn (min max-lv (+ va (* 1.8d0 (- vc va)))))
-                       (nv (if (> v0 vn) v0 vn)))
-                  (setf (aref a-buf k) nv
-                        (aref dst-env k) vc))))
-            (when (<= max-diff 0.08d0)
-              (return)))))
-      ;; Preserve raw envelope for next frame's warm-start before applying sub-fundamental hold
-      (replace raw-save dst-env)
-      (when (and k-low (> k-low 0))
-        (let ((ev-low (aref dst-env k-low)))
-          (dotimes (k k-low)
-            (setf (aref dst-env k) ev-low))))
-      (values dst-env max-lv))))
 
 (defun %pv-pitch-post-pass (orig shifted in-frames sr scale fft-size hop window
                             formants channel-link cancel-check)
@@ -1782,9 +1673,16 @@ Returns (VALUES DST-ENV MAX-LV)."
 - When FORMANTS is :KEEP: filters SHIFTED by the ratio of original to shifted
   pitch-following Röbel & Rodet (2005) true envelopes using one uniform
   estimator on every frame (pitch sets only the cepstral order; no voiced/unvoiced
-  switching), 20 ms gain smoothing that releases on broadband attacks, and flat
-  envelope hold below the lowest partial. With :CHANNEL-LINK T, computes one
-  shared joint envelope across channels so stereo image stays locked.
+  switching), smooth peak-gap bridging across wide polyphonic chasms, local
+  per-bin 700-1000 Hz formant fade-out, 20 ms gain smoothing that releases on
+  broadband attacks and note leaps (smooth overlapping bands + pitch-jump check),
+  and flat envelope hold below the lowest partial. With :CHANNEL-LINK T, computes
+  inter-channel spectral similarity first with Schmitt-trigger hysteresis
+  (enter joint >= 0.75, exit joint < 0.60, initial active frame >= 0.70):
+  alike channels share one joint envelope, while unlike channels use per-channel
+  envelopes blended by similarity (smoothstep 0.35..0.75) with synced EMA state
+  on transitions so stereo image stays locked without cross-channel cancellation
+  or mode flipping around 0.70.
 - When SCALE < 1 (shifting down): applies a smooth raised-cosine roll-off over
   [0.85..1.0]*Nyquist*SCALE and zeroes above the cutoff (no refill from original)."
   (multiple-value-bind (win-vec denom-period)
@@ -1792,8 +1690,8 @@ Returns (VALUES DST-ENV MAX-LV)."
     (let* ((nch (length shifted))
            (nbins (1+ (floor fft-size 2)))
            (last-bin (1- nbins))
-           (ord-min (max 8 (round (* 0.9d-3 (float sr 1.0d0)))))
-           (ord-max (min (floor fft-size 4) (round (* 5.5d-3 (float sr 1.0d0)))))
+           (ord-max (max 4 (min (floor fft-size 4) (round (* 5.5d-3 (float sr 1.0d0))))))
+           (ord-min (min ord-max (max 8 (round (* 0.9d-3 (float sr 1.0d0))))))
            (ord-def (max ord-min (min ord-max (round (* 2.0d-3 (float sr 1.0d0))))))
            ;; Raised-cosine formant fade-out on high pitched notes: 1.0 <= 700 Hz -> 0.0 >= 1000 Hz
            (f-fade-lo 700.0d0)
@@ -1814,7 +1712,13 @@ Returns (VALUES DST-ENV MAX-LV)."
            (max-nep (* 18.0d0 (/ (log 10.0d0) 20.0d0)))
            (init-r (mod (- fft-size hop) hop))
            (m-total (float (max 1 mcount) 1.0d0))
-           (slots (if linked-p 1 nch))
+           ;; Estimate envelopes per channel even when linked-p, then blend gains by
+           ;; inter-channel spectral similarity so panned/delayed stereo stays locked
+           ;; while different high notes on L & R never create a fake difference tone.
+           (slots nch)
+           (ac-os (%spectral-envelope-oversample sr))
+           (ac-fft (* fft-size ac-os))
+           (ac-bins (1+ (floor ac-fft 2)))
            (re-s-ch (allocate-f64-channels nch nbins))
            (im-s-ch (allocate-f64-channels nch nbins))
            (mag-o-ch (when keep-p (allocate-f64-channels nch nbins)))
@@ -1825,8 +1729,39 @@ Returns (VALUES DST-ENV MAX-LV)."
                                                       :initial-element (float ord-def 1.0d0))))
            (cur-ords-ch (when keep-p (make-array slots :element-type 'double-float
                                                        :initial-element (float ord-def 1.0d0))))
-           (cur-kw-ch (when keep-p (make-array slots :element-type 'double-float :initial-element 1.0d0)))
+           (cur-kw-ch (when keep-p
+                        (let ((v (make-array slots)))
+                          (dotimes (s slots v)
+                            (setf (aref v s)
+                                  (make-array nbins :element-type 'double-float :initial-element 1.0d0))))))
+           (pk-bin-scr  (when keep-p (make-array nbins :element-type 'fixnum :initial-element 0)))
+           (pk-freq-scr (when keep-p (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+           (pk-mag-scr  (when keep-p (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+           (pk-kw-scr   (when keep-p (make-array nbins :element-type 'double-float :initial-element 1.0d0)))
+           (kw-mo-scr   (when keep-p (make-array nbins :element-type 'double-float :initial-element 1.0d0)))
+           (kw-tgt-scr  (when keep-p (make-array nbins :element-type 'double-float :initial-element 1.0d0)))
            (prev-rms-ch (when keep-p (make-array slots :element-type 'double-float :initial-element 0.0d0)))
+           ;; Hop-scaled ring (~1 FFT window) of overlapping 4-semitone triangular
+           ;; log-frequency band powers for note-leap release (zero false triggers on
+           ;; +-50/+-100 cent vibrato across all pitches; >= 0.72 on octave/harmonic leaps).
+           (leap-ring-len (max 1 (round fft-size hop)))
+           (leap-bands 0)
+           (leap-b0 nil)
+           (leap-w0 nil)
+           (leap-ring-ch nil)
+           (leap-t0-ring-ch nil)
+           (leap-count-ch (when keep-p (make-array slots :element-type 'fixnum :initial-element 0)))
+           (leap-cur-vec nil)
+           (ch-pow (when (and keep-p linked-p) (make-array nch :element-type 'double-float :initial-element 0.0d0)))
+           (shared-de (when (and keep-p linked-p) (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+           (joint-mo (when (and keep-p linked-p) (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+           (joint-ms (when (and keep-p linked-p) (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+           (was-joint-p nil)
+           (stereo-mode-init-p nil)
+           (sim-exit 0.60d0)
+           (sim-enter 0.75d0)
+           (sim-init 0.70d0)
+           (lw-denom (- 0.75d0 0.35d0))
            (prev-eo-ch (when keep-p (allocate-f64-channels slots nbins)))
            (prev-es-ch (when keep-p (allocate-f64-channels slots nbins)))
            (prev-lo-ch (when keep-p (make-array slots :initial-element nil)))
@@ -1835,8 +1770,6 @@ Returns (VALUES DST-ENV MAX-LV)."
            (syn (make-array fft-size :element-type 'double-float :initial-element 0.0d0))
            (re-o (when keep-p (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
            (im-o (when keep-p (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
-           (j-mag-o (when (and keep-p linked-p) (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
-           (j-mag-s (when (and keep-p linked-p) (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
            (env-o (when keep-p (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
            (env-s (when keep-p (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
            (a0-buf (when keep-p (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
@@ -1844,8 +1777,27 @@ Returns (VALUES DST-ENV MAX-LV)."
            (im0-buf (when keep-p (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
            (cep-buf (when keep-p (make-array fft-size :element-type 'double-float :initial-element 0.0d0)))
            (im-out  (when keep-p (make-array nbins :element-type 'double-float :initial-element 0.0d0)))
+           (ac-pow-buf (when keep-p (if (= ac-os 1) a0-buf (make-array ac-bins :element-type 'double-float :initial-element 0.0d0))))
+           (ac-im0-buf (when keep-p (if (= ac-os 1) im0-buf (make-array ac-bins :element-type 'double-float :initial-element 0.0d0))))
+           (ac-out-buf (when keep-p (if (= ac-os 1) cep-buf (make-array ac-fft :element-type 'double-float :initial-element 0.0d0))))
            (roll-w (make-array nbins :element-type 'double-float :initial-element 1.0d0))
            (gain-w (make-array nbins :element-type 'double-float :initial-element 1.0d0)))
+      (when keep-p
+        (multiple-value-bind (nb b0 w0) (%make-leap-band-table nbins sr fft-size)
+          (setf leap-bands nb
+                leap-b0 b0
+                leap-w0 w0
+                leap-cur-vec (make-array nb :element-type 'double-float :initial-element 0.0d0)
+                leap-ring-ch (let ((v (make-array slots)))
+                               (dotimes (s slots v)
+                                 (setf (aref v s)
+                                       (make-array (list leap-ring-len nb)
+                                                   :element-type 'double-float
+                                                   :initial-element 0.0d0))))
+                leap-t0-ring-ch (let ((v (make-array slots)))
+                                  (dotimes (s slots v)
+                                    (setf (aref v s)
+                                          (make-array leap-ring-len :initial-element nil)))))))
       (setf (aref gain-w 0) 0.0d0
             (aref gain-w last-bin) 0.0d0)
       (when down-p
@@ -1862,81 +1814,90 @@ Returns (VALUES DST-ENV MAX-LV)."
                        (aref gain-w k) w)))))))
       (flet ((update-gain (mo ms slot)
                (let* ((sm (aref smooth-de-ch slot))
-                      (peak-o (loop for k below nbins maximize (aref mo k)))
-                      (peak-s (loop for k below nbins maximize (aref ms k)))
-                      (rms-o (sqrt (/ (loop for k below nbins sum (* (aref mo k) (aref mo k)))
-                                      (float nbins 1.0d0))))
-                      (prev-rms (aref prev-rms-ch slot)))
+                      (lring (aref leap-ring-ch slot))
+                      (t0ring (aref leap-t0-ring-ch slot))
+                      (lcnt (aref leap-count-ch slot))
+                      (peak-o (loop for k from 1 below nbins maximize (aref mo k)))
+                      (peak-s (loop for k from 1 below nbins maximize (aref ms k)))
+                      (sum-sq (loop for k from 1 below nbins sum (* (aref mo k) (aref mo k))))
+                      (rms-o (sqrt (/ sum-sq (float nbins 1.0d0))))
+                      (prev-rms (aref prev-rms-ch slot))
+                      (primed (aref primed-ch slot)))
                  (declare (type (simple-array double-float (*)) sm mo ms))
                  (setf (aref prev-rms-ch slot) rms-o)
                  (if (or (<= peak-o 1.0d-7) (<= peak-s 1.0d-7))
-                     ;; Quiet frame: clear warm-start and relax log-gain smoothly toward 0 dB
+                     ;; Quiet frame: advance leap ring (nil t0), clear warm-start and relax log-gain
                      (progn
-                       (setf (aref prev-lo-ch slot) nil
+                       (%leap-band-spec-change mo nbins leap-bands leap-b0 leap-w0
+                                               leap-cur-vec lring lcnt leap-ring-len primed
+                                               :t0 nil :t0-ring t0ring)
+                       (setf (aref leap-count-ch slot) (1+ lcnt)
+                             (aref prev-lo-ch slot) nil
                              (aref prev-ls-ch slot) nil)
                        (dotimes (k nbins sm)
                          (setf (aref sm k) (* alpha-base (aref sm k)))))
-                     (let* ((t0 (%pv-est-period-for-order mo fft-size sr a0-buf im0-buf cep-buf))
-                            (f0 (when t0 (/ (float sr 1.0d0) t0)))
-                            ;; Fade formant correction out between 700 and 1000 Hz only when
-                            ;; the frame has no strong lower-pitched content below 0.65 * f0.
-                            (sub-low-p
-                              (when (and f0 (> f0 f-fade-lo))
-                                (let ((p-tot 0.0d0)
-                                      (p-sub 0.0d0)
-                                      (k-cut (min (1- nbins) (floor (* 0.65d0 f0) df))))
-                                  (loop for k from 1 below nbins
-                                        do (let ((p (* (aref mo k) (aref mo k))))
-                                             (incf p-tot p)
-                                             (when (<= k k-cut) (incf p-sub p))))
-                                  (and (> p-tot 1.0d-24) (>= (/ p-sub p-tot) 0.15d0)))))
-                            (target-kw (cond
-                                         ((or (null f0) sub-low-p) 1.0d0)
-                                         ((<= f0 f-fade-lo) 1.0d0)
-                                         ((>= f0 f-fade-hi) 0.0d0)
-                                         (t (let ((u (/ (- f0 f-fade-lo) (- f-fade-hi f-fade-lo))))
-                                              (* 0.5d0 (+ 1.0d0 (cos (* pi u))))))))
-                            (target-ord-o (if t0
-                                              (max (float ord-min 1.0d0)
-                                                   (min (float ord-max 1.0d0) (* 0.7d0 t0)))
-                                              (float ord-def 1.0d0)))
-                            ;; Scale shifted order by 1/scale only when periodic (pitched) so
-                            ;; unpitched noise & consonants use equal orders with zero bias.
-                            (target-ord-s (if t0
-                                              (max (float ord-min 1.0d0)
-                                                   (min (float ord-max 1.0d0) (/ (* 0.7d0 t0) scale)))
-                                              (float ord-def 1.0d0)))
-                            (primed (aref primed-ch slot))
-                            (sm-ord-o (if primed
-                                          (+ (* alpha-ord (aref cur-ord-ch slot))
-                                             (* (- 1.0d0 alpha-ord) target-ord-o))
-                                          target-ord-o))
-                            (sm-ord-s (if primed
-                                          (+ (* alpha-ord (aref cur-ords-ch slot))
-                                             (* (- 1.0d0 alpha-ord) target-ord-s))
-                                          target-ord-s))
-                            (sm-kw (if primed
-                                       (+ (* alpha-ord (aref cur-kw-ch slot))
-                                          (* (- 1.0d0 alpha-ord) target-kw))
-                                       target-kw))
-                            (ord-o (max ord-min (min ord-max (round sm-ord-o))))
-                            (ord-s (max ord-min (min ord-max (round sm-ord-s))))
-                            (jump-db (if (and primed (> prev-rms 1.0d-12))
-                                         (* 20.0d0 (log (/ rms-o prev-rms) 10.0d0))
-                                         0.0d0))
-                            ;; Attack release: +3..+9 dB broadband energy jump releases gain smoothing
-                            (rel (cond ((<= jump-db 3.0d0) 0.0d0)
-                                       ((>= jump-db 9.0d0) 1.0d0)
-                                       (t (/ (- jump-db 3.0d0) 6.0d0))))
-                            (eff-alpha (* alpha-base (- 1.0d0 rel)))
-                            (one-m-a (- 1.0d0 eff-alpha))
-                            (use-warm (< (abs jump-db) 3.0d0)))
+                     (let ((t0 (%spectral-envelope-est-period mo fft-size sr ac-pow-buf ac-im0-buf ac-out-buf)))
+                       (multiple-value-bind (spec-change rel-flux)
+                           (%leap-band-spec-change mo nbins leap-bands leap-b0 leap-w0
+                                                   leap-cur-vec lring lcnt leap-ring-len primed
+                                                   :t0 t0 :t0-ring t0ring)
+                         (declare (ignore spec-change))
+                         (setf (aref leap-count-ch slot) (1+ lcnt))
+                         (let* ((target-ord-o (if t0
+                                                  (max (float ord-min 1.0d0)
+                                                       (min (float ord-max 1.0d0) (* 0.7d0 t0)))
+                                                  (float ord-def 1.0d0)))
+                                ;; Scale shifted order by 1/scale only when periodic (pitched) so
+                                ;; unpitched noise & consonants use equal orders with zero bias.
+                                (target-ord-s (if t0
+                                                  (max (float ord-min 1.0d0)
+                                                       (min (float ord-max 1.0d0) (/ (* 0.7d0 t0) scale)))
+                                                  (float ord-def 1.0d0)))
+                                (jump-db (if (and primed (> prev-rms 1.0d-12))
+                                             (* 20.0d0 (log (/ rms-o prev-rms) 10.0d0))
+                                             0.0d0))
+                                ;; Attack & leap release: broadband energy jump (+3..+9 dB) OR
+                                ;; overlapping-band / double-gated pitch leap releases gain, order, and kw EMAs.
+                                (rel-rms (cond ((<= jump-db 3.0d0) 0.0d0)
+                                               ((>= jump-db 9.0d0) 1.0d0)
+                                               (t (/ (- jump-db 3.0d0) 6.0d0))))
+                                (rel (max rel-rms rel-flux))
+                                (eff-alpha (* alpha-base (- 1.0d0 rel)))
+                                (eff-alpha-ord (* alpha-ord (- 1.0d0 rel)))
+                                (one-m-a (- 1.0d0 eff-alpha))
+                                (one-m-ao (- 1.0d0 eff-alpha-ord))
+                                (sm-ord-o (if primed
+                                              (+ (* eff-alpha-ord (aref cur-ord-ch slot))
+                                                 (* one-m-ao target-ord-o))
+                                              target-ord-o))
+                                (sm-ord-s (if primed
+                                              (+ (* eff-alpha-ord (aref cur-ords-ch slot))
+                                                 (* one-m-ao target-ord-s))
+                                              target-ord-s))
+                                (ord-o (max ord-min (min ord-max (round sm-ord-o))))
+                                (ord-s (max ord-min (min ord-max (round sm-ord-s))))
+                                (use-warm (and (< (abs jump-db) 3.0d0) (< rel-flux 1.0d-6)))
+                            (kw-cur (aref cur-kw-ch slot))
+                            (max-kw 0.0d0))
+                       (declare (type (simple-array double-float (*)) kw-cur))
+                       (%spectral-envelope-local-kw mo nbins df scale f-fade-lo f-fade-hi
+                                                    pk-bin-scr pk-freq-scr pk-mag-scr pk-kw-scr
+                                                    kw-mo-scr kw-tgt-scr)
+                       (if primed
+                           (dotimes (k nbins)
+                             (let ((wk (+ (* eff-alpha-ord (aref kw-cur k))
+                                          (* one-m-ao (aref kw-tgt-scr k)))))
+                               (setf (aref kw-cur k) wk)
+                               (when (> wk max-kw) (setf max-kw wk))))
+                           (dotimes (k nbins)
+                             (let ((wk (aref kw-tgt-scr k)))
+                               (setf (aref kw-cur k) wk)
+                               (when (> wk max-kw) (setf max-kw wk)))))
                        (setf (aref cur-ord-ch slot) sm-ord-o
                              (aref cur-ords-ch slot) sm-ord-s
-                             (aref cur-kw-ch slot) sm-kw
                              (aref primed-ch slot) t)
-                       (if (<= sm-kw 1.0d-6)
-                           ;; High note above 1000 Hz: behave like :SHIFT (0 dB formant filter)
+                       (if (<= max-kw 1.0d-6)
+                           ;; Entire frame is sparse high notes > 1000 Hz: behave like :SHIFT (0 dB)
                            (progn
                              (setf (aref prev-lo-ch slot) nil
                                    (aref prev-ls-ch slot) nil)
@@ -1944,26 +1905,26 @@ Returns (VALUES DST-ENV MAX-LV)."
                                (setf (aref sm k) (if primed (* eff-alpha (aref sm k)) 0.0d0))))
                            (progn
                              (multiple-value-bind (_eo lo)
-                                 (%pv-true-envelope-log mo fft-size ord-o env-o (aref prev-eo-ch slot)
-                                                        a0-buf a-buf im0-buf cep-buf im-out
-                                                        :prev-env (when use-warm (aref prev-eo-ch slot))
-                                                        :prev-max-lv (when use-warm (aref prev-lo-ch slot)))
+                                 (%spectral-envelope-true-log mo fft-size ord-o env-o (aref prev-eo-ch slot)
+                                                              a0-buf a-buf im0-buf cep-buf im-out
+                                                              :prev-env (when use-warm (aref prev-eo-ch slot))
+                                                              :prev-max-lv (when use-warm (aref prev-lo-ch slot)))
                                (declare (ignore _eo))
                                (setf (aref prev-lo-ch slot) lo))
                              (multiple-value-bind (_es ls)
-                                 (%pv-true-envelope-log ms fft-size ord-s env-s (aref prev-es-ch slot)
-                                                        a0-buf a-buf im0-buf cep-buf im-out
-                                                        :prev-env (when use-warm (aref prev-es-ch slot))
-                                                        :prev-max-lv (when use-warm (aref prev-ls-ch slot)))
+                                 (%spectral-envelope-true-log ms fft-size ord-s env-s (aref prev-es-ch slot)
+                                                              a0-buf a-buf im0-buf cep-buf im-out
+                                                              :prev-env (when use-warm (aref prev-es-ch slot))
+                                                              :prev-max-lv (when use-warm (aref prev-ls-ch slot)))
                                (declare (ignore _es))
                                (setf (aref prev-ls-ch slot) ls))
                              (dotimes (k nbins sm)
-                               (let* ((raw (* sm-kw (- (aref env-o k) (aref env-s k))))
+                               (let* ((raw (* (aref kw-cur k) (- (aref env-o k) (aref env-s k))))
                                       (clamped (max (- max-nep) (min max-nep (* raw (aref gain-w k))))))
                                  (setf (aref sm k)
                                        (if primed
                                            (+ (* eff-alpha (aref sm k)) (* one-m-a clamped))
-                                           clamped)))))))))))
+                                           clamped)))))))))))))
         (dotimes (m mcount)
           (%check-cancel cancel-check)
           (when (zerop (logand m 3))
@@ -2002,25 +1963,156 @@ Returns (VALUES DST-ENV MAX-LV)."
               ;; 2. Pure filtering of shifted spectrum (never mix original audio!)
               (cond
                 ((and keep-p linked-p)
-                 (dotimes (k nbins)
-                   (let ((po 0.0d0) (ps 0.0d0))
-                     (dotimes (c nch)
-                       (let ((mo (aref (the (simple-array double-float (*)) (aref mag-o-ch c)) k))
-                             (ms (aref (the (simple-array double-float (*)) (aref mag-s-ch c)) k)))
-                         (incf po (* mo mo))
-                         (incf ps (* ms ms))))
-                     (setf (aref j-mag-o k) (sqrt po)
-                           (aref j-mag-s k) (sqrt ps))))
-                 (let ((sm (update-gain j-mag-o j-mag-s 0)))
-                   (declare (type (simple-array double-float (*)) sm))
+                 ;; Compute inter-channel spectral similarity FIRST from mag-o-ch,
+                 ;; using Schmitt-trigger hysteresis (enter joint >= 0.75, exit < 0.60,
+                 ;; initial active frame >= 0.70; silent frames hold current mode) so
+                 ;; channels hovering near 0.70 stay locked in one mode without chatter.
+                 ;; Joint mode runs ONE envelope (matching S2a runtime); separate mode
+                 ;; runs per-channel envelopes blended by lw = smoothstep(0.35..0.75)
+                 ;; while syncing EMA state on mode transitions.
+                 (let ((p-sum 0.0d0)
+                       (min-sim 1.0d0))
                    (dotimes (c nch)
-                     (let ((re-s (aref re-s-ch c)) (im-s (aref im-s-ch c)))
-                       (declare (type (simple-array double-float (*)) re-s im-s))
-                       (dotimes (k nbins)
-                         (let ((g (* (exp (aref sm k)) (aref roll-w k))))
-                           (setf (aref re-s k) (* (aref re-s k) g)
-                                 (aref im-s k) (* (aref im-s k) g))))
-                       (setf (aref im-s 0) 0.0d0 (aref im-s last-bin) 0.0d0)))))
+                     (let* ((mo (aref mag-o-ch c))
+                            (pc (loop for k from 1 below nbins sum (* (aref mo k) (aref mo k)))))
+                       (setf (aref ch-pow c) pc)
+                       (incf p-sum pc)))
+                   (when (> p-sum 1.0d-24)
+                     ;; Compare every active channel against the loudest channel so
+                     ;; silent channel 0 in multi-channel audio does not force linking.
+                     (let ((c-ref 0)
+                           (p-ref (aref ch-pow 0)))
+                       (loop for c from 1 below nch
+                             when (> (aref ch-pow c) p-ref)
+                               do (setf c-ref c p-ref (aref ch-pow c)))
+                       (let ((mo-ref (aref mag-o-ch c-ref))
+                             (n-ref (sqrt p-ref)))
+                         (dotimes (c nch)
+                           (unless (= c c-ref)
+                             (let ((nc (sqrt (aref ch-pow c))))
+                               (when (and (> n-ref 1.0d-12) (> nc 1.0d-12))
+                                 (let ((moc (aref mag-o-ch c))
+                                       (dot 0.0d0))
+                                   (declare (type (simple-array double-float (*)) mo-ref moc)
+                                            (type double-float dot))
+                                   (loop for k from 1 below nbins
+                                         do (incf dot (* (aref mo-ref k) (aref moc k))))
+                                   (let ((sim (/ dot (* n-ref nc))))
+                                     (when (< sim min-sim) (setf min-sim sim)))))))))))
+                   (let ((joint-p
+                           (cond
+                             ((<= p-sum 1.0d-24) (if stereo-mode-init-p was-joint-p t))
+                             ((not stereo-mode-init-p)
+                              (setf stereo-mode-init-p t)
+                              (>= min-sim sim-init))
+                             (was-joint-p (>= min-sim sim-exit))
+                             (t (>= min-sim sim-enter)))))
+                     (if joint-p
+                         ;; Fast joint path (lw = 1.0): one joint envelope across all channels
+                         (progn
+                           ;; Transition separate -> joint: seed slot 0 from power-weighted mean
+                           ;; of active channels so smooth-de/order/kw stay C0 continuous.
+                           (when (and (not was-joint-p) (aref primed-ch 0) (> p-sum 1.0d-24))
+                             (let ((inv-p (/ 1.0d0 p-sum))
+                                   (sm0 (aref smooth-de-ch 0))
+                                   (kw0 (aref cur-kw-ch 0))
+                                   (ord-o-acc 0.0d0)
+                                   (ord-s-acc 0.0d0))
+                               (declare (type (simple-array double-float (*)) sm0 kw0))
+                               (dotimes (c nch)
+                                 (let ((wc (* (aref ch-pow c) inv-p)))
+                                   (incf ord-o-acc (* wc (aref cur-ord-ch c)))
+                                   (incf ord-s-acc (* wc (aref cur-ords-ch c)))))
+                               (setf (aref cur-ord-ch 0) ord-o-acc
+                                     (aref cur-ords-ch 0) ord-s-acc
+                                     (aref prev-lo-ch 0) nil
+                                     (aref prev-ls-ch 0) nil
+                                     (aref prev-rms-ch 0) 0.0d0)
+                               (dotimes (k nbins)
+                                 (let ((d-acc 0.0d0)
+                                       (k-acc 0.0d0))
+                                   (dotimes (c nch)
+                                     (let ((wc (* (aref ch-pow c) inv-p)))
+                                       (incf d-acc (* wc (aref (the (simple-array double-float (*))
+                                                                    (aref smooth-de-ch c)) k)))
+                                       (incf k-acc (* wc (aref (the (simple-array double-float (*))
+                                                                    (aref cur-kw-ch c)) k)))))
+                                   (setf (aref sm0 k) d-acc
+                                         (aref kw0 k) k-acc)))))
+                           (setf was-joint-p t)
+                           (dotimes (k nbins)
+                             (let ((po 0.0d0)
+                                   (ps 0.0d0))
+                               (dotimes (c nch)
+                                 (let ((mo-k (aref (the (simple-array double-float (*)) (aref mag-o-ch c)) k))
+                                       (ms-k (aref (the (simple-array double-float (*)) (aref mag-s-ch c)) k)))
+                                   (incf po (* mo-k mo-k))
+                                   (incf ps (* ms-k ms-k))))
+                               (setf (aref joint-mo k) (sqrt po)
+                                     (aref joint-ms k) (sqrt ps))))
+                           (let ((sm0 (update-gain joint-mo joint-ms 0)))
+                             (declare (type (simple-array double-float (*)) sm0))
+                             (dotimes (c nch)
+                               (let ((re-s (aref re-s-ch c))
+                                     (im-s (aref im-s-ch c)))
+                                 (declare (type (simple-array double-float (*)) re-s im-s))
+                                 (dotimes (k nbins)
+                                   (let ((g (* (exp (aref sm0 k)) (aref roll-w k))))
+                                     (setf (aref re-s k) (* (aref re-s k) g)
+                                           (aref im-s k) (* (aref im-s k) g))))
+                                 (setf (aref im-s 0) 0.0d0 (aref im-s last-bin) 0.0d0)))))
+                         ;; Separate/blended path: per-channel envelopes blended by lw = smoothstep(0.35..sim-enter)
+                         (let ((lw (%smoothstep (/ (- min-sim 0.35d0) lw-denom))))
+                           ;; Transition joint -> separate: copy slot 0's continuous EMA state
+                           ;; to channels 1..nch-1 and clear prev-rms/warm-start for clean handoff.
+                           (when was-joint-p
+                             (setf was-joint-p nil
+                                   (aref prev-lo-ch 0) nil
+                                   (aref prev-ls-ch 0) nil
+                                   (aref prev-rms-ch 0) 0.0d0)
+                             (let ((lring0 (aref leap-ring-ch 0))
+                                   (t0ring0 (aref leap-t0-ring-ch 0))
+                                   (lcnt0 (aref leap-count-ch 0)))
+                               (loop for c from 1 below nch
+                                     do (replace (aref smooth-de-ch c) (aref smooth-de-ch 0))
+                                        (replace (aref cur-kw-ch c) (aref cur-kw-ch 0))
+                                        (setf (aref cur-ord-ch c) (aref cur-ord-ch 0)
+                                              (aref cur-ords-ch c) (aref cur-ords-ch 0)
+                                              (aref primed-ch c) (aref primed-ch 0)
+                                              (aref prev-lo-ch c) nil
+                                              (aref prev-ls-ch c) nil
+                                              (aref prev-rms-ch c) 0.0d0
+                                              (aref leap-count-ch c) lcnt0)
+                                        (replace (aref leap-t0-ring-ch c) t0ring0)
+                                        (let ((lringc (aref leap-ring-ch c)))
+                                          (dotimes (r leap-ring-len)
+                                            (dotimes (b leap-bands)
+                                              (setf (aref lringc r b) (aref lring0 r b))))))))
+                           (dotimes (c nch)
+                             (update-gain (aref mag-o-ch c) (aref mag-s-ch c) c))
+                           (when (> lw 1.0d-6)
+                             (if (> p-sum 1.0d-24)
+                                 (let ((inv-p (/ 1.0d0 p-sum)))
+                                   (dotimes (k nbins)
+                                     (let ((acc 0.0d0))
+                                       (dotimes (c nch)
+                                         (incf acc (* (aref ch-pow c)
+                                                      (aref (the (simple-array double-float (*))
+                                                                 (aref smooth-de-ch c)) k))))
+                                       (setf (aref shared-de k) (* acc inv-p)))))
+                                 (fill shared-de 0.0d0)))
+                           (let ((one-m-lw (- 1.0d0 lw)))
+                             (dotimes (c nch)
+                               (let ((sm (aref smooth-de-ch c))
+                                     (re-s (aref re-s-ch c))
+                                     (im-s (aref im-s-ch c)))
+                                 (declare (type (simple-array double-float (*)) sm re-s im-s))
+                                 (dotimes (k nbins)
+                                   (let* ((de (+ (* one-m-lw (aref sm k)) (* lw (aref shared-de k))))
+                                          (g (* (exp de) (aref roll-w k))))
+                                     (setf (aref re-s k) (* (aref re-s k) g)
+                                           (aref im-s k) (* (aref im-s k) g))))
+                                 (setf (aref im-s 0) 0.0d0 (aref im-s last-bin) 0.0d0)))))))))
                 (keep-p
                  (dotimes (c nch)
                    (let ((sm (update-gain (aref mag-o-ch c) (aref mag-s-ch c) c))

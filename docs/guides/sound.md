@@ -355,7 +355,7 @@ Pass explicit hit times from `detect-onsets` or `sound-marks` by converting fram
 => (480000 480000 T T)
 ```
 
-## Spectral processing (`analyse`, `blur-spectrum`, `freeze-spectrum`, `shift-spectrum`)
+## Spectral processing (`analyse`, `blur-spectrum`, `freeze-spectrum`, `shift-spectrum`, `filter-spectrum`, `gate-spectrum`, `trace-partials`, `average-spectrum`, `edit-spectrum`, `compute-spectrogram`)
 
 `analyse` returns an immutable, lazy `spectral` object that streams STFT frames
 on demand through the engine harness rather than holding the full spectrogram
@@ -364,14 +364,18 @@ reconstruction when unchanged. `spectral-frame` reads any frame's magnitude and
 phase arrays (`(values mag phase)`), caching 64-frame blocks under the LRU
 budget.
 
-`blur-spectrum`, `freeze-spectrum`, and `shift-spectrum` are polymorphic: pass a
-`sound` to get a lazy `sound` (with `:region` and `:crossfade`), or pass a
-`spectral` object to chain operations without intermediate IFFT/FFT round-trips.
-`blur-spectrum` and `freeze-spectrum` default to an 85 ms `:fft-size` (`4096` at
-44.1/48 kHz; use `:fft-size 8192` for close notes about 23–33 Hz apart and for
-single notes up to about 60 Hz). `shift-spectrum` defaults to `2048` and runs
-piece by piece (`:local`), linearly shifting all frequencies in Hz (inharmonic
-shift) and muting content pushed past 0 Hz or Nyquist.
+All spectral transforms (`blur-spectrum`, `freeze-spectrum`, `shift-spectrum`,
+`filter-spectrum`, `gate-spectrum`, `trace-partials`, `average-spectrum`,
+`edit-spectrum`) are polymorphic: pass a `sound` to get a lazy `sound` (with
+`:region` and `:crossfade`), or pass a `spectral` object to chain operations
+without intermediate IFFT/FFT round-trips. `blur-spectrum`, `freeze-spectrum`,
+`trace-partials`, and `average-spectrum` default to an 85 ms `:fft-size`
+(`4096` at 44.1/48 kHz; use `:fft-size 8192` for close notes about 23–33 Hz
+apart and for single notes up to about 60 Hz). `shift-spectrum`,
+`filter-spectrum`, `gate-spectrum`, `edit-spectrum`, and `compute-spectrogram`
+default to 43 ms (`2048` at 44.1/48 kHz). `shift-spectrum` runs piece by piece
+(`:local`), linearly shifting all frequencies in Hz (inharmonic shift) and
+muting content pushed past 0 Hz or Nyquist.
 
 ```lisp
 (defparameter *spec* (analyse *v2* :size 1024 :hop 256))
@@ -407,6 +411,204 @@ keep annotations in place:
 (let ((fr (freeze-spectrum *v2* :at 0.25d0 :duration 0.4d0 :fft-size 1024 :hop 256)))
   (list (sound-frames fr) (> (getf (stat fr) :peak) 0.0d0)))
 => (19200 T)
+```
+
+### Spectral filtering (`filter-spectrum`)
+
+`filter-spectrum` multiplies each STFT frame's magnitudes by a zero-phase
+frequency response while leaving phases untouched (preserving stereo imaging)
+and streams piece by piece (`:local`). The shape can be a breakpoint list
+`'((freq gain) ...)` (`:interp :log` default or `:linear`, `:unit :linear`
+default or `:db` where `<= -120 dB` maps to `0.0`), a `nami-sound:envelope`
+whose x-axis is frequency in Hz directly, or a function `(freq)` — or
+`(freq time)` with `:time-varying t`.
+
+At the default 43 ms frame size (`2048` at 48 kHz), transitions at least
+`~200 Hz` wide (about 8–10 bins; roughly `<= 48 dB/oct` above 2 kHz or
+`<= 24 dB/oct` around 500 Hz) keep circular wrap-around below `-60 dB` and
+pre-ringing under `~4 ms`; brick-wall steps and narrow `< 100 Hz` notches ring
+and wrap across the frame on percussive hits.
+
+```lisp
+(let* ((lp (filter-spectrum *v2* '((0 0.0) (600 0.0) (1200 -24.0))
+                            :unit :db :fft-size 1024 :hop 256))
+       (sw (filter-spectrum *v2* (lambda (f tm)
+                                   (if (< f (+ 300.0d0 (* 1200.0d0 tm))) 1.0d0 0.25d0))
+                            :time-varying t :fft-size 1024 :hop 256)))
+  (list (sound-frames lp) (sound-frames sw)
+        (> (getf (stat lp) :peak) 0.0d0)
+        (> (getf (stat sw) :peak) 0.0d0)))
+=> (24000 24000 T T)
+```
+
+### Spectral gating (`gate-spectrum`)
+
+`gate-spectrum` attenuates quiet STFT bins below a coherent window-gain
+calibrated threshold (`:mode :db` dBFS default, or `:mode :relative` relative
+to each frame's peak bin) with phases untouched and 64-frame checkpoints for
+piece-by-piece (`:local`) streaming. Defaults (`:floor -18.0d0`, `:knee 6.0d0`,
+`:release 0.060d0`, `:freq-smooth 2`, `:channel-link t`, plus asymmetric
+`45/15 ms` detector steadying with fast attack opening) keep pauses smooth
+without stray-peak musical-noise ringing or breaking up reverb tails; pass
+`:release 0.03` for noisy speech with crisper pauses and consonants. Because
+`:freq-smooth 2` averages a tone's power with its quieter neighbouring bins on
+the detector, at the defaults a steady tone at `threshold` loses about `15 dB`
+(about `5.8 dB` with `:freq-smooth 0`), reaches `-3 dB` about `4 dB` above
+`threshold`, and passes untouched from about `8 dB` above `threshold`. Keep
+`*cache-budget-mb*` large enough to hold at least one 64-frame checkpoint block
+(about `0.5 MB` at default `:fft-size 2048` in `:f32`; the default `256 MB` is
+ample even at `:fft-size 262144`), or every frame misses the cache and replays
+its block from frame 0.
+
+```lisp
+(let ((gated (gate-spectrum *v2* -30.0d0 :floor -18.0d0 :fft-size 1024 :hop 256)))
+  (list (sound-frames gated) (> (getf (stat gated) :peak) 0.0d0)))
+=> (24000 T)
+```
+
+### Tracking the strongest partials (`trace-partials`)
+
+`trace-partials` keeps only the `count` strongest tracked spectral peaks per
+frame (capturing each partial's full monotonic window mainlobe with parabolic
+frequency estimation, `:hysteresis 3.0d0` dB incumbency, and smooth `:attack` /
+`:release` birth and death ramps) and zeroes everything else. In most musical
+sounds the strongest partials are the lowest ones; pass `:lo` and `:hi` (in Hz)
+to focus on a higher register, and `:floor` (dBFS) to ignore quiet background
+peaks. With `:blackman-harris`, a raw un-faded DC or Nyquist offset leaks
+slightly at a sound's zero-padded edges (`~0.018` peak from `0.8` DC); `:hann`
+and `:blackman` reject pure DC and Nyquist to `0.0`. Like `gate-spectrum`,
+`trace-partials` caches 64-frame checkpoint blocks in `*cache-budget-mb*` (about
+`1 MB` at default `:fft-size 4096` in `:f32`); keep `*cache-budget-mb*` large
+enough for at least one block or evaluation becomes very slow.
+
+```lisp
+(let ((tr (trace-partials *v2* 2 :lo 100.0d0 :hi 2000.0d0 :fft-size 1024 :hop 256)))
+  (list (sound-frames tr) (> (getf (stat tr) :peak) 0.0d0)))
+=> (24000 T)
+```
+
+### Averaging a spectrum (`average-spectrum`)
+
+`average-spectrum` collapses a sound (or a `:weights`-weighted list of sounds or
+`spectral` objects) into one steady sound of `:duration`, skipping frames more
+than 60 dB below each input's peak by default (`:silence-db -60.0d0`; pass
+`:silence-db nil` to include silence). A completely silent sound in a list still
+counts towards `:weights` (a tone averaged equally with silence comes out
+`3 dB` lower). It reuses `freeze-spectrum`'s phase
+handling and `:synthetic` provenance.
+
+Keep four physical properties in mind:
+- Averaged bass and narrow low-frequency bands waver naturally like stationary
+  Gaussian noise of the same spectrum.
+- If two notes fall in the same FFT bin, their combined pitch is the in-bin
+  power-weighted mean of their tracked frequencies, which leans up to about
+  `0.5 Hz` towards the bin's centre.
+- At the default 85 ms `:fft-size`, tones in sounds shorter than about `0.5 s`
+  read low in single-frequency peak level because of boundary-frame window
+  truncation (total RMS stays accurate).
+- Averaging a whole spoken recording turns it into voice-shaped noise, and
+  moving bass or melodic lines blend into a slow swell; for a steady pitched
+  drone, average a single held vowel or sustained note with `:region`.
+
+```lisp
+(let ((avg (average-spectrum *v2* :duration 0.25d0 :fft-size 1024 :hop 256)))
+  (list (sound-frames avg) (> (getf (stat avg) :peak) 0.0d0)))
+=> (12000 T)
+```
+
+### Custom frame edits (`edit-spectrum`)
+
+`edit-spectrum` runs your own function on every STFT frame and channel in-place,
+clamping negative magnitudes to `0.0d0`, rejecting `NaN`/`±Inf` with
+`sound-error`, and enforcing real DC/Nyquist phases. Choose between its two
+forms depending on whether a frame depends only on itself or on earlier frames:
+
+- **Stateless (default, `:stateful nil`):** pass a pure 3-argument function
+  `(lambda (mags phases info) ...)`. Use this whenever each frame depends only
+  on its own bins and `info` (gains, combs, phase shifts, robotization). It
+  streams piece by piece (`:local`), so your function may run **on another
+  thread**, **in any frame order**, and **more than once** for the same frame
+  (under chunk overlap or cache eviction).
+- **Stateful (`:stateful t`):** pass a **0-argument maker function**
+  `(lambda () (let ((state ...)) (lambda (mags phases info) ...)))`. Use this
+  when the edit carries state from earlier frames (decay tails, smoothers,
+  trackers). It takes a maker so every sequential run from frame 0 gets fresh,
+  isolated state without storing every frame in memory: repeated reads, retries
+  after an error or cancellation, and concurrent threads never interfere with
+  each other. Your maker and frame function may still run **more than once**
+  and **on another thread** (for instance when read twice or under
+  `eval-async`), and random-access `spectral-frame` on a `spectral` object
+  replays from frame 0 on cache misses.
+
+> **Common mistakes:**
+> - Never allocate mutable state *outside* the maker
+>   (`(let ((prev nil)) (edit-spectrum s (lambda () (lambda ...)) :stateful t))`).
+>   Putting `prev` outside shares one mutated buffer across replays, retries, and
+>   threads; always allocate state inside `(lambda () (let ((prev nil)) ...))`.
+> - Keep one state slot per channel indexed by `(getf info :channel)`: the frame
+>   function is called once per channel on each frame, so sharing a single `prev`
+>   across channels leaks one channel's tail into the other on stereo sounds.
+> - Copy `mags` or `phases` (for example `(copy-seq mags)`) if your callback
+>   keeps a previous frame: the same arrays are reused on every frame, so storing
+>   the vector directly silently overwrites your saved state.
+
+Passing a 3-argument function with `:stateful t`, or a 0-argument maker without
+`:stateful t`, signals `sound-error` telling you which form to use.
+
+```lisp
+;; Stateless (default): pure 3-argument (mags phases info) function
+(let ((comb (edit-spectrum *v2*
+                           (lambda (mags phases info)
+                             (declare (ignore phases))
+                             (let ((df (getf info :bin-hz)))
+                               (dotimes (k (length mags))
+                                 (let ((g (* 0.5d0 (+ 1.0d0 (cos (* 2.0d0 pi (/ (* k df) 220.0d0)))))))
+                                   (setf (aref mags k) (* (aref mags k) g g))))))
+                           :fft-size 1024 :hop 256)))
+  (list (sound-frames comb) (> (getf (stat comb) :peak) 0.0d0)))
+=> (24000 T)
+```
+
+```lisp
+;; Stateful (:stateful t): 0-argument maker with per-channel state inside
+(let ((tail (edit-spectrum *v2*
+                           (lambda ()
+                             (let ((prev nil))
+                               (lambda (mags phases info)
+                                 (declare (ignore phases))
+                                 (unless prev
+                                   (setf prev (make-array (getf info :channels) :initial-element nil)))
+                                 (let* ((c (getf info :channel))
+                                        (pm (aref prev c)))
+                                   (if pm
+                                       (dotimes (k (length mags))
+                                         (let ((v (max (aref mags k) (* 0.85d0 (aref pm k)))))
+                                           (setf (aref mags k) v (aref pm k) v)))
+                                       (setf (aref prev c) (copy-seq mags)))))))
+                           :stateful t :fft-size 1024 :hop 256)))
+  (list (sound-frames tail) (> (getf (stat tail) :peak) 0.0d0)))
+=> (24000 T)
+```
+
+### Computing a spectrogram (`compute-spectrogram`)
+
+`compute-spectrogram` synchronously analyses a `sound` (optionally sliced by
+`:region`) or a `spectral` chain into a coherent window-gain calibrated
+spectrogram plist (`:data`, `:frames`, `:stft-frames`, `:bins`, `:channels`,
+`:times`, `:freqs`, `:scale`, `:format`, etc.). `:scale` defaults to `:db`
+(clamped at `:floor-db -120.0d0`; `:linear` and `:power` are also supported),
+and `:columns` downsamples time frames by max-pooling so short transients stay
+visible at low zoom. When `:columns` is omitted and the full matrix would
+exceed `*cache-budget-mb*`, `compute-spectrogram` signals `sound-error` with a
+suggested `:columns` count that fits within the budget. Passing `:channel`
+overrides any channel filter on `:region`; when `:region` selects a subset of
+channels with `:channel nil`, `:channels` gives the returned count while
+`:channel` remains `nil`.
+
+```lisp
+(let ((sg (compute-spectrogram *v2* :columns 32 :fft-size 1024 :hop 256)))
+  (list (getf sg :frames) (getf sg :bins) (getf sg :channels) (getf sg :scale)))
+=> (32 513 1 :DB)
 ```
 
 ## Stream processes and auditioning

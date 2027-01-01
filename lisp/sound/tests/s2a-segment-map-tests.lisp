@@ -102,7 +102,7 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                         (ref-edit (list ,@sources) (lambda ,sources ,model-form) :by-name ,by-name)
                       (return-from %random-real-s2a-step
                         (values new-s new-m lost warnings ,name ,drops-exact))))))
-      (case (random 20 rng)
+      (case (random 35 rng)
         (0 ;; resynthesise(analyse(s)) — in-place identity-map
          (edit :resynthesise (m)
                (resynthesise (analyse s :size 64 :hop 16 :window :hann))
@@ -261,6 +261,122 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                     :at (fr (random (max 1 n) rng))
                     :duration (fr out-n))
                    85.0d0))
+                 (ref-new out-n (ref-channels m)))))
+        (20 ;; filter-spectrum whole-sound (in-place identity-map)
+         (edit :filter-spectrum (m)
+               (filter-spectrum s '((0 1.0) (500 0.5) (2000 0.0)) :fft-size 64 :hop 16)
+               m))
+        (21 ;; filter-spectrum :region (in-place inside region)
+         (when (> n 4)
+           (edit :filter-spectrum-region (m)
+                 (filter-spectrum s '((0 1.0) (500 0.5)) :fft-size 64 :hop 16
+                                  :region (span a b) :crossfade 0)
+                 (ref-replace m a b (ref-slice m a b))
+                 :by-name t)))
+        (22 ;; spectral chain: analyse -> filter -> freeze -> filter -> resynthesise (stays :synthetic)
+         (let ((out-n (if small (+ 30 (random 80 rng)) (max 10 (floor n 2)))))
+           (edit :spectral-chain-filter-freeze (m)
+                 (resynthesise
+                  (filter-spectrum
+                   (freeze-spectrum
+                    (filter-spectrum (analyse s :size 64 :hop 16) '((0 1.0) (1000 0.5)))
+                    :at (fr (random (max 1 n) rng))
+                    :duration (fr out-n))
+                   '((0 0.0) (1000 -6.0)) :unit :db))
+                 (ref-new out-n (ref-channels m)))))
+        (23 ;; gate-spectrum whole-sound (in-place identity-map)
+         (edit :gate-spectrum (m)
+               (gate-spectrum s -40.0d0 :fft-size 64 :hop 16)
+               m))
+        (24 ;; gate-spectrum :region (in-place inside region)
+         (when (> n 4)
+           (edit :gate-spectrum-region (m)
+                 (gate-spectrum s -40.0d0 :mode :relative :fft-size 64 :hop 16
+                                :region (span a b) :crossfade 0)
+                 (ref-replace m a b (ref-slice m a b))
+                 :by-name t)))
+        (25 ;; spectral chain: analyse -> gate -> freeze -> gate -> resynthesise (stays :synthetic)
+         (let ((out-n (if small (+ 30 (random 80 rng)) (max 10 (floor n 2)))))
+           (edit :spectral-chain-gate-freeze (m)
+                 (resynthesise
+                  (gate-spectrum
+                   (freeze-spectrum
+                    (gate-spectrum (analyse s :size 64 :hop 16) -40.0d0)
+                    :at (fr (random (max 1 n) rng))
+                    :duration (fr out-n))
+                   -24.0d0 :mode :relative))
+                 (ref-new out-n (ref-channels m)))))
+        (26 ;; trace-partials whole-sound (in-place identity-map)
+         (edit :trace-partials (m)
+               (trace-partials s 4 :fft-size 64 :hop 16)
+               m))
+        (27 ;; trace-partials :region (in-place inside region)
+         (when (> n 4)
+           (edit :trace-partials-region (m)
+                 (trace-partials s 4 :lo 100.0d0 :fft-size 64 :hop 16
+                                 :region (span a b) :crossfade 0)
+                 (ref-replace m a b (ref-slice m a b))
+                 :by-name t)))
+        (28 ;; spectral chain: analyse -> trace -> freeze -> trace -> resynthesise (stays :synthetic)
+         (let ((out-n (if small (+ 30 (random 80 rng)) (max 10 (floor n 2)))))
+           (edit :spectral-chain-trace-freeze (m)
+                 (resynthesise
+                  (trace-partials
+                   (freeze-spectrum
+                    (trace-partials (analyse s :size 64 :hop 16) 4)
+                    :at (fr (random (max 1 n) rng))
+                    :duration (fr out-n))
+                   2))
+                 (ref-new out-n (ref-channels m)))))
+        (29 ;; average-spectrum whole-sound (synthetic: drops annotations & warns on loops)
+         (let ((out-n (if small (+ 30 (random 80 rng)) (max 10 (floor n 2)))))
+           (edit :average-spectrum (m)
+                 (average-spectrum s :duration (fr out-n) :fft-size 64 :hop 16)
+                 (ref-new out-n (ref-channels m)))))
+        (30 ;; average-spectrum :region (replaces region with synthetic ref-new)
+         (when (> n 4)
+           (let* ((sub-n (- b a))
+                  (out-sub (if small (+ 5 (random 40 rng)) (max 4 (min sub-n (+ 4 (random (max 1 sub-n) rng)))))))
+             (edit :average-spectrum-region (m)
+                   (average-spectrum s :duration (fr out-sub)
+                                       :fft-size 64 :hop 16
+                                       :region (span a b) :crossfade 0)
+                   (ref-replace m a b (ref-new out-sub (ref-channels m)))
+                   :by-name t))))
+        (31 ;; spectral chain: analyse -> filter -> average -> filter -> resynthesise (stays :synthetic)
+         (let ((out-n (if small (+ 30 (random 80 rng)) (max 10 (floor n 2)))))
+           (edit :spectral-chain-average (m)
+                 (resynthesise
+                  (filter-spectrum
+                   (average-spectrum
+                    (filter-spectrum (analyse s :size 64 :hop 16) '((0 1.0) (1000 0.5)))
+                    :duration (fr out-n))
+                   '((0 0.0) (1000 -6.0)) :unit :db))
+                 (ref-new out-n (ref-channels m)))))
+        (32 ;; edit-spectrum whole-sound (in-place identity-map)
+         (edit :edit-spectrum (m)
+               (edit-spectrum s (lambda (mg ph info)
+                                  (declare (ignore ph info))
+                                  (dotimes (k (length mg)) (setf (aref mg k) (* 0.8d0 (aref mg k)))))
+                              :fft-size 64 :hop 16)
+               m))
+        (33 ;; edit-spectrum :region (in-place inside region)
+         (when (> n 4)
+           (edit :edit-spectrum-region (m)
+                 (edit-spectrum s (lambda (mg ph info)
+                                    (declare (ignore ph info))
+                                    (dotimes (k (length mg)) (setf (aref mg k) (* 0.8d0 (aref mg k)))))
+                                :fft-size 64 :hop 16 :region (span a b) :crossfade 0)
+                 (ref-replace m a b (ref-slice m a b))
+                 :by-name t)))
+        (34 ;; edit-spectrum :stateful t on spectral chain (stays :synthetic after freeze)
+         (let ((out-n (if small (+ 30 (random 80 rng)) (max 10 (floor n 2)))))
+           (edit :spectral-chain-edit-freeze (m)
+                 (resynthesise
+                  (edit-spectrum
+                   (freeze-spectrum (analyse s :size 64 :hop 16) :at (fr (random (max 1 n) rng)) :duration (fr out-n))
+                   (lambda () (lambda (mg ph info) (declare (ignore mg ph info))))
+                   :stateful t))
                  (ref-new out-n (ref-channels m)))))))))
 
 (define-test s2a-real-ops-reference-model-tests
@@ -306,7 +422,10 @@ returning (VALUES NEW-S NEW-M LOST WARNINGS NAME DROPS-EXACTNESS-P)."
                   :blur :blur-region :freeze :freeze-region :spectral-chain-freeze
                   :paulstretch :paulstretch-region :nessstretch :nessstretch-region
                   :pv-pitch-shift :pv-pitch-shift-region
-                  :shift-spectrum :shift-spectrum-region :spectral-chain-freeze-shift))
+                  :shift-spectrum :shift-spectrum-region :spectral-chain-freeze-shift
+                  :filter-spectrum :filter-spectrum-region :spectral-chain-filter-freeze
+                  :gate-spectrum :gate-spectrum-region :spectral-chain-gate-freeze
+                  :trace-partials :trace-partials-region :spectral-chain-trace-freeze))
       (true (> (gethash op op-counts 0) 30)
             "Expected > 30 steps of ~S, got ~D" op (gethash op op-counts 0)))
     (clear-cache)))

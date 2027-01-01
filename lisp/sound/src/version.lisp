@@ -91,6 +91,7 @@ Examples:
   (channels 1 :type (integer 1) :read-only t)
   (format :f32 :type (member :f32 :f64) :read-only t)
   (parent nil :read-only t)
+  (progress-deps nil)
   (operation nil :read-only t)
   (metadata nil :read-only t)
   (regions nil :read-only t)

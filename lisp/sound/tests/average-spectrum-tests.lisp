@@ -666,3 +666,171 @@
       (fail (average-spectrum s1 :phase :bogus) sound-error)
       (fail (average-spectrum s1 :seed 1.5d0) sound-error)
       (fail (average-spectrum s1 :duration (engine:samples -1)) sound-error))))
+
+(define-test average-spectrum-list-per-input-silence-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; In a list, :silence-db is measured relative to each input's own peak, not
+  ;; the first input's peak. A loud tone (0.8) followed by a quiet tone (0.02,
+  ;; ~32 dB quieter, below :silence-db -20.0 relative to the first input)
+  ;; must still retain the quiet input's tone in the averaged output.
+  (let* ((sr 48000)
+         (n sr)
+         (loud (make-sound-from-arrays (%t6-make-sine n sr 443.1d0 :amp 0.8d0)
+                                       :sample-rate sr :format :f64))
+         (quiet (make-sound-from-arrays (%t6-make-sine n sr 1500.7d0 :amp 0.02d0)
+                                        :sample-rate sr :format :f64))
+         (avg (average-spectrum (list loud quiet) :duration 0.5d0 :silence-db -20.0d0))
+         (sg (compute-spectrogram avg :scale :linear :format :f64 :fft-size 4096 :hop 1024))
+         (mat (aref (getf sg :data) 0))
+         (mid (floor (getf sg :frames) 2))
+         (k-quiet (round (* 1500.7d0 4096) sr))
+         (got-amp (loop for k from (max 0 (- k-quiet 2)) to (min (1- (array-dimension mat 1)) (+ k-quiet 2))
+                        maximize (aref mat mid k)))
+         (exp-amp (/ 0.02d0 (sqrt 2.0d0))))
+    (let ((err-db (abs (%t6-db got-amp exp-amp))))
+      (format t "~&; S2b average list per-input silence: 1500.7 Hz peak=~,6F (exp ~,6F, err=~,3FdB)~%"
+              got-amp exp-amp err-db)
+      (true (<= err-db 0.25d0)
+            "Quiet second input diverged from expected level by ~,3F dB > 0.25 dB (got ~,6F vs exp ~,6F)"
+            err-db got-amp exp-amp))))
+
+(define-test average-spectrum-progress-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; average-spectrum must report smooth, monotonic progress through its heavy
+  ;; snapshot work and through upstream heavy ops (for every sound in a list,
+  ;; proportional to length), with no jump > 0.20. Also verifies freeze-spectrum
+  ;; over a pitch-shifted sound reports progress while pitch-shift is running.
+  (let* ((sr 48000)
+         (mk (lambda (dur f)
+               (let* ((n (round (* dur sr)))
+                      (l (%t6-make-sine n sr f :amp 0.25d0))
+                      (r (%t6-make-sine n sr (+ f 7.0d0) :amp 0.25d0)))
+                 (make-sound-from-arrays (list l r) :sample-rate sr :format :f64))))
+         (s-long  (funcall mk 4.0d0 443.1d0))
+         (s-short (funcall mk 0.1d0 331.7d0))
+         (s-mid   (funcall mk 1.0d0 554.3d0))
+         (s-ps1   (funcall mk 0.5d0 443.1d0))
+         (s-ps2   (funcall mk 0.5d0 661.7d0)))
+    (flet ((check-progress (tag snd &key watch-whole)
+             (clear-cache)
+             (let ((progs '())
+                   (saw-during (make-list (length watch-whole) :initial-element nil)))
+               (nami-sound::pull-frames
+                snd 0 (sound-frames snd)
+                :progress-fn (lambda (p)
+                               (push p progs)
+                               (when (> p 0.0d0)
+                                 (loop for w in watch-whole
+                                       for i from 0
+                                       unless (nami-sound::sound-whole-computed-p w)
+                                         do (setf (nth i saw-during) t)))))
+               (let* ((asc (nreverse progs))
+                      (first-pos (find-if #'plusp asc))
+                      (max-jump (loop for (a b) on asc while b maximize (- b a))))
+                 (format t "~&; S2b avg progress (~24A): n=~3D first+=~,3F max-jump=~,3F last=~,3F during=~S~%"
+                         tag (length asc) (or first-pos 0.0d0) max-jump (car (last asc)) saw-during)
+                 (is = 1.0d0 (car (last asc)))
+                 (true (loop for (a b) on asc while b always (<= a (+ b 1.0d-9)))
+                       "~A progress went backwards" tag)
+                 (true (and first-pos (<= first-pos 0.20d0))
+                       "~A first positive progress ~,3F > 0.20" tag first-pos)
+                 (true (<= max-jump 0.20d0)
+                       "~A progress jump ~,3F > 0.20" tag max-jump)
+                 (loop for w-ok in saw-during
+                       for i from 0
+                       do (true w-ok "~A reported no progress while upstream heavy op ~D was computing" tag i))))))
+      ;; 1. One long sound (short output duration so current code jumps > 0.20)
+      (check-progress :single-long (average-spectrum s-long :duration 0.05d0))
+      ;; 2. Weighted list of three with very unequal lengths (0.1s, 1.0s, 4.0s)
+      ;;    and weights opposite to length (0.7, 0.2, 0.1)
+      (check-progress :weighted-list-3
+                      (average-spectrum (list s-short s-mid s-long)
+                                        :weights '(0.7d0 0.2d0 0.1d0)
+                                        :duration 0.05d0))
+      ;; 3. Average of a pitch-shifted sound (heavy upstream under average)
+      (let ((ps (pitch-shift s-ps1 5 :method :phase-vocoder :fft-size 2048 :hop 512)))
+        (check-progress :avg-of-pitch-shift
+                        (average-spectrum ps :duration 0.05d0)
+                        :watch-whole (list ps)))
+      ;; 4. Weighted list with plain + two pitch-shifted sounds (all inputs counted)
+      (let ((ps1 (pitch-shift s-ps1 5 :method :phase-vocoder :fft-size 2048 :hop 512))
+            (ps2 (pitch-shift s-ps2 -3 :method :phase-vocoder :fft-size 2048 :hop 512)))
+        (check-progress :avg-list-with-2-ps
+                        (average-spectrum (list s-short ps1 ps2)
+                                          :weights '(0.5d0 0.3d0 0.2d0)
+                                          :duration 0.05d0)
+                        :watch-whole (list ps1 ps2)))
+      ;; 5. Synthetic :local (freeze-spectrum) over a pitch-shifted sound
+      (let ((ps (pitch-shift s-ps1 5 :method :phase-vocoder :fft-size 2048 :hop 512)))
+        (check-progress :freeze-of-pitch-shift
+                        (freeze-spectrum ps :at 0.2d0 :duration 0.5d0 :fft-size 2048 :hop 512)
+                        :watch-whole (list ps))))))
+
+(define-test freeze-and-average-progress-laziness-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; 1. Freezing inside the plain half of (join plain pitch-shift) with :progress-fn
+  ;;    must NOT compute the pitch-shifted half; freezing inside the pitch-shifted
+  ;;    half must give bit-identical samples with and without :progress-fn.
+  ;; 2. average-spectrum with a weight-0 pitch-shifted input (first or later)
+  ;;    must NOT compute that weight-0 input when pulled with :progress-fn.
+  (let* ((sr 48000)
+         ;; 2.0 s (96,000 frames > *chunk-frames* = 65,536) so chunk 0 [0..65536)
+         ;; stays strictly inside PLAIN and never crosses into the joined PS half.
+         (plain (make-sound-from-arrays (%t6-make-sine (* 2 sr) sr 443.1d0 :amp 0.3d0)
+                                        :sample-rate sr :format :f64))
+         (other (make-sound-from-arrays (%t6-make-sine sr sr 661.7d0 :amp 0.3d0)
+                                        :sample-rate sr :format :f64)))
+    ;; 1a. Freeze inside plain part [0..2s) -> pitch-shift in [2..3s) stays uncomputed
+    (let* ((ps (pitch-shift other 5 :method :phase-vocoder :fft-size 2048 :hop 512))
+           (joined (join-sounds (list plain ps) :crossfade 0))
+           (fr (freeze-spectrum joined :at 0.5d0 :duration 0.2d0 :fft-size 2048 :hop 512))
+           (progs '()))
+      (clear-cache)
+      (nami-sound::pull-frames fr 0 (sound-frames fr)
+                               :progress-fn (lambda (p) (push p progs)))
+      (false (nami-sound::sound-whole-computed-p ps)
+             "Freezing plain half of join with :progress-fn eagerly computed pitch-shifted half")
+      (is = 1.0d0 (first progs)))
+    ;; 1b. Freeze inside pitch-shifted part [2..3s) -> identical samples with and without progress
+    (let* ((ps1 (pitch-shift other 5 :method :phase-vocoder :fft-size 2048 :hop 512))
+           (j1 (join-sounds (list plain ps1) :crossfade 0))
+           (fr1 (freeze-spectrum j1 :at 2.5d0 :duration 0.2d0 :fft-size 2048 :hop 512))
+           (ps2 (pitch-shift other 5 :method :phase-vocoder :fft-size 2048 :hop 512))
+           (j2 (join-sounds (list plain ps2) :crossfade 0))
+           (fr2 (freeze-spectrum j2 :at 2.5d0 :duration 0.2d0 :fft-size 2048 :hop 512))
+           (saw-during nil))
+      (clear-cache)
+      (let ((out-with (nami-sound::pull-frames
+                       fr1 0 (sound-frames fr1)
+                       :progress-fn (lambda (p)
+                                      (when (and (> p 0.0d0)
+                                                 (not (nami-sound::sound-whole-computed-p ps1)))
+                                        (setf saw-during t)))))
+            (out-without (progn
+                           (clear-cache)
+                           (nami-sound::pull-frames fr2 0 (sound-frames fr2)))))
+        (true saw-during "Freezing pitch-shifted half reported no progress while pitch-shift ran")
+        (is equalp (aref out-with 0) (aref out-without 0))))
+    ;; 2a. average-spectrum with weight-0 pitch-shift as FIRST input
+    (let* ((ps-first (pitch-shift other 5 :method :phase-vocoder :fft-size 2048 :hop 512))
+           (avg (average-spectrum (list ps-first plain) :weights '(0.0d0 1.0d0) :duration 0.1d0))
+           (progs '()))
+      (clear-cache)
+      (nami-sound::pull-frames avg 0 (sound-frames avg)
+                               :progress-fn (lambda (p) (push p progs)))
+      (false (nami-sound::sound-whole-computed-p ps-first)
+             "average-spectrum with weight-0 first input eagerly computed it under :progress-fn")
+      (is = 1.0d0 (first progs)))
+    ;; 2b. average-spectrum with weight-0 pitch-shift as LATER input
+    (let* ((ps-later (pitch-shift other 5 :method :phase-vocoder :fft-size 2048 :hop 512))
+           (avg (average-spectrum (list plain ps-later) :weights '(1.0d0 0.0d0) :duration 0.1d0))
+           (progs '()))
+      (clear-cache)
+      (nami-sound::pull-frames avg 0 (sound-frames avg)
+                               :progress-fn (lambda (p) (push p progs)))
+      (false (nami-sound::sound-whole-computed-p ps-later)
+             "average-spectrum with weight-0 later input eagerly computed it under :progress-fn")
+      (is = 1.0d0 (first progs)))))

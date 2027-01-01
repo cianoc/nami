@@ -1205,6 +1205,35 @@ bins get low alpha so they resynthesise with seeded random phases."
                                     (aref dst-phase k) (atan im re))))))))))
     (%sanitize-dc-nyquist-polar dst-mag dst-phase nbins)))
 
+(defun %freeze-source-sample-range (parent at-samples span-samples)
+  "Returns (VALUES START-FRAME END-FRAME) of PARENT's source sound actually read
+by %COMPUTE-FREEZE-SNAPSHOT when PARENT is an :ANALYSE spectral."
+  (let* ((fft-size (spectral-fft-size parent))
+         (hop (spectral-hop parent))
+         (in-frames (spectral-audio-frames parent))
+         (pmcount (spectral-frame-count parent)))
+    (if (or (zerop in-frames) (zerop pmcount))
+        (values 0 0)
+        (let* ((f-ideal (round (+ at-samples (- (floor fft-size 2) hop)) hop))
+               (f-min-full (1+ (ceiling (- fft-size hop) hop)))
+               (f-max-full (floor (- in-frames hop) hop))
+               (f0 (if (<= f-min-full f-max-full)
+                       (max f-min-full (min f-max-full f-ideal))
+                       (max 0 (min (1- pmcount) f-ideal))))
+               (half-span (if (plusp span-samples)
+                              (max 0 (floor (round span-samples hop) 2))
+                              0))
+               (f-lo (max (if (<= f-min-full f-max-full) f-min-full 0) (- f0 half-span)))
+               (f-hi (min (if (<= f-min-full f-max-full) f-max-full (1- pmcount)) (+ f0 half-span)))
+               (nb-lo (max 0 (- f0 2)))
+               (nb-hi (min (1- pmcount) (+ f0 2)))
+               (f-start (min f-lo nb-lo))
+               (f-end (max f-hi nb-hi))
+               (f-first (max 0 (1- f-start)))
+               (samp-lo (max 0 (%stft-frame-start f-first fft-size hop)))
+               (samp-hi (min in-frames (+ (%stft-frame-start f-end fft-size hop) fft-size))))
+          (values samp-lo samp-hi)))))
+
 (defun %make-frozen-spectral (parent at-samples out-frames span-samples phase-mode seed channel-link)
   (let* ((nch (spectral-channels parent))
          (nbins (spectral-bin-count parent))
@@ -1214,7 +1243,14 @@ bins get low alpha so they resynthesise with seeded random phases."
          (seed64 (logand seed #xFFFFFFFFFFFFFFFF))
          (link-p (and channel-link (> nch 1)))
          (snap-lock (bt2:make-lock :name "freeze-spectrum snapshot"))
-         (snap-cache nil))
+         (snap-cache nil)
+         (prog-deps
+           (if (eq (spectral-stream-kind parent) :analyse)
+               (multiple-value-bind (lo hi)
+                   (%freeze-source-sample-range parent at-samples span-samples)
+                 (cons :deps (when (< lo hi)
+                               (list (list (spectral-source-sound parent) lo hi)))))
+               nil)))
     (flet ((ensure-snap (cancel-check)
              (or snap-cache
                  (bt2:with-lock-held (snap-lock)
@@ -1225,6 +1261,7 @@ bins get low alpha so they resynthesise with seeded random phases."
       (%make-spectral
        :source-sound (spectral-source-sound parent)
        :parent parent
+       :progress-deps prog-deps
        :operation (list :freeze-spectrum
                         :at at-samples :frames out-frames :span span-samples
                         :phase phase-mode :seed seed :channel-link (and channel-link t))

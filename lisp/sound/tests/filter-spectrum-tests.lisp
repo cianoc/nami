@@ -397,3 +397,41 @@
       (fail (filter-spectrum sp '((0 1.0)) :hop 512) sound-error)
       (fail (filter-spectrum sp '((0 1.0)) :window :hann) sound-error)
       (fail (filter-spectrum sp '((0 1.0)) :region (list 0 0.1d0)) sound-error))))
+
+(define-test filter-spectrum-time-varying-frame-centre-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; :time-varying t must pass each frame's centre time (clamped to [0, dur]),
+  ;; not the frame's start time (which would be 0.5 * fft-size / sr = 21.3 ms early).
+  (let* ((sr 48000)
+         (fft-size 2048)
+         (hop 512)
+         (n 12000) ; 0.25 s
+         (dur (/ (float n 1.0d0) (float sr 1.0d0)))
+         (arr (make-array n :element-type 'double-float :initial-element 0.1d0))
+         (s (make-sound-from-arrays arr :sample-rate sr :format :f64))
+         (seen (make-hash-table :test #'equal))
+         (mcount (nami-sound::%stft-frame-count n fft-size hop)))
+    (sound-samples
+     (filter-spectrum s
+                      (lambda (f tm)
+                        (when (< f 1.0d0) ; record once per frame at DC bin
+                          (setf (gethash (round (* tm 1.0d6)) seen) tm))
+                        1.0d0)
+                      :time-varying t
+                      :fft-size fft-size
+                      :hop hop))
+    (let ((times (sort (loop for v being the hash-values of seen collect v) #'<))
+          (expected (remove-duplicates
+                     (loop for m below mcount
+                           collect (max 0.0d0
+                                        (min dur
+                                             (/ (+ (float (nami-sound::%stft-frame-start m fft-size hop) 1.0d0)
+                                                   (* 0.5d0 fft-size))
+                                                (float sr 1.0d0)))))
+                     :test (lambda (a b) (< (abs (- a b)) 1.0d-9)))))
+      (is = (length expected) (length times))
+      (loop for exp-t in expected
+            for got-t in times
+            do (true (< (abs (- got-t exp-t)) 1.0d-9)
+                     "Time-varying frame time ~,6F != expected centre ~,6F" got-t exp-t)))))

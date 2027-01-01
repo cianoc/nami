@@ -70,21 +70,37 @@
 (defun make-local-sound (parent operation map op-fn
                          &rest options
                          &key frames rate channels format (pull-parent-p t)
-                              exact-bits none-bits extra-metadata)
+                              exact-bits none-bits extra-metadata progress-deps analysis-fn)
   "Creates a lazy :LOCAL sound derived from PARENT through segment map MAP. When
 PULL-PARENT-P is true (default), OP-FN is called as (FUNCALL OP-FN IN-CHANNELS
 START END) with the matching slice of PARENT; when NIL, IN-CHANNELS is NIL and
 OP-FN pulls its own inputs."
-  (declare (ignore frames rate channels format pull-parent-p exact-bits none-bits extra-metadata))
-  (%announce (apply #'%derive-sound parent operation map :op-kind :local :op-fn op-fn options)))
+  (declare (ignore frames rate channels format pull-parent-p exact-bits none-bits extra-metadata analysis-fn))
+  (let* ((clean-opts (loop for (k v) on options by #'cddr
+                           unless (eq k :progress-deps)
+                             append (list k v)))
+         (s (apply #'%derive-sound parent operation map :op-kind :local :op-fn op-fn clean-opts)))
+    (when progress-deps
+      (setf (sound-progress-deps s) progress-deps))
+    (%announce s)))
 
-(defun make-analyse-local-sound (parent operation map analysis-fn op-fn)
+(defun make-analyse-local-sound (parent operation map analysis-fn op-fn
+                                 &rest options
+                                 &key frames rate channels format (pull-parent-p t)
+                                      exact-bits none-bits extra-metadata progress-deps)
   "Creates a lazy :ANALYSE-LOCAL sound derived from PARENT through segment map
 MAP. ANALYSIS-FN is called once as (FUNCALL ANALYSIS-FN PARENT) and cached on
 the version; OP-FN is then called piecewise as (FUNCALL OP-FN IN-CHANNELS START
 END ANALYSIS)."
-  (%announce (%derive-sound parent operation map
-                            :op-kind :analyse-local :analysis-fn analysis-fn :op-fn op-fn)))
+  (declare (ignore frames rate channels format pull-parent-p exact-bits none-bits extra-metadata))
+  (let* ((clean-opts (loop for (k v) on options by #'cddr
+                           unless (eq k :progress-deps)
+                             append (list k v)))
+         (s (apply #'%derive-sound parent operation map
+                   :op-kind :analyse-local :analysis-fn analysis-fn :op-fn op-fn clean-opts)))
+    (when progress-deps
+      (setf (sound-progress-deps s) progress-deps))
+    (%announce s)))
 
 (defun make-remap-sound (parent operation segments out-frames)
   "Creates a lazy :REMAP sound of OUT-FRAMES frames derived from PARENT. SEGMENTS
@@ -98,16 +114,19 @@ map. The evaluator copies the samples, so every segment keeps its values."
                                      (rate (sound-rate parent))
                                      (channels (sound-channels parent))
                                      (format (sound-format parent))
-                                     exact-bits none-bits extra-metadata)
+                                     exact-bits none-bits extra-metadata progress-deps)
   "Creates a lazy :WHOLE-BUFFER sound derived from PARENT through segment map MAP.
 OP-FN is called once as (FUNCALL OP-FN PARENT CANCEL-CHECK-FN) returning a vector
 of f64 channel arrays of length FRAMES. The version holds the result, outside the
 chunk cache, and it's freed with the version."
-  (%announce (%derive-sound parent operation map
-                            :frames frames :rate rate :channels channels :format format
-                            :op-kind :whole-buffer :op-fn op-fn
-                            :exact-bits exact-bits :none-bits none-bits
-                            :extra-metadata extra-metadata)))
+  (let ((s (%derive-sound parent operation map
+                          :frames frames :rate rate :channels channels :format format
+                          :op-kind :whole-buffer :op-fn op-fn
+                          :exact-bits exact-bits :none-bits none-bits
+                          :extra-metadata extra-metadata)))
+    (when progress-deps
+      (setf (sound-progress-deps s) progress-deps))
+    (%announce s)))
 
 ;;; Core pull evaluator
 
@@ -211,8 +230,10 @@ can be cancelled cleanly without leaving partial analysis state."
                (funcall (sound-op-fn sound) in chunk-start chunk-end)))
             (:analyse-local
              (let* ((analysis (%ensure-analysis sound cancel-check-fn))
-                    (in (pull-frames (sound-parent sound) chunk-start chunk-end
-                                     :cancel-check-fn cancel-check-fn)))
+                    (in (if (and (sound-parent sound) (sound-pull-parent-p sound))
+                            (pull-frames (sound-parent sound) chunk-start chunk-end
+                                         :cancel-check-fn cancel-check-fn)
+                            nil)))
                (%check-cancel cancel-check-fn)
                (funcall (sound-op-fn sound) in chunk-start chunk-end analysis)))
             (:remap
@@ -283,21 +304,33 @@ than a fast samplewise/remapping operation."
                             (if (%segment-map-has-source-p (sound-segment-map s))
                                 (visit-map s a b)
                                 ;; Synthetic :local sound (e.g. freeze/average resynthesis):
-                                ;; its segment map drops sources, so follow sound-parent directly.
-                                (when (sound-parent s)
-                                  (visit (sound-parent s) 0 (sound-frames (sound-parent s)))))))
+                                ;; its segment map drops sources, so follow its declared
+                                ;; progress-deps (exact source ranges read), or sound-parent.
+                                (if (sound-progress-deps s)
+                                    (dolist (dep (cdr (sound-progress-deps s)))
+                                      (visit (first dep) (second dep) (third dep)))
+                                    (when (sound-parent s)
+                                      (visit (sound-parent s) 0 (sound-frames (sound-parent s)))))))
+                        (when (and (sound-analysis-fn s) (not (sound-analysis-computed-p s)))
+                          (record-op s)))
                        (:analyse-local
                         (if (sound-analysis-computed-p s)
-                            (when (sound-parent s)
+                            (when (and (sound-parent s) (sound-pull-parent-p s))
                               (visit (sound-parent s) a b))
                             (progn
-                              (when (sound-parent s)
-                                (visit (sound-parent s) 0 (sound-frames (sound-parent s))))
+                              (if (sound-progress-deps s)
+                                  (dolist (dep (cdr (sound-progress-deps s)))
+                                    (visit (first dep) (second dep) (third dep)))
+                                  (when (sound-parent s)
+                                    (visit (sound-parent s) 0 (sound-frames (sound-parent s)))))
                               (record-op s))))
                        (:whole-buffer
                         (unless (sound-whole-computed-p s)
-                          (when (sound-parent s)
-                            (visit (sound-parent s) 0 (sound-frames (sound-parent s))))
+                          (if (sound-progress-deps s)
+                              (dolist (dep (cdr (sound-progress-deps s)))
+                                (visit (first dep) (second dep) (third dep)))
+                              (when (sound-parent s)
+                                (visit (sound-parent s) 0 (sound-frames (sound-parent s)))))
                           (record-op s)))
                        (:remap
                         (visit-map s a b))))))))
@@ -383,6 +416,9 @@ progress via PROGRESS-FN when supplied."
               (let* ((k (length pending))
                      (heavy-share (cond
                                     ((eq (sound-op-kind sound) :whole-buffer) 1.0d0)
+                                    ((and (sound-analysis-fn sound)
+                                          (not (sound-analysis-computed-p sound)))
+                                     0.90d0)
                                     ((%heavy-local-sound-p sound)
                                      (/ (float k 1.0d0) (float (1+ k) 1.0d0)))
                                     (t 0.90d0))))
@@ -395,7 +431,7 @@ progress via PROGRESS-FN when supplied."
                            (ecase (sound-op-kind op)
                              (:whole-buffer
                               (%pull-whole-buffer op 0 0 cancel-fn))
-                             (:analyse-local
+                             ((:analyse-local :local)
                               (%ensure-analysis op cancel-fn)))
                            (funcall active-progress hi)))
                 (setf chunk-lo-base heavy-share)))))

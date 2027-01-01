@@ -824,13 +824,17 @@ Musical-noise (ringing) and tail-breakup protections:
   quieter, -80 or <= -120 dB gives deep/hard silence; <= -120 dB maps to exact
   0.0; 0 dB leaves the signal unchanged).
 - :KNEE (default 6 dB, finite real in [0, 1000]) applies a C1-smooth quadratic
-  soft knee over [THRESHOLD - KNEE/2, THRESHOLD + KNEE/2] joining 0 dB above
-  the knee to a smooth downward-expansion slope (24 / KNEE dB/dB, i.e. 4 dB/dB
-  at default 6 dB, -3 dB at THRESHOLD) down to :FLOOR. :KNEE 0 selects a hard
-  binary gate.
+  soft knee over [THRESHOLD - KNEE/2, THRESHOLD + KNEE/2] on the detector level,
+  joining 0 dB above the knee to a smooth downward-expansion slope (24 / KNEE
+  dB/dB, i.e. 4 dB/dB at default 6 dB, -3 dB when the detector is at THRESHOLD)
+  down to :FLOOR. :KNEE 0 selects a hard binary gate.
 - :FREQ-SMOOTH (default 2, non-negative integer, clamped to bin-count - 1)
   applies a triangular-weighted power average over +-FREQ-SMOOTH bins on the
   detector before thresholding to suppress isolated single-bin noise spikes.
+  Because this averages a tone's power with its quieter neighbouring bins, at
+  the defaults a steady tone exactly at THRESHOLD loses about 15 dB (about
+  5.8 dB with :FREQ-SMOOTH 0), reaches -3 dB about 4 dB above THRESHOLD, and
+  passes untouched from about 8 dB above THRESHOLD.
 - Steadier detector (asymmetric power EMA when :RELEASE > 0: 45 ms while opening
   so stray hiss peaks do not ring, 15 ms while closing so beating partials stay
   smooth while hiss tails after words settle quickly), blending smoothly to
@@ -849,7 +853,11 @@ Musical-noise (ringing) and tail-breakup protections:
 When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 43 ms
 (1024 at 22.05 kHz, 2048 at 44.1/48 kHz, 4096 at 96 kHz) with :HOP FFT-SIZE/4.
 Computes piece by piece (:LOCAL) using cached 64-frame checkpoints when upstream
-supports random frame access. Polymorphic: accepts a SOUND (optionally scoped by
+supports random frame access; keep *CACHE-BUDGET-MB* large enough to hold at
+least one 64-frame block (about 0.5 MB at default :FFT-SIZE 2048 in :F32; the
+default 256 MB is ample even at :FFT-SIZE 262144), or every frame misses the
+cache and replays its block from frame 0, making evaluation very slow.
+Polymorphic: accepts a SOUND (optionally scoped by
 :REGION with :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION,
 :FFT-SIZE, :HOP, and :WINDOW signal SOUND-ERROR on SPECTRAL input). Regions,
 marks, labels, and loops stay in place (or remain dropped if upstream was
@@ -1623,7 +1631,7 @@ Peak detection, tracking, and anti-flicker protections:
   Nyquist (~12 Hz from DC/Nyquist at the default frame size) can flicker on
   cosine-phased frames. With :BLACKMAN-HARRIS, a raw step-edged pure DC or
   Nyquist offset still leaks slightly at a sound's zero-padded start and end
-  frames (~0.01 peak from a 0.8 DC offset) because the truncated 4-term window
+  frames (~0.018 peak from a 0.8 DC offset) because the truncated 4-term window
   creates a small step-response sidelobe peak at bin 4 (and N/2-4); :HANN and
   :BLACKMAN reject pure DC and Nyquist to exact 0.0. Partials closer than about 4 bins (~47 Hz at the default
   4096/48 kHz size) overlap in the mainlobe and cannot be followed separately; a
@@ -1654,7 +1662,10 @@ When INPUT is a SOUND, :FFT-SIZE defaults to the power of two nearest 85 ms
 (2048 at 22.05 kHz, 4096 at 44.1/48 kHz, 8192 at 96 kHz) with :HOP FFT-SIZE/4
 for high frequency resolution on low notes and close chords. Computes piece by
 piece (:LOCAL) using cached 64-frame checkpoints when upstream supports random
-frame access. Polymorphic: accepts a SOUND (optionally scoped by :REGION with
+frame access; keep *CACHE-BUDGET-MB* large enough to hold at least one 64-frame
+block (about 1 MB at default :FFT-SIZE 4096 in :F32; the default 256 MB is ample
+even at :FFT-SIZE 262144), or every frame misses the cache and replays its block
+from frame 0, making evaluation very slow. Polymorphic: accepts a SOUND (optionally scoped by :REGION with
 :CROSSFADE) or a SPECTRAL (returning a lazy SPECTRAL; :REGION, :FFT-SIZE, :HOP,
 and :WINDOW signal SOUND-ERROR on SPECTRAL input). Regions, marks, labels, and
 loops stay in place (or remain dropped if upstream was synthetic). PCM exactness
@@ -1742,6 +1753,8 @@ time-domain windowed energy directly without running FFTs."
               (buf (make-array fft-size :element-type 'double-float :initial-element 0.0d0)))
           (dotimes (f mcount peak)
             (%check-cancel cancel-check)
+            (when (zerop (logand f 3))
+              (%report-progress (/ (float f 1.0d0) (float mcount 1.0d0))))
             (let ((start (%stft-frame-start f fft-size hop))
                   (e 0.0d0))
               (declare (type double-float e))
@@ -1759,6 +1772,8 @@ time-domain windowed energy directly without running FFTs."
               (last (1- nbins)))
           (dotimes (f mcount peak)
             (%check-cancel cancel-check)
+            (when (zerop (logand f 3))
+              (%report-progress (/ (float f 1.0d0) (float mcount 1.0d0))))
             (funcall stepper f m-vec p-vec)
             (let ((e 0.0d0))
               (declare (type double-float e))
@@ -1817,35 +1832,58 @@ averaged partials never beat, pulse at the hop rate, or drift apart."
         (flet ((zero-ch (vecs)
                  (when vecs
                    (dotimes (c nch) (fill (aref vecs c) 0.0d0)))))
-          (loop for parent in parents
-                for weight in norm-weights
-                do (%check-cancel cancel-check)
-                   (let ((mcount (spectral-frame-count parent))
-                         (in-frames (spectral-audio-frames parent)))
-                     (when (and (> weight 0.0d0) (plusp mcount) (plusp in-frames))
-                       (let* ((peak-e (if silence-db
-                                          (%average-peak-frame-power parent pwin cancel-check)
-                                          1.0d0))
-                              (thr-e (if (and silence-db (> peak-e 1.0d-30))
-                                         (* peak-e (expt 10.0d0 (/ silence-db 10.0d0)) (- 1.0d0 1.0d-9))
-                                         0.0d0)))
-                         (when (or (null silence-db) (> peak-e 1.0d-30))
-                           (zero-ch in-m2)
-                           (zero-ch in-m2v)
-                           (zero-ch in-m2w)
-                           (zero-ch in-ir)
-                           (zero-ch in-ii)
-                           (let* ((analyse-p (eq (spectral-stream-kind parent) :analyse))
-                                  (reader (when analyse-p
-                                            (%new-audio-window-reader (spectral-source-sound parent) fft-size)))
-                                  (stepper (unless analyse-p
-                                             (%make-spectral-stream parent cancel-check)))
-                                  (active-cov 0.0d0)
-                                  (has-prev nil))
-                             (declare (type double-float active-cov))
-                             (dotimes (f mcount)
-                               (%check-cancel cancel-check)
-                               (if analyse-p
+          (let ((outer-pf *current-progress-fn*)
+                (total-work (loop for parent in parents
+                                  for weight in norm-weights
+                                  for mc = (spectral-frame-count parent)
+                                  for inf = (spectral-audio-frames parent)
+                                  when (and (> weight 0.0d0) (plusp mc) (plusp inf))
+                                    sum mc))
+                (done-work 0))
+            (loop for parent in parents
+                  for weight in norm-weights
+                  do (%check-cancel cancel-check)
+                     (let ((mcount (spectral-frame-count parent))
+                           (in-frames (spectral-audio-frames parent)))
+                       (when (and (> weight 0.0d0) (plusp mcount) (plusp in-frames))
+                         (let* ((in-lo (if (plusp total-work)
+                                           (/ (float done-work 1.0d0) (float total-work 1.0d0))
+                                           0.0d0))
+                                (in-hi (if (plusp total-work)
+                                           (/ (float (+ done-work mcount) 1.0d0) (float total-work 1.0d0))
+                                           1.0d0))
+                                (p1-frac (if silence-db
+                                             (if (eq (spectral-stream-kind parent) :analyse) 0.20d0 0.50d0)
+                                             0.0d0))
+                                (p1-hi (+ in-lo (* (- in-hi in-lo) p1-frac)))
+                                (peak-e (if silence-db
+                                            (let ((*current-progress-fn* (%scale-progress-fn outer-pf in-lo p1-hi)))
+                                              (%average-peak-frame-power parent pwin cancel-check))
+                                            1.0d0))
+                                (thr-e (if (and silence-db (> peak-e 1.0d-30))
+                                           (* peak-e (expt 10.0d0 (/ silence-db 10.0d0)) (- 1.0d0 1.0d-9))
+                                           0.0d0)))
+                           (when (or (null silence-db) (> peak-e 1.0d-30))
+                             (zero-ch in-m2)
+                             (zero-ch in-m2v)
+                             (zero-ch in-m2w)
+                             (zero-ch in-ir)
+                             (zero-ch in-ii)
+                             (let* ((analyse-p (eq (spectral-stream-kind parent) :analyse))
+                                    (reader (when analyse-p
+                                              (%new-audio-window-reader (spectral-source-sound parent) fft-size)))
+                                    (stepper (unless analyse-p
+                                               (%make-spectral-stream parent cancel-check)))
+                                    (active-cov 0.0d0)
+                                    (has-prev nil)
+                                    (p2-span (- in-hi p1-hi)))
+                               (declare (type double-float active-cov p2-span))
+                               (dotimes (f mcount)
+                                 (%check-cancel cancel-check)
+                                 (when (and outer-pf (zerop (logand f 3)))
+                                   (funcall outer-pf
+                                            (+ p1-hi (* p2-span (/ (float f 1.0d0) (float mcount 1.0d0))))))
+                                 (if analyse-p
                                    (let ((start (%stft-frame-start f fft-size hop)))
                                      (%reader-ensure-range reader start (+ start fft-size) cancel-check)
                                      (dotimes (c nch)
@@ -1929,9 +1967,12 @@ averaged partials never beat, pulse at the hop rate, or drift apart."
                                            (tii (the (simple-array double-float (*)) (aref tot-ii c)))
                                            (sir (the (simple-array double-float (*)) (aref in-ir c)))
                                            (sii (the (simple-array double-float (*)) (aref in-ii c))))
-                                       (dotimes (k nbins)
-                                         (incf (aref tir k) (* scale (aref sir k)))
-                                         (incf (aref tii k) (* scale (aref sii k))))))))))))))))
+                                         (dotimes (k nbins)
+                                           (incf (aref tir k) (* scale (aref sir k)))
+                                           (incf (aref tii k) (* scale (aref sii k)))))))))))
+                           (incf done-work mcount)
+                           (when outer-pf (funcall outer-pf in-hi))))))
+            (when outer-pf (funcall outer-pf 1.0d0))))
         ;; Finalize snapshot arrays
         (let ((mags  (allocate-f64-channels nch nbins))
               (phi0  (allocate-f64-channels nch nbins))
@@ -2058,6 +2099,14 @@ averaged partials never beat, pulse at the hop rate, or drift apart."
       (%make-spectral
        :source-sound (spectral-source-sound first-p)
        :parent first-p
+       :progress-deps (cons :deps
+                            (loop for p in parents
+                                  for w in norm-weights
+                                  when (and (> w 0.0d0)
+                                            (plusp (spectral-frame-count p))
+                                            (plusp (spectral-audio-frames p)))
+                                    collect p))
+       :precompute-fn #'ensure-snap
        :operation (list :average-spectrum
                         :inputs (length parents) :frames out-frames
                         :weights norm-weights :silence-db silence-db
@@ -2142,7 +2191,8 @@ equal weight per input, normalized to sum to 1).
 By default, frames quieter than :SILENCE-DB (default -60.0 dB, finite real <= 0)
 relative to each input's peak frame power are skipped so pauses and trailing
 silence do not lower the averaged level. Pass :SILENCE-DB NIL to include every
-frame.
+frame. A completely silent input in a list still counts towards :WEIGHTS (for
+example, a tone averaged equally with silence comes out 3 dB lower).
 
 Resynthesis reuses FREEZE-SPECTRUM's phase handling (:PHASE :COHERENT default
 or :RANDOM, :SEED, :CHANNEL-LINK T default) with centered-window mainlobe phase
@@ -2478,7 +2528,9 @@ Two modes:
 - Stateless (default, :STATEFUL NIL): pass a pure 3-argument function
   (LAMBDA (MAGS PHASES INFO) ...) when each frame depends only on its own
   bins and INFO. MAGS and PHASES are mutable
-  (SIMPLE-ARRAY DOUBLE-FLOAT (BIN-COUNT)) vectors and INFO is the plist
+  (SIMPLE-ARRAY DOUBLE-FLOAT (BIN-COUNT)) vectors reused across frames (so copy
+  them with e.g. COPY-SEQ if a callback retains a previous frame instead of
+  keeping the vector reference), and INFO is the plist
   (:FRAME :TIME :CHANNEL :CHANNELS :RATE :FFT-SIZE :HOP :BIN-HZ :FRAME-COUNT).
   Without :STATEFUL T, FN may run on another thread, in any frame order, and
   more than once for the same frame (under :LOCAL chunked resynthesis or cache
@@ -2611,7 +2663,12 @@ Options:
 - :SCALE (:DB default, :LINEAR, or :POWER).
 - :FLOOR-DB (default -120.0 dB, finite real) clamps values in :DB mode.
 - :CHANNEL (default NIL = all channels, or integer channel index in [0, NCH)).
-  :DATA is always a SIMPLE-VECTOR of length :CHANNELS where each element is a
+  Takes precedence over any channel filter on :REGION (for example, :CHANNEL 1
+  with a :REGION limited to channels 0 and 2 returns channel 1). When :REGION
+  selects a channel subset and :CHANNEL is NIL, :CHANNELS reports the returned
+  channel count while :CHANNEL remains NIL (the plist does not list which
+  original channel indices were selected). :DATA is always a SIMPLE-VECTOR of
+  length :CHANNELS where each element is a
   2D (SIMPLE-ARRAY <SINGLE-FLOAT|DOUBLE-FLOAT> (:FRAMES :BINS)) matrix.
 - :COLUMNS (default NIL = all STFT frames, or positive integer) downsamples
   time columns by max-pooling across STFT frames so short transients and hits

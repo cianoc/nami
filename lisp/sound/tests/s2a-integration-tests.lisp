@@ -188,7 +188,8 @@
   (let* ((sr 48000)
          (n 48000) ; 1.0 s
          (arr (make-array n :element-type 'double-float))
-         (tmp-wav (format nil "/tmp/nami-s2b-t2-prog-~D.wav" (get-universal-time))))
+         (tmp-wav (format nil "/tmp/nami-s2b-t2-prog-~D-~D-~D.wav"
+                          (sb-posix:getpid) (get-internal-real-time) (random 1000000))))
     (dotimes (i n)
       (setf (aref arr i) (* 0.35d0 (sin (/ (* 2.0d0 pi 443.1d0 i) sr)))))
     (let ((s (make-sound-from-arrays arr :sample-rate sr :format :f64)))

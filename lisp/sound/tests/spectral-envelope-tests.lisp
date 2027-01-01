@@ -671,3 +671,47 @@ per-channel envelopes, 0 = quiet frame)."
           (is = 1 (aref modes-fu 20))
           (is = 2 (aref modes-fu 95))
           (is = 1 (aref modes-fu (- (length modes-fu) 20))))))))
+
+(define-test s2b-stereo-split-channel2-continuity-tests
+  :parent nami-sound/engine-tests
+  (measure:load-harness-library)
+  ;; When stereo :formants :keep :channel-link t transitions from joint mode to
+  ;; separate mode, channel 1 must inherit slot 0's smoothed formant gain rather
+  ;; than resetting to 0 dB. Channel 1 stays a steady formant voice throughout
+  ;; while channel 0 switches from identical voice to an unlike high harmonic
+  ;; tone at 0.5 s; channel 1's 10 ms RMS level must not jump across the switch.
+  (let* ((sr 48000)
+         (dur 1.2d0)
+         (n (round (* dur sr)))
+         (voice (%t5-make-formant-voice 223.7d0 dur sr))
+         (v-rms (%rms-slice voice 4800 (- n 4800)))
+         (hi (%s2b-t1-norm-rms (%s2b-t1-make-harmonic 1568.0d0 dur sr) v-rms))
+         (ch0 (make-array n :element-type 'double-float))
+         (ch1 (copy-seq voice)))
+    (dotimes (i n)
+      (let* ((tsec (/ (float i 1.0d0) sr))
+             (alpha (cond ((< tsec 0.50d0) 0.0d0)
+                          ((< tsec 0.52d0) (/ (- tsec 0.50d0) 0.02d0))
+                          (t 1.0d0))))
+        (setf (aref ch0 i) (+ (* (- 1.0d0 alpha) (aref voice i))
+                              (* alpha (aref hi i))))))
+    (let* ((st (make-sound-from-arrays (list ch0 ch1) :sample-rate sr :format :f64))
+           (r-lnk (aref (sound-samples (pitch-shift st 7 :method :phase-vocoder
+                                                    :formants :keep :channel-link t)) 1))
+           (r-nol (aref (sound-samples (pitch-shift st 7 :method :phase-vocoder
+                                                    :formants :keep :channel-link nil)) 1))
+           (win 1200) ; 25 ms (matching switch.py)
+           (hop 240)  ; 5 ms
+           (f4 (* 4.0d0 223.7d0 (expt 2.0d0 (/ 7.0d0 12.0d0))))
+           ;; Compare channel 1's 4th harmonic (:channel-link t) against :channel-link nil
+           ;; (which never switches) across the switch window [0.45s .. 0.75s].
+           ;; Good: ~0.29 dB; m03 (resetting smooth-de-ch[1] to 0): ~7.93 dB.
+           (h4-diffs (loop for pos from (round (* 0.45d0 sr)) to (- (round (* 0.75d0 sr)) win) by hop
+                           for a-l = (%goertzel-complex r-lnk sr f4 :start pos :end (+ pos win))
+                           for a-n = (%goertzel-complex r-nol sr f4 :start pos :end (+ pos win))
+                           collect (abs (* 20.0d0 (log (/ (max 1.0d-12 a-l) (max 1.0d-12 a-n)) 10.0d0)))))
+           (max-h4-diff (reduce #'max h4-diffs)))
+      (format t "~&; S2b stereo split ch1 H4 vs unlinked: max-h4-diff=~,2FdB~%" max-h4-diff)
+      (true (<= max-h4-diff 1.00d0)
+            "Channel 1 H4 diverged from unlinked across joint->separate switch by ~,2F dB > 1.00 dB"
+            max-h4-diff))))

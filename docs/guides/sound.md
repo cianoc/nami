@@ -450,7 +450,15 @@ piece-by-piece (`:local`) streaming. Defaults (`:floor -18.0d0`, `:knee 6.0d0`,
 `:release 0.060d0`, `:freq-smooth 2`, `:channel-link t`, plus asymmetric
 `45/15 ms` detector steadying with fast attack opening) keep pauses smooth
 without stray-peak musical-noise ringing or breaking up reverb tails; pass
-`:release 0.03` for noisy speech with crisper pauses and consonants.
+`:release 0.03` for noisy speech with crisper pauses and consonants. Because
+`:freq-smooth 2` averages a tone's power with its quieter neighbouring bins on
+the detector, at the defaults a steady tone at `threshold` loses about `15 dB`
+(about `5.8 dB` with `:freq-smooth 0`), reaches `-3 dB` about `4 dB` above
+`threshold`, and passes untouched from about `8 dB` above `threshold`. Keep
+`*cache-budget-mb*` large enough to hold at least one 64-frame checkpoint block
+(about `0.5 MB` at default `:fft-size 2048` in `:f32`; the default `256 MB` is
+ample even at `:fft-size 262144`), or every frame misses the cache and replays
+its block from frame 0.
 
 ```lisp
 (let ((gated (gate-spectrum *v2* -30.0d0 :floor -18.0d0 :fft-size 1024 :hop 256)))
@@ -467,8 +475,11 @@ frequency estimation, `:hysteresis 3.0d0` dB incumbency, and smooth `:attack` /
 sounds the strongest partials are the lowest ones; pass `:lo` and `:hi` (in Hz)
 to focus on a higher register, and `:floor` (dBFS) to ignore quiet background
 peaks. With `:blackman-harris`, a raw un-faded DC or Nyquist offset leaks
-slightly at a sound's zero-padded edges (`~0.01` peak from `0.8` DC); `:hann`
-and `:blackman` reject pure DC and Nyquist to `0.0`.
+slightly at a sound's zero-padded edges (`~0.018` peak from `0.8` DC); `:hann`
+and `:blackman` reject pure DC and Nyquist to `0.0`. Like `gate-spectrum`,
+`trace-partials` caches 64-frame checkpoint blocks in `*cache-budget-mb*` (about
+`1 MB` at default `:fft-size 4096` in `:f32`); keep `*cache-budget-mb*` large
+enough for at least one block or evaluation becomes very slow.
 
 ```lisp
 (let ((tr (trace-partials *v2* 2 :lo 100.0d0 :hi 2000.0d0 :fft-size 1024 :hop 256)))
@@ -481,7 +492,9 @@ and `:blackman` reject pure DC and Nyquist to `0.0`.
 `average-spectrum` collapses a sound (or a `:weights`-weighted list of sounds or
 `spectral` objects) into one steady sound of `:duration`, skipping frames more
 than 60 dB below each input's peak by default (`:silence-db -60.0d0`; pass
-`:silence-db nil` to include silence). It reuses `freeze-spectrum`'s phase
+`:silence-db nil` to include silence). A completely silent sound in a list still
+counts towards `:weights` (a tone averaged equally with silence comes out
+`3 dB` lower). It reuses `freeze-spectrum`'s phase
 handling and `:synthetic` provenance.
 
 Keep four physical properties in mind:
@@ -535,6 +548,9 @@ forms depending on whether a frame depends only on itself or on earlier frames:
 > - Keep one state slot per channel indexed by `(getf info :channel)`: the frame
 >   function is called once per channel on each frame, so sharing a single `prev`
 >   across channels leaks one channel's tail into the other on stereo sounds.
+> - Copy `mags` or `phases` (for example `(copy-seq mags)`) if your callback
+>   keeps a previous frame: the same arrays are reused on every frame, so storing
+>   the vector directly silently overwrites your saved state.
 
 Passing a 3-argument function with `:stateful t`, or a 0-argument maker without
 `:stateful t`, signals `sound-error` telling you which form to use.
@@ -584,7 +600,10 @@ spectrogram plist (`:data`, `:frames`, `:stft-frames`, `:bins`, `:channels`,
 and `:columns` downsamples time frames by max-pooling so short transients stay
 visible at low zoom. When `:columns` is omitted and the full matrix would
 exceed `*cache-budget-mb*`, `compute-spectrogram` signals `sound-error` with a
-suggested `:columns` count that fits within the budget.
+suggested `:columns` count that fits within the budget. Passing `:channel`
+overrides any channel filter on `:region`; when `:region` selects a subset of
+channels with `:channel nil`, `:channels` gives the returned count while
+`:channel` remains `nil`.
 
 ```lisp
 (let ((sg (compute-spectrogram *v2* :columns 32 :fft-size 1024 :hop 256)))

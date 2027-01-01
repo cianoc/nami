@@ -26,5 +26,8 @@
 - [x] **Track: S2a — Sound: Spectral Core, Phase Vocoder, Blur, Freeze & Stretch/Pitch** (#37 merged Dec 28)
   *Link: [./tracks/s2a_spectral_core_stretch_20261227/index.md](./tracks/s2a_spectral_core_stretch_20261227/index.md)*
 
-- [~] **Track: S2b — Sound: Spectral Envelope, Filtering, Gating, Tracing, Averaging, Editing & Spectrogram**
+- [x] **Track: S2b — Sound: Spectral Envelope, Filtering, Gating, Tracing, Averaging, Editing & Spectrogram** (#38 merged Jan 1)
   *Link: [./tracks/s2b_spectral_ops_20261228/index.md](./tracks/s2b_spectral_ops_20261228/index.md)*
+
+- [~] **Track: S2c — Sound: Two-Sound Spectral Operations (`cross-synthesise`, `morph-spectrum`) & Multi-Source Provenance**
+  *Link: [./tracks/s2c_two_sound_spectral_20270101/index.md](./tracks/s2c_two_sound_spectral_20270101/index.md)*

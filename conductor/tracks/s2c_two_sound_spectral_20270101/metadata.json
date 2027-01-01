@@ -1,0 +1,10 @@
+{
+  "track_id": "s2c_two_sound_spectral_20270101",
+  "type": "feature",
+  "status": "in_progress",
+  "tier": "Medium",
+  "branch": "sound-s2c",
+  "created_at": "2027-01-01T12:12:00-05:00",
+  "updated_at": "2027-01-01T12:12:00-05:00",
+  "description": "S2c: multi-source spectral provenance, cross-synthesise (using shared spectral-envelope.lisp), and morph-spectrum"
+}

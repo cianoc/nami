@@ -178,11 +178,11 @@
           (m-f2 (%xs-band-rms-db mod-arr sr mid wlen 1900 2350)))
       (format t "~&; S2c T2 formant transfer: F1=~,1F val=~,1F F2=~,1F hi=~,1F dB (mod F1-F2=~,1F, out F1-F2=~,1F dB)~%"
               o-f1 o-val o-f2 o-hi (- m-f1 m-f2) (- o-f1 o-f2))
-      (true (>= (- o-f1 o-val) 10.0d0) "F1 peak over valley ~,1F < 10 dB" (- o-f1 o-val))
-      (true (>= (- o-f2 o-val) 8.0d0) "F2 peak over valley ~,1F < 8 dB" (- o-f2 o-val))
-      (true (>= (- o-f1 o-hi) 18.0d0) "F1 over high rolloff ~,1F < 18 dB" (- o-f1 o-hi))
-      (true (<= (abs (- (- o-f1 o-f2) (- m-f1 m-f2))) 2.5d0)
-            "F1-F2 balance error ~,2F > 2.5 dB" (abs (- (- o-f1 o-f2) (- m-f1 m-f2)))))
+      (true (>= (- o-f1 o-val) 15.0d0) "F1 peak over valley ~,1F < 15 dB" (- o-f1 o-val))
+      (true (>= (- o-f2 o-val) 12.0d0) "F2 peak over valley ~,1F < 12 dB" (- o-f2 o-val))
+      (true (>= (- o-f1 o-hi) 40.0d0) "F1 over high rolloff ~,1F < 40 dB" (- o-f1 o-hi))
+      (true (<= (abs (- (- o-f1 o-f2) (- m-f1 m-f2))) 1.5d0)
+            "F1-F2 balance error ~,2F > 1.5 dB" (abs (- (- o-f1 o-f2) (- m-f1 m-f2)))))
 
     ;; Carrier phase preservation in spectral-to-spectral path (exact 0 phase error)
     (let* ((sp-c (analyse noise-carr :size 2048 :hop 512))
@@ -235,7 +235,7 @@
         (format t "~&; S2c T2 out-of-band 123.7Hz toggle: jump=~,2FdB, band track err=~,2FdB~%"
                 jump track-err)
         (true (<= jump 0.5d0) "Out-of-band toggle jump ~,2F > 0.5 dB" jump)
-        (true (<= track-err 1.5d0) "Playable-band level error ~,2F > 1.5 dB" track-err)))
+        (true (<= track-err 0.75d0) "Playable-band level error ~,2F > 0.75 dB" track-err)))
 
     ;; Muffled modulator (nothing above 900 Hz) over bright carrier stays muffled
     (let* ((carr-bright (%xs-make-harmonic-buzz sr dur 317.3d0 :max-freq 10000.0d0))
@@ -245,7 +245,7 @@
            (hi-db (%xs-band-rms-db out-muf sr mid wlen 2000 6000)))
       (format t "~&; S2c T2 muffled modulator: lo(300-950)=~,1FdB, hi(2k-6k)=~,1FdB (diff=~,1FdB)~%"
               lo-db hi-db (- lo-db hi-db))
-      (true (>= (- lo-db hi-db) 35.0d0) "Muffled output hi suppression ~,1F < 35 dB" (- lo-db hi-db)))))
+      (true (>= (- lo-db hi-db) 90.0d0) "Muffled output hi suppression ~,1F < 90 dB" (- lo-db hi-db)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Flutter check across sparse harmonic carriers (Cian's locked limits:

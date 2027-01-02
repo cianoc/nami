@@ -4,7 +4,7 @@ Approved with changes by Cian on 2027-01-01. **Medium tier** on branch `sound-s2
 
 > **Key Approved Rulings (see `spec.md` for full details):**
 > - **Both ops:** Refuse sample-rate, channel-count, `spectral` FFT/hop/window, and `sound`+`spectral` mismatches; accept differing lengths (`:length :min` default, `:max` zero-pads); `:region` keeps region's length and signals `sound-error` if 2nd sound is shorter; `:amount` validates `[0, 1]` and finite on static, envelope, and function values (fn must be pure); annotations kept from both inputs even at static `amount` 0 or 1.
-> - **`cross-synthesise`:** `(cross-synthesise carrier modulator ...)`; carrier silence judged relative to carrier's peak level (turning carrier down does not change result at `amount = 1`); Task 2 renders voice+drums (both roles) and voice+synth in two dynamics versions (modulator-RMS vs carrier-dynamics) for Cian to choose by ear; docs note `:length :min` may shorten carrier at `amount = 0`.
+> - **`cross-synthesise`:** `(cross-synthesise carrier modulator ...)` with `:dynamics 0.0` default (`[0, 1]` exponent, no limiting), gap-closing carrier support & modulator ceiling cap, carrier silence judged relative to peak level, 10 ms / 15 dB time-domain wet onset gain & dry/wet blend on `sound` inputs only (`spectral` chains stay purely spectral; `:fft-size 1024` is the choice there), no `:whiten`, exact static `:amount 0` bypass, and docs noting `:length :min` may shorten carrier at `amount = 0` and that drums work poorly on either side.
 > - **`morph-spectrum`:** Harmonic $n \leftrightarrow n$ matching when both have clear pitch (220 & 330 Hz at 0.5 → multiples of 269.4 Hz), else close partials (~2–3 st) with smooth flicker-free switching; residuals keep their own phases (added with level correction at 0.5, no random phases); no phase nudge near 1.0 (only static 0/1 is exact).
 > - **Task 3 split:** 3a prototype on scratch branch with 2048 & 4096 + plain bin blend → stop for Cian's listening; 3b full build of chosen approach (fallback to plain blend on chords/drums if glide fails after one revision).
 > - **Independent checks:** Fresh-Gemini reviews after Tasks 2 and 3b; Cian listening stops after Tasks 2, 3a, and 3b; whole-branch Claude review in Task 6.
@@ -34,11 +34,11 @@ Try to break the implementation and check whether the tests catch real faults:
   - [x] Add `lisp/sound/tests/s2c-segment-map-tests.lisp` covering multi-source provenance (regions, marks, labels, loops, duplicate names, chains through S2a/S2b ops, clipped `progress-deps`, dropped synthetic ancestors) and validator edge cases.
   - [x] Verify all existing tests pass and random S2a/S2b chains are **bit-identical** to `upstream/main`. **STOP and report.**
 
-- [ ] **Task 2 (`L`): `cross-synthesise` + listening check** *(sound changes; **fresh-Gemini review + Cian listening check**)*
-  - [ ] Implement `cross-synthesise` using `spectral-envelope.lisp` (`%spectral-envelope-extract-log`), relative carrier silence via cached `precompute-fn` peak-RMS scan, regularised whitening, static `amount = 0` bypass, 64-frame checkpoints.
-  - [ ] Render voice+drums (both roles) and voice+synth in both dynamics variants (modulator-RMS matched vs carrier-dynamics preserved) plus piano+strings, held notes, and stereo in `~/Projects/nami-s2c-listening/01-cross-synthesise/` using real recordings + Apple Loops.
-  - [ ] Add independent known-answer tests across all 7 signal classes + carrier level-invariance + silence/bypass + random chains + planted faults; propose measured limits to Cian before locking assertions.
-  - [ ] **STOP:** Report numbers, listening paths, dynamics comparison, and fresh-Gemini review prompt; wait for Cian's choice.
+- [x] **Task 2 (`L`): `cross-synthesise` + listening check** *(sound changes; approved by Cian)*
+  - [x] Implement `cross-synthesise` using `spectral-envelope.lisp` (`%spectral-envelope-extract-log`), relative carrier silence via cached `precompute-fn` peak-RMS scan, gap-closing carrier support & modulator ceiling cap, regularised whitening (no boost cap), `:dynamics 0.0` default, 10 ms / 15 dB time-domain wet onset gain & dry/wet blend (`sound` inputs only), exact static `amount = 0` bypass, 64-frame checkpoints.
+  - [x] Listening checks in `~/Projects/nami-s2c-listening/01-cross-synthesise/` (A/B/C dynamics, carrier check, window-size study, `02-final-candidates/`, `:whiten` check dropped).
+  - [x] Independent known-answer tests across all 7 signal classes, flutter (locked `<= 0.5 dB` span / `<= 0.1 dB/frame`), low-modulator onset immunity, carrier scale invariance, silence/bypass, chunk-size invariance, concurrency, and 5/5 planted faults caught; all limits approved by Cian.
+  - [x] Reference docs regenerated and Task 2 committed & pushed before Task 3a.
 
 - [ ] **Task 3a (`M`): `morph-spectrum` prototype on scratch branch** *(sound changes; **Cian listening stop**)*
   - [ ] On scratch branch `sound-s2c-morph-proto`, prototype harmonic-matched ($n \leftrightarrow n$) + close-partial ($\sim 2\text{--}3$ st) + phase-preserving residual morph alongside a plain bin-by-bin blend.

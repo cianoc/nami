@@ -2889,17 +2889,42 @@ READ-SOUND makes of it, and the warnings."
       (check-edit '(() () ((1 5)) ()) (lambda (x) (trim x (fr 1) (fr 6))) s "a trim before the loop")
       (check-edit '(() () () ((2 6))) (lambda (x) (trim x (fr 0) (fr 5))) s "a trim into the loop"))))
 
-(define-test untouched-steps-keep-a-loop-past-the-end-tests
+(define-test read-sound-drops-loops-that-start-past-the-end-tests
   :parent nami-sound/tests
-  ;; A loop that starts at the end or past it has no frames. A step that moves nothing leaves it
-  ;; as it is, inside a region function too.
-  (multiple-value-bind (s warnings) (file-loops '(0 3) '(6 8) '(7 9))
-    (is equal '() warnings)
-    (loop for (where edit)
-            in (list (list "Alone" (lambda (x) (gain x 0.5)))
-                     (list "In a region function"
-                           (lambda (x) (apply-to-region x nil (lambda (y) (gain y 0.5)) :crossfade 0))))
-          do (check-edit '(() () ((0 3) (6 8) (7 9)) ()) edit s where))))
+  (flet ((dropped (start end)
+           (format nil "Loop [~D, ~D) starts at the sound's end or past it and was dropped." start end))
+         (metadata-loops (s) (loop for lp in (getf (sound-metadata s) :loops)
+                                   collect (list (getf lp :start) (getf lp :end)))))
+    (loop for (loops kept . lost) in '((((0 3) (6 8) (7 9)) ((0 3)) (6 8) (7 9))
+                                       (((6 8) (5 6)) ((5 6)) (6 8))
+                                       (((6 6)) () (6 6)))
+          do (multiple-value-bind (s warnings) (apply #'file-loops loops)
+               (is equal kept (loop-spans s))
+               (is equal kept (metadata-loops s))
+               (is equal (loop for (start end) in lost collect (dropped start end)) warnings)
+               ;; Once: a later edit says nothing more about it.
+               (is equal '() (nth-value 1 (collecting-warnings (gain s 0.5)))))))
+  ;; With no loop left, the metadata has no entry for them, as in a file without loops.
+  (is eq nil (member :loops (sound-metadata (muffling (file-loops '(6 8)))))))
+
+(define-test metadata-of-a-read-sound-makes-a-new-sound-tests
+  :parent nami-sound/tests
+  (loop for loops in '(() ((0 3)) ((2 6)) ((2 9)) ((6 8)) ((9 12)) ((0 3) (2 9) (6 8) (5 7)) ((6 6) (3 3)) ((4 2) (9 2)))
+        do (let* ((s (muffling (apply #'file-loops loops)))
+                  (new (six-frames :metadata (sound-metadata s))))
+             (is equal (loop-spans s) (loop-spans new) "loops ~S" loops)))
+  ;; The marks and regions of a file as well, up to the end itself.
+  (let ((path (make-temp-audio-path "read-metadata" "wav")))
+    (unwind-protect
+         (progn
+           (write-sound (add-mark (add-region (six-frames) :r (fr 2) (fr 6)) :end (fr 6)) path :format :wav)
+           (let* ((s (read-sound path))
+                  (new (six-frames :metadata (sound-metadata s) :regions (sound-regions s)
+                                   :marks (sound-marks s) :labels (sound-labels s))))
+             (is equal '(6) (mapcar #'mark-position (sound-marks s)))
+             (is equal '(6) (mapcar #'mark-position (sound-marks new)))
+             (is equal '((:r 2 6)) (region-spans new))))
+      (when (probe-file path) (delete-file path)))))
 
 (define-test new-sound-with-positions-past-the-end-tests
   :parent nami-sound/tests

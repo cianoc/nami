@@ -340,19 +340,25 @@ the end of a new sound of FRAMES."
       (let* ((start (or (getf lp :start) 0)) (end (or (getf lp :end) start)))
         (check (max start end) lp "Loop [~D, ~D)" start end)))))
 
-(defun %with-loops-shortened (metadata frames)
-  "METADATA of a file with FRAMES, with the :LOOPS that run past the end shortened to there. Each
-one gives a warning. One that starts at the end or later stays as it is."
-  (flet ((shortened (lp &aux (start (getf lp :start)) (end (getf lp :end)))
-           (if (< start frames end)
-               (let ((new (copy-list lp)))
-                 (warn "Loop [~D, ~D) runs past the sound's end and was shortened to [~D, ~D)."
-                       start end start frames)
-                 (setf (getf new :end) frames)
-                 new)
-               lp)))
+(defun %with-loops-in-sound (metadata frames)
+  "METADATA of a file with FRAMES, where each of the :LOOPS stops at the end at the latest. One that
+runs past it is shortened to there, and one that starts there or later is dropped, with a warning
+for each."
+  (flet ((in-sound (lp &aux (start (getf lp :start)) (end (getf lp :end)))
+           (cond ((>= start frames)
+                  (warn "Loop [~D, ~D) starts at the sound's end or past it and was dropped." start end)
+                  nil)
+                 ((> end frames)
+                  (warn "Loop [~D, ~D) runs past the sound's end and was shortened to [~D, ~D)."
+                        start end start frames)
+                  (let ((new (copy-list lp)))
+                    (setf (getf new :end) frames)
+                    (list new)))
+                 (t (list lp)))))
     (loop for (key value) on metadata by #'cddr
-          append (list key (if (eq key :loops) (mapcar #'shortened value) value)))))
+          for kept = (if (eq key :loops) (mapcan #'in-sound value) value)
+          when (or kept (not (eq key :loops)))
+            append (list key kept))))
 
 (defun %metadata-loop-tracks (metadata)
   "Returns loop tracks for the :LOOPS entry of a root sound's METADATA."

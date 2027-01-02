@@ -890,7 +890,8 @@ requests seek and read only the needed chunks through libsndfile. Records the
 file's mtime and size and signals SOUND-IO-ERROR if the file changes on disk.
 Imports BWF broadcast info (:BWF), smpl loops (:LOOPS), and cue markers
 (as SOUND-MARKS and SOUND-REGIONS). A loop that runs past the sound's end is
-shortened to the end, with a warning.
+shortened to the end, and one that starts at the end or past it is dropped, with
+one warning for each.
 
 Examples:
 (let* ((tmp (merge-pathnames \"nami-sound-doc-read.wav\" (uiop:temporary-directory)))
@@ -911,7 +912,7 @@ Examples:
              (nch (getf info :channels))
              (subtype (getf info :subtype))
              (exact-bits (%subtype->exact-pcm-bits subtype))
-             (file-meta (%with-loops-shortened (getf info :metadata) frames))
+             (file-meta (%with-loops-in-sound (getf info :metadata) frames))
              (meta (list* :container (getf info :container)
                           :subtype subtype
                           :source-path native

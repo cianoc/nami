@@ -1800,7 +1800,8 @@ requests seek and read only the needed chunks through libsndfile. Records the
 file's mtime and size and signals SOUND-IO-ERROR if the file changes on disk.
 Imports BWF broadcast info (:BWF), smpl loops (:LOOPS), and cue markers
 (as SOUND-MARKS and SOUND-REGIONS). A loop that runs past the sound's end is
-shortened to the end, with a warning.
+shortened to the end, and one that starts at the end or past it is dropped, with
+one warning for each.
 
 Examples:
 

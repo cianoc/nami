@@ -2123,10 +2123,10 @@ SRC/stretch ops exist."
       (is equal '("a" "a" "b" "b") (texts 6 (lambda (x) (trim (apart x 3 1) (fr 1) (fr 2)))))
       (is equal '("a" "a" "b" "b") (texts 8 (lambda (x) (apart (cut x (fr 5) (fr 7)) 2 1))))
       (is equal '("b" "b" "a" "a") (texts 6 (lambda (x) (apart (reverse-sound x) 2 2)))))
-    ;; A list of channels stays in the order it's written in when an edit splits the channels
-    ;; and merges them again.
+    ;; A region on some of the channels is still one when an edit splits the channels and merges
+    ;; them again.
     (let ((s (add-region (silent-sound 6 :channels 3) :r (fr 0) (fr 6) :channels '(2 0))))
-      (is equal '((0 6 (2 0)))
+      (is equal '((0 6 (0 2)))
           (rows (edited s (lambda (x) (merge-channels (split-channels x)))))))))
 
 (define-test three-channel-mix-tests
@@ -2550,53 +2550,53 @@ it makes a version that RECIPE has several times only once."
 
 ;;; The order of a region's channel list
 
-(defun region-in-two-orders ()
+(defun numbered-channels (channels)
+  "A sound of 3 frames, with the sample value C + 1 on all of channel C."
+  (make-sound-from-arrays (loop for c below channels
+                                collect (make-array 3 :initial-element (float (1+ c) 1.0d0)))
+                          :sample-rate 1000 :format :f64))
+
+(define-test region-channels-are-in-ascending-order-tests
+  :parent nami-sound/tests
+  (is equal '(0 2) (region-channels (make-region :r 0 3 :channels '(2 0))))
+  (is equal '(0 2) (region-channels (make-region :r 0 3 :channels '(2 0 2))) "a channel twice")
+  (fail (make-region :r 0 3 :channels '(:left)) 'invalid-region)
+  (flet ((lists (sound) (mapcar #'region-channels (sound-regions sound)))
+         (values-of (sound) (map 'list (lambda (channel) (aref channel 0)) (sound-samples sound))))
+    (let* ((s (add-region (add-region (numbered-channels 3) :r (fr 0) (fr 3) :channels '(2 0))
+                          :point (fr 1) (fr 1) :channels '(2 1)))
+           (swap '((0 1 0) (1 0 0) (0 0 1)))
+           (swapped (remix s swap)))
+      (is equal '((0 2) (1 2)) (lists s))
+      (is equal '((1 2) (0 2)) (lists swapped) "channels 0 and 1 swapped")
+      (is equal '((0 2) (1 2)) (lists (remix swapped swap)) "and swapped back")
+      ;; Both parts of this region list the same channels, whichever comes first.
+      (loop for sounds in (list (list s (remix swapped swap)) (list (remix swapped swap) s))
+            for c = (cut (join-sounds sounds :crossfade 0) (fr 1) (fr 4))
+            do (is equal '(0 2) (region-channels (find-region c :r)))
+               (is equal '(1.0d0 3.0d0) (values-of (copy c :r))))
+      ;; COPY goes by the region's list, or by a selection's as it was written.
+      (is equal '(1.0d0 3.0d0) (values-of (copy s :r)))
+      (is equal '(1.0d0 3.0d0) (values-of (copy s (make-region :other 0 3 :channels '(2 0)))))
+      (is equal '(2 0) (selection-channels (make-selection 0 3 :channels '(2 0))))
+      (is equal '(3.0d0 1.0d0) (values-of (copy s (make-selection 0 3 :channels '(2 0))))))))
+
+(defun region-on-two-channels ()
   "A sound of 3 frames and 3 channels with a label, a loop, and a region on all frames of channels
-(2 0), and the same with two channels swapped and swapped back, so that its region, with the same
-id, lists them as (0 2)."
-  (let ((s (add-region (make-sound-from-arrays
-                        (loop for c below 3 collect (make-array 3 :initial-element (/ (1+ c) 10.0d0)))
-                        :sample-rate 1000 :format :f64
-                        :metadata '(:loops ((:mode :forward :start 0 :end 2 :count 0))))
-                       :r (fr 0) (fr 3) :channels '(2 0) :text "text"))
+0 and 2, and the same after two channels are swapped and swapped back."
+  (let ((s (add-region (silent-sound 3 :channels 3
+                                       :metadata '(:loops ((:mode :forward :start 0 :end 2 :count 0))))
+                       :r (fr 0) (fr 3) :channels '(0 2) :text "text"))
         (swap '((0 1 0) (1 0 0) (0 0 1))))
     (setf s (add-label s :l (fr 0) :end (fr 2)))
     (values s (remix (remix s swap) swap))))
-
-(define-test region-details-after-hand-off-tests
-  :parent nami-sound/tests
-  ;; The end of one region and the start of the other are scaled to one frame, twice in a row. Only
-  ;; the end is heard. The second time it's handed the start, which plays just before it. Then the
-  ;; region has the details of the start, just as a loop has the name of its first piece.
-  (multiple-value-bind (s other) (region-in-two-orders)
-    (flet ((lists (first second)
-             (let ((joined (join-sounds (list first second) :crossfade 0)))
-               (mapcar #'region-channels
-                       (sound-regions
-                        (apply-to-region joined nil
-                                         (lambda (x)
-                                           (let ((y (test-scale-sound (trim x (fr 1) (fr 4)) 1)))
-                                             (join-sounds (list y y) :crossfade 0)))
-                                         :crossfade 0))))))
-      (is equal '((2 0) (0 2)) (lists s other))
-      (is equal '((0 2) (2 0)) (lists other s)))))
-
-(define-test joined-region-parts-keep-the-first-channel-order-tests
-  :parent nami-sound/tests
-  ;; The code before S1c gave the list of the last part, (0 2). Which one it is has a meaning
-  ;; only for COPY. The plan of S1c has this as known difference 8.
-  (multiple-value-bind (s other) (region-in-two-orders)
-    (let ((c (cut (join-sounds (list s other) :crossfade 0) (fr 1) (fr 4))))
-      (is equal '((2 0)) (mapcar #'region-channels (sound-regions c)))
-      (is equalp '(0.3d0 0.1d0)
-          (map 'list (lambda (channel) (aref channel 0)) (sound-samples (copy c :r)))))))
 
 (define-test parts-of-a-lane-have-the-same-details-tests
   :parent nami-sound/tests
   ;; When parts are joined, or slivers handed off, the result has the details of one of them. Only
   ;; the channel lists of a region's parts may differ, and the channels that a region lists are
-  ;; those that its lanes are on, whatever these lists say. 200 random chains with one region in
-  ;; two orders, and on other channels.
+  ;; those that its lanes are on, in ascending order, whatever these lists say. 200 random chains
+  ;; with one region on different channels.
   (let ((rng (sb-ext:seed-random-state 20261227)) (lists 0) (wrong '()))
     (labels ((pick (list) (nth (random (length list) rng) list))
              (details (object)
@@ -2635,17 +2635,18 @@ id, lists them as (0 2)."
                                   while b do (compare-parts a b))
                             (funcall function lane keep-slivers-p)))
       (sb-int:encapsulate 'nami-sound::%run-channels 'check
-                          (lambda (function mask object-channels channels)
-                            (let ((listed (funcall function mask object-channels channels)))
-                              (unless (= mask (if listed
-                                                  (nami-sound::%channels->mask listed)
-                                                  (nami-sound::%full-mask channels)))
-                                (push (list mask object-channels listed) wrong))
+                          (lambda (function mask channels)
+                            (let ((listed (funcall function mask channels)))
+                              (unless (if listed
+                                          (and (= mask (nami-sound::%channels->mask listed))
+                                               (apply #'< listed))
+                                          (= mask (nami-sound::%full-mask channels)))
+                                (push (list mask listed) wrong))
                               listed)))
       (unwind-protect
            (muffling
              (dotimes (chain 200)
-               (multiple-value-bind (s other) (region-in-two-orders)
+               (multiple-value-bind (s other) (region-on-two-channels)
                  (let ((pool (list s other (remix s '((0 0 1) (0 1 0) (1 0 0)))
                                    (remix s '((0 1 0) (1 0 0) (0 0 1)))))
                        (x (join-sounds (list s other) :crossfade 0)))

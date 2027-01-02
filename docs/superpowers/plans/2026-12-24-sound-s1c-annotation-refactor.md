@@ -295,7 +295,7 @@ The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand
 
 - `read-sound` and `make-sound-from-arrays` should check for positions past the sound's end.
 - A false warning, which `main` gives too. E has a loop, and S is E with silence inserted inside that loop. A region function on S that cuts the silence out again, and also trims E, gives the loop back whole, but still warns that it was dropped. When warnings are decided, a loop put together from pieces that were cut off before the edit doesn't count as whole.
-- A region's channels in ascending order (approved by Cian, 2026-12-27, as a follow-up). It removes known difference 8, but changes what `copy` gives for a region written as `(2 0)`. The spec sentence, approved word for word, lands with the code: "A region's channels are always listed in ascending order; a selection keeps the order it was written in, and `copy` puts its output channels in that order."
+- *Done (2027-01-01).* A region's channels in ascending order (approved by Cian, 2026-12-27, as a follow-up). It removes known difference 8, but changes what `copy` gives for a region written as `(2 0)`. The spec sentence, approved word for word, lands with the code: "A region's channels are always listed in ascending order; a selection keeps the order it was written in, and `copy` puts its output channels in that order."
 
 **Known bug, to fix after S1c (Cian, 2026-12-26):** a channel that one output mixes and another passes on alone. Its regions are divided on both outputs. This isn't an accepted difference, and it isn't fixed in S1c: Appendix E. *Fixed on `sound-s1c-followups` (2027-01-01).*
 

@@ -58,7 +58,7 @@ Examples:
 Returns a new SOUND version with a named REGION [START, END) attached.
 START and END may be seconds or (NAMI:SAMPLES n). CHANNELS, a list of channel
 numbers, limits the region to those channels (default all); it follows them
-through later edits.
+through later edits. REGION-CHANNELS lists them in ascending order.
 
 Examples:
 
@@ -395,7 +395,9 @@ Examples (engine):
 `(sound region-spec)`
 
 Extracts REGION-SPEC (a span, SELECTION, REGION, or region name) from SOUND
-as a new SOUND version.
+as a new SOUND version. If it's limited to some channels, the result has only
+those, in the order of its list: as written for a SELECTION, and ascending for a
+REGION.
 
 Examples:
 
@@ -1420,7 +1422,9 @@ Examples:
 
 `(name start end &key channels text)`
 
-Constructs a named REGION over integer frames [START, END).
+Constructs a named REGION over integer frames [START, END). CHANNELS, a list of channel
+numbers, limits it to those channels (default all). The region lists each once, in ascending
+order.
 
 Examples:
 
@@ -1812,18 +1816,14 @@ Examples:
 
 `(instance)`
 
-Returns the channel list of REGION, or NIL for all channels. COPY puts the channels of its
-result in the order of this list.
+Returns the channel list of REGION in ascending order, or NIL for all channels. COPY
+puts the channels of its result in the order of this list; a SELECTION can have another order.
 
 Examples:
 
 ```lisp
-(region-channels (make-region :intro 0 10 :channels '(1)))
-=> (1)
-(let ((s (make-sound-from-arrays '(#(0.1d0) #(0.2d0) #(0.3d0)) :format :f64)))
-  (map 'list (lambda (channel) (aref channel 0))
-       (sound-samples (copy s (make-region :swapped 0 1 :channels '(2 0))))))
-=> (0.3d0 0.1d0)
+(region-channels (make-region :intro 0 10 :channels '(2 0)))
+=> (0 2)
 ```
 
 ### region-end
@@ -2213,13 +2213,18 @@ Examples:
 
 `(instance)`
 
-Returns the channel index list of SELECTION, or NIL for all channels.
+Returns the channel index list of SELECTION in the order it was written, or NIL for
+all channels. COPY puts the channels of its result in the order of this list.
 
 Examples:
 
 ```lisp
 (selection-channels (make-selection 0 10 :channels '(0)))
 => (0)
+(let ((s (make-sound-from-arrays '(#(0.1d0) #(0.2d0) #(0.3d0)) :format :f64)))
+  (map 'list (lambda (channel) (aref channel 0))
+       (sound-samples (copy s (make-selection 0 1 :channels '(2 0))))))
+=> (0.3d0 0.1d0)
 ```
 
 ### selection-end

@@ -53,11 +53,16 @@ Examples:
 (selection-end (make-selection 10 20))
 => 20"
       (documentation 'selection-channels 'function)
-      "Returns the channel index list of SELECTION, or NIL for all channels.
+      "Returns the channel index list of SELECTION in the order it was written, or NIL for
+all channels. COPY puts the channels of its result in the order of this list.
 
 Examples:
 (selection-channels (make-selection 0 10 :channels '(0)))
-=> (0)")
+=> (0)
+(let ((s (make-sound-from-arrays '(#(0.1d0) #(0.2d0) #(0.3d0)) :format :f64)))
+  (map 'list (lambda (channel) (aref channel 0))
+       (sound-samples (copy s (make-selection 0 1 :channels '(2 0))))))
+=> (0.3d0 0.1d0)")
 
 (defun make-selection (start end &key channels)
   "Constructs a SELECTION over integer frames [START, END) with optional CHANNELS.
@@ -114,16 +119,12 @@ Examples:
 (region-end (make-region :intro 50 100))
 => 100"
       (documentation 'region-channels 'function)
-      "Returns the channel list of REGION, or NIL for all channels. COPY puts the channels of its
-result in the order of this list.
+      "Returns the channel list of REGION in ascending order, or NIL for all channels. COPY
+puts the channels of its result in the order of this list; a SELECTION can have another order.
 
 Examples:
-(region-channels (make-region :intro 0 10 :channels '(1)))
-=> (1)
-(let ((s (make-sound-from-arrays '(#(0.1d0) #(0.2d0) #(0.3d0)) :format :f64)))
-  (map 'list (lambda (channel) (aref channel 0))
-       (sound-samples (copy s (make-region :swapped 0 1 :channels '(2 0))))))
-=> (0.3d0 0.1d0)"
+(region-channels (make-region :intro 0 10 :channels '(2 0)))
+=> (0 2)"
       (documentation 'region-text 'function)
       "Returns the optional descriptive text of REGION, or NIL.
 
@@ -132,7 +133,9 @@ Examples:
 => \"opening\"")
 
 (defun make-region (name start end &key channels text)
-  "Constructs a named REGION over integer frames [START, END).
+  "Constructs a named REGION over integer frames [START, END). CHANNELS, a list of channel
+numbers, limits it to those channels (default all). The region lists each once, in ascending
+order.
 
 Examples:
 (region-name (make-region :chorus 100 200))
@@ -141,8 +144,13 @@ Examples:
     (error 'invalid-region
            :region-spec (list name start end)
            :message (format nil "Region ~S [~S, ~S) must satisfy 0 <= start <= end." name start end)))
+  (unless (every (lambda (c) (typep c '(integer 0))) channels)
+    (error 'invalid-region
+           :region-spec (list name start end)
+           :message (format nil "Region ~S: channels ~S must be non-negative integers." name channels)))
   (%make-region :id (%next-annotation-id)
-                :name name :start start :end end :channels (copy-list channels) :text text))
+                :name name :start start :end end
+                :channels (sort (remove-duplicates (copy-list channels)) #'<) :text text))
 
 (defstruct (mark (:constructor %make-mark)
                  (:predicate mark-p))

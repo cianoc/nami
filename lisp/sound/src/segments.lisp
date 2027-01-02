@@ -180,12 +180,9 @@ and the same one for the same arguments."
   (let ((split (mismatch s1 s2)))
     (or (null split) (>= split (min (length s1) (length s2))))))
 
-(defun %run-channels (mask object-channels channels)
-  "The channel list for MASK, or NIL for every channel. Keeps OBJECT-CHANNELS in
-the order it was written if it's still right."
-  (cond ((= mask (%full-mask channels)) nil)
-        ((and object-channels (= mask (%channels->mask object-channels))) object-channels)
-        (t (%mask->channels mask))))
+(defun %run-channels (mask channels)
+  "The list of the channels in MASK, in ascending order, or NIL for all of CHANNELS, a number."
+  (unless (= mask (%full-mask channels)) (%mask->channels mask)))
 
 ;;; Lanes
 ;;;
@@ -1340,8 +1337,7 @@ start."
                             for annotation = (part-object (first run))
                             collect (%moved-annotation annotation
                                                        (part-start (first run)) (%part-end (first (last run)))
-                                                       (%run-channels mask (%annotation-channels annotation)
-                                                                      channels)
+                                                       (%run-channels mask channels)
                                                        (lane-copy lane) (%run-spans run)))
                       (loop for point in listed
                             for limited = (%annotation-channels point)
@@ -1366,8 +1362,7 @@ loops, whichever KIND is, and the regions or labels of no length."
                                                      collect (list a (%annotation-id a) (%annotation-start a)
                                                                    (%annotation-channels a)))))
                       collect (%moved-annotation annotation position position
-                                                 (%run-channels mask (%annotation-channels annotation)
-                                                                channels)))))
+                                                 (%run-channels mask channels)))))
     ;; Labels and loops are the whole sound's, so they reach every channel.
     (unless (eq kind :region)
       (let ((all (loop for c below channels collect c)))

@@ -670,6 +670,67 @@ NaN 0, then clamped to [0, MAX]."
         (dolist (name (list* 'dw-wide 'dw-wide-n names))
           (remhash (symbol-name name) nami::*ugens*))))))
 
+;;; A runtime DO computes every state variable's new value before storing any, so
+;;; an iteration reads what the one before it set, as a constant count does.
+
+(defparameter *do-exchange-cases*
+  ;; (state forms value step): STEP, a function of the list of the variables' values
+  ;; (and the iteration), gives the next ones.
+  (list
+   (list "swap" '((s 1) (r 2)) '((let ((o s)) (setf s r) (setf r o))) '(+ (* 10 s) r)
+         (lambda (v i) (declare (ignore i)) (reverse v)))
+   (list "rotate" '((s 1) (r 2) (q 3)) '((let ((o s)) (setf s r r q q o))) '(+ (* 100 s) (* 10 r) q)
+         (lambda (v i) (declare (ignore i)) (append (rest v) (list (first v)))))
+   ;; R takes the value S had: a delay of one iteration.
+   (list "shift" '((s 1) (r 2)) '((let ((o s)) (setf s (+ s i 1)) (setf r o))) '(+ (* 100 s) r)
+         (lambda (v i) (list (+ (first v) i 1) (first v))))
+   (list "array" '((s #(1 2 3)))
+         '((let ((o (aref s 2))) (setf (aref s 2) (aref s 1) (aref s 1) (aref s 0) (aref s 0) o)))
+         '(+ (* 100 (aref s 0)) (* 10 (aref s 1)) (aref s 2))
+         (lambda (v i) (declare (ignore i)) (append (last v) (butlast v))))
+   (list "integer" '((s 1 :type i32) (r 2 :type i32)) '((let ((o s)) (setf s r) (setf r o))) '(+ (* 10 s) r)
+         (lambda (v i) (declare (ignore i)) (reverse v)))
+   (list "when" '((s 1) (r 2)) '(:when (/= i 1) (let ((o s)) (setf s r) (setf r o))) '(+ (* 10 s) r)
+         (lambda (v i) (if (= i 1) v (reverse v))))))
+
+(define-test loop-do-exchange
+  (at::with-scratch-synthdef-cache (cache)
+    (let ((names '()))
+      (unwind-protect
+           (loop for (label state forms value step) in *do-exchange-cases*
+                 for (when . body) = (if (eq (first forms) :when)
+                                         (list* (list 'when (second forms)) (cddr forms))
+                                         (cons '() forms))
+                 for runtime = (intern (format nil "DX-~:@(~A~)" label) :nami-engine/measure-tests)
+                 for constant = (intern (format nil "DXC-~:@(~A~)" label) :nami-engine/measure-tests)
+                 do (push runtime names)
+                    (push constant names)
+                    (nami::register-ugen runtime '((n :expand nil))
+                                         `((state ,@state)
+                                           (loop for i below (i64 n) :max 5 ,@when do ,@body)
+                                           ,value))
+                    (nami::register-ugen constant '()
+                                         `((state ,@state) (loop for i below 3 ,@when do ,@body) ,value))
+                    (nami::define-synthdef 'loop-dx '((n 3)) `((out 0 (list (,runtime n) (,constant)))))
+                    (flet ((want (n)
+                             ;; The values after each of 4 samples of N iterations.
+                             (let ((v (loop for s in state
+                                            append (if (vectorp (second s)) (coerce (second s) 'list)
+                                                       (list (second s))))))
+                               (loop repeat 4
+                                     do (dotimes (i n) (setf v (funcall step v i)))
+                                     collect (if (string= label "shift")
+                                                 (+ (* 100 (first v)) (second v))
+                                                 (reduce (lambda (a b) (+ (* 10 a) b)) v))))))
+                      (dolist (n '(0 1 2 3 5))
+                        (dolist (simd '(t nil))
+                          (destructuring-bind (got three)
+                              (am:run-synthdef 'loop-dx :frames 4 :simd simd :args (list :n n))
+                            (is equal (want n) (map 'list #'round got) "~A, n = ~D" label n)
+                            (is equal (want 3) (map 'list #'round three) "~A, constant" label))))))
+        (dolist (name names)
+          (remhash (symbol-name name) nami::*ugens*))))))
+
 ;;; A call of several channels of a ugen whose runtime loop collects, or goes
 ;;; across, values that differ by channel: each channel is as a call of its own
 ;;; (ONCE-PER-CHANNEL-P, defugen.lisp), bit for bit, state and delays included.

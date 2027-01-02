@@ -467,7 +467,8 @@ seconds at most, in the order the reference computes them (delays.lisp)."
 ;;; first term taken as it is, then op(acc, term)), so the SIMD build equals
 ;;; the scalar one bit for bit; nothing folded gives 0. COLLECT stores into
 ;;; s.nR_arr and its count into s.nR_len. A loop with carried state (DO)
-;;; runs scalar, one iteration at a time. The count is clamped here, always,
+;;; runs scalar, one iteration at a time; the carries are set together, at the
+;;; end of each. The count is clamped here, always,
 ;;; so no iteration reads past the arrays. A SOLVE-NEWTON's loop is written by
 ;;; NEWTON-LINES instead.
 
@@ -614,12 +615,7 @@ result."
                                           "~A := i64x4{i64_t(j), i64_t(j + 1), i64_t(j + 2), i64_t(j + 3)}"
                                           "~A := i64_t(j)")
                                     (channel-base lir m 0)))
-                       ((:pack :chan :loop-carry))
-                       (:loop-next
-                        (each (lambda (k base)
-                                (declare (ignore base))
-                                (line 1 "~A = ~A" (channel-base lir (first operands) k)
-                                      (sref (second operands) k)))))
+                       ((:pack :chan :loop-carry :loop-next)) ; STORE-LINES
                        (:fb-var (each (lambda (k base)
                                         (declare (ignore k))
                                         (line 1 "~A := ~A" base (state-ref (format nil "~A_prev" base) vtype)))))
@@ -655,6 +651,27 @@ result."
                                         (typed-expression lir m (mapcar (lambda (o) (funcall ref o k))
                                                                         (node-operand-ids mop operands))
                                                           :lanes (and vector 4)))))))))))
+             (store-lines ()
+               ;; The carries take their next values, after everything else in the
+               ;; iteration. One that is another carry's value is read before any is
+               ;; stored: the variables change together.
+               (let ((stores (loop for m in body
+                                   for (nil mop carry value) = (loop-ir-node lir m)
+                                   when (eq mop :loop-next)
+                                     append (loop for k below (loop-ir-width lir m)
+                                                  collect (list (channel-base lir carry k) (sref value k)
+                                                                (carry-p value k))))))
+                 (loop for store in stores
+                       for (name value carried) = store
+                       when (and carried (string/= name value))
+                         do (let ((next (format nil "~A_next" name)))
+                              (line 1 "~A := ~A" next value)
+                              (setf (second store) next)))
+                 (loop for (name value) in stores
+                       do (line 1 "~A = ~A" name value))))
+             (carry-p (id k)
+               (let ((rid (resolve-channel lir id k)))
+                 (and (in-body-p rid) (eq (second (loop-ir-node lir rid)) :loop-carry))))
              (fold-lines (term test vector)
                ;; The fold of one iteration's (or, VECTOR, four iterations')
                ;; term into the result, in iteration order.
@@ -710,6 +727,7 @@ result."
         (line 0 "#no_bounds_check for ; ~A_j < ~A_n; ~A_j += 1 {" name name name)
         (line 1 "j := ~A_j" name)
         (dolist (m body) (member-lines m nil))
+        (store-lines)
         (fold-lines term test nil)
         (line 0 "}")
         (ecase op

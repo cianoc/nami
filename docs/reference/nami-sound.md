@@ -406,6 +406,76 @@ Examples:
 => #(2.0d0 3.0d0)
 ```
 
+### cross-synthesise
+
+`(carrier modulator &key (amount 1.0d0) (dynamics 0.0d0) (order nil) (length :min) (fft-size nil fft-size-p) (hop nil hop-p) (window :hann window-p) region (crossfade *default-crossfade*))`
+
+Shapes CARRIER's spectral fine structure (pitch, harmonics, texture, and
+phases) with MODULATOR's smooth spectral envelope extracted via the shared
+True Envelope estimator. CROSS-SYNTHESISE reshapes CARRIER and never adds
+MODULATOR's own sound; it brings out quiet, brief notes in the carrier. It
+suits sustained, bright carriers with low notes and a speaking or singing
+modulator. Drums work poorly on either side: to hear both sounds together, use
+MIX (or MORPH-SPECTRUM).
+
+CARRIER and MODULATOR must either both be SOUNDs (sharing sample rate and
+channel count; returns a lazy SOUND) or both be SPECTRALs (sharing sample rate,
+channel count, FFT size, hop, and window; returns a lazy SPECTRAL). When inputs
+differ in length, :LENGTH :MIN (default) uses their overlapping prefix and
+:LENGTH :MAX zero-pads the shorter input.
+
+:AMOUNT (default 1.0) controls the blend from dry CARRIER (0) to full
+cross-synthesis (1). It accepts a real number in [0, 1], an ENVELOPE (x-axis in
+seconds, levels in [0, 1]), or a pure 1-argument function (or symbol naming one)
+taking time in seconds and returning a real in [0, 1]. Any out-of-range or
+non-finite value signals SOUND-ERROR. Because an amount function may run in any
+order, more than once, and on any thread, it must be pure.
+
+:DYNAMICS (default 0.0, real in [0, 1]) sets the exponent on CARRIER's own
+relative dynamics (R_c / R_c_active_rms)^DYNAMICS: 0 follows MODULATOR's level
+only, 0.5 keeps the square root of CARRIER's dynamics, and 1 keeps CARRIER's
+full dynamics alongside MODULATOR's. Values outside [0, 1] or non-finite signal
+SOUND-ERROR. No limiting is applied; high :DYNAMICS with percussive material
+can produce peaks above 0 dBFS, so normalise or limit before writing an integer
+file.
+
+At static :AMOUNT 0, MODULATOR is never read and CARRIER is returned unmodified
+over the output span (note that :LENGTH :MIN may shorten CARRIER when MODULATOR
+is shorter). Carrier silence is judged relative to CARRIER's own peak level, so
+attenuating CARRIER does not alter the result at :AMOUNT 1. Optional :ORDER
+overrides the automatic pitch-following cepstral order (positive integer >= 4).
+
+When inputs are SOUNDs, :FFT-SIZE defaults to the power of two nearest 43 ms
+with :HOP FFT-SIZE/4. A time-domain onset gain (~10 ms short window compared
+against the 2*FFT-SIZE overlap-add window, flat at exact 1.0 until the short
+window drops more than 15 dB below the overlap-add window) suppresses STFT
+pre-echo on the wet signal while keeping held low notes, steady voices, and
+attacks untouched; dry/wet blending runs in the time domain so :AMOUNT below 1
+never gates the dry carrier. SPECTRAL-to-SPECTRAL chains do not apply this
+time-domain onset gain; use :FFT-SIZE 1024 (with :HOP 256) when tighter onsets
+are needed inside a spectral chain.
+
+Optional :REGION (SOUND inputs only) applies cross-synthesis to the region of
+CARRIER aligned with the prefix of MODULATOR, preserving the region's length
+and signalling SOUND-ERROR if MODULATOR is shorter than the region. Annotations
+(regions, marks, labels, and surviving loops) are carried from both inputs as
+separate layers (like MIX), including at static :AMOUNT 0.
+
+Examples (engine):
+
+```lisp
+(let* ((a (make-silence 0.05d0 :sample-rate 48000 :format :f64))
+       (b (make-silence 0.05d0 :sample-rate 48000 :format :f64))
+       (c (cross-synthesise a b :fft-size 64 :hop 16)))
+  (list (soundp c) (sound-frames c)))
+=> (T 2400)
+(let* ((a (make-sound-from-arrays #(0.5d0 -0.5d0 0.25d0 -0.25d0) :sample-rate 48000 :format :f64))
+       (b (make-silence (nami:samples 4) :sample-rate 48000 :format :f64))
+       (c (cross-synthesise a b :amount 0.0d0 :fft-size 64 :hop 16)))
+  (getf (compare-sounds a c) :max-abs-diff))
+=> 0.0d0
+```
+
 ### cut
 
 `(sound start end)`

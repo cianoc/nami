@@ -475,19 +475,24 @@ the state of a ugen called in one advances on every iteration.)"
   "Each iteration's (test . term) from the body compiled once, every
 variable a value of N channels, the iterations' values: one unique alias
 per channel (so that no other node shares them). NIL when that does not
-compute each iteration on its own: see EXPANDS-P."
-  (when (if (eq (car *loop-choices*) :replay)
-            (pop (cdr *loop-choices*))
-            (let ((expands (expands-p graph spec clauses n)))
-              (when *loop-choices* (push expands (cdr *loop-choices*)))
-              expands))
-    (destructuring-bind (values dependent &rest ids) (compile-iterations graph spec clauses n)
-      (declare (ignore ids))
-      (when dependent
-        (flet ((channel (v k)
-                 (if (and v (gethash v dependent)) (value-channel graph v k) v)))
-          (loop for k below n
-                collect (cons (channel (car values) k) (channel (cdr values) k))))))))
+compute each iteration on its own: see EXPANDS-P, whose choices for the
+LOOPs inside this compile follows, so that a nest is decided once."
+  (multiple-value-bind (expands choices)
+      (if (eq (car *loop-choices*) :replay)
+          (values (pop (cdr *loop-choices*)) *loop-choices*)
+          (multiple-value-bind (expands inner) (expands-p graph spec clauses n)
+            (when *loop-choices*
+              (setf (cdr *loop-choices*) (append inner (list expands) (cdr *loop-choices*))))
+            (values expands (cons :replay (reverse inner)))))
+    (when expands
+      (destructuring-bind (values dependent &rest ids)
+          (let ((*loop-choices* choices)) (compile-iterations graph spec clauses n))
+        (declare (ignore ids))
+        (when dependent
+          (flet ((channel (v k)
+                   (if (and v (gethash v dependent)) (value-channel graph v k) v)))
+            (loop for k below n
+                  collect (cons (channel (car values) k) (channel (cdr values) k)))))))))
 
 (defun compile-iterations (graph spec clauses n &optional alone)
   "Compiles the body of the constant LOOP of SPEC once, every variable a value of N
@@ -521,7 +526,9 @@ GRAPH, and does not when
     that do not read a variable;
   - one iteration alone, its variables one channel wide, compiles to other code
     (SAME-ITERATION-P): the body asked how wide a value is, which is N only here;
-  - it is an error: compiling each iteration reports it, or has none."
+  - it is an error: compiling each iteration reports it, or has none.
+The second value, when it is true, is the choices made for the LOOPs inside, the last
+first (*LOOP-CHOICES*)."
   (flet ((try (alone choices)
            (let ((trial (copy-graph graph))
                  (*single-floats* *single-floats*) ; warned once, by the real compile
@@ -538,7 +545,9 @@ GRAPH, and does not when
            (= (graph-random-calls (first wide)) (graph-random-calls graph))
            ;; The LOOPs inside compile as they did, so that only a width makes a difference.
            (let ((alone (try t (cons :replay (reverse (rest choices))))))
-             (and alone (same-iteration-p wide alone)))))))
+             (and alone
+                  (same-iteration-p wide alone)
+                  (values t (rest choices))))))))
 
 (defun same-iteration-p (wide alone)
   "True when the body of a LOOP compiled for all its iterations, WIDE, and for one

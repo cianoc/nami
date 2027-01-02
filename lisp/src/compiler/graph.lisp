@@ -226,7 +226,8 @@ Examples:
                                         ; innermost first
 (defvar *setf-log* nil)                 ; NIL, or a cons whose car collects the state bindings SETF sets
 (defvar *loop-choices* nil)             ; NIL, or while the body of a constant LOOP is tried (EXPANDS-P,
-                                        ; loops.lisp), (:record . choices) or (:replay . choices): whether
+                                        ; loops.lisp) or compiled as the trial did (EXPANDED-ITERATIONS),
+                                        ; (:record . choices) or (:replay . choices): whether
                                         ; each constant LOOP in it compiles its own body once, the last
                                         ; first when recording, the next first when replaying
 

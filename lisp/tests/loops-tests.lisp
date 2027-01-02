@@ -163,6 +163,36 @@ NaN 0, then clamped to [0, MAX]."
       (remhash "LW-GAIN" nami::*ugens*)
       (remhash "LW-CHORD" nami::*ugens*))))
 
+;;; What a nest of constant loops costs to compile: each level tries its body
+;;; (for all its iterations, and for one alone) and then compiles it as the trial
+;;; did, so a level adds two compiles of what is inside it and does not multiply
+;;; them.
+
+(defun nest-compiles (depth)
+  "How many times the innermost body of DEPTH constant loops is compiled, and the
+widths of the synthdef's regions."
+  (let ((term `(sin-osc (* f (+ ,(nth (1- depth) '(i j k l m)) 1))))
+        (original #'nami::compile-test-and-term)
+        (compiles 0))
+    (labels ((nest (vars)
+               (destructuring-bind (v &rest inner) vars
+                 `(loop for ,v below 4 sum ,(if inner `(* (+ ,v 1) ,(nest inner)) term)))))
+      (unwind-protect
+           (progn
+             (setf (fdefinition 'nami::compile-test-and-term)
+                   (lambda (graph spec)
+                     (when (eq (first (nami::loop-spec-forms spec)) term) (incf compiles))
+                     (funcall original graph spec)))
+             (nami::define-synthdef 'loop-nest '((f 220))
+               `((out 0 ,(nest (subseq '(i j k l m) 0 depth))))))
+        (setf (fdefinition 'nami::compile-test-and-term) original)))
+    (values compiles (mapcar (lambda (r) (getf r :width)) (nami:synthdef-regions 'loop-nest)))))
+
+(define-test loop-nest-compiles
+  (at::with-scratch-synthdef-cache (cache)
+    (is equal '(3 5 7 9 11) (loop for depth from 1 to 5 collect (nest-compiles depth)))
+    (is equal '(4) (nth-value 1 (nest-compiles 5)) "every level still compiles its body once")))
+
 ;;; A runtime count: clamped at run time to [0, max] (NaN 0), state per
 ;;; iteration sized to the maximum, SIMD across iterations equal to scalar.
 

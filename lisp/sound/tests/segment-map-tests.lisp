@@ -2846,49 +2846,82 @@ it makes a version that RECIPE has several times only once."
                   (:join (2 4) ())))
                '((0 2) (2 4)) '()))
 
-;;; A file can have loops that go on past the end of its sound, and nothing checks the regions and
-;;; labels given to a new sound. A step that moves nothing leaves them as they are, inside a region
-;;; function too.
+;;; Positions past the end of a sound. A file can have loops that end there.
 
 (defun six-frames (&rest arguments)
   (apply #'make-sound-from-arrays (list (make-array 6 :initial-element 0.1d0))
          :sample-rate 1000 :format :f64 arguments))
 
-(defun check-kept-past-the-end (sound rows expected)
-  "Checks that GAIN on all of SOUND, alone and in a region function, leaves ROWS of it, a function
-that lists starts and ends, as EXPECTED, without a warning."
-  (loop for (where edit)
-          in (list (list "Alone" (lambda (x) (gain x 0.5)))
-                   (list "In a region function"
-                         (lambda (x) (apply-to-region x nil (lambda (y) (gain y 0.5)) :crossfade 0))))
-        do (multiple-value-bind (edited warnings) (collecting-warnings (funcall edit sound))
-             (is equal expected (sort-rows (funcall rows edited)) where)
-             (is equal '() warnings "~A, warnings" where))))
+(defun file-loops (&rest loops)
+  "Writes a file of 6 frames with a loop for each (START END) in LOOPS. Returns the sound that
+READ-SOUND makes of it, and the warnings."
+  (let ((path (make-temp-audio-path "file-loops" "wav")))
+    (unwind-protect
+         (progn
+           (write-sound (six-frames) path
+                        :format :wav
+                        :metadata (list :loops (loop for (start end) in loops
+                                                     collect (list :mode :alternating :start start :end end
+                                                                   :count 2))))
+           (collecting-warnings
+             (let ((s (read-sound path)))
+               (sound-samples s)        ; before the file goes
+               s)))
+      (when (probe-file path) (delete-file path)))))
+
+(define-test read-sound-shortens-loops-past-the-end-tests
+  :parent nami-sound/tests
+  (flet ((message (start end)
+           (format nil "Loop [~D, ~D) runs past the sound's end and was shortened to [~D, 6)."
+                   start end start)))
+    (loop for (loops expected . shortened) in '((((0 3) (2 6)) ((0 3) (2 6)))
+                                                (((0 3) (2 9)) ((0 3) (2 6)) (2 9))
+                                                (((5 7) (0 3) (2 9)) ((5 6) (0 3) (2 6)) (5 7) (2 9)))
+          do (multiple-value-bind (s warnings) (apply #'file-loops loops)
+               (is equal expected (loop-spans s))
+               (is equal (loop for (start end) in shortened collect (message start end)) warnings)))
+    ;; The rest of the loop stays, and edits take it for a whole one.
+    (let ((s (file-loops '(2 9))))
+      (is equal '((:mode :alternating :start 2 :end 6 :count 2))
+          (loop for lp in (getf (sound-metadata s) :loops)
+                collect (loop for key in '(:mode :start :end :count) append (list key (getf lp key)))))
+      (check-edit '(() () ((2 6)) ()) (lambda (x) (gain x 0.5)) s "a step that moves nothing")
+      (check-edit '(() () ((1 5)) ()) (lambda (x) (trim x (fr 1) (fr 6))) s "a trim before the loop")
+      (check-edit '(() () () ((2 6))) (lambda (x) (trim x (fr 0) (fr 5))) s "a trim into the loop"))))
 
 (define-test untouched-steps-keep-a-loop-past-the-end-tests
   :parent nami-sound/tests
-  (let ((path (make-temp-audio-path "loop-past-the-end" "wav")))
-    (unwind-protect
-         (progn
-           (write-sound (six-frames :metadata '(:loops ((:mode :forward :start 0 :end 3 :count 0)
-                                                        (:mode :forward :start 2 :end 9 :count 0))))
-                        path :format :wav)
-           (check-kept-past-the-end (read-sound path) #'loop-spans '((0 3) (2 9))))
-      (when (probe-file path) (delete-file path)))))
+  ;; A loop that starts at the end or past it has no frames. A step that moves nothing leaves it
+  ;; as it is, inside a region function too.
+  (multiple-value-bind (s warnings) (file-loops '(0 3) '(6 8) '(7 9))
+    (is equal '() warnings)
+    (loop for (where edit)
+            in (list (list "Alone" (lambda (x) (gain x 0.5)))
+                     (list "In a region function"
+                           (lambda (x) (apply-to-region x nil (lambda (y) (gain y 0.5)) :crossfade 0))))
+          do (check-edit '(() () ((0 3) (6 8) (7 9)) ()) edit s where))))
 
-(define-test untouched-steps-keep-a-region-past-the-end-tests
+(define-test new-sound-with-positions-past-the-end-tests
   :parent nami-sound/tests
-  (check-kept-past-the-end
-   (six-frames :regions (list (make-region :r 2 9)))
-   (lambda (x) (mapcar (lambda (r) (list (region-start r) (region-end r))) (sound-regions x)))
-   '((2 9))))
-
-(define-test untouched-steps-keep-a-label-past-the-end-tests
-  :parent nami-sound/tests
-  (check-kept-past-the-end
-   (six-frames :labels (list (make-label :l 2 :end 9)))
-   (lambda (x) (mapcar (lambda (l) (list (label-start l) (label-end l))) (sound-labels x)))
-   '((2 9))))
+  (flet ((refused (message &rest arguments)
+           (let ((c (nth-value 1 (ignore-errors (apply #'six-frames arguments)))))
+             (of-type invalid-region c)
+             (true (and c (search message (princ-to-string c))) "~S in ~A" message c)))
+         (loops (start end) (list :loops (list (list :mode :forward :start start :end end :count 0)))))
+    (refused "Region [2, 9) is past the end of a sound of 6 frames" :regions (list (make-region :r 2 9)))
+    (refused "Region [7, 7)" :regions (list (make-region :ok 0 6) (make-region :r 7 7)))
+    (refused "Label [2, 9)" :labels (list (make-label :l 2 :end 9)))
+    (refused "Mark 7" :marks (list (make-mark :m 7)))
+    (refused "Loop [2, 9)" :metadata (loops 2 9))
+    (refused "Loop [7, 9)" :metadata (loops 7 9))
+    ;; The end itself is a position in the sound.
+    (let ((s (six-frames :regions (list (make-region :r 2 6) (make-region :end 6 6))
+                         :labels (list (make-label :l 6)) :marks (list (make-mark :m 6))
+                         :metadata (loops 2 6))))
+      (is equal '((:r 2 6) (:end 6 6)) (region-spans s))
+      (is equal '((:l 6 6)) (label-spans s))
+      (is equal '(6) (mapcar #'mark-position (sound-marks s)))
+      (is equal '((2 6)) (loop-spans s)))))
 
 ;;; A region function can use other sounds, which have loops of their own. Such a loop is lost by
 ;;; the first step whose own version, as if the edit had stopped there, no longer has it whole. If

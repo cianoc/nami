@@ -319,6 +319,40 @@ gaps in source coordinates."
              (%whole-spans-p spans orig)
              (= orig len)))))
 
+;;; Positions past the end of a new sound
+
+(defun %check-positions (frames regions marks labels loops)
+  "Signals INVALID-REGION if one of REGIONS, MARKS, LABELS or LOOPS, a list of plists, is past
+the end of a new sound of FRAMES."
+  (flet ((check (end spec what &rest arguments)
+           (when (> end frames)
+             (error 'invalid-region
+                    :region-spec spec
+                    :message (format nil "~? is past the end of a sound of ~D frames" what arguments frames)))))
+    (dolist (r regions)
+      (check (region-end r) r "Region [~D, ~D)" (region-start r) (region-end r)))
+    (dolist (m marks)
+      (check (mark-position m) m "Mark ~D" (mark-position m)))
+    (dolist (l labels)
+      (check (label-end l) l "Label [~D, ~D)" (label-start l) (label-end l)))
+    (dolist (lp loops)
+      (let* ((start (or (getf lp :start) 0)) (end (or (getf lp :end) start)))
+        (check (max start end) lp "Loop [~D, ~D)" start end)))))
+
+(defun %with-loops-shortened (metadata frames)
+  "METADATA of a file with FRAMES, with the :LOOPS that run past the end shortened to there. Each
+one gives a warning. One that starts at the end or later stays as it is."
+  (flet ((shortened (lp &aux (start (getf lp :start)) (end (getf lp :end)))
+           (if (< start frames end)
+               (let ((new (copy-list lp)))
+                 (warn "Loop [~D, ~D) runs past the sound's end and was shortened to [~D, ~D)."
+                       start end start frames)
+                 (setf (getf new :end) frames)
+                 new)
+               lp)))
+    (loop for (key value) on metadata by #'cddr
+          append (list key (if (eq key :loops) (mapcar #'shortened value) value)))))
+
 (defun %metadata-loop-tracks (metadata)
   "Returns loop tracks for the :LOOPS entry of a root sound's METADATA."
   (loop for lp in (getf metadata :loops)

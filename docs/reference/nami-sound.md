@@ -1468,7 +1468,8 @@ Examples:
 Creates an immutable root SOUND from CHANNELS. CHANNELS may be a single
 1D sequence (mono) or a non-empty list of equal-length 1D sequences (one per
 channel). Data is copied into :F32 (default) or :F64 storage so later mutation
-of the caller's arrays does not affect the sound.
+of the caller's arrays does not affect the sound. Signals INVALID-REGION if one
+of REGIONS, MARKS or LABELS, or of the :LOOPS in METADATA, goes past the end.
 
 Examples:
 
@@ -1797,7 +1798,8 @@ a lazy root SOUND. Audio samples are not loaded into memory until pulled;
 requests seek and read only the needed chunks through libsndfile. Records the
 file's mtime and size and signals SOUND-IO-ERROR if the file changes on disk.
 Imports BWF broadcast info (:BWF), smpl loops (:LOOPS), and cue markers
-(as SOUND-MARKS and SOUND-REGIONS).
+(as SOUND-MARKS and SOUND-REGIONS). A loop that runs past the sound's end is
+shortened to the end, with a warning.
 
 Examples:
 

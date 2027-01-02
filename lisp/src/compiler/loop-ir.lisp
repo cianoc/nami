@@ -468,8 +468,10 @@ is recomputed at start and after an event for one of its parameters. Steps
 are in IR order within a group, and groups depending on fewer parameters
 come first, so a step's inputs are recomputed before it.
 
-SEGMENT: the sample nodes no output depends on left out (as a channel of
-a list that is never read), the others in IR order."
+SEGMENT: the sample nodes, in IR order.
+
+The block and sample nodes no output depends on (LIVE-NODES) are left out, as a channel
+of a list that is never read."
   (let* ((rates (node-rate-classes ir))
          (live (live-nodes ir))
          (deps (node-param-deps ir))
@@ -484,11 +486,10 @@ a list that is never read), the others in IR order."
         (unless (alias-op-p op)
           (case (aref rates id)
             (:init (push (list :value id) load))
-            ;; A COLLECT's elements that nothing reads are left out (there
-            ;; is one per element of its maximum).
+            ;; What nothing reads is left out: a COLLECT's elements (there is one
+            ;; per element of its maximum), and with them whatever reads only them.
             ;; (START computes an :rng-seed: LOOP-IR-SEEDED-FIELDS.)
-            (:block (unless (or (param-op-p op) (eq op :rng-seed)
-                                (and (member op '(:loop-elt :loop-len)) (not (aref live id))))
+            (:block (when (and (aref live id) (not (param-op-p op)) (not (eq op :rng-seed)))
                       (push (list :value id) block-steps)))
             (:sample (when (aref live id) (push id segment)))))))
     (flet ((step-deps (step)

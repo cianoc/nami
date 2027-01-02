@@ -388,6 +388,33 @@ with SIMD, after checking that they are those of the scalar build."
               (dot r #(1 10))))
       (is equal '((64d0 86d0)) (ugen-output 'sa-two 2)))))
 
+;;; Plain integers set a whole integer state array, as they set one variable.
+
+(define-test setf-state-array-integers
+  (at::with-scratch-synthdef-cache (cache)
+    (at::with-scratch-ugens (sai-set sai-bad)
+      (dolist (value '(#(3 4) (vec 3 4) (vec 3 (i32 4)) (vec three (if (= three 3) 4 5))))
+        (eval `(nami:defugen sai-set ()
+                 (state (s #(1 2) :type i32))
+                 (let ((old (+ (* 10 (aref s 0)) (aref s 1))) (three 3))
+                   (setf s ,value)
+                   (+ (* 100 old) (* 10 (aref s 0)) (aref s 1)))))
+        (is equal '((1234d0 3434d0)) (ugen-output 'sai-set 2) "~S" value))
+      ;; In a DO, and an integer too large for an f64 to hold exactly.
+      (eval '(nami:defugen sai-set ()
+              (state (s #(0 0) :type i64))
+              (loop for i below 2 do (setf s #(9007199254740993 1)))
+              (- (aref s 0) 9007199254740992)))
+      (is equal '((1d0)) (ugen-output 'sai-set 1))
+      ;; Every other element is still refused: one that isn't an integer, or doesn't fit.
+      (loop for (value . texts) in '((#(3 4.5d0) "is f64, not i8") ((vec 3 x) "is f64, not i8")
+                                     (#(3 400) "400" "does not fit in i8") (#(1 2 3) "a state array of 2"))
+            for m = (handler-case
+                        (progn (eval `(nami:defugen sai-bad (x) (state (s #(1 2) :type i8)) (setf s ,value) x))
+                               nil)
+                      (nami:synth-compile-error (c) (nami:synth-compile-error-message c)))
+            do (true (and m (every (lambda (text) (search text m)) texts)) "~S: ~S" value m)))))
+
 ;;; Shapes and where they can be
 
 (define-test linalg-shapes
@@ -420,6 +447,7 @@ with SIMD, after checking that they are those of the scalar build."
               ;; Used in a feedback form and in loops of constant and runtime count.
               ((fb (y) (dot (vec y x) #(1/2 1))) 3)
               ((loop for i below 3 sum (dot (vec x 1) #(2 3))) 27)
+              ((loop for i below 3 sum (dot (vec i 1) #(1 2))) 9)
               ((loop for i below (i64 x) :max 4 sum (dot (vec i 1) (vec 2 x))) 15)
               ((loop for i below (i64 x) :max 4
                      sum (aref (solve (mat (2 0) (0 (+ i 1))) (vec 0 12)) 1)) 22)
@@ -502,7 +530,7 @@ with SIMD, after checking that they are those of the scalar build."
     ((vec (list x 1) 2) "VEC" "one channel" "(LIST X 1)")
     ((mat (x (list 1 (list 2 3)))) "MAT" "one channel")
     ((* (vec x 1) (list 1 2)) "*" "one channel" "a vector of 2" "a signal of 2 channels")
-    ((loop for i below 3 sum (dot (vec i 1) #(1 2))) "VEC" "one channel" "LOOP")
+    ((loop for i below 3 sum (dot (vec (list i x) 1) #(1 2))) "VEC" "one channel" "(LIST I X)" "2 channels")
     ;; Types.
     ((vec (i32 x) (u8 x)) "VEC combines i32 and u8")
     ((mat ((i32 x) 1) (2 (u8 x))) "MAT combines i32 and u8")

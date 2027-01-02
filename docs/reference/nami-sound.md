@@ -1424,7 +1424,8 @@ Examples:
 
 Constructs a named REGION over integer frames [START, END). CHANNELS, a list of channel
 numbers, limits it to those channels (default all). The region lists each once, in ascending
-order.
+order. Signals INVALID-REGION if START > END, or if START, END or a channel isn't a
+non-negative integer.
 
 Examples:
 

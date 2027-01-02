@@ -352,10 +352,20 @@ other mismatch is a compile error."
                      name (graph-element graph v) element element
                      (chosen-value-advice graph (list v)))))
 
+(defun written-integers (graph value)
+  "The integers that VALUE, a vector literal or a call of VEC, is written as, or NIL
+when it is neither or has an element that is none."
+  (let ((integers (cond ((stringp value) '())
+                        ((vectorp value) (coerce value 'list))
+                        ((and (consp value) (symbolp (car value)) (string= (symbol-name (car value)) "VEC"))
+                         (literal-integers graph (rest value))))))
+    (and (every #'integerp integers) integers)))
+
 (defun compile-setf-array (graph form array value)
   "(setf s value): the state array ARRAY takes the elements of VALUE, an array of
 its length, a constant. They are nodes before any is set, so VALUE may read S.
-Returns VALUE's array."
+Plain integers take the type of an integer array, as SETF-VALUE's do. Returns VALUE's
+array."
   (let* ((name (state-array-name array))
          (bindings (state-array-bindings array))
          (n (length bindings))
@@ -363,8 +373,12 @@ Returns VALUE's array."
     (cond ((stand-in-p graph v) v)      ; a wider call chooses the array
           ((and (array-value-p v) (eql (array-value-literal-length v) n))
            (loop for binding in bindings
-                 for e in (loop for e in (array-value-elements v)
-                                collect (state-element graph form name e (state-array-element array)))
+                 for e in (let ((element (state-array-element array))
+                                (integers (written-integers graph value)))
+                            (if (and integers (integer-element-p element))
+                                (loop for i in integers collect (integer-literal-node graph form i element))
+                                (loop for e in (array-value-elements v)
+                                      collect (state-element graph form name e element))))
                  do (set-state binding e))
            v)
           (t (shape-error graph form (shape-narrow-p v) (and (array-value-p v) v)

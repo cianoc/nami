@@ -434,6 +434,7 @@ template is not usable)."
          (*internal-ops* nil)
          (*statement* nil)
          (*newton-function* '())
+         (*loop-choices* nil)           ; a template is compiled once, then cached
          (*inlining* (cons name *inlining*))
          (*ugens-used* '())
          (*ugens-called* '())

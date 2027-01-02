@@ -136,9 +136,7 @@ makes in FORM: one channel each, of one type."
           collect (if (flat-width-1-p graph value)
                       (plain-signal graph value)
                       (compile-width-error graph value form
-                                           "The elements of ~A are one channel each, and ~S is ~A. (The ~
-                                            variable of a LOOP of constant count has a channel per ~
-                                            iteration.)"
+                                           "The elements of ~A are one channel each, and ~S is ~A."
                                            name arg (shape-text graph value))))
     (literal-integers graph args))))
 

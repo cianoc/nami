@@ -420,6 +420,7 @@ with SIMD, after checking that they are those of the scalar build."
               ;; Used in a feedback form and in loops of constant and runtime count.
               ((fb (y) (dot (vec y x) #(1/2 1))) 3)
               ((loop for i below 3 sum (dot (vec x 1) #(2 3))) 27)
+              ((loop for i below 3 sum (dot (vec i 1) #(1 2))) 9)
               ((loop for i below (i64 x) :max 4 sum (dot (vec i 1) (vec 2 x))) 15)
               ((loop for i below (i64 x) :max 4
                      sum (aref (solve (mat (2 0) (0 (+ i 1))) (vec 0 12)) 1)) 22)
@@ -502,7 +503,7 @@ with SIMD, after checking that they are those of the scalar build."
     ((vec (list x 1) 2) "VEC" "one channel" "(LIST X 1)")
     ((mat (x (list 1 (list 2 3)))) "MAT" "one channel")
     ((* (vec x 1) (list 1 2)) "*" "one channel" "a vector of 2" "a signal of 2 channels")
-    ((loop for i below 3 sum (dot (vec i 1) #(1 2))) "VEC" "one channel" "LOOP")
+    ((loop for i below 3 sum (dot (vec (list i x) 1) #(1 2))) "VEC" "one channel" "(LIST I X)" "2 channels")
     ;; Types.
     ((vec (i32 x) (u8 x)) "VEC combines i32 and u8")
     ((mat ((i32 x) 1) (2 (u8 x))) "MAT combines i32 and u8")

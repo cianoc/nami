@@ -91,6 +91,78 @@ NaN 0, then clamped to [0, MAX]."
       '((out 0 (loop for i from 1 to 3 sum (* (list f (* 2 f)) i)))))
     (is equal '(12d0 24d0) (mapcar (lambda (v) (aref v 0)) (am:run-synthdef 'loop-w :frames 1)))))
 
+;;; A constant count computes each iteration on its own, also where the body asks for
+;;; the width of a loop variable, or of a value computed from one: 1, never the count.
+
+(defparameter *loop-width-cases*
+  ;; (loop value), COUNT standing for the count, 3.
+  '(((loop for i below count sum (lw-width i)) 3)
+    ((loop for i from 1 to count sum (* i (lw-width (* f i)))) 6)
+    ((loop for i below count sum (length i)) 3)
+    ((loop for i below count maximize (length (* f i))) 1)
+    ((loop for i below count minimize (+ i (length i))) 1)
+    ((loop for i below count sum (if (= (length i) 1) i 100)) 3)
+    ((loop for i below count sum (* f (if (= (length (+ i f)) 1) 1 100))) 6)
+    ((loop for i below count sum (lw-branch i)) 3)
+    ((loop for i below count when (= (lw-width i) 1) sum (+ i 1)) 6)
+    ((loop for i below count when (> i 0) sum (lw-width i)) 2)
+    ((loop for x across #(5 6 7) for i below count sum (* x (lw-width x))) 18)
+    ((mix (channels (loop for i below count collect (+ i (lw-width i))))) 6)
+    ;; Through another ugen, beside state, in a LET and under a nested constant count.
+    ((loop for i below count sum (lw-outer i)) 3)
+    ((loop for i below count sum (+ (* 0 (onepole (* f i) 500)) (lw-width i))) 3)
+    ((loop for i below count sum (let ((w (lw-width i))) (* w (+ i 1)))) 6)
+    ((loop for i below count sum (loop for j below 2 sum (+ (lw-width i) (lw-width j)))) 12)
+    ;; A ugen that reads no input gives one channel in each iteration.
+    ((loop for i below count sum (lw-const i)) 15)
+    ;; DO's WHEN test, one channel in each iteration.
+    ((loop for i below count sum (lw-do i)) 8)))
+
+(define-test loop-variable-width
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (progn
+           (nami::register-ugen 'lw-width '((xs :expand nil)) '((f64 (length xs))))
+           (nami::register-ugen 'lw-const '(x) '(5))
+           (nami::register-ugen 'lw-branch '((xs :expand nil)) '((if (> (length xs) 1) (* 100 (mix xs)) (+ xs 0))))
+           (nami::register-ugen 'lw-outer '((xs :expand nil)) '((* 1 (lw-width (+ xs 1)))))
+           (nami::register-ugen 'lw-do '((xs :expand nil))
+                                '((state (s 0)) (loop for j below 4 when (> xs 0) do (setf s (+ s 1))) s))
+           (loop for (form) in *loop-width-cases*
+                 do (true (null (loop-compile-message '((f 2)) `((out 0 ,(subst 3 'count form))))) "~S" form))
+           (nami::define-synthdef 'loop-lw '((f 2))
+             `((out 0 (list ,@(loop for (form) in *loop-width-cases* collect (subst 3 'count form))))))
+           (dolist (simd '(t nil))
+             (loop for v in (am:run-synthdef 'loop-lw :frames 1 :simd simd)
+                   for (form value) in *loop-width-cases*
+                   do (is = value (aref v 0) "~S ~:[scalar~;SIMD~]" form simd))))
+      (dolist (name '("LW-WIDTH" "LW-CONST" "LW-BRANCH" "LW-OUTER" "LW-DO"))
+        (remhash name nami::*ugens*)))))
+
+;;; A body that asks for no width is still compiled once, one node of N channels per
+;;; operation, also when it holds a constant loop or a ugen whose input doesn't expand.
+
+(define-test loop-constant-expands
+  (at::with-scratch-synthdef-cache (cache)
+    (unwind-protect
+         (progn
+           (nami::register-ugen 'lw-gain '((xs :expand nil)) '((* 1/2 xs)))
+           (nami::register-ugen 'lw-chord '((xs :expand nil))
+                                '((* xs (loop for j below 3 sum (sin-osc (* 100 (+ j 1)))))))
+           (flet ((widths (body)
+                    (nami::define-synthdef 'loop-le '((f 220)) `((out 0 ,body)))
+                    (mapcar (lambda (r) (getf r :width)) (nami:synthdef-regions 'loop-le))))
+             (is equal '(8) (widths '(loop for i below 8 sum (sin-osc (* f (+ i 1))))))
+             (is equal '(8) (widths '(loop for i below 8 sum (lw-gain (sin-osc (* f (+ i 1)))))))
+             (is equal '(4) (widths '(loop for i below 4
+                                           sum (loop for j below 3 sum (sin-osc (* f (+ i j 1)))))))
+             ;; A ugen with a constant loop of its own, compiled for this width here.
+             (is equal '(4) (widths '(loop for i below 4
+                                           sum (+ (lw-chord (sin-osc (* f (+ i 1))))
+                                                  (loop for j below 3 sum (sin-osc (* f (+ i j 1))))))))))
+      (remhash "LW-GAIN" nami::*ugens*)
+      (remhash "LW-CHORD" nami::*ugens*))))
+
 ;;; A runtime count: clamped at run time to [0, max] (NaN 0), state per
 ;;; iteration sized to the maximum, SIMD across iterations equal to scalar.
 

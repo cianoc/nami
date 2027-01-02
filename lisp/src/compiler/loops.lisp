@@ -30,11 +30,12 @@
 ;;;; iteration, the body is compiled once (one node of width N per
 ;;;; operation, so SIMD across channels applies) and the channels are
 ;;;; folded (SUM of a flat value is MIX). When that would not compute each
-;;;; iteration on its own (the body mixes its channels, picks one, or meets
-;;;; a value of another width wider than one channel), the body is compiled
-;;;; once per iteration instead; the result is the same. A constant DO runs
-;;;; its iterations one after another the same way, and a constant COLLECT
-;;;; with WHEN is a runtime loop of constant count.
+;;;; iteration on its own (the body mixes its channels, picks one, asks how
+;;;; many there are, or meets a value of another width wider than one
+;;;; channel; EXPANDS-P), the body is compiled once per iteration instead;
+;;;; the result is the same. A constant DO runs its iterations one after
+;;;; another the same way, and a constant COLLECT with WHEN is a runtime loop
+;;;; of constant count.
 ;;;;
 ;;;; A runtime count needs a maximum: :MAX, or one from the FOR clauses: a
 ;;;; constant count, an array's maximum, or the upper bound of the count's
@@ -474,32 +475,100 @@ the state of a ugen called in one advances on every iteration.)"
   "Each iteration's (test . term) from the body compiled once, every
 variable a value of N channels, the iterations' values: one unique alias
 per channel (so that no other node shares them). NIL when that does not
-compute each iteration on its own (see EXPANSION-DEPENDENTS), tried first
-on a copy of GRAPH, or when the body draws random numbers: each iteration
-has random calls of its own, also those that do not read a variable."
-  (flet ((compile-expanded (graph)
-           (let* ((start (fill-pointer (graph-nodes graph)))
-                  (bases (mapcar (lambda (c)
-                                   (loop for k below n
-                                         collect (add-node graph :chan
-                                                           (list (funcall (loop-clause-constant-value c) graph k) 0)
-                                                           :intern nil)))
-                                 clauses))
-                  (vars (mapcar (lambda (b) (add-node graph :pack b)) bases))
-                  (values (call-with-loop-bindings graph (mapcar #'cons (mapcar #'loop-clause-var clauses) vars)
-                                                   (lambda () (compile-test-and-term graph spec)))))
-             (values values (expansion-dependents graph start (reduce #'append bases) vars
-                                                  (list (car values) (cdr values)) n)))))
-    (when (let ((*single-floats* *single-floats*) ; warned once, by the real compile
-                (*narrow-args* *narrow-args*)) ; its placeholders are the trial's
-            (let ((trial (copy-graph graph)))
-              (and (nth-value 1 (compile-expanded trial))
-                   (= (graph-random-calls trial) (graph-random-calls graph)))))
-      (multiple-value-bind (values dependent) (compile-expanded graph)
+compute each iteration on its own: see EXPANDS-P."
+  (when (if (eq (car *loop-choices*) :replay)
+            (pop (cdr *loop-choices*))
+            (let ((expands (expands-p graph spec clauses n)))
+              (when *loop-choices* (push expands (cdr *loop-choices*)))
+              expands))
+    (destructuring-bind (values dependent &rest ids) (compile-iterations graph spec clauses n)
+      (declare (ignore ids))
+      (when dependent
         (flet ((channel (v k)
                  (if (and v (gethash v dependent)) (value-channel graph v k) v)))
           (loop for k below n
                 collect (cons (channel (car values) k) (channel (cdr values) k))))))))
+
+(defun compile-iterations (graph spec clauses n &optional alone)
+  "Compiles the body of the constant LOOP of SPEC once, every variable a value of N
+channels, each iteration's; ALONE, its first iteration's value, one channel, in a graph
+that numbers the other nodes the same. Returns (values dependent start variables), a list: the
+test and the term, EXPANSION-DEPENDENTS' table (NIL for ALONE), the first id, and the ids
+the variables are bound to."
+  (let* ((start (fill-pointer (graph-nodes graph)))
+         (bases (mapcar (lambda (c)
+                          (loop for k below n
+                                collect (add-node graph :chan
+                                                  (list (funcall (loop-clause-constant-value c) graph k) 0)
+                                                  :intern nil)))
+                        clauses))
+         (packs (mapcar (lambda (b) (add-node graph :pack b)) bases))
+         (vars (if alone (mapcar #'first bases) packs))
+         (values (call-with-loop-bindings graph (mapcar #'cons (mapcar #'loop-clause-var clauses) vars)
+                                          (lambda () (compile-test-and-term graph spec)))))
+    (list values
+          (unless alone
+            (expansion-dependents graph start (reduce #'append bases) packs
+                                  (list (car values) (cdr values)) n))
+          start vars)))
+
+(defun expands-p (graph spec clauses n)
+  "True when the body of the constant LOOP of SPEC, compiled once with every variable
+a value of its N iterations, computes each iteration on its own. It is tried on copies of
+GRAPH, and does not when
+  - a node mixes the iterations or reads one of them (EXPANSION-DEPENDENTS);
+  - it draws random numbers: each iteration has random calls of its own, also those
+    that do not read a variable;
+  - one iteration alone, its variables one channel wide, compiles to other code
+    (SAME-ITERATION-P): the body asked how wide a value is, which is N only here;
+  - it is an error: compiling each iteration reports it, or has none."
+  (flet ((try (alone choices)
+           (let ((trial (copy-graph graph))
+                 (*single-floats* *single-floats*) ; warned once, by the real compile
+                 (*narrow-args* *narrow-args*)     ; its placeholders are the trial's
+                 (*width-check* (and *width-check* (list nil))) ; noted by the real compile
+                 (*choice-narrow* nil)
+                 (*loop-choices* choices))
+             (handler-case (cons trial (compile-iterations trial spec clauses n alone))
+               (synth-compile-error () nil)))))
+    (let* ((choices (list :record))
+           (wide (try nil choices)))
+      (and wide
+           (third wide)
+           (= (graph-random-calls (first wide)) (graph-random-calls graph))
+           ;; The LOOPs inside compile as they did, so that only a width makes a difference.
+           (let ((alone (try t (cons :replay (reverse (rest choices))))))
+             (and alone (same-iteration-p wide alone)))))))
+
+(defun same-iteration-p (wide alone)
+  "True when the body of a LOOP compiled for all its iterations, WIDE, and for one
+ALONE, each (graph values dependent start variables) from COMPILE-ITERATIONS, are the
+same nodes but for the width of those that depend on the variables."
+  (destructuring-bind (graph values dependent start vars) wide
+    (destructuring-bind (graph1 values1 dependent1 start1 vars1) alone
+      (declare (ignore dependent1 start1))
+      (let ((end (fill-pointer (graph-nodes graph)))
+            (pairs (mapcar #'cons vars vars1)))
+        (labels ((same-id-p (id id1)
+                   (or (eql id id1) (and (member (cons id id1) pairs :test #'equal) t)))
+                 (same-node-p (id)
+                   (destructuring-bind (op &rest operands) (rest (graph-node graph id))
+                     (destructuring-bind (op1 &rest operands1) (rest (graph-node graph1 id))
+                       (and (eq op op1)
+                            (= (length operands) (length operands1))
+                            (loop with ids = (if (eq op :const) '() (node-operand-ids op operands))
+                                  for o in operands
+                                  for o1 in operands1
+                                  for i from 0
+                                  always (cond ((equal o o1))
+                                               ;; A state variable's width.
+                                               ((eql i (case op ((:fb-var :lfb-var) 0) (:loop-carry 2)))
+                                                (and (gethash id dependent) (eql o1 1)))
+                                               (t (and (member o ids) (same-id-p o o1))))))))))
+          (and (= end (fill-pointer (graph-nodes graph1)))
+               (same-id-p (car values) (car values1))
+               (same-id-p (cdr values) (cdr values1))
+               (loop for id from start below end always (same-node-p id))))))))
 
 (defun expansion-dependents (graph start bases vars values n)
   "When the nodes of GRAPH from START on, compiled with the loop variables

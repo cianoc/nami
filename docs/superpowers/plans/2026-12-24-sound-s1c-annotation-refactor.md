@@ -297,7 +297,7 @@ The list: `region-scaled-then-channels-mixed`, `loop-copies-separated-after-hand
 - A false warning, which `main` gives too. E has a loop, and S is E with silence inserted inside that loop. A region function on S that cuts the silence out again, and also trims E, gives the loop back whole, but still warns that it was dropped. When warnings are decided, a loop put together from pieces that were cut off before the edit doesn't count as whole.
 - A region's channels in ascending order (approved by Cian, 2026-12-27, as a follow-up). It removes known difference 8, but changes what `copy` gives for a region written as `(2 0)`. The spec sentence, approved word for word, lands with the code: "A region's channels are always listed in ascending order; a selection keeps the order it was written in, and `copy` puts its output channels in that order."
 
-**Known bug, to fix after S1c (Cian, 2026-12-26):** a channel that one output mixes and another passes on alone. Its regions are divided on both outputs. This isn't an accepted difference, and it isn't fixed in S1c: Appendix E.
+**Known bug, to fix after S1c (Cian, 2026-12-26):** a channel that one output mixes and another passes on alone. Its regions are divided on both outputs. This isn't an accepted difference, and it isn't fixed in S1c: Appendix E. *Fixed on `sound-s1c-followups` (2027-01-01).*
 
 **What the old code gets wrong in the stress run** (seed 1, 98,700 chains): 27 chains, and 2,148 of the 605,194 versions in the log. Scratch patches found the causes:
 - 24 loop chains, all for Task 5, step 4: the loop named after the wrong part. One of them, `channels-in-functions-2-deep` 7/203, turned up once merges were real; it was only tried with the patches for names and for the k-th sliver together.
@@ -637,6 +637,8 @@ S has 10 stereo frames, all in one region. The model has regions at (0 1), (0 10
 Before the mix, channel 0 has a sliver at frame 1, after the cut there. Channel 1 has two like it, one before the cut and one after. The mix makes channel 0's sliver and the first of channel 1's into one, and the other goes to channel 1's own copy, after the cut. If the merged one is before the cut, the other is on the wrong side and is dropped.
 
 ## Appendix E: a mixed channel that is also passed on alone (known bug, fix after S1c)
+
+*Fixed on `sound-s1c-followups` (2027-01-01):* the first half below, with the reviewer's patch for the model's step. The second half isn't built. *Ruling (Cian, 2027-01-01):* tracking each overlapping copy of a mix separately is as the spec says, so a later mix may list the region twice.
 
 Found by the review of `stress.lisp`. The old and the new code do the same, and `main` has it too. S has 3 channels of 6 frames with different samples, `:r` on all of it, and frames 0–3 of channel 1 reversed:
 

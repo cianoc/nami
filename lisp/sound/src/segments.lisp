@@ -951,22 +951,20 @@ parts."
 one frame and have the same coverage, whatever scalings they went through. Of several
 slivers alike at one frame, the first on one channel is the first on another, and so on.
 LANES are the copy's, as in %LANES-BY-COPY. Returns a list of groups, by lowest channel, then
-in playing order. A group is a list of (CHANNELS LANE PARTS INDEX), one for each different
-lane that has the run or sliver PARTS, as its item number INDEX, the one with the lowest
-channel first."
+in playing order. A group is a list of (CHANNELS LANE PARTS), one for each different lane
+that has the run or sliver PARTS, the one with the lowest channel first."
   (let ((groups '())
         ;; If the channels share one lane there's nothing to compare.
         (by-key (when (rest lanes) (make-hash-table :test #'equal))))
     (loop for (channels . lane) in lanes
           for sliver-key = (when by-key (%make-sliver-key))
           do (loop for parts in (%lane-items lane)
-                   for index from 0
                    for first = (first parts)
                    for key = (cond ((not by-key) nil)
                                    ((%heard-p first) (cons (part-start first) (%run-spans parts)))
                                    (t (funcall sliver-key first)))
                    for group = (and key (gethash key by-key))
-                   for member = (list channels lane parts index)
+                   for member = (list channels lane parts)
                    do (cond (group (push member (rest group)))
                             (t (push (list member) groups)
                                (when key (setf (gethash key by-key) (first groups)))))))
@@ -1027,26 +1025,35 @@ as a version lists it, that's a region written without a list of channels."
 
 (defun %members-for (source members channels)
   "Those of MEMBERS, a group as in %SAME-ON-CHANNELS, that an output with SOURCE has, the
-one it takes first. SOURCE is a lane, or the list of channels that are added together: none
-is silence, which has what's on every one of the source's CHANNELS, a number. Of slivers, the
-lowest channel of SOURCE decides. Of runs, it's the lowest channel that has the same one."
+one it takes first. SOURCE is the list of channels that are added together: none is silence,
+which has what's on every one of the source's CHANNELS, a number. Of slivers, the lowest
+channel of SOURCE decides. Of runs, it's the lowest channel that has the same one."
   (flet ((lowest (member)
            (if (%heard-p (first (third member)))
                (loop for other in members
                      when (%one-thing-p member other) minimize (first (first other)))
                (%lowest-in source (first member)))))
-    (cond ((lane-p source) (remove source members :key #'second :test-not #'eq))
-          (source (sort (loop for member in members
+    (cond (source (sort (loop for member in members
                               when (intersection (first member) source) collect member)
                         #'< :key #'lowest))
           ((%on-every-channel-p members channels) members))))
 
+(defun %passed-on-lane (lane groups)
+  "LANE for an output that gets its channel alone, with its place among GROUPS, those of its copy."
+  (let ((new (copy-lane lane)))
+    (setf (lane-as-written-p new) nil
+          (lane-place new) (group-number (find-if (lambda (group)
+                                                    (find lane (group-members group) :key #'second))
+                                                  groups)))
+    new))
+
 (defun %separate-copies (layout rows namer &key mix-p)
   "The layout of outputs that get ROWS of the channels of LAYOUT: a vector with, for each,
-the list of channels in it, or :NONE, as in the CHANNEL-MAP of a POS-SEGMENT. Each run and
-sliver that isn't on the lowest channel its copy reaches gets a copy of its own if it's on
-one that is added to another, named after its lowest channel by NAMER. What was the same on
-several channels is there once where they're put together, as the lowest of them had it.
+the list of channels in it, or :NONE, as in the CHANNEL-MAP of a POS-SEGMENT. An output with
+one channel has what that had. On the others, each run and sliver that isn't on the lowest
+channel its copy reaches gets a copy of its own if it's on one that is added to another, named
+after its lowest channel by NAMER. What was the same on several channels is there once where
+they're put together, as the lowest of them had it.
 For MIX-P, see %PUT-TOGETHER."
   (let ((channels (length layout))
         (added (loop for row across rows when (and (consp row) (rest row)) append row)))
@@ -1079,14 +1086,17 @@ For MIX-P, see %PUT-TOGETHER."
                    unless (eq source :none)
                      do (let ((lanes (or (assoc source made :test #'equal)
                                          (first (push (cons source
-                                                            (%put-together
-                                                             (loop for group in groups
-                                                                   for members = (%members-for
-                                                                                  source (group-members group)
-                                                                                  channels)
-                                                                   when members
-                                                                     collect (cons group members))
-                                                             source mix-p))
+                                                            (if (lane-p source)
+                                                                (list (%passed-on-lane source groups))
+                                                                (%put-together
+                                                                 (loop for group in groups
+                                                                       for members = (%members-for
+                                                                                      source
+                                                                                      (group-members group)
+                                                                                      channels)
+                                                                       when members
+                                                                         collect (cons group members))
+                                                                 source mix-p)))
                                                       made)))))
                           (dolist (lane (rest lanes)) (push lane (aref new i)))))))
          (%rank-lanes (%share-equal-lists (map-into new #'nreverse new))))))))
@@ -1094,13 +1104,10 @@ For MIX-P, see %PUT-TOGETHER."
 (defun %put-together (groups source mix-p)
   "The lanes that GROUPS of what was one copy make for an output with SOURCE, as in
 %MEMBERS-FOR. Each is (GROUP . MEMBERS), with those of its members to use, and gives its
-copy's lane the parts of the first of them. If SOURCE is a lane, they're all of it and keep
-its order. If not, slivers of a lower channel play first. With MIX-P, a sliver is listed where
-the first of its members was, and LISTED-AS counts."
+copy's lane the parts of the first of them. Slivers of a lower channel play first. With MIX-P,
+a sliver is listed where the first of its members was, and LISTED-AS counts."
   (let ((new '()))
-    (loop for (group . members) in (if (lane-p source)
-                                       (sort groups #'< :key (lambda (entry) (fourth (second entry))))
-                                       groups)
+    (loop for (group . members) in groups
           for (channels lane parts) = (first members)
           for number = (group-number group)
           for copy = (group-copy group)
@@ -1111,7 +1118,7 @@ the first of its members was, and LISTED-AS counts."
           do (setf (lane-place to) (min number (lane-place to)))
              (when (and (rest members) (part-origins (first parts)))
                (setf parts (%unite-origins parts (mapcar #'third (rest members)))))
-             (unless (or (lane-p source) (%heard-p (first parts)))
+             (unless (%heard-p (first parts))
                (let ((sliver (copy-part (first parts))))
                  (setf (part-order sliver) (cons (%lowest-in source channels) (cdr (part-order sliver)))
                        parts (list sliver))

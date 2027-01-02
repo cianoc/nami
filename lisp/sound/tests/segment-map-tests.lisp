@@ -1626,8 +1626,10 @@ SRC/stretch ops exist."
       ;; The second sliver and the run of its own go to a copy named after channel 1.
       (let ((own '(101 (3 0 1 6 7) (5 2 1 0 2)))
             (shared '(0 (0 2 1 0 2) (2 1 1 2 6) (3 0 1 6 7))))
-        (is equal `((,shared) (,shared ,own) (,shared ,own) (,shared ,own))
-            (separated layout '(0) '(1) '(2) '(0 1 2)))
+        ;; Outputs with one channel keep what that has as it is.
+        (let ((alone '(0 (0 2 1 0 2) (2 1 1 2 6) (3 0 1 6 7) (3 0 1 6 7) (5 2 1 0 2))))
+          (is equal `((,shared) (,alone) (,alone) (,shared ,own))
+              (separated layout '(0) '(1) '(2) '(0 1 2))))
         (is equal `((,shared ,own) (,shared ,own) (,shared ,own))
             (separated layout '(0 1 2) '(0 1 2) '(0 1 2))))
       ;; A copy that isn't on channel 0 stays what it was.
@@ -1642,6 +1644,29 @@ SRC/stretch ops exist."
                                               #'list)))
         (is = 1 (length (aref layout 0)))
         (is eq (aref layout 0) (aref layout 1))))))
+
+;;; A channel that one output adds to another, and another output passes on alone
+
+(define-test passed-on-channel-keeps-its-regions-tests
+  :parent nami-sound/tests
+  ;; S has 3 channels of 6 frames, with :R on all of it, and frames 0-3 of channel 1 reversed.
+  (let* ((s (reverse-sound (add-region (silent-sound 6 :channels 3) :r (fr 0) (fr 6))
+                           :region (make-selection 0 3 :channels '(1)) :crossfade 0))
+         ;; A region function on [2, 5) swaps channels 0 and 1 and then swaps them back. The second
+         ;; time it also adds the one that was channel 0 to channel 2.
+         (mixed (apply-to-region s (span 2 5)
+                                 (lambda (x)
+                                   (remix (remix x '((0 1 0) (1 0 0) (0 0 1)))
+                                          '((0 1 0) (1 0 0) (0 0.3d0 0.3d0))))
+                                 :crossfade 0)))
+    (flet ((on-channel (sound c)
+             (region-spans (remix sound (list (loop for from below 3 collect (if (= from c) 1 0)))))))
+      (is equal '((:r 0 6)) (on-channel mixed 0) "nothing was added to channel 0")
+      (is equal (on-channel s 1) (on-channel mixed 1) "nor to channel 1")
+      ;; Each overlapping copy that a mix makes is one of its own from then on, so a later mix of
+      ;; channel 2 with channel 0 has :R more than once.
+      (is equal '((:r 0 2) (:r 0 6) (:r 2 5) (:r 5 6))
+          (sort-rows (region-spans (remix mixed '((0.3d0 0 0.3d0)))))))))
 
 (define-test snapshot-in-an-edit-keeps-slivers-tests
   :parent nami-sound/tests

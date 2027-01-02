@@ -1033,6 +1033,164 @@ NaN 0, then clamped to [0, MAX]."
         (dolist (name '("PCO-SUM" "PCO-DO" "PCO-COLLECT" "PCO-ACROSS"))
           (remhash name nami::*ugens*))))))
 
+;;; Random loop bodies: a constant count, a runtime count and the same LOOP in Lisp give
+;;; the same numbers.
+
+(defun random-loop-term (vars depth)
+  "A random expression of the synth language over the variables VARS, which Lisp computes
+to the same number once LISP-LOOP-TERM has read it."
+  (flet ((pick (items) (elt items (random (length items))))
+         (term () (random-loop-term vars (1- depth))))
+    (if (or (<= depth 0) (zerop (random 4)))
+        (if (< (random 10) 7) (pick vars) (pick '(1 2 -3 0.5d0 -0.25d0)))
+        (ecase (pick '(:sum :sum :fold :select :if :width :nested))
+          (:sum (list (pick '(+ - *)) (term) (term)))
+          (:fold (list (pick '(min max)) (term) (term)))
+          (:select `(select (,(pick '(< <= >)) ,(term) ,(term)) ,(term) ,(term)))
+          ;; What asks for a width, 1 in every iteration.
+          (:if `(if (= (length ,(pick vars)) 1) ,(term) ,(term)))
+          (:width `(+ ,(term) ,(if (zerop (random 2)) `(rl-width ,(term)) `(length ,(pick vars)))))
+          (:nested `(loop for j below 2 sum ,(random-loop-term (adjoin 'j vars) (1- depth))))))))
+
+(defun lisp-loop-term (form)
+  "FORM, from RANDOM-LOOP-TERM or a LOOP of them, for Lisp."
+  (cond ((atom form) form)
+        ((member (first form) '(rl-width length)) 1)
+        ((eq (first form) 'select) (cons 'if (mapcar #'lisp-loop-term (rest form))))
+        (t (mapcar #'lisp-loop-term form))))
+
+(defun random-loop-case ()
+  "(state loop value stateful): a random LOOP, COUNT its count, and the value of the ugen
+that runs it; LOOP is NIL when VALUE holds it. STATEFUL: its terms have a memory, which
+LISP-LOOP-TERM does not compute."
+  (flet ((chance (n) (zerop (random n)))
+         (test (vars) `(when (> ,(random-loop-term vars 1) ,(random-loop-term vars 1)))))
+    (let* ((across (chance 3))
+           (head `(loop for i below count ,@(when across '(for x across #(3 -1 0.5d0 2 7)))))
+           (vars (list* 'i 'a (when across '(x)))))
+      (if (chance 2)
+          ;; DO: three variables and an array, some set to each other's values.
+          (let ((all (append '(s r q (aref v 0) (aref v 2)) vars)))
+            (flet ((setting ()
+                     `(setf ,@(loop repeat (1+ (random 2))
+                                    append (list (elt all (random 5))
+                                                 (if (chance 2)
+                                                     (elt all (random 5))
+                                                     `(max -100 (min 100 ,(random-loop-term all 2)))))))))
+              (list '((state (s 1) (r 2) (q -3) (v #(4 5 6))))
+                    `(,@head ,@(when (chance 3) (test all))
+                             do (let ((o ,(elt all (random 5))))
+                                  ,@(loop repeat (1+ (random 3)) collect (setting))
+                                  (setf ,(elt all (random 5)) o)))
+                    '(+ s (* 3 r) (* 7 q) (* 11 (aref v 0)) (* 13 (aref v 1)) (* 17 (aref v 2)))
+                    nil)))
+          (let* ((stateful (chance 4))
+                 (kind (elt '(sum sum maximize minimize collect) (random 5)))
+                 (term (random-loop-term vars 3))
+                 (form `(,@head ,@(when (chance 3) (test vars))
+                                ,kind ,(if stateful `(onepole ,term 500) term))))
+            (list '() nil (if (eq kind 'collect) `(rl-total ,form) `(+ 0 ,form)) stateful))))))
+
+(defun random-loop-reference (case inputs count)
+  "The output of the ugen of CASE in Lisp, for one channel INPUTS."
+  (destructuring-bind (state loop value stateful) case
+    (declare (ignore stateful))
+    (let ((step (let ((*error-output* (make-broadcast-stream)))
+                  (handler-bind ((warning #'muffle-warning))
+                    (compile nil
+                             `(lambda (count)
+                                (declare (ignorable count) (sb-ext:muffle-conditions sb-ext:compiler-note))
+                                (let ,(loop for (name init) in (rest (first state))
+                                            collect (list name (if (vectorp init) `(copy-seq ,init) init)))
+                                  (flet ((rl-total (terms) (+ (reduce #'+ terms) (* 100 (list-length terms)))))
+                                    (declare (ignorable #'rl-total))
+                                    (lambda (a)
+                                      (declare (ignorable a))
+                                      ,(lisp-loop-term loop)
+                                      ;; MAXIMIZE of nothing is NIL in Lisp.
+                                      ,(let ((value (lisp-loop-term value)))
+                                         (if state value `(+ 0 (or ,(if (eq (first value) '+) (third value) value)
+                                                                   0)))))))))))))
+      (let ((step (funcall step count)))
+        (map 'vector (lambda (a) (coerce (funcall step a) 'double-float)) inputs)))))
+
+(defun check-random-loops (seed cases)
+  "Checks CASES random loops of SEED, with a count of 5 and a runtime count of 5, 2 and
+0, on two channels."
+  (let* ((*random-state* (sb-ext:seed-random-state seed))
+         (cases (loop repeat cases collect (random-loop-case)))
+         (inputs (list (am:white-noise 6 :seed (+ seed 1)) (am:white-noise 6 :seed (+ seed 2))))
+         (names (loop for k below (length cases)
+                      collect (cons (intern (format nil "RL-C~D" k) :nami-engine/measure-tests)
+                                    (intern (format nil "RL-R~D" k) :nami-engine/measure-tests)))))
+    (at::with-scratch-synthdef-cache (cache)
+      (unwind-protect
+           (flet ((body (case count)
+                    (destructuring-bind (state loop value stateful) case
+                      (declare (ignore stateful))
+                      (labels ((counted (form)
+                                 (cond ((atom form) form)
+                                       ((and (eq (first form) 'loop) (member 'count form))
+                                        ;; :MAX follows the FOR clauses.
+                                        (let ((at (position-if (lambda (x)
+                                                                 (member x '(when do sum maximize minimize collect)))
+                                                               form)))
+                                          `(,@(subst-if (first count) (lambda (x) (eq x 'count)) (subseq form 0 at))
+                                            ,@(rest count) ,@(nthcdr at form))))
+                                       (t (mapcar #'counted form)))))
+                        `(,@state ,@(when loop (list (counted loop))) ,(counted value)))))
+                  (run (name simd &rest args)
+                    (am:run-synthdef name :frames 6 :simd simd :inputs inputs :args args)))
+             (nami::register-ugen 'rl-width '((xs :expand nil)) '((f64 (length xs))))
+             (nami::register-ugen 'rl-total '((xs :type (array :max 5)))
+                                  '((+ (mix (channels xs)) (* 100 (length xs)))))
+             (loop for case in cases
+                   for (constant . runtime) in names
+                   do (nami::register-ugen constant '(a (n :expand nil)) (body case '(5)))
+                      (nami::register-ugen runtime '(a (n :expand nil)) (body case '((i64 n) :max 5))))
+             (flet ((synth (name ugens)
+                      (nami::define-synthdef name '((n 5))
+                        `((out 0 (list ,@(loop for u in ugens
+                                               append (loop for k below 2
+                                                            collect `(chan (,u (list ,@(input-forms 2 0)) n) ,k))))))
+                        :internal t)))
+               (synth 'rl-constant (mapcar #'car names))
+               (synth 'rl-runtime (mapcar #'cdr names)))
+             (flet ((check (outs want what simd)
+                      (loop for case in cases
+                            for k from 0
+                            do (loop for input in inputs
+                                     for want in (nth k want)
+                                     for got = (pop outs)
+                                     do (when want
+                                          (false (mismatch got want :test #'=)
+                                                 "seed ~D, case ~D, ~A ~:[scalar~;SIMD~]: ~S"
+                                                 seed k what simd case))))))
+               (let ((constant (run 'rl-constant nil)))
+                 (loop for got in (list (run 'rl-constant t) (run 'rl-runtime nil :n 5) (run 'rl-runtime t :n 5))
+                       for what in '("constant, SIMD" "runtime, scalar" "runtime, SIMD")
+                       do (loop for g in got
+                                for c in constant
+                                for k from 0
+                                do (false (first-mismatch g c) "seed ~D, case ~D, ~A: ~S" seed (floor k 2) what
+                                          (nth (floor k 2) cases)))))
+               (dolist (n '(5 2 0))
+                 (let ((want (loop for case in cases
+                                   collect (if (fourth case)
+                                               '(nil nil)
+                                               (loop for input in inputs
+                                                     collect (random-loop-reference case input n))))))
+                   (when (= n 5) (check (run 'rl-constant nil) want "constant, Lisp" nil))
+                   (dolist (simd '(nil t))
+                     (check (run 'rl-runtime simd :n n) want (format nil "n = ~D, Lisp" n) simd))))))
+        (dolist (name (list* "RL-WIDTH" "RL-TOTAL"
+                             (loop for (c . r) in names append (list (symbol-name c) (symbol-name r)))))
+          (remhash name nami::*ugens*))))))
+
+(define-test loop-random-bodies
+  (check-random-loops 1 30)
+  (check-random-loops 2 30))
+
 ;;; A FROM count beyond the i64 range saturates instead of wrapping to a
 ;;; negative count: it runs the maximum.
 

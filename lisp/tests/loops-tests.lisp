@@ -513,6 +513,25 @@ NaN 0, then clamped to [0, MAX]."
       (dolist (u '("LOOP-ACC" "LOOP-BANK" "LOOP-RING" "LOOP-RBANK"))
         (remhash u nami::*ugens*)))))
 
+;;; A value that nothing reads, computed at block rate from a runtime COLLECT, is left
+;;; out with the elements it reads; what is read beside it is not.
+
+(define-test loop-collect-unused
+  (at::with-scratch-synthdef-cache (cache)
+    (loop for (body want) in
+          '(((let ((c (loop for i below n :max 3 collect (+ i 1)))) (let ((z (* 2 (aref c 1)))) n)) 3)
+            ((let ((c (loop for i below n :max 3 collect (+ i 1)))) (let ((z (* 2 (aref c 1)))) (aref c 2))) 3)
+            ((let ((c (loop for i below n :max 3 collect (+ i 1)))) (let ((z (* 2 (length c)))) (aref c 0))) 1)
+            ((let* ((c (loop for i below n :max 3 collect (+ i 1))) (y (* 2 (aref c 1))) (z (sqrt y))) (length c))
+             3)
+            ;; Read by another loop's body, itself unused.
+            ((let* ((c (loop for i below n :max 3 collect (+ i 1))) (z (loop for i below n :max 3 sum (* i (aref c 1)))))
+               (aref c 2))
+             3))
+          do (nami::define-synthdef 'loop-cu '((n 3)) `((out 0 ,body)))
+             (dolist (simd '(t nil))
+               (is = want (aref (first (am:run-synthdef 'loop-cu :frames 1 :simd simd)) 0) "~S" body)))))
+
 ;;; Loop-invariant terms and WHEN tests of runtime loops: a constant, a
 ;;; parameter changed by an event, an audio-rate value.
 

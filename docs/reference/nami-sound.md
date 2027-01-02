@@ -58,7 +58,7 @@ Examples:
 Returns a new SOUND version with a named REGION [START, END) attached.
 START and END may be seconds or (NAMI:SAMPLES n). CHANNELS, a list of channel
 numbers, limits the region to those channels (default all); it follows them
-through later edits.
+through later edits. REGION-CHANNELS lists them in ascending order.
 
 Examples:
 
@@ -395,7 +395,9 @@ Examples (engine):
 `(sound region-spec)`
 
 Extracts REGION-SPEC (a span, SELECTION, REGION, or region name) from SOUND
-as a new SOUND version.
+as a new SOUND version. If it's limited to some channels, the result has only
+those, in the order of its list: as written for a SELECTION, and ascending for a
+REGION.
 
 Examples:
 
@@ -1420,7 +1422,10 @@ Examples:
 
 `(name start end &key channels text)`
 
-Constructs a named REGION over integer frames [START, END).
+Constructs a named REGION over integer frames [START, END). CHANNELS, a list of channel
+numbers, limits it to those channels (default all). The region lists each once, in ascending
+order. Signals INVALID-REGION if START > END, or if START, END or a channel isn't a
+non-negative integer.
 
 Examples:
 
@@ -1464,7 +1469,8 @@ Examples:
 Creates an immutable root SOUND from CHANNELS. CHANNELS may be a single
 1D sequence (mono) or a non-empty list of equal-length 1D sequences (one per
 channel). Data is copied into :F32 (default) or :F64 storage so later mutation
-of the caller's arrays does not affect the sound.
+of the caller's arrays does not affect the sound. Signals INVALID-REGION if one
+of REGIONS, MARKS or LABELS, or of the :LOOPS in METADATA, goes past the end.
 
 Examples:
 
@@ -1793,7 +1799,9 @@ a lazy root SOUND. Audio samples are not loaded into memory until pulled;
 requests seek and read only the needed chunks through libsndfile. Records the
 file's mtime and size and signals SOUND-IO-ERROR if the file changes on disk.
 Imports BWF broadcast info (:BWF), smpl loops (:LOOPS), and cue markers
-(as SOUND-MARKS and SOUND-REGIONS).
+(as SOUND-MARKS and SOUND-REGIONS). A loop that runs past the sound's end is
+shortened to the end, and one that starts at the end or past it is dropped, with
+one warning for each.
 
 Examples:
 
@@ -1812,18 +1820,14 @@ Examples:
 
 `(instance)`
 
-Returns the channel list of REGION, or NIL for all channels. COPY puts the channels of its
-result in the order of this list.
+Returns the channel list of REGION in ascending order, or NIL for all channels. COPY
+puts the channels of its result in the order of this list; a SELECTION can have another order.
 
 Examples:
 
 ```lisp
-(region-channels (make-region :intro 0 10 :channels '(1)))
-=> (1)
-(let ((s (make-sound-from-arrays '(#(0.1d0) #(0.2d0) #(0.3d0)) :format :f64)))
-  (map 'list (lambda (channel) (aref channel 0))
-       (sound-samples (copy s (make-region :swapped 0 1 :channels '(2 0))))))
-=> (0.3d0 0.1d0)
+(region-channels (make-region :intro 0 10 :channels '(2 0)))
+=> (0 2)
 ```
 
 ### region-end
@@ -2213,13 +2217,18 @@ Examples:
 
 `(instance)`
 
-Returns the channel index list of SELECTION, or NIL for all channels.
+Returns the channel index list of SELECTION in the order it was written, or NIL for
+all channels. COPY puts the channels of its result in the order of this list.
 
 Examples:
 
 ```lisp
 (selection-channels (make-selection 0 10 :channels '(0)))
 => (0)
+(let ((s (make-sound-from-arrays '(#(0.1d0) #(0.2d0) #(0.3d0)) :format :f64)))
+  (map 'list (lambda (channel) (aref channel 0))
+       (sound-samples (copy s (make-selection 0 1 :channels '(2 0))))))
+=> (0.3d0 0.1d0)
 ```
 
 ### selection-end

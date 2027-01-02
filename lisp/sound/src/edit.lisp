@@ -57,7 +57,9 @@ Examples:
 
 (defun copy (sound region-spec)
   "Extracts REGION-SPEC (a span, SELECTION, REGION, or region name) from SOUND
-as a new SOUND version.
+as a new SOUND version. If it's limited to some channels, the result has only
+those, in the order of its list: as written for a SELECTION, and ascending for a
+REGION.
 
 Examples:
 (let* ((s (add-region (make-sound-from-arrays #(1.0d0 2.0d0 3.0d0 4.0d0) :format :f64)

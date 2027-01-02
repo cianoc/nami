@@ -213,7 +213,8 @@ Examples:
   "Creates an immutable root SOUND from CHANNELS. CHANNELS may be a single
 1D sequence (mono) or a non-empty list of equal-length 1D sequences (one per
 channel). Data is copied into :F32 (default) or :F64 storage so later mutation
-of the caller's arrays does not affect the sound.
+of the caller's arrays does not affect the sound. Signals INVALID-REGION if one
+of REGIONS, MARKS or LABELS, or of the :LOOPS in METADATA, goes past the end.
 
 Examples:
 (let ((s (make-sound-from-arrays (list #(0.0 0.5) #(0.5 0.0)) :sample-rate 48000)))
@@ -238,6 +239,7 @@ Examples:
         (error 'sound-error
                :message (format nil "All channels must have equal length (~D vs ~D)."
                                 n-frames (length ch)))))
+    (%check-positions n-frames regions marks labels (getf metadata :loops))
     (let* ((copied (map 'vector (lambda (ch) (coerce-channel-vector ch format)) chan-list))
            (s (%make-sound :frames n-frames
                            :rate sample-rate

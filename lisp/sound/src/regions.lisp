@@ -144,7 +144,7 @@ Examples:
   "Returns a new SOUND version with a named REGION [START, END) attached.
 START and END may be seconds or (NAMI:SAMPLES n). CHANNELS, a list of channel
 numbers, limits the region to those channels (default all); it follows them
-through later edits.
+through later edits. REGION-CHANNELS lists them in ascending order.
 
 Examples:
 (let* ((s (make-sound-from-arrays (make-array 100 :initial-element 0.0)))

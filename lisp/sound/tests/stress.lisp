@@ -264,45 +264,23 @@ of regions that aren't LISTED and are one thing on every channel, not scaled for
                          lanes))
           collect (copy-cell cell)))
 
-(defun separate-mixed-channels (m rows)
-  "The model M with a separate copy for each region that a remix to ROWS mixes with another
-copy of it, as REF-SEPARATE-CHANNELS makes them.
-The spec tracks each overlapping copy made by a mix separately, and else a region goes on while
-its source moves on. Only channels that are added together overlap. So a run or a sliver that is
-on none of these keeps its copy: passing its channel on alone doesn't end the region.
-One that is on a mixed channel gets the new copy on every output, also on one that has its
-channel alone. There the region should go on by that rule, but the code ends it too, so this
-hides that. If such an output kept the old copy, a later mix would take the two for different."
-  (let ((mixed (loop for row in rows when (rest row) append row))
-        (kept (make-hash-table :test #'eq))) ; the cells that keep their copy
-    (loop for (nil nil nil channels cells) in (ref-runs m :region)
-          unless (intersection (or channels (ref-all-channels m)) mixed)
-            do (dolist (cell cells) (setf (gethash cell kept) t)))
-    ;; Of slivers alike at one boundary, the first on one channel is the first on another.
-    (flet ((alike (cell cells) (remove-if-not (lambda (other) (same-audio-p cell other)) cells)))
-      (loop for gaps across (ref-gaps m)
-            do (loop for cells across gaps
-                     for p from 0
-                     do (loop for cell in cells
-                              for nth = (position cell (alike cell cells) :test #'eq)
-                              unless (loop for c in mixed
-                                             thereis (nthcdr nth (alike cell (aref (aref (ref-gaps m) c) p))))
-                                do (setf (gethash cell kept) t)))))
-    (flet ((in (lanes)
-             (lambda (c i cells)
-               (loop for cell in (aref (aref lanes c) i)
-                     for separate in cells
-                     collect (if (gethash cell kept) cell separate)))))
-      (ref-map-cells (ref-separate-channels m '(:region)) (in (ref-cells m)) (in (ref-gaps m))))))
-
 (defun remixed-model (x rows)
-  "The model X after a remix to ROWS, a list of the source channels for each output."
-  (let* ((from (separate-mixed-channels x rows))
-         (new (ref-arrange (ref-frames x) (length rows)
-                           (list (list :model from :kinds '(:region) :route (lambda (c) (nth c rows)))
-                                 ;; The others are the whole sound's, so any channel has them all.
-                                 (list :model x :kinds '(:label :loop :mark)
-                                       :route (constantly '(0)))))))
+  "The model X after a remix to ROWS, a list of the source channels for each output.
+The spec tracks each overlapping copy made by a mix separately, and else a region goes on while
+its source moves on. Copies overlap only on an output that adds channels together. So such an
+output has the copies that REF-SEPARATE-CHANNELS makes, and one that gets a channel on its own
+has what that channel had, whatever the other outputs do with it."
+  (let ((new (ref-arrange (ref-frames x) (length rows)
+                          (flet ((regions (model wanted-p)
+                                   (list :model model :kinds '(:region)
+                                         :route (lambda (c)
+                                                  (let ((row (nth c rows)))
+                                                    (if (funcall wanted-p row) row :none))))))
+                            (list (regions (ref-separate-channels x '(:region)) #'rest)
+                                  (regions x (complement #'rest))
+                                  ;; The others are the whole sound's, so any channel has them all.
+                                  (list :model x :kinds '(:label :loop :mark)
+                                        :route (constantly '(0))))))))
     (flet ((add-kept (lane lanes)
              (dotimes (i (length lane))
                (setf (aref lane i) (append (kept-in-silence lanes i (listed-regions x))
@@ -310,8 +288,8 @@ hides that. If such an output kept the old copy, a later mix would take the two 
       (loop for row in rows
             for c from 0
             unless row
-              do (add-kept (aref (ref-cells new) c) (ref-cells from))
-                 (add-kept (aref (ref-gaps new) c) (ref-gaps from))))
+              do (add-kept (aref (ref-cells new) c) (ref-cells x))
+                 (add-kept (aref (ref-gaps new) c) (ref-gaps x))))
     (note-as new (list x)
              (lambda (channels)
                (loop for row in rows
